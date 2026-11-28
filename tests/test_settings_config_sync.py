@@ -61,6 +61,8 @@ def _cfg(name: str) -> str | None:
 
 def test_settings_apply_syncs_playback_config(quiet_settings_apply) -> None:
     _apply(
+        locale="pt_br",
+        clock_format="24H",
         quality_mode="manual",
         quality_cap="1080p",
         ytdlp_format="bv*+ba/b",
@@ -71,6 +73,8 @@ def test_settings_apply_syncs_playback_config(quiet_settings_apply) -> None:
         sub_lang="en",
     )
 
+    assert _cfg("RELAYTV_LOCALE") == "pt-BR"
+    assert _cfg("RELAYTV_CLOCK_FORMAT") == "24h"
     assert _cfg("RELAYTV_QUALITY_MODE") == "manual"
     assert _cfg("RELAYTV_QUALITY_CAP") == "1080p"
     assert _cfg("YTDLP_FORMAT") == "bv*+ba/b"
@@ -305,6 +309,8 @@ def test_settings_apply_does_not_write_env_beyond_mirror_contract(quiet_settings
     env_before = {name: os.environ.get(name) for name in sorted(SETTINGS_BUS_VARS)}
 
     _apply(
+        locale="pt_br",
+        clock_format="24H",
         quality_mode="manual",
         quality_cap="1080p",
         ytdlp_format="bv*+ba/b",
@@ -349,6 +355,8 @@ def test_startup_sync_populates_runtime_config_from_persisted_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     persisted = {
+        "locale": "es_419",
+        "clock_format": "12H",
         "youtube_cookies_path": "/data/cookies.txt",
         "youtube_use_invidious": True,
         "youtube_invidious_base": "https://invidious.example",
@@ -375,6 +383,8 @@ def test_startup_sync_populates_runtime_config_from_persisted_settings(
     monkeypatch.setattr("relaytv_app.upload_store.cleanup_uploads", lambda settings: None)
 
     with TestClient(create_app(testing=True)):
+        assert _cfg("RELAYTV_LOCALE") == "es-419"
+        assert _cfg("RELAYTV_CLOCK_FORMAT") == "12h"
         assert _cfg("RELAYTV_YTDLP_COOKIES") == "/data/cookies.txt"
         assert _cfg("USE_INVIDIOUS") == "true"
         assert _cfg("INVIDIOUS_BASE") == "https://invidious.example"

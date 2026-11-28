@@ -1,0 +1,11 @@
+{
+  "default_locale": "en",
+  "locales": [
+    {
+      "code": "en",
+      "native_name": "English",
+      "dir": "ltr",
+      "plural_rule": "en"
+    }
+  ]
+}

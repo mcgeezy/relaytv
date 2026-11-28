@@ -24,6 +24,7 @@ from .player import (
 from .x11_overlay import start_overlay as start_x11_overlay, stop_overlay as stop_x11_overlay
 from . import api_auth
 from .config import normalize_seerr_request_mode, runtime_config
+from .i18n import normalize_clock_format, normalize_locale_setting
 from .routes import router, start_realtime_runtime, stop_realtime_runtime
 from .state import get_settings, load_state_from_disk
 from .thumb_cache import THUMB_DIR, start_worker as start_thumb_worker
@@ -65,6 +66,12 @@ def create_app(*, testing: bool = False) -> FastAPI:
             runtime_config.set_value("RELAYTV_DEVICE_NAME", clean_name)
             runtime_config.set_value("RELAYTV_JELLYFIN_DEVICE_NAME", clean_name)
             runtime_config.set_value("RELAYTV_JELLYFIN_CLIENT_NAME", clean_name)
+        if "locale" in s and s.get("locale") is not None:
+            runtime_config.set_value("RELAYTV_LOCALE", normalize_locale_setting(s.get("locale")))
+        if "clock_format" in s and s.get("clock_format") is not None:
+            runtime_config.set_value(
+                "RELAYTV_CLOCK_FORMAT", normalize_clock_format(s.get("clock_format"))
+            )
         configured_audio = str(s.get("audio_device") or "").strip()
         if configured_audio:
             runtime_config.set_value("MPV_AUDIO_DEVICE", configured_audio)

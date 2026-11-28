@@ -103,6 +103,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_CEC_ENABLED` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_CEC_MONITOR` | `player.py` | - | static env |
 | `RELAYTV_CEC_PHYS_ADDR` | `player.py` | - | static env |
+| `RELAYTV_CLOCK_FORMAT` | `config.py`<br>`main.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_CURSOR_MODE` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_DEBUG` | `debug.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_DEFAULT_VOLUME` | `state.py` | - | static env |
@@ -127,6 +128,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_HISTORY_LIMIT` | `state.py` | - | static env |
 | `RELAYTV_HOST_PROFILE` | `container_entrypoint.py` | - | pre-app entrypoint |
 | `RELAYTV_HOST_SESSION_TYPE` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_app.py`<br>`routes/__init__.py` | - | child process input, entrypoint input |
+| `RELAYTV_I18N_PSEUDO` | `i18n.py` | - | static env |
 | `RELAYTV_IDLE_BROWSER` | `player.py` | - | static env |
 | `RELAYTV_IDLE_DASHBOARD_ENABLED` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py`<br>`x11_overlay.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_IDLE_NOTIFICATIONS_ENABLED` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py`<br>`x11_overlay.py` | `main.py`<br>`routes/settings.py` | settings bus |
@@ -192,6 +194,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_JELLYFIN_WS_ENABLED` | `integrations/jellyfin_ws.py` | - | static env |
 | `RELAYTV_JELLYFIN_WS_RETRY_BASE_SEC` | `integrations/jellyfin_ws.py` | - | static env |
 | `RELAYTV_JELLYFIN_WS_RETRY_MAX_SEC` | `integrations/jellyfin_ws.py` | - | static env |
+| `RELAYTV_LOCALE` | `config.py`<br>`i18n.py`<br>`main.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_LOGO_IMAGE` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_LOGO_PATH` | `routes/__init__.py`<br>`routes/assets.py` | - | static env |
 | `RELAYTV_LOG_LEVEL` | `debug.py` | - | static env |
@@ -321,7 +324,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_SPLASH_IMAGE` | `player.py` | - | static env |
 | `RELAYTV_SPLASH_X11` | `player.py` | - | static env |
 | `RELAYTV_STATE_DIR` | `state.py` | - | static env |
-| `RELAYTV_STATIC_DIR` | `routes/assets.py` | - | static env |
+| `RELAYTV_STATIC_DIR` | `i18n.py`<br>`routes/assets.py` | - | static env |
 | `RELAYTV_STATUS_INCLUDE_MPV_LOG` | `routes/__init__.py` | - | static env |
 | `RELAYTV_SUB_LANG` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_THUMB_DIR` | `qt_shell_app.py`<br>`thumb_cache.py` | - | child process input |

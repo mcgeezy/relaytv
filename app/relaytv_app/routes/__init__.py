@@ -5856,6 +5856,7 @@ def _ui_asset_version() -> str:
         "iptv.css",
         "seerr.css",
         "peers.css",
+        "i18n.js",
         "realtime_transport.js",
         "playlist_queue.js",
         "app.js",
@@ -5869,6 +5870,18 @@ def _ui_asset_version() -> str:
         try:
             if path:
                 stamp = max(stamp, int(os.path.getmtime(path)))
+        except OSError:
+            pass
+    locales_manifest = _resolve_static_asset("locales", "manifest.json")
+    locales_dir = os.path.dirname(locales_manifest) if locales_manifest else ""
+    if locales_dir and os.path.isdir(locales_dir):
+        try:
+            for entry in os.listdir(locales_dir):
+                if not entry.endswith(".json"):
+                    continue
+                entry_path = os.path.join(locales_dir, entry)
+                if os.path.isfile(entry_path):
+                    stamp = max(stamp, int(os.path.getmtime(entry_path)))
         except OSError:
             pass
     return str(stamp or int(time.time()))
