@@ -556,3 +556,388 @@ test('track labels use RelayTVI18n.formatLanguageName with uppercase-code fallba
   assert.equal(vm.runInContext("_labelNowAudioLanguage({audio_language: 'en'})", bare), 'Audio: EN');
   assert.equal(vm.runInContext("_labelNowSubtitleLanguage({subtitle_language: 'fr'})", bare), 'Subs: FR');
 });
+
+// --- Phase 4: browse shells & peer transfer controller localization ----------
+
+const UI_DIR = path.join(__dirname, '../../app/relaytv_app/static/ui');
+const EN_CATALOG = JSON.parse(
+  fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/static/locales/en.json'), 'utf8')
+);
+
+function extractSourceFunction(source, name) {
+  for (const prefix of [`async function ${name}(`, `function ${name}(`]) {
+    const start = source.indexOf(prefix);
+    if (start === -1) continue;
+    let depth = 0;
+    let seenBody = false;
+    for (let i = start; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === '{') {
+        depth++;
+        seenBody = true;
+      } else if (ch === '}') {
+        depth--;
+        if (seenBody && depth === 0) return source.slice(start, i + 1);
+      }
+    }
+  }
+  throw new Error(`${name} not found`);
+}
+
+function makeControllerDom() {
+  const elements = new Map();
+  function node(tag = 'div', id = '') {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    let textVal = '';
+    const el = {
+      id,
+      tagName: String(tag).toUpperCase(),
+      value: '',
+      checked: false,
+      disabled: false,
+      title: '',
+      dataset: {},
+      style: {},
+      children,
+      listeners,
+      classList: {
+        add: (...ns) => ns.forEach((n) => classes.add(n)),
+        remove: (...ns) => ns.forEach((n) => classes.delete(n)),
+        contains: (n) => classes.has(n),
+        toggle: (n, f) => {
+          const on = f === undefined ? !classes.has(n) : !!f;
+          if (on) classes.add(n);
+          else classes.delete(n);
+          return on;
+        },
+      },
+      get textContent() {
+        return children.length ? children.map((c) => c.textContent).join('') : textVal;
+      },
+      set textContent(v) {
+        children.length = 0;
+        textVal = String(v ?? '');
+      },
+      set innerHTML(v) {
+        if (String(v ?? '') !== '') {
+          throw new Error('non-empty innerHTML is forbidden in localized controllers');
+        }
+        children.length = 0;
+        textVal = '';
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'id') {
+          this.id = String(v);
+          elements.set(this.id, this);
+        }
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(c) {
+        if (!c) return c;
+        if (c.isFragment) {
+          c.children.slice().forEach((ch) => this.appendChild(ch));
+          c.children.length = 0;
+          return c;
+        }
+        children.push(c);
+        if (c.id) elements.set(c.id, c);
+        return c;
+      },
+      append(...cs) {
+        cs.forEach((c) => this.appendChild(c));
+      },
+      replaceChildren(...cs) {
+        children.length = 0;
+        textVal = '';
+        cs.forEach((c) => this.appendChild(c));
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+      scrollTo() {},
+      focus() {},
+    };
+    if (id) elements.set(id, el);
+    return el;
+  }
+  return { elements, node };
+}
+
+test('Jellyfin controller pluralizes movie/season/queue counts and falls back cleanly without i18n', () => {
+  const jfSource = fs.readFileSync(path.join(UI_DIR, 'jellyfin.js'), 'utf8');
+  const plCatalog = {
+    'browse.jellyfin.movies_loaded_of_total_one': 'Filmy · {loaded} z {count} pozycji',
+    'browse.jellyfin.movies_loaded_of_total_few': 'Filmy · {loaded} z {count} pozycji (kilka)',
+    'browse.jellyfin.movies_loaded_of_total_many': 'Filmy · {loaded} z {count} pozycji (wiele)',
+    'browse.jellyfin.movies_loaded_of_total_other': 'Filmy · {loaded} z {count} pozycji',
+    'browse.jellyfin.season_count_one': '{count} sezon',
+    'browse.jellyfin.season_count_few': '{count} sezony',
+    'browse.jellyfin.season_count_many': '{count} sezonów',
+    'browse.jellyfin.season_count_other': '{count} sezonu',
+    'browse.jellyfin.queued_items_total_one': 'Dodano {count} pozycję · Kolejka {total}',
+    'browse.jellyfin.queued_items_total_few': 'Dodano {count} pozycje · Kolejka {total}',
+    'browse.jellyfin.queued_items_total_many': 'Dodano {count} pozycji · Kolejka {total}',
+    'browse.jellyfin.queued_items_total_other': 'Dodano {count} pozycji · Kolejka {total}',
+  };
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'pl',
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'pl', native_name: 'Polski', dir: 'ltr', plural_rule: 'pl' },
+      ],
+      messages: Object.assign({}, EN_CATALOG, plCatalog),
+    },
+  });
+  const dom = makeControllerDom();
+  for (const id of ['jfRows', 'jfDetail', 'jfStatus', 'jellyfinShell', 'jellyfinCard']) {
+    dom.node('div', id);
+  }
+  const ctx = vm.createContext({
+    Math, Number, String, Array, Object, Set, Map, Promise, AbortController, URLSearchParams,
+    RelayTVI18n: env.api,
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    document: {
+      getElementById: (id) => dom.elements.get(id) || null,
+      createElement: (tag) => dom.node(tag),
+      createDocumentFragment: () => ({ isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    },
+  });
+  ctx.window = ctx;
+  vm.runInContext(jfSource, ctx, { filename: 'jellyfin.js' });
+
+  assert.equal(ctx._jfCatalogStatus('movies', 1, 1), 'Filmy · 1 z 1 pozycji');
+  assert.equal(ctx._jfCatalogStatus('movies', 3, 3), 'Filmy · 3 z 3 pozycji (kilka)');
+  assert.equal(ctx._jfCatalogStatus('movies', 12, 12), 'Filmy · 12 z 12 pozycji (wiele)');
+
+  ctx._jfRenderRows([{ id: 'tv_series_header', title: 'Dark', seasonCount: 3, seasonLabel: 'Sezon 1' }]);
+  const heroText = dom.elements.get('jfRows').textContent;
+  assert.match(heroText, /3 sezony/);
+
+  // Bare context without RelayTVI18n preserves English singular/plural fallbacks.
+  const bareCtx = vm.createContext({ Math, Number, String });
+  bareCtx.window = bareCtx;
+  vm.runInContext(
+    jfSource.slice(0, jfSource.indexOf('let __jfBusy')) + '\n' + extractSourceFunction(jfSource, '_jfCatalogStatus'),
+    bareCtx
+  );
+  assert.equal(bareCtx._jfCatalogStatus('movies', 1, 1), 'Movies · 1 of 1 item');
+  assert.equal(bareCtx._jfCatalogStatus('movies', 5, 10), 'Movies · 5 of 10 items');
+});
+
+test('Plex detail localizes track language labels via formatLanguageName while preserving English defaults', async () => {
+  const plexSource = fs.readFileSync(path.join(UI_DIR, 'plex.js'), 'utf8');
+  const deMessages = Object.assign({}, EN_CATALOG, {
+    'browse.plex.plex_default': 'Plex-Standard',
+    'common.off': 'Aus',
+    'remote.audio': 'Audio',
+    'remote.subtitles': 'Untertitel',
+    'browse.plex.result_count_one': '{count} Ergebnis',
+    'browse.plex.result_count_other': '{count} Ergebnisse',
+  });
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'en',
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'de', native_name: 'Deutsch', dir: 'ltr', plural_rule: 'de' },
+      ],
+      messages: EN_CATALOG,
+    },
+  });
+  const dom = makeControllerDom();
+  const detail = dom.node('aside', 'plexDetail');
+  detail.classList.remove('hidden');
+  dom.node('div', 'plexBrowseStatus');
+  dom.node('div', 'plexContent');
+  dom.node('button', 'plexMoreBtn').classList.add('hidden');
+
+  const ctx = vm.createContext({
+    AbortController, URLSearchParams, Math, Number, String, Array, Object, Promise,
+    RelayTVI18n: env.api,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ count: 1, items: [] }) }),
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    __uiNavDepth: 0,
+    _uiPushLayer() {},
+    document: {
+      activeElement: null,
+      body: dom.node('body'),
+      getElementById: (id) => dom.elements.get(id) || null,
+      createElement: (tag) => dom.node(tag),
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    addEventListener() {},
+  });
+  ctx.window = ctx;
+  vm.runInContext(plexSource, ctx, { filename: 'plex.js' });
+  ctx.bindPlexUi();
+
+  const sampleItem = {
+    id: 'm1',
+    type: 'movie',
+    title: 'Amélie',
+    versions: [{
+      id: 'v1',
+      label: '1080p',
+      audio_tracks: [
+        { id: 'a1', language: 'fr', label: 'French (AAC)' },
+        { id: 'a2', language: 'es', label: 'Spanish' },
+      ],
+      subtitle_tracks: [
+        { id: 's1', language: 'fr', label: 'French (SRT)' },
+        { id: 's2', language: 'ja' },
+      ],
+    }],
+  };
+  vm.runInContext(`__plexVisible = true; __plexDetailItem = ${JSON.stringify(sampleItem)}; _plexRenderDetail(__plexDetailItem);`, ctx);
+  const getTrackOptions = () => {
+    const actions = detail.children[1].children.find((c) => c.className === 'plexActions');
+    return actions.children
+      .filter((c) => c.className === 'plexTrack')
+      .map((c) => c.children[1].children.map((o) => o.textContent));
+  };
+  assert.deepEqual(getTrackOptions(), [
+    ['Plex default', 'French (AAC)', 'Spanish'],
+    ['Off', 'French (SRT)', 'Japanese'],
+  ]);
+
+  // Switch live locale to German -> onChange listener re-renders open detail with German track names!
+  await env.api.setUiLocale('de', { messages: deMessages, fetch: false });
+  assert.deepEqual(getTrackOptions(), [
+    ['Plex-Standard', 'Französisch (AAC)', 'Spanisch'],
+    ['Aus', 'Französisch (SRT)', 'Japanisch'],
+  ]);
+});
+
+test('IPTV, Seerr, and Peers controllers pluralize counts, avoid innerHTML, and react to live locale switches', async () => {
+  const iptvSource = fs.readFileSync(path.join(UI_DIR, 'iptv.js'), 'utf8');
+  const seerrSource = fs.readFileSync(path.join(UI_DIR, 'seerr.js'), 'utf8');
+  const peersSource = fs.readFileSync(path.join(UI_DIR, 'peers.js'), 'utf8');
+
+  const esMessages = Object.assign({}, EN_CATALOG, {
+    'browse.iptv.channel_count_one': '{count} canal',
+    'browse.iptv.channel_count_other': '{count} canales',
+    'browse.iptv.watch_live_tv_count_one': 'Ver TV en vivo · {count} canal',
+    'browse.iptv.watch_live_tv_count_other': 'Ver TV en vivo · {count} canales',
+    'browse.seerr.season_with_episodes_one': '{season} · {count} episodio',
+    'browse.seerr.season_with_episodes_other': '{season} · {count} episodios',
+    'peers.subtitle_now_and_count_one': 'Reproduciendo + {count} elemento',
+    'peers.subtitle_now_and_count_other': 'Reproduciendo + {count} elementos',
+    'peers.moved_count_to_one': 'Se movió {count} elemento a {name}',
+    'peers.moved_count_to_other': 'Se movieron {count} elementos a {name}',
+  });
+
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'en',
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'es', native_name: 'Español', dir: 'ltr', plural_rule: 'es' },
+      ],
+      messages: EN_CATALOG,
+    },
+  });
+
+  const dom = makeControllerDom();
+  for (const id of [
+    'iptvOpenBtn', 'iptvShell', 'iptvStatus', 'iptvChannelGrid', 'iptvMoreBtn',
+    'seerrDetail', 'seerrGrid', 'seerrMoreBtn', 'seerrBrowseStatus',
+    'peersBackdrop', 'peersSubtitle', 'peersList', 'peersListHead', 'peersNearbyWrap', 'peersNearby', 'peersNearbyNote', 'peersPickWrap', 'peersPick', 'peersPickNote', 'peersPickBulk', 'peersStatus',
+  ]) {
+    dom.node('div', id);
+  }
+  dom.elements.get('iptvShell').classList.add('hidden');
+
+  const ctx = vm.createContext({
+    URL, URLSearchParams, AbortController, Set, Map, Math, Number, String, Boolean, Array, Object, JSON, Promise, Error,
+    RelayTVI18n: env.api,
+    __lastStatus: {
+      playing: true,
+      now_playing: { url: 'https://example.com/live', title: 'Clip' },
+      queue: [
+        { url: 'https://example.com/1', title: 'One', queue_id: 'q1' },
+        { url: 'https://example.com/2', title: 'Two', queue_id: 'q2' },
+      ],
+    },
+    __uiNavDepth: 0,
+    _uiPushLayer() {},
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u === '/peers') return { ok: true, status: 200, json: async () => ({ peers: [], discovered: [], discovery: { enabled: false } }) };
+      if (u.startsWith('/iptv/sources')) return { ok: true, status: 200, json: async () => ({ items: [{ id: 's1', name: 'Main' }] }) };
+      if (u.startsWith('/iptv/channels')) return { ok: true, status: 200, json: async () => ({ items: [{ source_id: 's1', channel_id: 'c1', name: 'News HD', active: true, availability: 'available' }], total: 1, has_more: false }) };
+      return { ok: true, status: 200, json: async () => ({ enabled: true }) };
+    },
+    document: {
+      readyState: 'complete',
+      visibilityState: 'visible',
+      activeElement: null,
+      body: dom.node('body'),
+      getElementById: (id) => dom.elements.get(id) || null,
+      createElement: (tag) => dom.node(tag),
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    addEventListener() {},
+    confirm: () => true,
+  });
+  ctx.window = ctx;
+
+  vm.runInContext(iptvSource, ctx, { filename: 'iptv.js' });
+  vm.runInContext(seerrSource, ctx, { filename: 'seerr.js' });
+  vm.runInContext(peersSource, ctx, { filename: 'peers.js' });
+  ctx.bindSeerrUi();
+
+  // 1. IPTV launch button & channel count in English
+  ctx.window.iptvUpdateLaunch({ iptv_enabled: true, iptv_channel_count: 1 });
+  assert.equal(dom.elements.get('iptvOpenBtn').title, 'Watch live TV · 1 channel');
+  ctx.window.iptvUpdateLaunch({ iptv_enabled: true, iptv_channel_count: 4 });
+  assert.equal(dom.elements.get('iptvOpenBtn').title, 'Watch live TV · 4 channels');
+
+  // 2. Seerr season pill pluralization in English
+  const seerrShow = {
+    media_type: 'tv',
+    title: 'Andor',
+    seasons: [
+      { season_number: 1, name: 'Season 1', episode_count: 1 },
+      { season_number: 2, name: 'Season 2', episode_count: 12 },
+    ],
+  };
+  vm.runInContext(`__seerrVisible = true; __seerrDetailItem = ${JSON.stringify(seerrShow)}; _seerrRenderDetail(__seerrDetailItem);`, ctx);
+  assert.match(dom.elements.get('seerrDetail').textContent, /Season 1 · 1 episode/);
+  assert.match(dom.elements.get('seerrDetail').textContent, /Season 2 · 12 episodes/);
+
+  // 3. Peers selection summary in English
+  dom.elements.get('peersBackdrop').classList.add('hidden');
+  ctx.window.relaytvPeers.open();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(dom.elements.get('peersSubtitle').textContent, 'Now playing + 2 items');
+
+  // 4. Switch live locale to Spanish -> IPTV title, Seerr detail, and Peers subtitle update immediately!
+  await env.api.setUiLocale('es', { messages: esMessages, fetch: false });
+  assert.equal(dom.elements.get('iptvOpenBtn').title, 'Ver TV en vivo · 4 canales');
+  assert.match(dom.elements.get('seerrDetail').textContent, /Season 1 · 1 episodio/);
+  assert.match(dom.elements.get('seerrDetail').textContent, /Season 2 · 12 episodios/);
+  assert.equal(dom.elements.get('peersSubtitle').textContent, 'Reproduciendo + 2 elementos');
+});

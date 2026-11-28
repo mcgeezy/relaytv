@@ -531,7 +531,7 @@ _HTML_I18N_ATTR_RE = re.compile(
     r'data-i18n(?:-title|-aria-label|-placeholder)?="([^"]+)"'
 )
 _JS_KEY_CALL_RE = re.compile(
-    r"(?<![\w$.])(?:_t|tt|tr|t)\(\s*'([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)'"
+    r"(?<![\w$.])(?:_t|_tt|tt|tr|t)\(\s*'([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)'"
 )
 
 
@@ -552,19 +552,42 @@ def test_ui_html_data_i18n_keys_exist_in_en_catalog() -> None:
     en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
     html = routes.ui().body.decode("utf-8")
     keys = set(_HTML_I18N_ATTR_RE.findall(html))
-    assert len(keys) > 100, "expected /ui to carry declarative data-i18n* attributes"
+    assert len(keys) > 200, "expected /ui to carry declarative data-i18n* attributes across all shells"
     missing = sorted(k for k in keys if not _en_has_key(en_catalog, k))
     assert not missing, f"/ui references keys missing from en.json: {missing}"
     for attr in ("data-i18n-title", "data-i18n-aria-label", "data-i18n-placeholder"):
         assert attr + "=" in html, f"/ui should use {attr}"
+    for prefix in ("browse.iptv.", "browse.jellyfin.", "browse.seerr.", "browse.plex.", "peers."):
+        assert any(k.startswith(prefix) for k in keys), f"/ui shell missing {prefix}* data-i18n keys"
+    # Mixed-markup Settings labels preserve dynamic .jfBrand spans and literal <code> tags.
+    assert '<span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.integration_heading">' in html
+    assert '<span data-i18n="settings.qr_size">QR size</span> <span id="setIdleQrSizeVal">168px</span>' in html
+    assert '<code>/data/iptv.sqlite3</code>' in html
 
 
 def test_ui_script_literal_translation_keys_exist_in_en_catalog() -> None:
     en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+    js_files = sorted(UI_DIR.glob("*.js"))
+    assert js_files, "expected JS files in static/ui"
+    required_localized = (
+        "app.js",
+        "playlist_queue.js",
+        "jellyfin.js",
+        "plex.js",
+        "iptv.js",
+        "seerr.js",
+        "peers.js",
+    )
+    by_file: dict[str, set[str]] = {}
     found: set[str] = set()
-    for name in ("app.js", "playlist_queue.js"):
-        found.update(_JS_KEY_CALL_RE.findall((UI_DIR / name).read_text(encoding="utf-8")))
-    assert len(found) > 60, "expected many literal t('...') keys; scanner may be broken"
+    for js_path in js_files:
+        keys = set(_JS_KEY_CALL_RE.findall(js_path.read_text(encoding="utf-8")))
+        by_file[js_path.name] = keys
+        found.update(keys)
+    for name in required_localized:
+        assert name in by_file, f"missing expected UI script {name}"
+        assert by_file[name], f"{name} found zero literal translation keys"
+    assert len(found) > 350, "expected many literal t('...') keys across all UI controllers"
     missing = sorted(k for k in found if not _en_has_key(en_catalog, k))
     assert not missing, f"JS references keys missing from en.json: {missing}"
 
@@ -573,7 +596,16 @@ def test_ui_scripts_load_i18n_before_other_controller_scripts() -> None:
     html = routes.ui().body.decode("utf-8")
     assert '<html lang="en" dir="ltr">' in html
     i18n_pos = html.index("/static/ui/i18n.js?v=")
-    for later in ("realtime_transport.js", "playlist_queue.js", "app.js"):
+    for later in (
+        "realtime_transport.js",
+        "playlist_queue.js",
+        "app.js",
+        "seerr.js",
+        "jellyfin.js",
+        "plex.js",
+        "iptv.js",
+        "peers.js",
+    ):
         assert i18n_pos < html.index(f"/static/ui/{later}?v="), later
     assert html.index("window.RELAYTV_I18N") < i18n_pos
     for placeholder in ("__UI_LANG__", "__UI_DIR__", "__UI_I18N__", "__UI_ASSET_V__"):

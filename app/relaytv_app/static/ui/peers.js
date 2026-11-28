@@ -13,6 +13,17 @@
 (function(){
   'use strict';
 
+  function _t(key, vars, fallback){
+    try {
+      const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+      if (api && typeof api.t === 'function') {
+        const out = api.t(key, vars || undefined);
+        if (typeof out === 'string' && out && out !== key) return out;
+      }
+    } catch (_e) {}
+    return (typeof fallback === 'string') ? fallback : String(key);
+  }
+
   const $ = (id) => document.getElementById(id);
 
   const state = {
@@ -38,7 +49,8 @@
     let payload = null;
     try { payload = await res.json(); } catch (_e) { payload = null; }
     if (!res.ok) {
-      const detail = (payload && (payload.detail || payload.error)) || `request failed (${res.status})`;
+      const detail = (payload && (payload.detail || payload.error))
+        || _t('peers.request_failed', {status: res.status}, `request failed (${res.status})`);
       throw new Error(String(detail));
     }
     return payload || {};
@@ -78,6 +90,7 @@
   }
 
   function itemRow(item, kind, index){
+    const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
     const source = (item && typeof item === 'object') ? item : {};
     const url = String(source.url || '');
     const provider = String(source.provider || '').trim().toLowerCase();
@@ -91,11 +104,15 @@
       queueId: String(source.queue_id || ''),
       url,
       provider,
-      title: String(source.title || source.name || url || 'Untitled'),
+      title: String(source.title || source.name || url || tt('peers.untitled', null, 'Untitled')),
       channel: String(source.channel || ''),
       thumbnail: String(source.thumbnail || source.thumbnail_local || ''),
       sendable,
-      reason: sendable ? '' : (provider === 'iptv' ? 'Live TV stays here' : (provider === 'plex' ? 'Plex stays here' : 'No shareable link')),
+      reason: sendable ? '' : (provider === 'iptv'
+        ? tt('peers.reason_iptv', null, 'Live TV stays here')
+        : (provider === 'plex'
+          ? tt('peers.reason_plex', null, 'Plex stays here')
+          : tt('peers.reason_no_link', null, 'No shareable link'))),
     };
   }
 
@@ -151,14 +168,20 @@
     const el = $('peersSubtitle');
     if (!el) return;
     if (!state.items.length){
-      el.textContent = 'Nothing playing or queued';
+      el.textContent = _t('peers.nothing_playing_or_queued', null, 'Nothing playing or queued');
       return;
     }
-    const parts = [];
-    if (selectedNow()) parts.push('Now playing');
+    const now = !!selectedNow();
     const n = selectedQueueIndexes().length;
-    if (n) parts.push(`${n} ${n === 1 ? 'item' : 'items'}`);
-    el.textContent = parts.length ? parts.join(' + ') : 'Nothing selected';
+    if (now && n > 0){
+      el.textContent = _t('peers.subtitle_now_and_count', {count: n}, `Now playing + ${n} ${n === 1 ? 'item' : 'items'}`);
+    } else if (now){
+      el.textContent = _t('peers.now_playing', null, 'Now playing');
+    } else if (n > 0){
+      el.textContent = _t('peers.item_count', {count: n}, `${n} ${n === 1 ? 'item' : 'items'}`);
+    } else {
+      el.textContent = _t('peers.nothing_selected', null, 'Nothing selected');
+    }
   }
 
   function syncTitle(){
@@ -166,19 +189,23 @@
     // dialog's accessible name. The mode belongs on the list it acts on: that
     // is where the tap happens, and on a phone the title is a scroll away.
     const head = $('peersListHead');
-    if (head) head.textContent = state.mode === 'copy' ? 'Copy to:' : 'Send to:';
+    if (head) {
+      head.textContent = state.mode === 'copy'
+        ? _t('peers.copy_to_head', null, 'Copy to:')
+        : _t('peers.send_to_head', null, 'Send to:');
+    }
   }
 
   function modeNote(){
     const now = !!selectedNow();
     if (state.mode === 'copy'){
       return now
-        ? 'Both devices play. Nothing here changes.'
-        : 'The other device gets a copy. Nothing here changes.';
+        ? _t('peers.note_copy_now', null, 'Both devices play. Nothing here changes.')
+        : _t('peers.note_copy_queue', null, 'The other device gets a copy. Nothing here changes.');
     }
     return now
-      ? 'Playback continues there and stops here.'
-      : 'The selected items move off this device.';
+      ? _t('peers.note_send_now', null, 'Playback continues there and stops here.')
+      : _t('peers.note_send_queue', null, 'The selected items move off this device.');
   }
 
   function syncModes(){
@@ -200,10 +227,6 @@
     return !selectedNow() && selectedQueueIndexes().length === 0;
   }
 
-  function actionVerb(){
-    return state.mode === 'copy' ? 'Copy to' : 'Send to';
-  }
-
   function hostLabel(baseUrl){
     try {
       const u = new URL(String(baseUrl || ''));
@@ -214,7 +237,12 @@
   }
 
   function peerMeta(peer){
-    if (peer.online === false) return {text: peer.last_error || 'offline', kind: 'err'};
+    if (peer.online === false) {
+      const errText = (!peer.last_error || peer.last_error === 'offline')
+        ? _t('peers.offline', null, 'offline')
+        : peer.last_error;
+      return {text: errText, kind: 'err'};
+    }
     return {text: hostLabel(peer.base_url), kind: ''};
   }
 
@@ -226,7 +254,11 @@
     pick.type = 'button';
     pick.className = 'pmDevice';
     pick.disabled = state.sending === peer.id || nothingToSend() || peer.online === false;
-    pick.title = peer.online === false ? 'Device is offline' : `${actionVerb()} ${peer.name}`;
+    pick.title = peer.online === false
+      ? _t('peers.device_offline', null, 'Device is offline')
+      : (state.mode === 'copy'
+        ? _t('peers.copy_to_named', {name: peer.name}, `Copy to ${peer.name}`)
+        : _t('peers.send_to_named', {name: peer.name}, `Send to ${peer.name}`));
 
     const dot = document.createElement('span');
     dot.className = 'pmDot';
@@ -241,7 +273,7 @@
     const meta = document.createElement('span');
     const info = peerMeta(peer);
     meta.className = info.kind ? `pmMeta ${info.kind}` : 'pmMeta';
-    meta.textContent = state.sending === peer.id ? 'Sending…' : info.text;
+    meta.textContent = state.sending === peer.id ? _t('peers.sending', null, 'Sending…') : info.text;
     text.appendChild(name);
     text.appendChild(meta);
 
@@ -252,8 +284,8 @@
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'pmRowBtn danger';
-    remove.textContent = 'Remove';
-    remove.title = `Forget ${peer.name}`;
+    remove.textContent = _t('common.remove', null, 'Remove');
+    remove.title = _t('peers.forget_named', {name: peer.name}, `Forget ${peer.name}`);
     remove.addEventListener('click', () => removePeer(peer));
 
     row.appendChild(pick);
@@ -280,9 +312,11 @@
     add.type = 'button';
     add.className = 'pmRowBtn';
     const adopting = state.adopting === candidate.base_url;
-    add.textContent = adopting ? 'Adding…' : 'Add';
+    add.textContent = adopting ? _t('peers.adding', null, 'Adding…') : _t('peers.add', null, 'Add');
     add.disabled = adopting;
-    add.title = `Save ${candidate.device_name || 'this device'}`;
+    add.title = candidate.device_name
+      ? _t('peers.save_named', {name: candidate.device_name}, `Save ${candidate.device_name}`)
+      : _t('peers.save_this_device', null, 'Save this device');
     add.addEventListener('click', () => adoptCandidate(candidate));
 
     row.appendChild(text);
@@ -292,15 +326,21 @@
 
   function discoveryNote(found){
     const discovery = state.discovery || {};
-    if (discovery.enabled === false) return 'Discovery is turned off on this device.';
+    if (discovery.enabled === false) return _t('peers.discovery_disabled', null, 'Discovery is turned off on this device.');
     if (discovery.active === false){
       // A bridged container never receives multicast, which is the common
       // cause; say what to change instead of showing an empty list.
-      const reason = discovery.last_error ? ` (${discovery.last_error})` : '';
-      return `Discovery is unavailable on this network${reason}. Host networking is required for mDNS.`;
+      if (discovery.last_error) {
+        return _t(
+          'peers.discovery_unavailable_reason',
+          {reason: discovery.last_error},
+          `Discovery is unavailable on this network (${discovery.last_error}). Host networking is required for mDNS.`,
+        );
+      }
+      return _t('peers.discovery_unavailable', null, 'Discovery is unavailable on this network. Host networking is required for mDNS.');
     }
     if (found > 0) return '';
-    return 'No devices found yet. Add one by address below.';
+    return _t('peers.no_devices_found_yet', null, 'No devices found yet. Add one by address below.');
   }
 
   function pickRow(row){
@@ -316,7 +356,9 @@
       button.disabled = true;
       button.title = row.reason;
     } else {
-      button.title = on ? `Leave out ${row.title}` : `Include ${row.title}`;
+      button.title = on
+        ? _t('peers.leave_out_named', {title: row.title}, `Leave out ${row.title}`)
+        : _t('peers.include_named', {title: row.title}, `Include ${row.title}`);
       button.addEventListener('click', () => toggleItem(row));
     }
 
@@ -345,7 +387,9 @@
     meta.className = 'pmMeta';
     if (row.kind === 'now'){
       const at = nowPlayingPosition();
-      meta.textContent = at ? `Now playing · at ${at}` : 'Now playing';
+      meta.textContent = at
+        ? _t('peers.now_playing_at', {time: at}, `Now playing · at ${at}`)
+        : _t('peers.now_playing', null, 'Now playing');
     } else {
       meta.textContent = row.reason || row.channel || '';
     }
@@ -389,6 +433,14 @@
     render();
   }
 
+  function currentLocaleKey(){
+    try {
+      const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+      if (api && typeof api.getUiLocale === 'function') return String(api.getUiLocale() || 'en');
+    } catch (_e) {}
+    return 'en';
+  }
+
   function renderPicker(){
     const wrap = $('peersPickWrap');
     const list = $('peersPick');
@@ -403,7 +455,7 @@
 
     // Status pushes re-render about once a second; rebuilding the list every
     // time would fight the user's scroll and drop keyboard focus mid-toggle.
-    const signature = `${state.items.map((row) => `${row.key}:${isSelected(row) ? 1 : 0}`).join('|')}|${nowPlayingPosition()}`;
+    const signature = `${currentLocaleKey()}|${state.items.map((row) => `${row.key}:${isSelected(row) ? 1 : 0}`).join('|')}|${nowPlayingPosition()}`;
     if (signature === state.pickSignature) return;
     state.pickSignature = signature;
 
@@ -424,7 +476,9 @@
         if (state.loading || candidates.length === 0){
           const empty = document.createElement('div');
           empty.className = 'pmEmpty';
-          empty.textContent = state.loading ? 'Loading devices…' : 'No other devices yet.';
+          empty.textContent = state.loading
+            ? _t('peers.loading_devices', null, 'Loading devices…')
+            : _t('peers.no_other_devices', null, 'No other devices yet.');
           list.appendChild(empty);
         }
       } else {
@@ -485,7 +539,7 @@
       state.discovery = payload.discovery || null;
       setStatus('');
     } catch (e) {
-      setStatus(e.message || 'Could not load devices', 'err');
+      setStatus(e.message || _t('peers.load_failed', null, 'Could not load devices'), 'err');
     } finally {
       state.loading = false;
       render();
@@ -494,20 +548,40 @@
   }
 
   function sendSummary(result){
-    const name = (result.peer && result.peer.name) || 'device';
+    const name = (result.peer && result.peer.name) || _t('peers.device_fallback', null, 'device');
     const accepted = Number(result.accepted || 0);
     const sent = Number(result.sent || 0);
     const rejected = Array.isArray(result.rejected) ? result.rejected : [];
     const noun = accepted === 1 ? 'item' : 'items';
     if (result.status === 'handed_off'){
-      const tail = accepted > 0 ? ` with ${accepted} more ${accepted === 1 ? 'item' : 'items'}` : '';
-      const lead = result.kept_local ? 'Also playing on' : 'Now playing on';
-      return {msg: `${lead} ${name}${tail}`, kind: 'ok'};
+      if (result.kept_local){
+        const msg = accepted > 0
+          ? _t('peers.also_playing_with_more', {name, count: accepted}, `Also playing on ${name} with ${accepted} more ${noun}`)
+          : _t('peers.also_playing_on', {name}, `Also playing on ${name}`);
+        return {msg, kind: 'ok'};
+      }
+      const msg = accepted > 0
+        ? _t('peers.now_playing_with_more', {name, count: accepted}, `Now playing on ${name} with ${accepted} more ${noun}`)
+        : _t('peers.now_playing_on', {name}, `Now playing on ${name}`);
+      return {msg, kind: 'ok'};
     }
-    const verb = result.moved ? 'Moved' : 'Copied';
-    if (!rejected.length) return {msg: `${verb} ${accepted} ${noun} to ${name}`, kind: 'ok'};
-    const reason = rejected[0] && rejected[0].reason ? ` (${rejected[0].reason})` : '';
-    return {msg: `${verb} ${accepted} of ${sent} to ${name} — ${rejected.length} skipped${reason}`, kind: ''};
+    if (!rejected.length){
+      const msg = result.moved
+        ? _t('peers.moved_count_to', {count: accepted, name}, `Moved ${accepted} ${noun} to ${name}`)
+        : _t('peers.copied_count_to', {count: accepted, name}, `Copied ${accepted} ${noun} to ${name}`);
+      return {msg, kind: 'ok'};
+    }
+    const r0 = rejected[0] && rejected[0].reason ? String(rejected[0].reason) : '';
+    if (r0){
+      const msg = result.moved
+        ? _t('peers.moved_partial_reason', {accepted, sent, name, skipped: rejected.length, reason: r0}, `Moved ${accepted} of ${sent} to ${name} — ${rejected.length} skipped (${r0})`)
+        : _t('peers.copied_partial_reason', {accepted, sent, name, skipped: rejected.length, reason: r0}, `Copied ${accepted} of ${sent} to ${name} — ${rejected.length} skipped (${r0})`);
+      return {msg, kind: ''};
+    }
+    const msg = result.moved
+      ? _t('peers.moved_partial', {accepted, sent, name, skipped: rejected.length}, `Moved ${accepted} of ${sent} to ${name} — ${rejected.length} skipped`)
+      : _t('peers.copied_partial', {accepted, sent, name, skipped: rejected.length}, `Copied ${accepted} of ${sent} to ${name} — ${rejected.length} skipped`);
+    return {msg, kind: ''};
   }
 
   function sendRequest(peer){
@@ -530,11 +604,13 @@
   async function sendToPeer(peer){
     if (state.sending) return;
     if (nothingToSend()){
-      setStatus('Nothing selected to send.', 'err');
+      setStatus(_t('peers.nothing_selected_error', null, 'Nothing selected to send.'), 'err');
       return;
     }
     state.sending = peer.id;
-    setStatus(`${state.mode === 'copy' ? 'Copying' : 'Sending'} to ${peer.name}…`);
+    setStatus(state.mode === 'copy'
+      ? _t('peers.copying_to_named', {name: peer.name}, `Copying to ${peer.name}…`)
+      : _t('peers.sending_to_named', {name: peer.name}, `Sending to ${peer.name}…`));
     render();
     try {
       const request = sendRequest(peer);
@@ -552,8 +628,8 @@
       }
     } catch (e) {
       peer.online = false;
-      peer.last_error = e.message || 'send failed';
-      setStatus(`${peer.name}: ${peer.last_error}`, 'err');
+      peer.last_error = e.message || _t('peers.send_failed', null, 'send failed');
+      setStatus(_t('peers.peer_error', {name: peer.name, error: peer.last_error}, `${peer.name}: ${peer.last_error}`), 'err');
     } finally {
       state.sending = '';
       render();
@@ -561,14 +637,14 @@
   }
 
   async function removePeer(peer){
-    if (!window.confirm(`Remove ${peer.name} from this device?`)) return;
+    if (!window.confirm(_t('peers.confirm_remove', {name: peer.name}, `Remove ${peer.name} from this device?`))) return;
     try {
       await api(`/peers/${encodeURIComponent(peer.id)}`, {method: 'DELETE'});
       state.peers = state.peers.filter((p) => p.id !== peer.id);
-      setStatus(`Removed ${peer.name}`, 'ok');
+      setStatus(_t('peers.removed_named', {name: peer.name}, `Removed ${peer.name}`), 'ok');
       render();
     } catch (e) {
-      setStatus(e.message || 'Could not remove device', 'err');
+      setStatus(e.message || _t('peers.remove_failed', null, 'Could not remove device'), 'err');
     }
   }
 
@@ -590,46 +666,52 @@
   async function testAddress(){
     const values = addFormValues();
     if (!values.base_url){
-      setAddHelper('Enter the address of the other device.', 'err');
+      setAddHelper(_t('peers.enter_address', null, 'Enter the address of the other device.'), 'err');
       return;
     }
-    setAddHelper('Testing…');
+    setAddHelper(_t('peers.testing', null, 'Testing…'));
     try {
       const result = await postJson('/peers/probe', values);
       if (!result.online){
-        setAddHelper(result.error || 'Could not reach that address.', 'err');
+        setAddHelper(result.error || _t('peers.unreachable_address', null, 'Could not reach that address.'), 'err');
         return;
       }
       if (result.is_self){
-        setAddHelper('That address is this device.', 'err');
+        setAddHelper(_t('peers.is_self_error', null, 'That address is this device.'), 'err');
         return;
       }
       // Show the name the device reports so the operator can confirm the box
       // before saving it.
-      setAddHelper(`Found "${result.device_name}"${result.version ? ` · ${result.version}` : ''}`, 'ok');
+      setAddHelper(
+        result.version
+          ? _t('peers.found_device_version', {name: result.device_name, version: result.version}, `Found "${result.device_name}" · ${result.version}`)
+          : _t('peers.found_device', {name: result.device_name}, `Found "${result.device_name}"`),
+        'ok',
+      );
       const nameInput = $('peerNameInput');
       if (nameInput && !nameInput.value.trim()) nameInput.value = result.device_name;
     } catch (e) {
-      setAddHelper(e.message || 'Could not reach that address.', 'err');
+      setAddHelper(e.message || _t('peers.unreachable_address', null, 'Could not reach that address.'), 'err');
     }
   }
 
   async function saveAddress(){
     const values = addFormValues();
     if (!values.base_url){
-      setAddHelper('Enter the address of the other device.', 'err');
+      setAddHelper(_t('peers.enter_address', null, 'Enter the address of the other device.'), 'err');
       return;
     }
-    setAddHelper('Adding…');
+    setAddHelper(_t('peers.adding', null, 'Adding…'));
     try {
       const result = await postJson('/peers', values);
       clearAddForm();
       setAddHelper('');
       toggleAddForm(false);
-      setStatus(`Added ${(result.peer && result.peer.name) || 'device'}`, 'ok');
+      const addedName = (result.peer && result.peer.name) || _t('peers.device_fallback', null, 'device');
+      setStatus(_t('peers.added_named', {name: addedName}, `Added ${addedName}`), 'ok');
       await load();
     } catch (e) {
-      setAddHelper(e.message || 'Could not add that device.', 'err');
+      setAddHelper(e.message || _t('peers.add_failed', null, 'Could not add that device.'), 'err');
     }
   }
 
@@ -642,19 +724,20 @@
       await postJson('/peers', {base_url: candidate.base_url, name: candidate.device_name || ''});
       state.adopting = '';
       await load();
-      setStatus(`Added ${candidate.device_name || 'device'}`, 'ok');
+      const adoptedName = candidate.device_name || _t('peers.device_fallback', null, 'device');
+      setStatus(_t('peers.added_named', {name: adoptedName}, `Added ${adoptedName}`), 'ok');
     } catch (e) {
       state.adopting = '';
       // A device that requires a token cannot be adopted with one tap; send the
       // operator to the form with the address already filled in.
-      const message = e.message || 'Could not add that device.';
+      const message = e.message || _t('peers.add_failed', null, 'Could not add that device.');
       if (message.includes('token')){
         toggleAddForm(true);
         const url = $('peerUrlInput');
         const name = $('peerNameInput');
         if (url) url.value = candidate.base_url;
         if (name && !name.value.trim()) name.value = candidate.device_name || '';
-        setAddHelper('That device requires an API token. Enter it and add again.', 'err');
+        setAddHelper(_t('peers.token_required_helper', null, 'That device requires an API token. Enter it and add again.'), 'err');
       } else {
         setStatus(message, 'err');
       }
@@ -762,6 +845,15 @@
         testAddress();
       }
     });
+    try {
+      if (typeof window !== 'undefined' && window && window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
+        window.RelayTVI18n.onChange(() => {
+          if (!isOpen()) return;
+          state.pickSignature = '';
+          render();
+        });
+      }
+    } catch (_e) {}
   }
 
   function syncPlayback(){

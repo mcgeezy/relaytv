@@ -3147,6 +3147,7 @@ function defaultJellyfinServerUrl(){
 }
 
 function syncSeerrRequestModeUi(){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const mode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
   const hint = document.getElementById('setSeerrRequestModeHint');
   const keyState = document.getElementById('setSeerrApiKeyState');
@@ -3155,37 +3156,43 @@ function syncSeerrRequestModeUi(){
   if (keyState) {
     const configured = keyState.getAttribute('data-configured') === '1';
     keyState.textContent = mode === 'caller_session'
-      ? `API key is not used in caller-specific mode${configured ? '; the stored key is retained.' : '.'}`
-      : (configured ? 'API key is stored.' : 'No API key stored.');
+      ? (configured
+        ? tt('settings.seerr_key_unused_caller_retained', null, 'API key is not used in caller-specific mode; the stored key is retained.')
+        : tt('settings.seerr_key_unused_caller', null, 'API key is not used in caller-specific mode.'))
+      : (configured
+        ? tt('settings.api_key_stored', null, 'API key is stored.')
+        : tt('settings.no_api_key_stored', null, 'No API key stored.'));
   }
   if (!hint) return;
   if (mode === 'shared_admin') {
-    hint.textContent = "Uses Seerr's administrator API identity and may auto-approve regardless of the attributed user's normal policy.";
+    hint.textContent = tt('settings.seerr_mode_shared_admin_hint', null, "Uses Seerr's administrator API identity and may auto-approve regardless of the attributed user's normal policy.");
   } else if (mode === 'caller_session') {
-    hint.textContent = 'Each browser must connect through Jellyfin Quick Connect; Seerr applies that caller’s permissions, quotas, and approval policy.';
+    hint.textContent = tt('settings.seerr_mode_caller_hint', null, 'Each browser must connect through Jellyfin Quick Connect; Seerr applies that caller’s permissions, quotas, and approval policy.');
   } else {
-    hint.textContent = 'Browsing remains available, but RelayTV will not create Seerr requests.';
+    hint.textContent = tt('settings.seerr_mode_disabled_hint', null, 'Browsing remains available, but RelayTV will not create Seerr requests.');
   }
 }
 
 function syncJellyfinAuthModeUi(){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const shared = !!document.getElementById('setJfSharedCastEnabled')?.checked;
   const hint = document.getElementById('setJfAuthModeHint');
   if (hint) {
     hint.textContent = shared
-      ? 'Requires a server API key. Client login remains active for browsing. Leave login empty for a cast-only setup.'
-      : 'Casting uses the client login’s session and server permissions. Any stored API key is retained but inactive.';
+      ? tt('settings.jf_auth_shared_hint', null, 'Requires a server API key. Client login remains active for browsing. Leave login empty for a cast-only setup.')
+      : tt('settings.jf_auth_login_hint', null, 'Casting uses the client login’s session and server permissions. Any stored API key is retained but inactive.');
   }
 }
 
 function jellyfinCredentialsError({enabled, server, shared, apiKey, clearApiKey, apiKeyConfigured, user, password, clearPassword, passwordConfigured}){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (!enabled) return '';
-  if (!server) return 'Server URL is required.';
+  if (!server) return tt('settings.server_url_required', null, 'Server URL is required.');
   const hasApiKey = !clearApiKey && (!!apiKey || apiKeyConfigured);
   const hasPassword = !clearPassword && (!!password || passwordConfigured);
-  if (shared && !hasApiKey) return 'A server API key is required for the shared cast target.';
+  if (shared && !hasApiKey) return tt('settings.jf_shared_key_required', null, 'A server API key is required for the shared cast target.');
   if ((!shared || user || hasPassword) && !(user && hasPassword)) {
-    return 'A username and password are required for client login. For casting only, clear the username and stored password, and enable the shared cast target.';
+    return tt('settings.jf_login_credentials_required', null, 'A username and password are required for client login. For casting only, clear the username and stored password, and enable the shared cast target.');
   }
   return '';
 }
@@ -3193,13 +3200,16 @@ function jellyfinCredentialsError({enabled, server, shared, apiKey, clearApiKey,
 let __plexLinkFlowId = '';
 
 function _plexErrorMessage(body, status){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const detail = body && body.detail;
   if (detail && typeof detail === 'object' && detail.message) return String(detail.message);
   if (typeof detail === 'string' && detail) return detail;
-  return `Plex request failed (HTTP ${status || 'error'}).`;
+  const st = status || 'error';
+  return tt('browse.plex.settings_request_failed', {status: st}, `Plex request failed (HTTP ${st}).`);
 }
 
 function _renderPlexSettings(cur, plexStatus, plexServers){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const status = plexStatus && typeof plexStatus === 'object' ? plexStatus : {};
   const linked = !!status.linked;
   const selected = status.server && typeof status.server === 'object' ? status.server : null;
@@ -3217,7 +3227,15 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
   const badge = document.getElementById('setPlexStatus');
   if (badge) {
     const reachable = !!(status.last_server_test && status.last_server_test.reachable);
-    badge.textContent = !enabled ? 'Disabled' : linked ? (selected ? (reachable ? 'Connected' : 'Configured') : 'Choose Server') : 'Link Account';
+    badge.textContent = !enabled
+      ? tt('common.disabled', null, 'Disabled')
+      : linked
+        ? (selected
+          ? (reachable
+            ? tt('header.connected', null, 'Connected')
+            : tt('browse.plex.status_configured', null, 'Configured'))
+          : tt('browse.plex.status_choose_server', null, 'Choose Server'))
+        : tt('browse.plex.status_link_account', null, 'Link Account');
     badge.classList.remove('up', 'down', 'warn', 'unknown');
     badge.classList.add(!enabled ? 'unknown' : (linked && selected ? (reachable ? 'up' : 'warn') : 'warn'));
   }
@@ -3225,13 +3243,15 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
   const accountStatus = document.getElementById('setPlexAccountStatus');
   if (accountStatus) {
     const account = status.account || {};
-    const label = account.friendly_name || account.username || 'linked account';
+    const label = account.friendly_name || account.username || tt('browse.plex.linked_account_fallback', null, 'linked account');
     const unresolved = !!status.server_token_unresolved;
     accountStatus.textContent = linked
       ? (unresolved
-        ? `Linked as ${label}, but this server's credential could not be resolved. Browsing works; playback will fail. Reselect the server, or unlink and link again.`
-        : `Linked as ${label}.`)
-      : (__plexLinkFlowId ? 'Waiting for Plex authorization.' : 'No account linked.');
+        ? tt('browse.plex.linked_token_unresolved', {account: label}, `Linked as ${label}, but this server's credential could not be resolved. Browsing works; playback will fail. Reselect the server, or unlink and link again.`)
+        : tt('browse.plex.linked_as', {account: label}, `Linked as ${label}.`))
+      : (__plexLinkFlowId
+        ? tt('browse.plex.waiting_authorization', null, 'Waiting for Plex authorization.')
+        : tt('settings.no_account_linked', null, 'No account linked.'));
     accountStatus.classList.toggle('err', linked && unresolved);
   }
   const linkBtn = document.getElementById('setPlexLinkBtn');
@@ -3250,13 +3270,22 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
     serverSelect.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = linked ? (servers.length ? 'Choose a Plex server' : 'No direct server connection found') : 'Link an account to load servers';
+    placeholder.textContent = linked
+      ? (servers.length
+        ? tt('browse.plex.choose_plex_server', null, 'Choose a Plex server')
+        : tt('browse.plex.no_direct_server_found', null, 'No direct server connection found'))
+      : tt('settings.link_an_account_to_load', null, 'Link an account to load servers');
     serverSelect.appendChild(placeholder);
+    const localTag = tt('browse.plex.server_local', null, 'local');
+    const ownedTag = tt('browse.plex.server_owned', null, 'owned');
     for (const server of servers) {
       const option = document.createElement('option');
       option.value = String(server.machine_id || '');
       const local = Array.isArray(server.connections) && server.connections.some(connection => connection && connection.local);
-      option.textContent = `${server.name || 'Plex Media Server'}${local ? ' · local' : ''}${server.owned ? ' · owned' : ''}`;
+      const tags = [server.name || 'Plex Media Server'];
+      if (local) tags.push(localTag);
+      if (server.owned) tags.push(ownedTag);
+      option.textContent = tags.join(' · ');
       serverSelect.appendChild(option);
     }
     const selectedMachineId = String((selected && selected.machine_id) || cur.plex_server_machine_id || '');
@@ -3267,11 +3296,16 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
   if (testBtn) testBtn.disabled = !selected;
   const diag = document.getElementById('setPlexDiag');
   if (diag) {
-    const transport = selected ? [selected.local ? 'local' : 'remote', selected.secure ? 'secure' : 'HTTP'].join(', ') : '';
+    const transport = selected ? [
+      selected.local ? tt('browse.plex.server_local', null, 'local') : tt('browse.plex.server_remote', null, 'remote'),
+      selected.secure ? tt('browse.plex.server_secure', null, 'secure') : 'HTTP',
+    ].join(', ') : '';
     const test = status.last_server_test || {};
     diag.textContent = selected
       ? `${selected.name || 'Plex Media Server'} · ${transport}${test.version ? ` · PMS ${test.version}` : ''}`
-      : (linked ? 'Choose a library server to finish setup.' : 'Link a Plex account to discover its servers.');
+      : (linked
+        ? tt('browse.plex.choose_server_finish_setup', null, 'Choose a library server to finish setup.')
+        : tt('browse.plex.link_account_discover_servers', null, 'Link a Plex account to discover its servers.'));
   }
   if (window.relaytvPlex) window.relaytvPlex.updateStatus({...status, enabled});
 }
@@ -3338,6 +3372,7 @@ function _syncBrowseServerFormFields(){
 }
 
 function _openBrowseServerForm(server){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const form = document.getElementById('setBrowseServerForm');
   if (!form) return;
   const s = server && typeof server === 'object' ? server : null;
@@ -3351,7 +3386,12 @@ function _openBrowseServerForm(server){
   const keyEl = document.getElementById('setBrowseFormApiKey');
   const uidEl = document.getElementById('setBrowseFormUserId');
   const tokEl = document.getElementById('setBrowseFormToken');
-  if (titleEl) titleEl.textContent = s ? `Edit ${s.name || 'server'}` : 'Add media server';
+  if (titleEl) {
+    const sName = s && s.name ? s.name : tt('browse.jellyfin.server_fallback', null, 'server');
+    titleEl.textContent = s
+      ? tt('browse.jellyfin.edit_server_named', {name: sName}, `Edit ${sName}`)
+      : tt('settings.add_media_server', null, 'Add media server');
+  }
   if (idEl) idEl.value = s ? String(s.id || '') : '';
   if (typeEl) typeEl.value = s ? String(s.type || 'jellyfin') : 'jellyfin';
   if (nameEl) nameEl.value = s ? String(s.name || '') : '';
@@ -3381,6 +3421,7 @@ async function _refreshBrowseServersSettings(){
 }
 
 function _renderBrowseServersSettings(data){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const servers = data && Array.isArray(data.servers) ? data.servers : [];
   __browseServersCache = servers;
   const connectedCount = servers.filter(s => s && s.enabled && s.connected).length;
@@ -3388,8 +3429,10 @@ function _renderBrowseServersSettings(data){
   const badge = document.getElementById('setBrowseStatus');
   if (badge) {
     badge.textContent = connectedCount > 0
-      ? `${connectedCount} connected`
-      : (enabledCount > 0 ? `${enabledCount} configured` : 'None');
+      ? tt('browse.jellyfin.servers_connected_count', {count: connectedCount}, `${connectedCount} connected`)
+      : (enabledCount > 0
+        ? tt('browse.jellyfin.servers_configured_count', {count: enabledCount}, `${enabledCount} configured`)
+        : tt('browse.jellyfin.servers_none', null, 'None'));
     badge.classList.remove('up', 'down', 'warn', 'unknown');
     badge.classList.add(connectedCount > 0 ? 'up' : (enabledCount > 0 ? 'warn' : 'unknown'));
   }
@@ -3399,7 +3442,7 @@ function _renderBrowseServersSettings(data){
   if (!servers.length) {
     const empty = document.createElement('div');
     empty.className = 'hint';
-    empty.textContent = 'No media servers configured yet. Enable a primary server below or click "+ Add server".';
+    empty.textContent = tt('browse.jellyfin.no_servers_configured', null, 'No media servers configured yet. Enable a primary server below or click "+ Add server".');
     host.appendChild(empty);
     return;
   }
@@ -3412,14 +3455,16 @@ function _renderBrowseServersSettings(data){
     top.className = 'browseServerTop';
     const name = document.createElement('strong');
     name.className = 'browseServerName';
-    name.textContent = String(server.name || server.id || 'Server');
+    name.textContent = String(server.name || server.id || tt('browse.jellyfin.server_capitalized', null, 'Server'));
     const typeBadge = document.createElement('span');
     typeBadge.className = 'browseServerBadge type';
     typeBadge.textContent = String(server.type || 'jellyfin').toUpperCase();
     const stateBadge = document.createElement('span');
     const isUp = !!(server.enabled && server.connected);
     stateBadge.className = `browseServerBadge ${!server.enabled ? 'muted' : (isUp ? 'up' : 'down')}`;
-    stateBadge.textContent = !server.enabled ? 'Disabled' : (isUp ? 'Connected' : 'Unavailable');
+    stateBadge.textContent = !server.enabled
+      ? tt('common.disabled', null, 'Disabled')
+      : (isUp ? tt('header.connected', null, 'Connected') : tt('common.unavailable', null, 'Unavailable'));
     top.appendChild(name);
     top.appendChild(typeBadge);
     top.appendChild(stateBadge);
@@ -3427,9 +3472,9 @@ function _renderBrowseServersSettings(data){
     meta.className = 'browseServerMeta hint';
     const metaParts = [];
     if (server.server_url) metaParts.push(String(server.server_url));
-    if (server.username) metaParts.push(`user: ${server.username}`);
-    if (server.last_error && !isUp) metaParts.push(`error: ${server.last_error}`);
-    meta.textContent = metaParts.join(' · ') || 'Configured via primary integration';
+    if (server.username) metaParts.push(tt('browse.jellyfin.server_meta_user', {username: server.username}, `user: ${server.username}`));
+    if (server.last_error && !isUp) metaParts.push(tt('browse.jellyfin.server_meta_error', {error: server.last_error}, `error: ${server.last_error}`));
+    meta.textContent = metaParts.join(' · ') || tt('browse.jellyfin.configured_via_primary', null, 'Configured via primary integration');
     info.appendChild(top);
     info.appendChild(meta);
     row.appendChild(info);
@@ -3439,12 +3484,13 @@ function _renderBrowseServersSettings(data){
     const probeBtn = document.createElement('button');
     probeBtn.type = 'button';
     probeBtn.className = 'btn sm';
-    probeBtn.textContent = 'Probe';
+    probeBtn.textContent = tt('browse.jellyfin.probe_btn', null, 'Probe');
     probeBtn.disabled = !server.enabled;
     probeBtn.onclick = async () => {
       if (!server.enabled) return;
       probeBtn.disabled = true;
-      _setBrowseActionMsg(`Probing ${server.name || 'server'}…`, '');
+      const sName = server.name || tt('browse.jellyfin.server_fallback', null, 'server');
+      _setBrowseActionMsg(tt('browse.jellyfin.probing_named', {name: sName}, `Probing ${sName}…`), '');
       try {
         const r = await fetch('/browse/servers/probe', {
           method: 'POST',
@@ -3456,15 +3502,18 @@ function _renderBrowseServersSettings(data){
         await _refreshBrowseServersSettings();
         const res = j.result || {};
         if (res.enabled === false) {
-          _setBrowseActionMsg(`${server.name}: disabled`, '');
+          _setBrowseActionMsg(tt('browse.jellyfin.probe_result_disabled', {name: server.name}, `${server.name}: disabled`), '');
         } else {
+          const fallbackUnreach = tt('browse.jellyfin.unreachable', null, 'unreachable');
           _setBrowseActionMsg(
-            res.connected ? `${server.name}: reachable` : `${server.name}: ${res.last_error || 'unreachable'}`,
+            res.connected
+              ? tt('browse.jellyfin.probe_result_reachable', {name: server.name}, `${server.name}: reachable`)
+              : tt('browse.jellyfin.probe_result_error', {name: server.name, error: res.last_error || fallbackUnreach}, `${server.name}: ${res.last_error || fallbackUnreach}`),
             res.connected ? 'ok' : 'err'
           );
         }
       } catch (err) {
-        _setBrowseActionMsg(err && err.message ? err.message : 'Probe failed.', 'err');
+        _setBrowseActionMsg(err && err.message ? err.message : tt('browse.jellyfin.probe_failed', null, 'Probe failed.'), 'err');
       } finally {
         probeBtn.disabled = !server.enabled;
       }
@@ -3475,7 +3524,7 @@ function _renderBrowseServersSettings(data){
       const cfgBtn = document.createElement('button');
       cfgBtn.type = 'button';
       cfgBtn.className = 'btn sm';
-      cfgBtn.textContent = 'Configure';
+      cfgBtn.textContent = tt('browse.jellyfin.configure_btn', null, 'Configure');
       cfgBtn.onclick = () => {
         _focusSettingsGroup(server.id === 'plex_primary' ? 'setPlexGroup' : 'setJfGroup');
       };
@@ -3484,12 +3533,14 @@ function _renderBrowseServersSettings(data){
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn sm';
-      editBtn.textContent = 'Edit';
+      editBtn.textContent = tt('browse.jellyfin.edit_btn', null, 'Edit');
       editBtn.onclick = () => _openBrowseServerForm(server);
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'btn sm';
-      toggleBtn.textContent = server.enabled ? 'Disable' : 'Enable';
+      toggleBtn.textContent = server.enabled
+        ? tt('browse.jellyfin.disable_btn', null, 'Disable')
+        : tt('browse.jellyfin.enable_btn', null, 'Enable');
       toggleBtn.onclick = async () => {
         toggleBtn.disabled = true;
         try {
@@ -3514,13 +3565,13 @@ function _renderBrowseServersSettings(data){
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn sm danger';
-      delBtn.textContent = 'Remove';
+      delBtn.textContent = tt('common.remove', null, 'Remove');
       delBtn.onclick = async () => {
         delBtn.disabled = true;
         try {
           await fetch(`/browse/servers/${encodeURIComponent(server.id)}`, {method: 'DELETE'});
           await _refreshBrowseServersSettings();
-          _setBrowseActionMsg(`Removed ${server.name}.`, 'ok');
+          _setBrowseActionMsg(tt('browse.jellyfin.removed_server_named', {name: server.name}, `Removed ${server.name}.`), 'ok');
         } finally {
           delBtn.disabled = false;
         }
@@ -3684,7 +3735,9 @@ async function loadSettingsUi(){
   if (jfClearApiKey) jfClearApiKey.checked = false;
   if (jfApiKeyState) {
     const hasApiKey = !!cur.jellyfin_api_key_configured;
-    jfApiKeyState.textContent = hasApiKey ? 'Server API key is stored.' : 'No server API key stored.';
+    jfApiKeyState.textContent = hasApiKey
+      ? _tt('settings.server_api_key_stored', null, 'Server API key is stored.')
+      : _tt('settings.no_server_api_key_stored', null, 'No server API key stored.');
     jfApiKeyState.setAttribute('data-configured', hasApiKey ? '1' : '0');
   }
   if (jfUsername) jfUsername.value = (cur.jellyfin_username || '');
@@ -3693,7 +3746,7 @@ async function loadSettingsUi(){
     const rejected = (jfStatus && jfStatus.catalog_user_id_rejected ? jfStatus.catalog_user_id_rejected : '').toString().trim();
     jfUserIdState.classList.toggle('err', !!rejected);
     jfUserIdState.textContent = rejected
-      ? `“${rejected}” is not a server user ID, so it is being ignored. Use the ID from the server’s user page, or clear this field to use the signed-in account.`
+      ? _tt('settings.jf_user_id_rejected', {id: rejected}, `“${rejected}” is not a server user ID, so it is being ignored. Use the ID from the server’s user page, or clear this field to use the signed-in account.`)
       : '';
   }
   if (jfAudioLang) jfAudioLang.value = (cur.jellyfin_audio_lang || '');
@@ -3703,25 +3756,31 @@ async function loadSettingsUi(){
   if (jfClearPw) jfClearPw.checked = false;
   if (jfPwState) {
     const hasPw = !!cur.jellyfin_password_configured;
-    jfPwState.textContent = hasPw ? 'Password is stored.' : 'No password stored.';
+    jfPwState.textContent = hasPw
+      ? _tt('settings.password_stored', null, 'Password is stored.')
+      : _tt('settings.no_password_stored', null, 'No password stored.');
     jfPwState.setAttribute('data-configured', hasPw ? '1' : '0');
   }
   const jfClientStatus = document.getElementById('setJfClientStatus');
   const jfCastStatus = document.getElementById('setJfCastStatus');
   if (jfClientStatus) {
-    jfClientStatus.textContent = !cur.jellyfin_enabled ? 'Client login: integration disabled.'
-      : !jfStatus ? 'Client login: status unavailable.'
-      : jfStatus.authenticated ? `Client login: connected as ${jfStatus.auth_user || cur.jellyfin_username || 'configured user'}.`
-      : jfStatus.last_auth_ok === false ? 'Client login: failed. Check the username and password.'
-      : jfStatus.auth_user_partial ? 'Client login: incomplete. Fill in both the username and the password — browsing stays off until then.'
-      : cur.jellyfin_username ? 'Client login: waiting for sign-in.'
-      : 'Client login: not configured. Sign in above to use your personal library.';
+    const jfUserLabel = (jfStatus && jfStatus.auth_user) || cur.jellyfin_username || _tt('settings.configured_user', null, 'configured user');
+    jfClientStatus.textContent = !cur.jellyfin_enabled ? _tt('settings.jf_client_disabled', null, 'Client login: integration disabled.')
+      : !jfStatus ? _tt('settings.jf_client_unavailable', null, 'Client login: status unavailable.')
+      : jfStatus.authenticated ? _tt('settings.jf_client_connected_as', {user: jfUserLabel}, `Client login: connected as ${jfUserLabel}.`)
+      : jfStatus.last_auth_ok === false ? _tt('settings.jf_client_failed', null, 'Client login: failed. Check the username and password.')
+      : jfStatus.auth_user_partial ? _tt('settings.jf_client_incomplete', null, 'Client login: incomplete. Fill in both the username and the password — browsing stays off until then.')
+      : cur.jellyfin_username ? _tt('settings.jf_client_waiting', null, 'Client login: waiting for sign-in.')
+      : _tt('settings.jf_client_not_configured', null, 'Client login: not configured. Sign in above to use your personal library.');
   }
   if (jfCastStatus) {
-    jfCastStatus.textContent = !cur.jellyfin_enabled ? 'Cast target: integration disabled.'
-      : !jfStatus ? 'Cast target: status unavailable.'
-      : jfStatus.cast_target_ready ? `Cast target: ready (${jfStatus.cast_target_scope === 'shared' ? 'shared API key' : 'client login session'}).`
-      : 'Cast target: not ready.';
+    jfCastStatus.textContent = !cur.jellyfin_enabled ? _tt('settings.jf_cast_disabled', null, 'Cast target: integration disabled.')
+      : !jfStatus ? _tt('settings.jf_cast_unavailable', null, 'Cast target: status unavailable.')
+      : jfStatus.cast_target_ready
+        ? (jfStatus.cast_target_scope === 'shared'
+          ? _tt('settings.jf_cast_ready_shared', null, 'Cast target: ready (shared API key).')
+          : _tt('settings.jf_cast_ready_login', null, 'Cast target: ready (client login session).'))
+        : _tt('settings.jf_cast_not_ready', null, 'Cast target: not ready.');
   }
   const jfBadge = document.getElementById('setJfStatus');
   if (jfBadge) {
@@ -3731,7 +3790,13 @@ async function loadSettingsUi(){
     const castReady = !!(enabled && jfStatus && jfStatus.cast_target_ready);
     const up = !!(enabled && jfStatus && (castReady || jfStatus.connected || jfStatus.authenticated));
     const castScope = String((jfStatus && jfStatus.cast_target_scope) || 'unavailable');
-    jfBadge.textContent = enabled ? (castReady ? (castScope === 'shared' ? 'Shared Cast' : 'Cast Ready') : (up ? 'Connected' : 'Down')) : 'Disabled';
+    jfBadge.textContent = enabled
+      ? (castReady
+        ? (castScope === 'shared'
+          ? _tt('settings.jf_status_shared_cast', null, 'Shared Cast')
+          : _tt('settings.jf_status_cast_ready', null, 'Cast Ready'))
+        : (up ? _tt('header.connected', null, 'Connected') : _tt('settings.status_down', null, 'Down')))
+      : _tt('common.disabled', null, 'Disabled');
     jfBadge.classList.remove('up', 'down', 'warn', 'unknown');
     jfBadge.classList.add(enabled ? (up ? 'up' : 'down') : 'unknown');
   }
@@ -3781,7 +3846,9 @@ async function loadSettingsUi(){
   if (seerrClearApiKey) seerrClearApiKey.checked = false;
   if (seerrApiKeyState) {
     const configured = !!cur.seerr_api_key_configured;
-    seerrApiKeyState.textContent = configured ? 'API key is stored.' : 'No API key stored.';
+    seerrApiKeyState.textContent = configured
+      ? _tt('settings.api_key_stored', null, 'API key is stored.')
+      : _tt('settings.no_api_key_stored', null, 'No API key stored.');
     seerrApiKeyState.setAttribute('data-configured', configured ? '1' : '0');
   }
   if (seerrRequestMode) seerrRequestMode.value = String(cur.seerr_request_mode || (cur.seerr_shared_requests_enabled ? 'shared_admin' : 'disabled'));
@@ -3791,17 +3858,21 @@ async function loadSettingsUi(){
   if (seerrBadge) {
     const enabled = seerrStatus ? !!seerrStatus.enabled : !!cur.seerr_enabled;
     const reachable = !!(enabled && seerrStatus && seerrStatus.reachable);
-    seerrBadge.textContent = enabled ? (reachable ? 'Connected' : 'Down') : 'Disabled';
+    seerrBadge.textContent = enabled
+      ? (reachable ? _tt('header.connected', null, 'Connected') : _tt('settings.status_down', null, 'Down'))
+      : _tt('common.disabled', null, 'Disabled');
     seerrBadge.classList.remove('up', 'down', 'warn', 'unknown');
     seerrBadge.classList.add(enabled ? (reachable ? 'up' : 'down') : 'unknown');
   }
   if (seerrDiag) {
-    if (!seerrStatus) seerrDiag.textContent = 'Status unavailable.';
+    if (!seerrStatus) seerrDiag.textContent = _tt('settings.status_unavailable', null, 'Status unavailable.');
     else seerrDiag.textContent = [
       seerrStatus.application_title || 'Seerr',
       seerrStatus.version ? `v${seerrStatus.version}` : '',
       seerrStatus.media_server_type || '',
-      seerrStatus.auth_mode === 'shared_api_key' ? 'server API key' : 'not authenticated',
+      seerrStatus.auth_mode === 'shared_api_key'
+        ? _tt('settings.seerr_diag_server_api_key', null, 'server API key')
+        : _tt('settings.seerr_diag_not_authenticated', null, 'not authenticated'),
     ].filter(Boolean).join(' · ');
   }
   if (window.relaytvSeerr) window.relaytvSeerr.updateStatus(seerrStatus || {enabled:!!cur.seerr_enabled, configured:!!cur.seerr_api_key_configured});
@@ -3985,7 +4056,7 @@ function bindSettingsUi(){
   if (browseFormCancelBtn) browseFormCancelBtn.onclick = _closeBrowseServerForm;
   if (browseProbeBtn) browseProbeBtn.onclick = async () => {
     browseProbeBtn.disabled = true;
-    _setBrowseActionMsg('Probing servers…', '');
+    _setBrowseActionMsg(_tt('browse.jellyfin.probing_servers', null, 'Probing servers…'), '');
     try {
       const r = await fetch('/browse/servers/probe', {
         method: 'POST',
@@ -3997,9 +4068,12 @@ function bindSettingsUi(){
       await _refreshBrowseServersSettings();
       const results = Array.isArray(j.results) ? j.results : [];
       const upCount = results.filter(x => x && x.connected).length;
-      _setBrowseActionMsg(`Probed ${results.length} server(s) · ${upCount} reachable.`, upCount > 0 ? 'ok' : 'err');
+      _setBrowseActionMsg(
+        _tt('browse.jellyfin.probed_servers_summary', {count: results.length, reachable: upCount}, `Probed ${results.length} server${results.length === 1 ? '' : 's'} · ${upCount} reachable.`),
+        upCount > 0 ? 'ok' : 'err',
+      );
     } catch (err) {
-      _setBrowseActionMsg(err && err.message ? err.message : 'Probe failed.', 'err');
+      _setBrowseActionMsg(err && err.message ? err.message : _tt('browse.jellyfin.probe_failed', null, 'Probe failed.'), 'err');
     } finally {
       browseProbeBtn.disabled = false;
     }
@@ -4015,7 +4089,7 @@ function bindSettingsUi(){
     const uidVal = String(document.getElementById('setBrowseFormUserId')?.value || '').trim();
     const tokVal = String(document.getElementById('setBrowseFormToken')?.value || '').trim();
     if (!urlVal) {
-      _setBrowseActionMsg('Server URL is required.', 'err');
+      _setBrowseActionMsg(_tt('settings.server_url_required', null, 'Server URL is required.'), 'err');
       return;
     }
     const body = {
@@ -4042,9 +4116,10 @@ function bindSettingsUi(){
       _closeBrowseServerForm();
       await _refreshBrowseServersSettings();
       const srv = j.server || {};
-      _setBrowseActionMsg(`Saved ${srv.name || 'server'}.`, 'ok');
+      const srvName = srv.name || _tt('browse.jellyfin.server_fallback', null, 'server');
+      _setBrowseActionMsg(_tt('browse.jellyfin.saved_server_named', {name: srvName}, `Saved ${srvName}.`), 'ok');
     } catch (err) {
-      _setBrowseActionMsg(err && err.message ? err.message : 'Failed to save server.', 'err');
+      _setBrowseActionMsg(err && err.message ? err.message : _tt('browse.jellyfin.save_server_failed', null, 'Failed to save server.'), 'err');
     } finally {
       browseFormSaveBtn.disabled = false;
     }
@@ -4244,7 +4319,7 @@ function bindSettingsUi(){
     const maxBitrate = Number(document.getElementById('setPlexMaxBitrate')?.value || '0');
     if (plexApplyBtn) plexApplyBtn.disabled = true;
     if (plexTestBtn) plexTestBtn.disabled = true;
-    setPlexMessage('Applying Plex settings…');
+    setPlexMessage(_tt('browse.plex.applying_settings', null, 'Applying Plex settings…'));
     try {
       await selectPlexServerIfChanged(machineId);
       const settingsResponse = await fetch('/settings', {
@@ -4260,14 +4335,19 @@ function bindSettingsUi(){
       const settingsBody = await settingsResponse.json().catch(() => ({}));
       if (!settingsResponse.ok) throw new Error(_plexErrorMessage(settingsBody, settingsResponse.status));
       if (settingsBody.apply_performed && settingsBody.apply_succeeded === false) {
-        setPlexMessage('Plex settings saved, but current playback could not be restarted.', 'err');
+        setPlexMessage(_tt('browse.plex.settings_saved_restart_failed', null, 'Plex settings saved, but current playback could not be restarted.'), 'err');
         return false;
       }
       await loadSettingsUi();
-      setPlexMessage(enabled ? 'Plex settings applied.' : 'Plex disabled.', 'ok');
+      setPlexMessage(
+        enabled
+          ? _tt('browse.plex.settings_applied', null, 'Plex settings applied.')
+          : _tt('browse.plex.settings_disabled', null, 'Plex disabled.'),
+        'ok',
+      );
       return true;
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Plex apply failed.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.apply_failed', null, 'Plex apply failed.'), 'err');
       return false;
     } finally {
       if (plexApplyBtn) plexApplyBtn.disabled = false;
@@ -4279,14 +4359,16 @@ function bindSettingsUi(){
 
   if (plexLinkBtn) plexLinkBtn.onclick = async () => {
     plexLinkBtn.disabled = true;
-    setPlexMessage('Starting secure Plex link…');
+    setPlexMessage(_tt('browse.plex.starting_link', null, 'Starting secure Plex link…'));
     try {
       const response = await fetch('/integrations/plex/auth/start', {method:'POST'});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       __plexLinkFlowId = String(body.flow_id || '');
       const linkUrl = String(body.link_url || '').trim();
-      if (!__plexLinkFlowId || !/^https?:\/\//i.test(linkUrl)) throw new Error('Plex returned an incomplete link response.');
+      if (!__plexLinkFlowId || !/^https?:\/\//i.test(linkUrl)) {
+        throw new Error(_tt('browse.plex.incomplete_link_response', null, 'Plex returned an incomplete link response.'));
+      }
       if (plexLinkUrl) {
         plexLinkUrl.href = linkUrl;
         plexLinkUrl.classList.remove('hidden');
@@ -4295,9 +4377,9 @@ function bindSettingsUi(){
       if (plexCancelBtn) plexCancelBtn.classList.remove('hidden');
       plexLinkBtn.classList.add('hidden');
       if (plexAccountStatus) plexAccountStatus.textContent = _tt('settings.plex_approve_hint', null, 'Open Plex, approve RelayTV, then choose Check link.');
-      setPlexMessage('Plex link is ready.', 'ok');
+      setPlexMessage(_tt('browse.plex.link_ready', null, 'Plex link is ready.'), 'ok');
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not start Plex linking.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_start_failed', null, 'Could not start Plex linking.'), 'err');
     } finally {
       plexLinkBtn.disabled = false;
     }
@@ -4306,7 +4388,7 @@ function bindSettingsUi(){
   if (plexPollBtn) plexPollBtn.onclick = async () => {
     if (!__plexLinkFlowId) return;
     plexPollBtn.disabled = true;
-    setPlexMessage('Checking Plex authorization…');
+    setPlexMessage(_tt('browse.plex.checking_authorization', null, 'Checking Plex authorization…'));
     try {
       const response = await fetch('/integrations/plex/auth/poll', {
         method:'POST',
@@ -4316,15 +4398,15 @@ function bindSettingsUi(){
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       if (!body.linked) {
-        setPlexMessage('Still waiting for approval on Plex.', '');
+        setPlexMessage(_tt('browse.plex.still_waiting_approval', null, 'Still waiting for approval on Plex.'), '');
         return;
       }
       __plexLinkFlowId = '';
       if (plexLinkUrl) plexLinkUrl.href = '#';
       await loadSettingsUi();
-      setPlexMessage('Plex account linked. Choose a library server.', 'ok');
+      setPlexMessage(_tt('browse.plex.account_linked_choose_server', null, 'Plex account linked. Choose a library server.'), 'ok');
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not finish Plex linking.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_finish_failed', null, 'Could not finish Plex linking.'), 'err');
     } finally {
       plexPollBtn.disabled = false;
     }
@@ -4344,9 +4426,9 @@ function bindSettingsUi(){
       __plexLinkFlowId = '';
       if (plexLinkUrl) plexLinkUrl.href = '#';
       await loadSettingsUi();
-      setPlexMessage('Plex link cancelled.');
+      setPlexMessage(_tt('browse.plex.link_cancelled', null, 'Plex link cancelled.'));
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not cancel Plex linking.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_cancel_failed', null, 'Could not cancel Plex linking.'), 'err');
     } finally {
       plexCancelBtn.disabled = false;
     }
@@ -4354,7 +4436,7 @@ function bindSettingsUi(){
 
   if (plexUnlinkBtn) plexUnlinkBtn.onclick = async () => {
     plexUnlinkBtn.disabled = true;
-    setPlexMessage('Removing the linked Plex account…');
+    setPlexMessage(_tt('browse.plex.unlinking_account', null, 'Removing the linked Plex account…'));
     try {
       const response = await fetch('/integrations/plex/disconnect', {method:'POST'});
       const body = await response.json().catch(() => ({}));
@@ -4362,9 +4444,9 @@ function bindSettingsUi(){
       __plexLinkFlowId = '';
       if (plexLinkUrl) plexLinkUrl.href = '#';
       await loadSettingsUi();
-      setPlexMessage('Plex account unlinked.', 'ok');
+      setPlexMessage(_tt('browse.plex.account_unlinked', null, 'Plex account unlinked.'), 'ok');
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not unlink Plex.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.unlink_failed', null, 'Could not unlink Plex.'), 'err');
     } finally {
       plexUnlinkBtn.disabled = false;
     }
@@ -4372,15 +4454,20 @@ function bindSettingsUi(){
 
   if (plexTestBtn) plexTestBtn.onclick = async () => {
     plexTestBtn.disabled = true;
-    setPlexMessage('Testing the selected Plex server…');
+    setPlexMessage(_tt('browse.plex.testing_server', null, 'Testing the selected Plex server…'));
     try {
       const response = await fetch('/integrations/plex/test', {method:'POST'});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       await loadSettingsUi();
-      setPlexMessage(`Connected${body.version ? ` to PMS ${body.version}` : ''}.`, 'ok');
+      setPlexMessage(
+        body.version
+          ? _tt('browse.plex.connected_pms_version', {version: body.version}, `Connected to PMS ${body.version}.`)
+          : _tt('browse.plex.connected_dot', null, 'Connected.'),
+        'ok',
+      );
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Plex server test failed.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.server_test_failed', null, 'Plex server test failed.'), 'err');
     } finally {
       plexTestBtn.disabled = false;
     }
@@ -4396,7 +4483,7 @@ function bindSettingsUi(){
     const requestMode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
     const requestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
     if (enabled && !serverUrl) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = _tt('settings.seerr_url_required', null, 'Seerr server URL is required.'); } return false; }
-    if (enabled && requestMode !== 'caller_session' && !apiKey && (!keyConfigured || clearKey)) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = 'Seerr API key is required for shared browsing.'; } return false; }
+    if (enabled && requestMode !== 'caller_session' && !apiKey && (!keyConfigured || clearKey)) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = _tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.'); } return false; }
     const payload = {
       seerr_enabled: enabled,
       seerr_server_url: serverUrl,
@@ -4412,20 +4499,25 @@ function bindSettingsUi(){
       const response = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
-      let message = enabled ? 'Seerr settings applied.' : 'Seerr disabled.';
+      let message = enabled
+        ? _tt('browse.seerr.settings_applied', null, 'Seerr settings applied.')
+        : _tt('browse.seerr.settings_disabled', null, 'Seerr disabled.');
       if (testAfterApply && enabled) {
         const testResponse = await fetch('/integrations/seerr/test', {method:'POST'});
         const testBody = await testResponse.json().catch(() => ({}));
         if (!testResponse.ok) throw new Error(_seerrErrorMessage(testBody, testResponse.status));
         const identity = testBody.identity || {};
-        message = `Connected${identity.display_name || identity.username ? ` as ${identity.display_name || identity.username}` : ''}.`;
+        const who = identity.display_name || identity.username;
+        message = who
+          ? _tt('browse.seerr.connected_as', {user: who}, `Connected as ${who}.`)
+          : _tt('browse.seerr.connected_dot', null, 'Connected.');
       }
       await loadSettingsUi();
       if (seerrApplyMsg) { seerrApplyMsg.classList.add('ok'); seerrApplyMsg.textContent = message; }
       if (window.relaytvSeerr) window.relaytvSeerr.refreshStatus();
       return true;
     } catch (error) {
-      if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = error && error.message ? error.message : 'Seerr apply failed.'; }
+      if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = error && error.message ? error.message : _tt('browse.seerr.apply_failed', null, 'Seerr apply failed.'); }
       return false;
     } finally {
       if (seerrApplyBtn) seerrApplyBtn.disabled = false;

@@ -4830,50 +4830,50 @@ def ui(request: Request = None):
       <div class="modal peersModal">
         <div class="modalTop">
           <div class="pmHeadText">
-            <div id="peersTitle" class="modalTitle">Send to another device</div>
-            <div id="peersSubtitle" class="pmSub">Nothing queued</div>
+            <div id="peersTitle" class="modalTitle" data-i18n="peers.title">Send to another device</div>
+            <div id="peersSubtitle" class="pmSub" data-i18n="peers.nothing_queued">Nothing queued</div>
           </div>
           <div class="modalBtns">
-            <button id="peersCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="peersCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
 
-        <div id="peersModes" class="pmModes" role="radiogroup" aria-label="How to send">
-          <button type="button" class="pmMode on" data-peer-mode="send" role="radio" aria-checked="true" title="Play on the other device and stop here">Send</button>
-          <button type="button" class="pmMode" data-peer-mode="copy" role="radio" aria-checked="false" title="Play on the other device and keep playing here too">Copy</button>
+        <div id="peersModes" class="pmModes" role="radiogroup" aria-label="How to send" data-i18n-aria-label="peers.how_to_send">
+          <button type="button" class="pmMode on" data-peer-mode="send" role="radio" aria-checked="true" title="Play on the other device and stop here" data-i18n="peers.mode_send" data-i18n-title="peers.mode_send_title">Send</button>
+          <button type="button" class="pmMode" data-peer-mode="copy" role="radio" aria-checked="false" title="Play on the other device and keep playing here too" data-i18n="peers.mode_copy" data-i18n-title="peers.mode_copy_title">Copy</button>
         </div>
 
         <div id="peersStatus" class="pmStatus" role="status" aria-live="polite"></div>
 
-        <div id="peersListHead" class="pmGroupHead hidden">Send to:</div>
+        <div id="peersListHead" class="pmGroupHead hidden" data-i18n="peers.send_to_head">Send to:</div>
         <div id="peersList" class="pmList"></div>
 
         <div id="peersNearbyWrap" class="pmGroup hidden">
-          <div class="pmGroupHead">Found nearby</div>
+          <div class="pmGroupHead" data-i18n="peers.found_nearby">Found nearby</div>
           <div id="peersNearby" class="pmList"></div>
           <div id="peersNearbyNote" class="pmNote"></div>
         </div>
 
         <section class="pmAdd">
           <button id="peersAddToggle" class="pmAddToggle" aria-expanded="false" aria-controls="peersAddForm">
-            <span aria-hidden="true">＋</span><span>Add device manually</span>
+            <span aria-hidden="true">＋</span><span data-i18n="peers.add_device_manually">Add device manually</span>
           </button>
           <div id="peersAddForm" class="pmAddForm hidden">
             <label class="pmField">
-              <span class="pmFieldLabel">Address</span>
+              <span class="pmFieldLabel" data-i18n="peers.address">Address</span>
               <input id="peerUrlInput" class="pmInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.42:8787" />
             </label>
             <label class="pmField">
-              <span class="pmFieldLabel">Name <small>optional</small></span>
-              <input id="peerNameInput" class="pmInput" type="text" autocomplete="off" placeholder="Bedroom TV" />
+              <span class="pmFieldLabel"><span data-i18n="peers.name">Name</span> <small data-i18n="peers.optional">optional</small></span>
+              <input id="peerNameInput" class="pmInput" type="text" autocomplete="off" placeholder="Bedroom TV" data-i18n-placeholder="peers.bedroom_tv" />
             </label>
             <label class="pmField">
-              <span class="pmFieldLabel">API token <small>only if that device requires one</small></span>
-              <input id="peerTokenInput" class="pmInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave empty for most setups" />
+              <span class="pmFieldLabel"><span data-i18n="peers.api_token">API token</span> <small data-i18n="peers.token_only_if_required">only if that device requires one</small></span>
+              <input id="peerTokenInput" class="pmInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave empty for most setups" data-i18n-placeholder="peers.token_placeholder" />
             </label>
             <div class="pmAddActions">
-              <button id="peerTestBtn" class="pmGhostBtn" type="button">Test connection</button>
-              <button id="peerSaveBtn" class="good" type="button">Add device</button>
+              <button id="peerTestBtn" class="pmGhostBtn" type="button" data-i18n="settings.test_connection">Test connection</button>
+              <button id="peerSaveBtn" class="good" type="button" data-i18n="peers.add_device">Add device</button>
             </div>
             <div id="peerAddHelper" class="pmHelper" role="status" aria-live="polite"></div>
           </div>
@@ -4881,13 +4881,13 @@ def ui(request: Request = None):
 
         <section id="peersPickWrap" class="pmPickWrap hidden">
           <div class="pmPickHead">
-            <span class="pmGroupHead">What to send</span>
+            <span class="pmGroupHead" data-i18n="peers.what_to_send">What to send</span>
             <span id="peersPickBulk" class="pmPickBulk hidden">
-              <button id="peersPickAll" class="pmLinkBtn" type="button">All</button>
-              <button id="peersPickNone" class="pmLinkBtn" type="button">None</button>
+              <button id="peersPickAll" class="pmLinkBtn" type="button" data-i18n="peers.pick_all">All</button>
+              <button id="peersPickNone" class="pmLinkBtn" type="button" data-i18n="peers.pick_none">None</button>
             </span>
           </div>
-          <div id="peersPick" class="pmPick" role="group" aria-label="Items to send"></div>
+          <div id="peersPick" class="pmPick" role="group" aria-label="Items to send" data-i18n-aria-label="peers.items_to_send"></div>
           <div id="peersPickNote" class="pmNote"></div>
         </section>
       </div>
@@ -5088,55 +5088,55 @@ def ui(request: Request = None):
     <div id="iptvShell" class="iptvShell hidden" aria-hidden="true">
       <div class="iptvShellInner">
         <header class="iptvShellHead">
-          <button id="iptvBackBtn" class="iptvBack" aria-label="Back to RelayTV">← <span>Back</span></button>
-          <div class="iptvIdentity"><span class="iptvMark" aria-hidden="true">▦</span><div><small>RelayTV live channels</small><strong>IPTV</strong></div></div>
-          <div id="iptvStatus" class="iptvStatus" role="status" aria-live="polite">Loading…</div>
+          <button id="iptvBackBtn" class="iptvBack" aria-label="Back to RelayTV" data-i18n-aria-label="browse.iptv.back_to_relaytv">← <span data-i18n="common.back">Back</span></button>
+          <div class="iptvIdentity"><span class="iptvMark" aria-hidden="true">▦</span><div><small data-i18n="browse.iptv.live_channels">RelayTV live channels</small><strong>IPTV</strong></div></div>
+          <div id="iptvStatus" class="iptvStatus" role="status" aria-live="polite" data-i18n="common.loading">Loading…</div>
         </header>
         <section id="iptvBrowsePanel" class="iptvPanel">
-          <div class="iptvSubHead"><span class="iptvSubTitle">My Channels</span></div>
+          <div class="iptvSubHead"><span class="iptvSubTitle" data-i18n="browse.iptv.my_channels">My Channels</span></div>
           <div class="iptvPageHead">
             <div class="iptvSearchRow">
-              <input id="iptvSearch" class="input" type="search" placeholder="Search your channels…" aria-label="Search your IPTV channels" />
+              <input id="iptvSearch" class="input" type="search" placeholder="Search your channels…" aria-label="Search your IPTV channels" data-i18n-placeholder="browse.iptv.search_my_channels" data-i18n-aria-label="browse.iptv.search_my_channels_aria" />
             </div>
-            <button class="iptvHeadBtn" type="button" data-iptv-goto="discover"><span aria-hidden="true">＋</span> Discover</button>
+            <button class="iptvHeadBtn" type="button" data-iptv-goto="discover"><span aria-hidden="true">＋</span> <span data-i18n="browse.iptv.discover">Discover</span></button>
           </div>
           <div id="iptvChannelGrid" class="iptvChannelSections" aria-live="polite"></div>
-          <button id="iptvMoreBtn" class="iptvMore hidden" type="button">Load more</button>
-          <div class="iptvListFoot"><button class="iptvLinkBtn" type="button" data-iptv-goto="discover">Discover more channels →</button></div>
+          <button id="iptvMoreBtn" class="iptvMore hidden" type="button" data-i18n="browse.iptv.load_more">Load more</button>
+          <div class="iptvListFoot"><button class="iptvLinkBtn" type="button" data-iptv-goto="discover" data-i18n="browse.iptv.discover_more_channels">Discover more channels →</button></div>
         </section>
         <section id="iptvDiscoverPanel" class="iptvPanel hidden">
-          <div class="iptvSubHead"><button class="iptvBackLink" type="button" data-iptv-back><span aria-hidden="true">‹</span> Back</button><span class="iptvSubTitle">Discover channels</span></div>
+          <div class="iptvSubHead"><button class="iptvBackLink" type="button" data-iptv-back><span aria-hidden="true">‹</span> <span data-i18n="common.back">Back</span></button><span class="iptvSubTitle" data-i18n="browse.iptv.discover_channels">Discover channels</span></div>
           <div class="iptvPageHead">
             <div class="iptvSearchRow">
-              <input id="iptvDiscoverSearch" class="input" type="search" placeholder="Search all channels…" aria-label="Search discoverable channels" />
+              <input id="iptvDiscoverSearch" class="input" type="search" placeholder="Search all channels…" aria-label="Search discoverable channels" data-i18n-placeholder="browse.iptv.search_all_channels" data-i18n-aria-label="browse.iptv.search_discover_aria" />
             </div>
-            <select id="iptvDiscoverGroup" class="input" aria-label="Filter by group"><option value="">All groups</option></select>
-            <button class="iptvHeadBtn" type="button" data-iptv-goto="sources">Sources</button>
-            <button id="iptvDiscoverRefresh" class="iptvGhostBtn" type="button" title="Refresh channels from your sources">↻ <span>Refresh</span></button>
+            <select id="iptvDiscoverGroup" class="input" aria-label="Filter by group" data-i18n-aria-label="browse.iptv.filter_by_group"><option value="" data-i18n="browse.iptv.all_groups">All groups</option></select>
+            <button class="iptvHeadBtn" type="button" data-iptv-goto="sources" data-i18n="browse.iptv.sources">Sources</button>
+            <button id="iptvDiscoverRefresh" class="iptvGhostBtn" type="button" title="Refresh channels from your sources" data-i18n-title="browse.iptv.refresh_from_sources">↻ <span data-i18n="common.refresh">Refresh</span></button>
           </div>
           <div id="iptvDiscoverGrid" class="iptvChannelGrid" aria-live="polite"></div>
-          <button id="iptvDiscoverMoreBtn" class="iptvMore hidden" type="button">Load more</button>
+          <button id="iptvDiscoverMoreBtn" class="iptvMore hidden" type="button" data-i18n="browse.iptv.load_more">Load more</button>
         </section>
         <section id="iptvSourcesPanel" class="iptvPanel hidden">
-          <div class="iptvSubHead"><button class="iptvBackLink" type="button" data-iptv-back><span aria-hidden="true">‹</span> Back</button><span class="iptvSubTitle">Sources</span></div>
+          <div class="iptvSubHead"><button class="iptvBackLink" type="button" data-iptv-back><span aria-hidden="true">‹</span> <span data-i18n="common.back">Back</span></button><span class="iptvSubTitle" data-i18n="browse.iptv.sources">Sources</span></div>
           <details id="iptvAddCard" class="iptvAddCard">
-            <summary><span class="iptvAddTitle"><span aria-hidden="true">＋</span> Add playlist</span><span class="iptvAddHint">M3U URL or pasted list</span></summary>
+            <summary><span class="iptvAddTitle"><span aria-hidden="true">＋</span> <span data-i18n="browse.iptv.add_playlist">Add playlist</span></span><span class="iptvAddHint" data-i18n="browse.iptv.add_playlist_hint">M3U URL or pasted list</span></summary>
             <div class="iptvAddBody">
               <div class="iptvFormGrid">
-                <input id="iptvSourceName" class="input" maxlength="120" placeholder="Source name" />
+                <input id="iptvSourceName" class="input" maxlength="120" placeholder="Source name" data-i18n-placeholder="browse.iptv.source_name" />
                 <input id="iptvSourceUrl" class="input" type="url" placeholder="https://example.com/channels.m3u" />
               </div>
-              <details><summary>Or paste an M3U playlist</summary><textarea id="iptvSourceContent" class="input" rows="5" placeholder="#EXTM3U…"></textarea></details>
-              <div class="iptvFormActions"><button id="iptvAddSourceBtn" class="good" type="button">Add and refresh</button><span id="iptvSourceMsg" aria-live="polite"></span></div>
+              <details><summary data-i18n="browse.iptv.or_paste_m3u">Or paste an M3U playlist</summary><textarea id="iptvSourceContent" class="input" rows="5" placeholder="#EXTM3U…"></textarea></details>
+              <div class="iptvFormActions"><button id="iptvAddSourceBtn" class="good" type="button" data-i18n="browse.iptv.add_and_refresh">Add and refresh</button><span id="iptvSourceMsg" aria-live="polite"></span></div>
             </div>
           </details>
           <div class="iptvSourcesSection">
-            <div class="iptvSectionHead"><h2>Your sources</h2><button id="iptvRemoveUnavailableBtn" class="iptvGhostBtn danger" type="button">Remove unavailable</button></div>
+            <div class="iptvSectionHead"><h2 data-i18n="browse.iptv.your_sources">Your sources</h2><button id="iptvRemoveUnavailableBtn" class="iptvGhostBtn danger" type="button" data-i18n="browse.iptv.remove_unavailable">Remove unavailable</button></div>
             <div id="iptvSourceList" class="iptvSourceList"></div>
           </div>
           <div class="iptvSourcesSection">
-            <div class="iptvSectionHead"><h2>Free provider directory</h2><input id="iptvDirectorySearch" class="input" type="search" placeholder="Search country, language, or category…" aria-label="Search provider directory" /></div>
-            <p class="iptvSectionNote">Nothing is fetched until you choose Add. Availability and regional restrictions vary.</p>
+            <div class="iptvSectionHead"><h2 data-i18n="browse.iptv.free_provider_directory">Free provider directory</h2><input id="iptvDirectorySearch" class="input" type="search" placeholder="Search country, language, or category…" aria-label="Search provider directory" data-i18n-placeholder="browse.iptv.search_directory_placeholder" data-i18n-aria-label="browse.iptv.search_directory_aria" /></div>
+            <p class="iptvSectionNote" data-i18n="browse.iptv.directory_note">Nothing is fetched until you choose Add. Availability and regional restrictions vary.</p>
             <div id="iptvDirectoryGrid" class="iptvDirectoryGrid"></div>
           </div>
         </section>
@@ -5146,40 +5146,40 @@ def ui(request: Request = None):
     <div id="jellyfinShell" class="jfShell jfModern hidden" aria-hidden="true">
       <div class="jfShellInner">
         <header class="jfShellHead">
-          <button id="jfShellBackBtn" class="jfShellBack" aria-label="Back to RelayTV"><span aria-hidden="true">←</span><span>Back</span></button>
+          <button id="jfShellBackBtn" class="jfShellBack" aria-label="Back to RelayTV" data-i18n-aria-label="browse.jellyfin.back_to_relaytv"><span aria-hidden="true">←</span><span data-i18n="common.back">Back</span></button>
           <div class="jfShellIdentity">
             <span class="jfShellMark" aria-hidden="true">▶</span>
             <div>
-              <div class="jfShellEyebrow">RelayTV library</div>
+              <div class="jfShellEyebrow" data-i18n="browse.jellyfin.relaytv_library">RelayTV library</div>
               <div class="jfShellTitle"><span class="jfBrand">Jellyfin</span></div>
             </div>
           </div>
           <div class="jfShellRight">
-            <button id="jfSwitchToPlexBtn" class="browseProviderSwitch hidden" type="button" title="Switch to Plex library">Plex ⇄</button>
+            <button id="jfSwitchToPlexBtn" class="browseProviderSwitch hidden" type="button" title="Switch to Plex library" data-i18n-title="browse.jellyfin.switch_to_plex">Plex ⇄</button>
             <div id="jfConnection" class="jfConnection hidden" role="status" aria-live="polite">
               <span class="jfConnectionDot" aria-hidden="true"></span>
-              <span id="jfConnectionLabel">Checking…</span>
+              <span id="jfConnectionLabel" data-i18n="browse.jellyfin.checking">Checking…</span>
             </div>
           </div>
         </header>
         <div class="jfWorkspace">
-          <nav class="jfTabs" role="tablist" aria-label="Jellyfin sections">
-            <button class="jfTabBtn active" id="jfTabDashboardBtn" data-jf-tab="dashboard" role="tab" aria-selected="true" aria-controls="jellyfinCard" tabindex="0"><span class="jfTabIcon" aria-hidden="true">⌂</span><span>Home</span></button>
-            <button class="jfTabBtn" id="jfTabMoviesBtn" data-jf-tab="movies" role="tab" aria-selected="false" aria-controls="jellyfinCard" tabindex="-1"><span class="jfTabIcon" aria-hidden="true">▰</span><span>Movies</span></button>
-            <button class="jfTabBtn" id="jfTabTvBtn" data-jf-tab="tv" role="tab" aria-selected="false" aria-controls="jellyfinCard" tabindex="-1"><span class="jfTabIcon" aria-hidden="true">▣</span><span>TV</span></button>
+          <nav class="jfTabs" role="tablist" aria-label="Jellyfin sections" data-i18n-aria-label="browse.jellyfin.sections_aria">
+            <button class="jfTabBtn active" id="jfTabDashboardBtn" data-jf-tab="dashboard" role="tab" aria-selected="true" aria-controls="jellyfinCard" tabindex="0"><span class="jfTabIcon" aria-hidden="true">⌂</span><span data-i18n="browse.jellyfin.tab_home">Home</span></button>
+            <button class="jfTabBtn" id="jfTabMoviesBtn" data-jf-tab="movies" role="tab" aria-selected="false" aria-controls="jellyfinCard" tabindex="-1"><span class="jfTabIcon" aria-hidden="true">▰</span><span data-i18n="browse.jellyfin.tab_movies">Movies</span></button>
+            <button class="jfTabBtn" id="jfTabTvBtn" data-jf-tab="tv" role="tab" aria-selected="false" aria-controls="jellyfinCard" tabindex="-1"><span class="jfTabIcon" aria-hidden="true">▣</span><span data-i18n="browse.jellyfin.tab_tv">TV</span></button>
           </nav>
           <section id="jellyfinCard" class="card jellyfinCard" role="tabpanel">
             <div class="jfCardHead">
               <span class="jfCardHeadLabel" id="jfCardHeadLabel">JELLYFIN</span>
               <div class="jfCardSearchWrap">
                 <span class="jfSearchIcon" aria-hidden="true">⌕</span>
-                <input id="jfSearchInput" class="input jfCardSearch" placeholder="Search Jellyfin titles…" aria-label="Search Jellyfin" />
+                <input id="jfSearchInput" class="input jfCardSearch" placeholder="Search Jellyfin titles…" aria-label="Search Jellyfin" data-i18n-placeholder="browse.jellyfin.search_jellyfin_titles" data-i18n-aria-label="browse.jellyfin.search_jellyfin_aria" />
               </div>
-              <select id="jfSortSelect" class="jfSort hiddenCtl" aria-label="Sort catalog"></select>
+              <select id="jfSortSelect" class="jfSort hiddenCtl" aria-label="Sort catalog" data-i18n-aria-label="browse.jellyfin.sort_catalog"></select>
             </div>
             <div class="jfTop">
-              <span id="jfStatus" class="jfStatus" role="status" aria-live="polite">Loading…</span>
-              <div class="jfHint">Arrows navigate • 1/2/3 switch tabs • Enter opens detail • P/N/L/R trigger Play/Next/Last/Resume</div>
+              <span id="jfStatus" class="jfStatus" role="status" aria-live="polite" data-i18n="common.loading">Loading…</span>
+              <div class="jfHint" data-i18n="browse.jellyfin.keyboard_hint">Arrows navigate • 1/2/3 switch tabs • Enter opens detail • P/N/L/R trigger Play/Next/Last/Resume</div>
               <div id="jfActionStatus" class="jfActionStatus" aria-live="polite"></div>
             </div>
             <div id="jfGrid" class="jfGrid">
@@ -5187,7 +5187,7 @@ def ui(request: Request = None):
                 <div id="jfRows" class="jfRows"></div>
               </div>
               <div id="jfDetailBackdrop" class="jfDetailBackdrop" aria-hidden="true"></div>
-              <aside id="jfDetail" class="jfDetail muted" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="jfDetailTitle">Select an item to view details.</aside>
+              <aside id="jfDetail" class="jfDetail muted" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="jfDetailTitle" data-i18n="browse.jellyfin.select_item_placeholder">Select an item to view details.</aside>
               <div id="jfAlphaIndicator" class="jfAlphaIndicator" aria-hidden="true">A</div>
             </div>
           </section>
@@ -5198,39 +5198,39 @@ def ui(request: Request = None):
     <div id="seerrShell" class="seerrShell hidden" aria-hidden="true">
       <div class="seerrShellInner">
         <header class="seerrShellHead">
-          <button id="seerrBackBtn" class="seerrBack" aria-label="Back to RelayTV"><span aria-hidden="true">←</span><span>Back</span></button>
-          <div class="seerrIdentity"><span class="seerrMark" aria-hidden="true">✦</span><div><small>Discover and request</small><strong id="seerrTitle">Seerr</strong></div></div>
+          <button id="seerrBackBtn" class="seerrBack" aria-label="Back to RelayTV" data-i18n-aria-label="browse.seerr.back_to_relaytv"><span aria-hidden="true">←</span><span data-i18n="common.back">Back</span></button>
+          <div class="seerrIdentity"><span class="seerrMark" aria-hidden="true">✦</span><div><small data-i18n="browse.seerr.discover_and_request">Discover and request</small><strong id="seerrTitle">Seerr</strong></div></div>
           <button id="seerrConnection" class="seerrConnection hidden" type="button" aria-live="polite"></button>
         </header>
         <div class="seerrWorkspace">
-          <nav class="seerrTabs" role="tablist" aria-label="Seerr sections">
-            <button class="seerrTab active" data-seerr-section="trending" role="tab" aria-selected="true">Discover</button>
-            <button class="seerrTab" data-seerr-section="movies" role="tab" aria-selected="false">Movies</button>
-            <button class="seerrTab" data-seerr-section="tv" role="tab" aria-selected="false">Series</button>
-            <button class="seerrTab" data-seerr-section="requests" role="tab" aria-selected="false">Requests</button>
+          <nav class="seerrTabs" role="tablist" aria-label="Seerr sections" data-i18n-aria-label="browse.seerr.sections_aria">
+            <button class="seerrTab active" data-seerr-section="trending" role="tab" aria-selected="true" data-i18n="browse.seerr.tab_discover">Discover</button>
+            <button class="seerrTab" data-seerr-section="movies" role="tab" aria-selected="false" data-i18n="browse.seerr.tab_movies">Movies</button>
+            <button class="seerrTab" data-seerr-section="tv" role="tab" aria-selected="false" data-i18n="browse.seerr.tab_series">Series</button>
+            <button class="seerrTab" data-seerr-section="requests" role="tab" aria-selected="false" data-i18n="browse.seerr.tab_requests">Requests</button>
           </nav>
           <section class="seerrPanel" role="tabpanel">
             <div class="seerrTools">
-              <label class="seerrSearchWrap"><span aria-hidden="true">⌕</span><input id="seerrSearchInput" class="input" type="search" maxlength="200" placeholder="Search movies and series…" aria-label="Search Seerr" /></label>
-              <select id="seerrRequestFilter" class="input hidden" aria-label="Filter requests">
-                <option value="all">All requests</option><option value="pending">Pending</option><option value="processing">Processing</option><option value="available">Available</option><option value="failed">Failed</option>
+              <label class="seerrSearchWrap"><span aria-hidden="true">⌕</span><input id="seerrSearchInput" class="input" type="search" maxlength="200" placeholder="Search movies and series…" aria-label="Search Seerr" data-i18n-placeholder="browse.seerr.search_placeholder" data-i18n-aria-label="browse.seerr.search_aria" /></label>
+              <select id="seerrRequestFilter" class="input hidden" aria-label="Filter requests" data-i18n-aria-label="browse.seerr.filter_requests">
+                <option value="all" data-i18n="browse.seerr.filter_all">All requests</option><option value="pending" data-i18n="browse.seerr.status_pending">Pending</option><option value="processing" data-i18n="browse.seerr.status_processing">Processing</option><option value="available" data-i18n="browse.seerr.status_available">Available</option><option value="failed" data-i18n="browse.seerr.status_failed">Failed</option>
               </select>
             </div>
             <div id="seerrBrowseStatus" class="seerrBrowseStatus" role="status" aria-live="polite"></div>
             <div id="seerrGrid" class="seerrGrid"></div>
-            <button id="seerrMoreBtn" class="seerrMore hidden" type="button">Load more</button>
+            <button id="seerrMoreBtn" class="seerrMore hidden" type="button" data-i18n="browse.seerr.load_more">Load more</button>
           </section>
         </div>
         <div id="seerrDetailBackdrop" class="seerrDetailBackdrop hidden" aria-hidden="true"></div>
         <aside id="seerrDetail" class="seerrDetail hidden" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="seerrDetailTitle"></aside>
         <div id="seerrConnectBackdrop" class="seerrConnectBackdrop hidden" aria-hidden="true">
           <section id="seerrConnectDialog" class="seerrConnectDialog" role="dialog" aria-modal="true" aria-labelledby="seerrConnectTitle">
-            <button id="seerrConnectClose" class="seerrDetailClose" type="button" aria-label="Close Quick Connect">✕</button>
-            <h2 id="seerrConnectTitle">Connect your Seerr account</h2>
-            <p>Open Jellyfin’s Quick Connect screen and enter this code:</p>
+            <button id="seerrConnectClose" class="seerrDetailClose" type="button" aria-label="Close Quick Connect" data-i18n-aria-label="browse.seerr.close_quick_connect">✕</button>
+            <h2 id="seerrConnectTitle" data-i18n="browse.seerr.connect_title">Connect your Seerr account</h2>
+            <p data-i18n="browse.seerr.quick_connect_instructions">Open Jellyfin’s Quick Connect screen and enter this code:</p>
             <div id="seerrConnectCode" class="seerrConnectCode" aria-live="polite">······</div>
             <div id="seerrConnectStatus" class="seerrRequestResult" role="status" aria-live="polite"></div>
-            <button id="seerrConnectRetry" class="seerrRequestBtn hidden" type="button">Start again</button>
+            <button id="seerrConnectRetry" class="seerrRequestBtn hidden" type="button" data-i18n="browse.seerr.start_again">Start again</button>
           </section>
         </div>
       </div>
@@ -5239,22 +5239,22 @@ def ui(request: Request = None):
     <div id="plexShell" class="plexShell hidden" aria-hidden="true">
       <div class="plexShellInner">
         <header class="plexShellHead">
-          <button id="plexBackBtn" class="plexBack" aria-label="Back to RelayTV"><span aria-hidden="true">←</span><span>Back</span></button>
-          <div class="plexIdentity"><span class="plexMark" aria-hidden="true">›</span><div><small>Personal media</small><strong>Plex</strong></div></div>
-          <div id="plexConnection" class="plexConnection" role="status" aria-live="polite">Checking…</div>
+          <button id="plexBackBtn" class="plexBack" aria-label="Back to RelayTV" data-i18n-aria-label="browse.plex.back_to_relaytv"><span aria-hidden="true">←</span><span data-i18n="common.back">Back</span></button>
+          <div class="plexIdentity"><span class="plexMark" aria-hidden="true">›</span><div><small data-i18n="browse.plex.personal_media">Personal media</small><strong>Plex</strong></div></div>
+          <div id="plexConnection" class="plexConnection" role="status" aria-live="polite" data-i18n="browse.plex.checking">Checking…</div>
         </header>
         <main class="plexWorkspace">
           <div class="plexToolbar">
-            <nav class="plexTabs" role="tablist" aria-label="Plex sections">
-              <button class="plexTab active" data-plex-view="home" role="tab" aria-selected="true">Home</button>
-              <button class="plexTab" data-plex-view="libraries" role="tab" aria-selected="false">Libraries</button>
-              <button id="plexSwitchToJfBtn" class="browseProviderSwitch hidden" type="button" title="Switch library"><span class="jfBrand">Jellyfin</span> ⇄</button>
+            <nav class="plexTabs" role="tablist" aria-label="Plex sections" data-i18n-aria-label="browse.plex.sections_aria">
+              <button class="plexTab active" data-plex-view="home" role="tab" aria-selected="true" data-i18n="browse.plex.tab_home">Home</button>
+              <button class="plexTab" data-plex-view="libraries" role="tab" aria-selected="false" data-i18n="browse.plex.tab_libraries">Libraries</button>
+              <button id="plexSwitchToJfBtn" class="browseProviderSwitch hidden" type="button" title="Switch library" data-i18n-title="browse.plex.switch_library"><span class="jfBrand">Jellyfin</span> ⇄</button>
             </nav>
-            <label class="plexSearch"><span aria-hidden="true">⌕</span><input id="plexSearchInput" type="search" maxlength="200" placeholder="Search your Plex library…" aria-label="Search Plex" /></label>
+            <label class="plexSearch"><span aria-hidden="true">⌕</span><input id="plexSearchInput" type="search" maxlength="200" placeholder="Search your Plex library…" aria-label="Search Plex" data-i18n-placeholder="browse.plex.search_placeholder" data-i18n-aria-label="browse.plex.search_aria" /></label>
           </div>
           <div id="plexBrowseStatus" class="plexBrowseStatus" role="status" aria-live="polite"></div>
           <div id="plexContent" class="plexContent"></div>
-          <button id="plexMoreBtn" class="plexMore hidden" type="button">Load more</button>
+          <button id="plexMoreBtn" class="plexMore hidden" type="button" data-i18n="browse.plex.load_more">Load more</button>
         </main>
         <div id="plexDetailBackdrop" class="plexDetailBackdrop hidden" aria-hidden="true"></div>
         <aside id="plexDetail" class="plexDetail hidden" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="plexDetailTitle"></aside>
@@ -5427,7 +5427,7 @@ def ui(request: Request = None):
                 </label>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setIdleQrSize">QR size <span id="setIdleQrSizeVal" data-i18n="settings.168px">168px</span></label>
+                <label class="fieldLbl" for="setIdleQrSize"><span data-i18n="settings.qr_size">QR size</span> <span id="setIdleQrSizeVal">168px</span></label>
                 <input id="setIdleQrSize" class="input" type="range" min="96" max="280" step="4" value="168" />
                 <div class="hint" data-i18n="settings.adjusts_idle_qr_size_for">Adjusts idle QR size for screen distance and room layout.</div>
               </div>
@@ -5527,12 +5527,12 @@ def ui(request: Request = None):
         </details>
 
         <details class="settingsGroup hidden" id="setJfGroup" data-settings-cat="media">
-          <summary><span class="summaryTitle"><span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> Integration</span> <span id="setJfStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
+          <summary><span class="summaryTitle"><span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.integration_heading">Integration</span></span> <span id="setJfStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Enable <span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> integration</div>
-                <div class="toggleHint">Show <span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> browsing and playback controls when server settings are configured.</div>
+                <div class="toggleTitle"><span data-i18n="settings.enable_prefix">Enable</span> <span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.integration_lower">integration</span></div>
+                <div class="toggleHint"><span data-i18n="settings.jf_toggle_hint_prefix">Show</span> <span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.jf_toggle_hint_suffix">browsing and playback controls when server settings are configured.</span></div>
               </div>
               <label class="toggleSwitch" for="setJfEnabled" title="Enable media server integration" data-i18n-title="settings.enable_media_server_integration">
                 <input type="checkbox" id="setJfEnabled" />
@@ -5541,9 +5541,9 @@ def ui(request: Request = None):
             </div>
 
             <div class="fieldRow">
-              <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> server</label>
+              <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.server_suffix">server</span></label>
               <input id="setJfServerUrl" class="input" placeholder="http://10.0.55.2:8096" />
-              <div class="hint">Use your local Jellyfin or Emby base URL, for example <code>http://10.0.55.2:8096</code>. The server type is detected automatically.</div>
+              <div class="hint"><span data-i18n="settings.jf_server_url_hint_prefix">Use your local Jellyfin or Emby base URL, for example</span> <code>http://10.0.55.2:8096</code>. <span data-i18n="settings.jf_server_url_hint_suffix">The server type is detected automatically.</span></div>
             </div>
 
             <div id="setJfUserAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfClientHeading">
@@ -5618,7 +5618,7 @@ def ui(request: Request = None):
               <div class="fieldRow">
                 <label class="fieldLbl" for="setJfSubLang" data-i18n="settings.preferred_subtitle_language">Preferred subtitle language</label>
                 <input id="setJfSubLang" class="input" placeholder="e.g. en, pt-BR, or off"  data-i18n-placeholder="settings.e_g_en_pt_br_2"/>
-                <div class="hint">Set <code data-i18n="settings.off">off</code> to prefer no subtitles by default.</div>
+                <div class="hint"><span data-i18n="settings.jf_sub_off_hint_prefix">Set</span> <code>off</code> <span data-i18n="settings.jf_sub_off_hint_suffix">to prefer no subtitles by default.</span></div>
               </div>
             </div>
             <div class="fieldRow">
@@ -5631,7 +5631,7 @@ def ui(request: Request = None):
               <div class="hint" data-i18n="settings.auto_uses_host_decode_profile">Auto uses host decode profile and display cap to choose direct or transcode.</div>
             </div>
             <div class="inlineApplyRow">
-              <button type="button" id="setJfApplyBtn" class="btn electricBlue">Apply <span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span></button>
+              <button type="button" id="setJfApplyBtn" class="btn electricBlue"><span data-i18n="common.apply">Apply</span> <span class="jfBrand">Jellyfin / Emby</span></button>
               <button type="button" id="setJfCacheClearBtn" class="btn" data-i18n="settings.clear_catalog_cache">Clear Catalog Cache</button>
               <div id="setJfApplyResult" class="inlineApplyMsg"></div>
               <div id="setJfCacheClearResult" class="inlineApplyMsg"></div>
@@ -5781,7 +5781,7 @@ def ui(request: Request = None):
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
-            <div class="hint">Playlists and stream credentials are stored owner-only in <code>/data/iptv.sqlite3</code>, but are not encrypted at rest. Free directory providers are opt-in.</div>
+            <div class="hint"><span data-i18n="settings.iptv_storage_hint_prefix">Playlists and stream credentials are stored owner-only in</span> <code>/data/iptv.sqlite3</code><span data-i18n="settings.iptv_storage_hint_suffix">, but are not encrypted at rest. Free directory providers are opt-in.</span></div>
             <div class="inlineApplyRow">
               <button type="button" id="setIptvApplyBtn" class="btn electricBlue" data-i18n="settings.apply_iptv">Apply IPTV</button>
               <div id="setIptvApplyResult" class="inlineApplyMsg"></div>
