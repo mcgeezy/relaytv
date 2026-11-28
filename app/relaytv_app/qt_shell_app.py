@@ -20,6 +20,7 @@ from .config import (
     env_choice as _env_choice,
     normalize_rtsp_transport as _normalize_rtsp_transport,
 )
+import re
 import shlex
 import signal
 import socket
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import date, datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 try:
@@ -40,6 +41,7 @@ try:
 except Exception:
     app_state = None
 
+from . import i18n
 from .debug import get_logger
 
 
@@ -379,30 +381,468 @@ def _native_idle_logo_path() -> str:
     return module_logo
 
 
-def _native_idle_weather_code_label(code: object) -> str:
+# CLDR fallback tables used only when PySide6.QtCore (QLocale) is unavailable in
+# pure-Python headless test environments. Never calls POSIX locale.setlocale().
+_FALLBACK_WEEKDAYS_LONG: dict[str, tuple[str, ...]] = {
+    "en": ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"),
+    "de": ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"),
+    "es": ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"),
+    "fr": ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"),
+    "pt": (
+        "segunda-feira",
+        "terça-feira",
+        "quarta-feira",
+        "quinta-feira",
+        "sexta-feira",
+        "sábado",
+        "domingo",
+    ),
+    "ja": ("月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日", "日曜日"),
+    "pl": ("poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"),
+    "ar": ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"),
+    "he": ("יום שני", "יום שלישי", "יום רביעי", "יום חמישי", "יום שישי", "יום שבת", "יום ראשון"),
+}
+
+_FALLBACK_WEEKDAYS_SHORT: dict[str, tuple[str, ...]] = {
+    "en": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+    "de": ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"),
+    "es": ("lun", "mar", "mié", "jue", "vie", "sáb", "dom"),
+    "fr": ("lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."),
+    "pt": ("seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."),
+    "ja": ("月", "火", "水", "木", "金", "土", "日"),
+    "pl": ("pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."),
+    "ar": ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"),
+    "he": ("יום ב׳", "יום ג׳", "יום ד׳", "יום ה׳", "יום ו׳", "שבת", "יום א׳"),
+}
+
+_FALLBACK_MONTHS_LONG: dict[str, tuple[str, ...]] = {
+    "en": (
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ),
+    "de": (
+        "Januar",
+        "Februar",
+        "März",
+        "April",
+        "Mai",
+        "Juni",
+        "Juli",
+        "August",
+        "September",
+        "Oktober",
+        "November",
+        "Dezember",
+    ),
+    "es": (
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ),
+    "fr": (
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ),
+    "pt": (
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ),
+    "pl": (
+        "stycznia",
+        "lutego",
+        "marca",
+        "kwietnia",
+        "maja",
+        "czerwca",
+        "lipca",
+        "sierpnia",
+        "września",
+        "października",
+        "listopada",
+        "grudnia",
+    ),
+    "ar": (
+        "يناير",
+        "فبراير",
+        "مارس",
+        "أبريل",
+        "مايو",
+        "يونيو",
+        "يوليو",
+        "أغسطس",
+        "سبتمبر",
+        "أكتوبر",
+        "نوفمبر",
+        "ديسمبر",
+    ),
+    "he": (
+        "ינואר",
+        "פברואר",
+        "מרץ",
+        "אפריל",
+        "מאי",
+        "יוני",
+        "יולי",
+        "אוגוסט",
+        "ספטמבר",
+        "אוקטובר",
+        "נובמבר",
+        "דצמבר",
+    ),
+}
+
+_FALLBACK_AM_PM: dict[str, tuple[str, str]] = {
+    "en": ("AM", "PM"),
+    "de": ("AM", "PM"),
+    "es": ("a. m.", "p. m."),
+    "fr": ("AM", "PM"),
+    "pt": ("AM", "PM"),
+    "ja": ("午前", "午後"),
+    "pl": ("AM", "PM"),
+    "ar": ("ص", "م"),
+    "he": ("לפנה״צ", "אחה״צ"),
+}
+
+_QT_HERO_DATE_PATTERNS: dict[str, str] = {
+    "en": "dddd, MMMM d",
+    "de": "dddd, d. MMMM",
+    "es": "dddd, d 'de' MMMM",
+    "fr": "dddd d MMMM",
+    "pt": "dddd, d 'de' MMMM",
+    "ja": "M月d日(dddd)",
+    "pl": "dddd, d MMMM",
+    "ar": "dddd، d MMMM",
+    "he": "dddd, d בMMMM",
+}
+
+_AUTO_12H_REGIONS = frozenset({"US", "CA", "AU", "NZ", "PH", "EG", "SA", "CO", "MX"})
+
+
+def _qt_locale_classes():
+    """Return ``(QLocale, QDate, QTime)`` when PySide6 is installed, else ``None``."""
+    try:
+        from PySide6.QtCore import QDate, QLocale, QTime
+
+        return QLocale, QDate, QTime
+    except Exception:
+        return None
+
+
+def _resolve_native_tv_locale(settings_payload: object = None) -> str:
+    """Resolve the active TV locale tag for Qt surfaces without touching POSIX locale."""
+    raw: object = None
+    if isinstance(settings_payload, dict) and "locale" in settings_payload:
+        raw = settings_payload.get("locale")
+    elif app_state is not None and hasattr(app_state, "get_settings"):
+        try:
+            current = app_state.get_settings() or {}
+            raw = current.get("locale")
+        except Exception:
+            raw = None
+    norm = i18n.normalize_locale(raw, allow_auto=True, default=i18n.AUTO_LOCALE)
+    if not norm or norm == i18n.AUTO_LOCALE:
+        return i18n.DEFAULT_LOCALE
+    if norm == i18n.PSEUDO_LOCALE:
+        return i18n.PSEUDO_LOCALE if i18n.pseudo_locale_enabled() else i18n.DEFAULT_LOCALE
+    return norm
+
+
+def _resolve_native_tv_clock_format(settings_payload: object = None) -> str:
+    """Resolve the active TV clock format (``auto`` | ``12h`` | ``24h``)."""
+    raw: object = None
+    if isinstance(settings_payload, dict) and "clock_format" in settings_payload:
+        raw = settings_payload.get("clock_format")
+    elif app_state is not None and hasattr(app_state, "get_settings"):
+        try:
+            current = app_state.get_settings() or {}
+            raw = current.get("clock_format")
+        except Exception:
+            raw = None
+    return i18n.normalize_clock_format(raw)
+
+
+def _qt_locale_identifier(locale_code: object) -> tuple[str, str, str]:
+    """Return ``(qt_underscore_name, base_lang, region)`` for ``locale_code``."""
+    norm = i18n.normalize_locale(locale_code, allow_auto=True, default=i18n.DEFAULT_LOCALE)
+    if not norm or norm in (i18n.AUTO_LOCALE, i18n.PSEUDO_LOCALE):
+        norm = i18n.DEFAULT_LOCALE
+    parts = norm.split("-")
+    base = parts[0].lower()
+    region = ""
+    for sub in parts[1:]:
+        if len(sub) == 2 and sub.isalpha():
+            region = sub.upper()
+            break
+        if len(sub) == 3 and sub.isdigit():
+            region = sub
+            break
+    if norm == "en":
+        return "en_US", "en", "US"
+    return norm.replace("-", "_"), base, region
+
+
+def _coerce_datetime_parts(value: object = None) -> tuple[int, int, int, int, int, int, int]:
+    """Extract ``(year, month, day, hour, minute, second, weekday_mon0)``."""
+    if value is None:
+        st = time.localtime()
+        return st.tm_year, st.tm_mon, st.tm_mday, st.tm_hour, st.tm_min, st.tm_sec, st.tm_wday
+    if isinstance(value, time.struct_time):
+        return (
+            value.tm_year,
+            value.tm_mon,
+            value.tm_mday,
+            value.tm_hour,
+            value.tm_min,
+            value.tm_sec,
+            value.tm_wday,
+        )
+    if isinstance(value, datetime):
+        return (
+            value.year,
+            value.month,
+            value.day,
+            value.hour,
+            value.minute,
+            value.second,
+            value.weekday(),
+        )
+    if isinstance(value, date):
+        return value.year, value.month, value.day, 0, 0, 0, value.weekday()
+    parsed = datetime.fromisoformat(str(value).strip())
+    return (
+        parsed.year,
+        parsed.month,
+        parsed.day,
+        parsed.hour,
+        parsed.minute,
+        parsed.second,
+        parsed.weekday(),
+    )
+
+
+def _strip_qt_year_from_format(pattern: str) -> str:
+    """Strip year tokens and adjacent punctuation from a Qt date format string."""
+    cleaned = re.sub(r"\s*(?:'[^']*'\s*)?y+(?:\s*'[^']*')?\s*", " ", str(pattern or ""))
+    cleaned = re.sub(r"^[,\s./-]+|[,\s./-]+$", "", cleaned)
+    cleaned = re.sub(r",\s*,", ",", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip() or "dddd, MMMM d"
+
+
+def native_qt_is_rtl(locale: object) -> bool:
+    """Return True when ``locale`` requires right-to-left Qt layout direction."""
+    norm = i18n.normalize_locale(locale, allow_auto=True, default=i18n.DEFAULT_LOCALE)
+    if not norm or norm in (i18n.AUTO_LOCALE, i18n.PSEUDO_LOCALE):
+        return False
+    return i18n.is_rtl(norm)
+
+
+def format_native_idle_clock(
+    dt: object = None,
+    *,
+    locale: object = i18n.DEFAULT_LOCALE,
+    clock_format: object = "auto",
+) -> str:
+    """Format the TV idle clock using ``QLocale`` (or pure-Python CLDR fallback)."""
+    _year, _month, _day, hour, minute, second, _wday = _coerce_datetime_parts(dt)
+    fmt = i18n.normalize_clock_format(clock_format)
+    qt_name, base, region = _qt_locale_identifier(locale)
+
+    qt_classes = _qt_locale_classes()
+    if qt_classes is not None:
+        QLocale, _QDate, QTime = qt_classes
+        qloc = QLocale(qt_name)
+        qtime = QTime(hour, minute, second)
+        if fmt == "24h":
+            return qloc.toString(qtime, "HH:mm")
+        if fmt == "12h":
+            return qloc.toString(qtime, "h:mm AP")
+        short_fmt = getattr(QLocale.FormatType, "ShortFormat", getattr(QLocale, "ShortFormat", 1))
+        rendered = qloc.toString(qtime, short_fmt)
+        if base == "en" and region in ("", "US") and rendered.startswith("0"):
+            rendered = rendered[1:]
+        return rendered
+
+    use_12h = fmt == "12h" or (
+        fmt == "auto"
+        and (
+            (base == "en" and region in ("", "US", "CA", "AU", "NZ", "PH"))
+            or base == "ar"
+            or region in _AUTO_12H_REGIONS
+        )
+        and region != "GB"
+    )
+    if not use_12h:
+        return f"{hour:02d}:{minute:02d}"
+
+    h12 = (hour % 12) or 12
+    am_text, pm_text = _FALLBACK_AM_PM.get(base, ("AM", "PM"))
+    period = pm_text if hour >= 12 else am_text
+    if base == "ja":
+        return f"{period}{h12}:{minute:02d}"
+    return f"{h12}:{minute:02d} {period}"
+
+
+def format_native_idle_date(
+    dt: object = None,
+    *,
+    locale: object = i18n.DEFAULT_LOCALE,
+) -> str:
+    """Format the TV idle hero date using ``QLocale`` (or pure-Python CLDR fallback)."""
+    year, month, day, _hour, _minute, _second, wday = _coerce_datetime_parts(dt)
+    norm = i18n.normalize_locale(locale, allow_auto=True, default=i18n.DEFAULT_LOCALE)
+    is_pseudo = norm == i18n.PSEUDO_LOCALE
+    qt_name, base, region = _qt_locale_identifier(locale)
+
+    qt_classes = _qt_locale_classes()
+    if qt_classes is not None and not is_pseudo:
+        QLocale, QDate, _QTime = qt_classes
+        qloc = QLocale(qt_name)
+        qdate = QDate(year, month, day)
+        if base == "en" and region == "GB":
+            pattern = "dddd, d MMMM"
+        elif base in _QT_HERO_DATE_PATTERNS:
+            pattern = _QT_HERO_DATE_PATTERNS[base]
+        else:
+            long_fmt = getattr(QLocale.FormatType, "LongFormat", getattr(QLocale, "LongFormat", 0))
+            pattern = _strip_qt_year_from_format(qloc.dateFormat(long_fmt))
+        return qloc.toString(qdate, pattern)
+
+    weekdays = _FALLBACK_WEEKDAYS_LONG.get(base, _FALLBACK_WEEKDAYS_LONG["en"])
+    weekday_name = weekdays[wday % 7]
+    if base == "ja":
+        rendered = f"{month}月{day}日({weekday_name})"
+    else:
+        months = _FALLBACK_MONTHS_LONG.get(base, _FALLBACK_MONTHS_LONG["en"])
+        month_name = months[(month - 1) % 12]
+        if base == "de":
+            rendered = f"{weekday_name}, {day}. {month_name}"
+        elif base in ("es", "pt"):
+            rendered = f"{weekday_name}, {day} de {month_name}"
+        elif base == "fr":
+            rendered = f"{weekday_name} {day} {month_name}"
+        elif base == "pl" or (base == "en" and region == "GB"):
+            rendered = f"{weekday_name}, {day} {month_name}"
+        elif base == "ar":
+            rendered = f"{weekday_name}، {day} {month_name}"
+        elif base == "he":
+            rendered = f"{weekday_name}, {day} ב{month_name}"
+        else:
+            rendered = f"{weekday_name}, {month_name} {day}"
+    return i18n.pseudo_localize(rendered) if is_pseudo else rendered
+
+
+def format_native_idle_weekday(
+    value: object,
+    *,
+    locale: object = i18n.DEFAULT_LOCALE,
+) -> str:
+    """Format a forecast day header (short weekday) without ``strftime('%a')``."""
+    if value is None or isinstance(value, bool) or str(value).strip() == "":
+        return "--"
+    try:
+        year, month, day, _hour, _minute, _second, wday = _coerce_datetime_parts(value)
+    except Exception:
+        return "--"
+    norm = i18n.normalize_locale(locale, allow_auto=True, default=i18n.DEFAULT_LOCALE)
+    is_pseudo = norm == i18n.PSEUDO_LOCALE
+    qt_name, base, _region = _qt_locale_identifier(locale)
+
+    qt_classes = _qt_locale_classes()
+    if qt_classes is not None and not is_pseudo:
+        QLocale, QDate, _QTime = qt_classes
+        qloc = QLocale(qt_name)
+        qdate = QDate(year, month, day)
+        short_fmt = getattr(QLocale.FormatType, "ShortFormat", getattr(QLocale, "ShortFormat", 1))
+        day_name = qloc.dayName(qdate.dayOfWeek(), short_fmt)
+        return day_name or "--"
+
+    short_days = _FALLBACK_WEEKDAYS_SHORT.get(base, _FALLBACK_WEEKDAYS_SHORT["en"])
+    label = short_days[wday % 7]
+    return i18n.pseudo_localize(label) if is_pseudo else label
+
+
+def _native_toast_image_fallback(
+    locale: object = i18n.DEFAULT_LOCALE,
+    *,
+    allow_pseudo: bool | None = None,
+) -> str:
+    """Return localized fallback text for image-only native Qt toasts."""
+    return i18n.t("tv.toast.image_fallback", locale=str(locale or "en"), allow_pseudo=allow_pseudo)
+
+
+def _native_idle_weather_code_label(
+    code: object,
+    *,
+    locale: object = i18n.DEFAULT_LOCALE,
+    allow_pseudo: bool | None = None,
+) -> str:
+    loc = str(locale or i18n.DEFAULT_LOCALE)
     try:
         value = int(float(code))
     except Exception:
-        return "Weather unavailable"
+        return i18n.t("tv.weather.weather_unavailable", locale=loc, allow_pseudo=allow_pseudo)
+    if value < 0:
+        return i18n.t("tv.weather.weather_unavailable", locale=loc, allow_pseudo=allow_pseudo)
     if value == 0:
-        return "Clear"
-    if value in (1, 2):
-        return "Partly cloudy"
-    if value == 3:
-        return "Overcast"
-    if value in (45, 48):
-        return "Fog"
-    if value in (51, 53, 55, 56, 57):
-        return "Drizzle"
-    if value in (61, 63, 65, 80, 81, 82):
-        return "Rain"
-    if value in (66, 67):
-        return "Freezing rain"
-    if value in (71, 73, 75, 77, 85, 86):
-        return "Snow"
-    if value in (95, 96, 99):
-        return "Thunderstorm"
-    return "Mixed"
+        key = "tv.weather.clear"
+    elif value in (1, 2):
+        key = "tv.weather.partly_cloudy"
+    elif value == 3:
+        key = "tv.weather.overcast"
+    elif value in (45, 48):
+        key = "tv.weather.fog"
+    elif value in (51, 53, 55, 56, 57):
+        key = "tv.weather.drizzle"
+    elif value in (61, 63, 65, 80, 81, 82):
+        key = "tv.weather.rain"
+    elif value in (66, 67):
+        key = "tv.weather.freezing_rain"
+    elif value in (71, 73, 75, 77, 85, 86):
+        key = "tv.weather.snow"
+    elif value in (95, 96, 99):
+        key = "tv.weather.thunderstorm"
+    else:
+        key = "tv.weather.mixed"
+    return i18n.t(key, locale=loc, allow_pseudo=allow_pseudo)
 
 
 def _native_idle_weather_url(settings_payload: object) -> str:
@@ -451,7 +891,9 @@ def _native_idle_weather_signature(settings_payload: object) -> str:
     lon = str(weather.get("longitude") or "-74.0060").strip()
     units = str(weather.get("units") or "imperial").strip().lower()
     days = str(weather.get("forecast_days") or "7").strip()
-    return f"{enabled}|{lat}|{lon}|{units}|{days}"
+    locale = _resolve_native_tv_locale(settings)
+    clock_format = _resolve_native_tv_clock_format(settings)
+    return f"{enabled}|{lat}|{lon}|{units}|{days}|{locale}|{clock_format}"
 
 
 def _native_idle_weather_layout(settings_payload: object) -> str:
@@ -1610,16 +2052,21 @@ def main(argv: list[str] | None = None) -> int:
         def __init__(self, parent: QWidget, *, overlay_url: str):
             super().__init__(parent)
             self._overlay_url = str(overlay_url or "")
+            self._locale = _resolve_native_tv_locale()
             self._net = QNetworkAccessManager(self)
             self._toasts: list[QWidget] = []
             self._replies: set[object] = set()
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            self.setLayoutDirection(Qt.LeftToRight)
             self.setStyleSheet("background: transparent;")
             self._layout = QVBoxLayout(self)
             self._layout.setContentsMargins(22, 22, 22, 22)
             self._layout.setSpacing(11)
             self._layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+
+        def set_locale(self, locale_code: object) -> None:
+            self._locale = _resolve_native_tv_locale({"locale": locale_code})
 
         def _position_name(self, payload: dict[str, object]) -> str:
             position = str(payload.get("position") or "top-left").strip().lower()
@@ -1772,13 +2219,18 @@ def main(argv: list[str] | None = None) -> int:
             self.hide()
 
         def show_toast(self, payload: dict[str, object]) -> None:
+            toast_locale = (
+                _resolve_native_tv_locale({"locale": payload.get("locale")})
+                if isinstance(payload, dict) and payload.get("locale")
+                else (self._locale or _resolve_native_tv_locale())
+            )
             title = str(payload.get("title") or "").strip()
             text = str(payload.get("text") or "").strip()
             if not text and title:
                 text = title
                 title = ""
             if not text and payload.get("image_url"):
-                text = "[image]"
+                text = _native_toast_image_fallback(toast_locale)
             if not text:
                 return
             position = self._position_name(payload)
@@ -1787,6 +2239,9 @@ def main(argv: list[str] | None = None) -> int:
             frame = QFrame(self)
             frame.setObjectName("qt-native-toast")
             frame.setMaximumWidth(560)
+            frame.setLayoutDirection(
+                Qt.RightToLeft if native_qt_is_rtl(toast_locale) else Qt.LeftToRight
+            )
             frame.setStyleSheet(
                 "QFrame#qt-native-toast{background:rgba(11,31,66,238);border:1px solid rgba(56,189,248,92);"
                 "border-radius:24px;} QLabel{color:#f0f7ff;font-size:17px;}"
@@ -1851,9 +2306,18 @@ def main(argv: list[str] | None = None) -> int:
             QTimer.singleShot(ttl_ms, lambda w=frame: self._remove_toast(w))
 
     class _NativeIdleLayer(QWidget):
-        def __init__(self, parent: QWidget | None, *, overlay_url: str):
+        def __init__(
+            self,
+            parent: QWidget | None,
+            *,
+            overlay_url: str,
+            on_locale_changed=None,
+        ):
             super().__init__(parent)
             self._overlay_url = str(overlay_url or "")
+            self._on_locale_changed = on_locale_changed
+            self._locale = _resolve_native_tv_locale()
+            self._clock_format = _resolve_native_tv_clock_format()
             self._net = QNetworkAccessManager(self)
             self._replies: set[object] = set()
             self._qr_target_url = ""
@@ -1862,6 +2326,7 @@ def main(argv: list[str] | None = None) -> int:
             self._device_name = _native_idle_device_name()
             self._logo_path = _native_idle_logo_path()
             self._last_settings_payload: dict[str, object] | None = None
+            self._last_weather_payload: dict[str, object] | None = None
             self._weather_signature = ""
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
@@ -1894,7 +2359,7 @@ def main(argv: list[str] | None = None) -> int:
                 "QFrame#qt-native-idle-rail{background:transparent;border:none;}"
                 "QLabel{color:#eef4ff;}"
             )
-            rail.setMaximumWidth(580)
+            rail.setMaximumWidth(680)
             rail.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
             rail_box = QVBoxLayout(rail)
             rail_box.setContentsMargins(28, 24, 28, 24)
@@ -1907,15 +2372,16 @@ def main(argv: list[str] | None = None) -> int:
             time_col.setContentsMargins(0, 0, 0, 0)
             time_col.setSpacing(4)
             self._time_label = QLabel(rail)
-            self._time_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            self._time_label.setAlignment(Qt.AlignLeading | Qt.AlignVCenter)
             self._time_label.setStyleSheet(
                 "font-size:86px;font-weight:760;letter-spacing:-2px;color:rgba(240,247,255,0.98);"
             )
             self._time_label.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
             self._date_label = QLabel(rail)
-            self._date_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            self._date_label.setAlignment(Qt.AlignLeading | Qt.AlignVCenter)
+            self._date_label.setWordWrap(True)
             self._date_label.setStyleSheet("font-size:28px;color:rgba(230,239,251,0.82);")
-            self._date_label.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Fixed)
+            self._date_label.setSizePolicy(QSizePolicy.MinimumExpanding, QSizePolicy.Preferred)
             time_col.addWidget(self._time_label)
             time_col.addWidget(self._date_label)
             time_col.addStretch(1)
@@ -1941,7 +2407,10 @@ def main(argv: list[str] | None = None) -> int:
             self._weather_temp.setStyleSheet(
                 "font-size:58px;font-weight:780;letter-spacing:-2px;color:rgba(240,247,255,0.98);"
             )
-            self._weather_summary = QLabel("Weather unavailable", self._weather_frame)
+            self._weather_summary = QLabel(
+                i18n.t("tv.weather.weather_unavailable", locale=self._locale),
+                self._weather_frame,
+            )
             self._weather_summary.setWordWrap(True)
             self._weather_summary.setStyleSheet("font-size:18px;color:rgba(230,241,255,0.82);")
             self._weather_meta = QLabel("", self._weather_frame)
@@ -2003,12 +2472,14 @@ def main(argv: list[str] | None = None) -> int:
             self._qr_caption = QLabel(self._qr_wrap)
             self._qr_caption.setAlignment(Qt.AlignCenter)
             self._qr_caption.setWordWrap(True)
+            self._qr_caption.setLayoutDirection(Qt.LeftToRight)
             self._qr_caption.setStyleSheet("font-size:11px;color:rgba(214,229,255,0.78);")
             qr_box.addWidget(self._qr_label, 0, Qt.AlignCenter)
             qr_box.addWidget(self._qr_caption, 0, Qt.AlignCenter)
             footer.addWidget(self._qr_wrap, 0, Qt.AlignRight | Qt.AlignBottom)
             root.addLayout(footer)
 
+            self._apply_layout_direction()
             self._clock = QTimer(self)
             self._clock.setInterval(1000)
             self._clock.timeout.connect(self._update_clock)
@@ -2026,6 +2497,16 @@ def main(argv: list[str] | None = None) -> int:
             self._apply_weather(None, None)
             QTimer.singleShot(0, self._refresh_qr)
             self.hide()
+
+        def _apply_layout_direction(self) -> None:
+            direction = Qt.RightToLeft if native_qt_is_rtl(self._locale) else Qt.LeftToRight
+            self.setLayoutDirection(direction)
+            self._device_label.setAlignment(Qt.AlignLeading | Qt.AlignBottom)
+            if callable(self._on_locale_changed):
+                try:
+                    self._on_locale_changed(self._locale)
+                except Exception:
+                    pass
 
         def _apply_logo(self) -> None:
             pix = QPixmap(self._logo_path)
@@ -2084,15 +2565,30 @@ def main(argv: list[str] | None = None) -> int:
         def _apply_settings(self, payload: object) -> None:
             self._qr_enabled = _native_idle_qr_enabled(payload)
             if isinstance(payload, dict):
+                prev_locale = self._locale
+                prev_clock = self._clock_format
                 self._last_settings_payload = dict(payload)
+                self._locale = _resolve_native_tv_locale(payload)
+                self._clock_format = _resolve_native_tv_clock_format(payload)
+                self._apply_layout_direction()
+                self._update_clock()
                 self._qr_size = _native_idle_qr_size(payload.get("idle_qr_size"), self._qr_size)
                 device_name = str(payload.get("device_name") or "").strip() or self._device_name
                 self._device_name = device_name
                 self._device_label.setText(device_name)
                 self._device_label.setVisible(bool(device_name))
+                if (
+                    (self._locale != prev_locale or self._clock_format != prev_clock)
+                    and self._last_weather_payload is not None
+                ):
+                    self._apply_weather(self._last_weather_payload, payload)
                 self._refresh_weather(payload)
                 _eprint(f"qt-shell native-idle device-name={device_name or '-'}")
             else:
+                self._locale = _resolve_native_tv_locale()
+                self._clock_format = _resolve_native_tv_clock_format()
+                self._apply_layout_direction()
+                self._update_clock()
                 self._qr_size = _native_idle_qr_size(None, self._qr_size)
                 self._device_label.setText(self._device_name)
                 self._device_label.setVisible(bool(self._device_name))
@@ -2164,6 +2660,7 @@ def main(argv: list[str] | None = None) -> int:
 
         def _apply_weather(self, payload: object, settings_payload: object | None) -> None:
             settings = settings_payload if isinstance(settings_payload, dict) else {}
+            loc = _resolve_native_tv_locale(settings) if settings else self._locale
             idle_panels = settings.get("idle_panels") if isinstance(settings, dict) else {}
             weather_panel = idle_panels.get("weather") if isinstance(idle_panels, dict) else {}
             enabled = bool(isinstance(weather_panel, dict) and weather_panel.get("enabled"))
@@ -2175,17 +2672,21 @@ def main(argv: list[str] | None = None) -> int:
                 return
             weather = settings.get("weather") if isinstance(settings, dict) else {}
             weather = weather if isinstance(weather, dict) else {}
+            default_loc_label = i18n.t("tv.weather.local_forecast", locale=loc)
             if (not isinstance(payload, dict)) or (not isinstance(payload.get("current"), dict)):
-                location = str(weather.get("location_name") or "").strip() or "Local forecast"
+                location = str(weather.get("location_name") or "").strip() or default_loc_label
                 self._weather_location.setText(location)
                 self._weather_temp.setText("--")
-                self._weather_summary.setText("Live forecast unavailable")
+                self._weather_summary.setText(
+                    i18n.t("tv.weather.live_forecast_unavailable", locale=loc)
+                )
                 self._weather_meta.setText("")
                 self._weather_location.setVisible(layout_mode != "minimal")
                 self._weather_meta.setVisible(layout_mode != "minimal")
                 self._weather_frame.setVisible(True)
                 self._forecast_frame.setVisible(False)
                 return
+            self._last_weather_payload = dict(payload)
             current = payload.get("current") if isinstance(payload, dict) else {}
             current = current if isinstance(current, dict) else {}
             daily = payload.get("daily") if isinstance(payload, dict) else {}
@@ -2197,23 +2698,36 @@ def main(argv: list[str] | None = None) -> int:
             feels = _optional_float(current.get("apparent_temperature"))
             wind = _optional_float(current.get("wind_speed_10m"))
             code = current.get("weather_code")
-            location = str(weather.get("location_name") or "").strip() or "Local forecast"
+            location = str(weather.get("location_name") or "").strip() or default_loc_label
             self._weather_location.setText(location)
             self._weather_location.setVisible(layout_mode != "minimal")
             self._weather_temp.setText(
                 f"{int(round(temp))}{unit_sym}" if temp is not None else "--"
             )
-            self._weather_summary.setText(_native_idle_weather_code_label(code))
+            self._weather_summary.setText(_native_idle_weather_code_label(code, locale=loc))
             meta_parts: list[str] = []
             if feels is not None:
-                meta_parts.append(f"Feels {int(round(feels))}{unit_sym}")
+                meta_parts.append(
+                    i18n.t(
+                        "tv.weather.feels_like",
+                        locale=loc,
+                        temp=f"{int(round(feels))}{unit_sym}",
+                    )
+                )
             if wind is not None:
-                meta_parts.append(f"Wind {int(round(wind))} {wind_unit}")
+                meta_parts.append(
+                    i18n.t(
+                        "tv.weather.wind",
+                        locale=loc,
+                        speed=int(round(wind)),
+                        unit=wind_unit,
+                    )
+                )
             self._weather_meta.setText("  •  ".join(meta_parts))
             self._weather_meta.setVisible(layout_mode != "minimal")
             self._weather_frame.setVisible(True)
             if show_forecast:
-                self._apply_weather_forecast(daily, units, unit_sym, wind_unit)
+                self._apply_weather_forecast(daily, units, unit_sym, wind_unit, locale=loc)
             else:
                 self._forecast_frame.setVisible(False)
             try:
@@ -2224,8 +2738,15 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
         def _apply_weather_forecast(
-            self, daily: dict[str, object], units: str, unit_sym: str, wind_unit: str
+            self,
+            daily: dict[str, object],
+            units: str,
+            unit_sym: str,
+            wind_unit: str,
+            *,
+            locale: str | None = None,
         ) -> None:
+            loc = str(locale or self._locale or i18n.DEFAULT_LOCALE)
             while self._forecast_box.count():
                 item = self._forecast_box.takeAt(0)
                 widget = item.widget()
@@ -2255,14 +2776,10 @@ def main(argv: list[str] | None = None) -> int:
                 col_box.setContentsMargins(0, 0, 0, 0)
                 col_box.setSpacing(3)
                 dow = QLabel(col)
-                try:
-                    parsed = datetime.fromisoformat(str(times[idx]))
-                    dow_text = parsed.strftime("%a")
-                except Exception:
-                    dow_text = "--"
-                dow.setText(dow_text)
+                dow.setWordWrap(True)
+                dow.setText(format_native_idle_weekday(times[idx], locale=loc))
                 dow.setStyleSheet("font-size:13px;font-weight:700;color:rgba(238,245,255,0.92);")
-                summary = QLabel(_native_idle_weather_code_label(codes[idx]), col)
+                summary = QLabel(_native_idle_weather_code_label(codes[idx], locale=loc), col)
                 summary.setWordWrap(True)
                 summary.setStyleSheet("font-size:12px;color:rgba(226,237,251,0.74);")
                 hi = _optional_float(maxs[idx])
@@ -2279,9 +2796,18 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 details = []
                 if rain is not None:
-                    details.append(f"Rain {int(round(rain))}%")
+                    details.append(
+                        i18n.t("tv.weather.rain_chance", locale=loc, percent=int(round(rain)))
+                    )
                 if wind is not None:
-                    details.append(f"Wind {int(round(wind))} {wind_unit}")
+                    details.append(
+                        i18n.t(
+                            "tv.weather.wind",
+                            locale=loc,
+                            speed=int(round(wind)),
+                            unit=wind_unit,
+                        )
+                    )
                 meta = QLabel("  •  ".join(details), col)
                 meta.setWordWrap(True)
                 meta.setStyleSheet("font-size:11px;color:rgba(214,229,255,0.68);")
@@ -2335,8 +2861,14 @@ def main(argv: list[str] | None = None) -> int:
 
         def _update_clock(self) -> None:
             now = time.localtime()
-            self._time_label.setText(time.strftime("%I:%M %p", now).lstrip("0"))
-            self._date_label.setText(time.strftime("%A, %B %d", now))
+            self._time_label.setText(
+                format_native_idle_clock(
+                    now,
+                    locale=self._locale,
+                    clock_format=self._clock_format,
+                )
+            )
+            self._date_label.setText(format_native_idle_date(now, locale=self._locale))
 
         def set_idle_active(self, active: bool) -> None:
             if active:
@@ -2822,7 +3354,13 @@ def main(argv: list[str] | None = None) -> int:
     if native_idle_enabled:
         native_idle_toplevel = _native_idle_overlay_use_toplevel(use_libmpv=use_libmpv)
         idle_parent = None if native_idle_toplevel else win
-        native_idle_host = _NativeIdleLayer(idle_parent, overlay_url=args.overlay_url)
+        native_idle_host = _NativeIdleLayer(
+            idle_parent,
+            overlay_url=args.overlay_url,
+            on_locale_changed=(
+                native_toast_host.set_locale if native_toast_host is not None else None
+            ),
+        )
         if native_idle_toplevel:
             idle_flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
             if use_wayland_window_flags:
