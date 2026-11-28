@@ -6,6 +6,18 @@
       "native_name": "English",
       "dir": "ltr",
       "plural_rule": "en"
+    },
+    {
+      "code": "es",
+      "native_name": "Español",
+      "dir": "ltr",
+      "plural_rule": "es"
+    },
+    {
+      "code": "de",
+      "native_name": "Deutsch",
+      "dir": "ltr",
+      "plural_rule": "de"
     }
   ]
 }
