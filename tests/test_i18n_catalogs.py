@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -521,3 +522,139 @@ def test_ui_asset_version_includes_i18n_and_locales(monkeypatch, tmp_path) -> No
 
     os.utime(i18n_js, (1_700_000_999, 1_700_000_999))
     assert routes._ui_asset_version() == "1700000999"
+
+
+# --- Phase 3: /ui shell localization --------------------------------------
+
+UI_DIR = REPO_ROOT / "app" / "relaytv_app" / "static" / "ui"
+_HTML_I18N_ATTR_RE = re.compile(
+    r'data-i18n(?:-title|-aria-label|-placeholder)?="([^"]+)"'
+)
+_JS_KEY_CALL_RE = re.compile(
+    r"(?<![\w$.])(?:_t|tt|tr|t)\(\s*'([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)'"
+)
+
+
+def _en_has_key(en_catalog: dict[str, str], key: str) -> bool:
+    if key in en_catalog:
+        return True
+    # Plural families are stored as key_one / key_other.
+    return any(f"{key}_{cat}" in en_catalog for cat in i18n.PLURAL_CATEGORIES)
+
+
+def _bootstrap_from_html(html: str) -> dict:
+    match = re.search(r"window\.RELAYTV_I18N = (\{.*?\});</script>", html, re.S)
+    assert match, "window.RELAYTV_I18N bootstrap missing from /ui"
+    return json.loads(match.group(1))
+
+
+def test_ui_html_data_i18n_keys_exist_in_en_catalog() -> None:
+    en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+    html = routes.ui().body.decode("utf-8")
+    keys = set(_HTML_I18N_ATTR_RE.findall(html))
+    assert len(keys) > 100, "expected /ui to carry declarative data-i18n* attributes"
+    missing = sorted(k for k in keys if not _en_has_key(en_catalog, k))
+    assert not missing, f"/ui references keys missing from en.json: {missing}"
+    for attr in ("data-i18n-title", "data-i18n-aria-label", "data-i18n-placeholder"):
+        assert attr + "=" in html, f"/ui should use {attr}"
+
+
+def test_ui_script_literal_translation_keys_exist_in_en_catalog() -> None:
+    en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+    found: set[str] = set()
+    for name in ("app.js", "playlist_queue.js"):
+        found.update(_JS_KEY_CALL_RE.findall((UI_DIR / name).read_text(encoding="utf-8")))
+    assert len(found) > 60, "expected many literal t('...') keys; scanner may be broken"
+    missing = sorted(k for k in found if not _en_has_key(en_catalog, k))
+    assert not missing, f"JS references keys missing from en.json: {missing}"
+
+
+def test_ui_scripts_load_i18n_before_other_controller_scripts() -> None:
+    html = routes.ui().body.decode("utf-8")
+    assert '<html lang="en" dir="ltr">' in html
+    i18n_pos = html.index("/static/ui/i18n.js?v=")
+    for later in ("realtime_transport.js", "playlist_queue.js", "app.js"):
+        assert i18n_pos < html.index(f"/static/ui/{later}?v="), later
+    assert html.index("window.RELAYTV_I18N") < i18n_pos
+    for placeholder in ("__UI_LANG__", "__UI_DIR__", "__UI_I18N__", "__UI_ASSET_V__"):
+        assert placeholder not in html
+    for control in ("setUiLocale", "setDeviceLocale", "setClockFormat"):
+        assert f'id="{control}"' in html
+
+
+def _write_locale_tree(root: Path) -> Path:
+    locales = root / "locales"
+    locales.mkdir(parents=True)
+    (locales / "manifest.json").write_text(
+        json.dumps(
+            {
+                "default_locale": "en",
+                "locales": [
+                    {"code": "en", "native_name": "English", "dir": "ltr", "plural_rule": "en"},
+                    {"code": "pl", "native_name": "Polski", "dir": "ltr", "plural_rule": "pl"},
+                    {"code": "ar", "native_name": "العربية", "dir": "rtl", "plural_rule": "ar"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+    (locales / "en.json").write_text(json.dumps(en_catalog), encoding="utf-8")
+    (locales / "pl.json").write_text(json.dumps({"header.settings": "Ustawienia"}), encoding="utf-8")
+    (locales / "ar.json").write_text(json.dumps({"header.settings": "الإعدادات"}), encoding="utf-8")
+    return root
+
+
+def test_ui_route_honors_lang_cookie_accept_language_and_settings(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("RELAYTV_STATIC_DIR", str(_write_locale_tree(tmp_path)))
+    i18n.clear_caches()
+    settings: dict[str, object] = {}
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(settings))
+    client = TestClient(create_app(testing=True))
+
+    def fetch(url: str = "/ui", **headers: str):
+        res = client.get(url, headers=headers)
+        assert res.status_code == 200
+        html = res.text
+        payload = _bootstrap_from_html(html)
+        return html, payload
+
+    try:
+        html, payload = fetch()
+        assert '<html lang="en" dir="ltr">' in html
+        assert payload["locale"] == "en"
+        assert payload["messages"]["header.settings"] == "Settings"
+        assert {e["code"] for e in payload["supported"]} == {"en", "pl", "ar"}
+        assert "</script><" not in json.dumps(payload["messages"])  # sanity
+
+        # 1. ?lang= beats cookie and Accept-Language (and sets rtl direction).
+        html, payload = fetch("/ui?lang=ar", cookie="relaytv_lang=pl", **{"accept-language": "pl"})
+        assert '<html lang="ar" dir="rtl">' in html
+        assert payload["locale"] == "ar" and payload["dir"] == "rtl"
+        assert payload["messages"]["header.settings"] == "الإعدادات"
+
+        # 2. Cookie beats Accept-Language.
+        html, payload = fetch(cookie="relaytv_lang=pl", **{"accept-language": "ar"})
+        assert '<html lang="pl" dir="ltr">' in html
+        assert payload["messages"]["header.settings"] == "Ustawienia"
+
+        # 3. Accept-Language beats settings.locale.
+        settings["locale"] = "ar"
+        html, payload = fetch(**{"accept-language": "pl-PL,pl;q=0.9"})
+        assert payload["locale"] == "pl"
+
+        # 4. settings.locale is the fallback when the browser expresses nothing.
+        html, payload = fetch()
+        assert '<html lang="ar" dir="rtl">' in html
+        assert payload["locale"] == "ar"
+
+        # 5. Unsupported requests fall through to English.
+        settings["locale"] = "auto"
+        settings["clock_format"] = "24h"
+        html, payload = fetch("/ui?lang=zz", **{"accept-language": "xx"})
+        assert payload["locale"] == "en"
+        assert payload["clock_format"] == "24h"
+        # Catalog JSON is inlined safely for use inside <script>.
+        assert "</script>" not in html.split("window.RELAYTV_I18N =", 1)[1].split(";</script>", 1)[0]
+    finally:
+        i18n.clear_caches()

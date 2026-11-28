@@ -24,6 +24,7 @@ from .. import (
     api_auth,
     config,
     discovery_mdns,
+    i18n,
     playback_service,
     player,
     public_media,
@@ -4642,9 +4643,9 @@ def get_idle_weather():
 
 
 @router.get("/ui")
-def ui():
+def ui(request: Request = None):
     html = r"""<!doctype html>
-<html lang="en">
+<html lang="__UI_LANG__" dir="__UI_DIR__">
 <head>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#05070d" />
@@ -4681,39 +4682,39 @@ def ui():
         </div>
       </div>
       <div class="hdrRight">
-        <div id="hdrActions" class="hdrActions" role="toolbar" aria-label="Quick actions">
-          <button id="jellyfinOpenBtn" class="hdrActionBtn jfLaunch" title="Browse library" aria-label="Browse library"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M10.2 9.3v5.4l4.6-2.7-4.6-2.7z" fill="currentColor"/></svg><span class="hdrActionLabel">Browse</span></button>
-          <button id="plexOpenBtn" class="hdrActionBtn plexLaunch" title="Browse library" aria-label="Browse library"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M10.2 9.3v5.4l4.6-2.7-4.6-2.7z" fill="currentColor"/></svg><span class="hdrActionLabel">Browse</span></button>
-          <button id="seerrOpenBtn" class="hdrActionBtn seerrLaunch" title="Add movies and shows" aria-label="Add movies and shows"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M12 8.2v7.6M8.2 12h7.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg><span class="hdrActionLabel">Add</span></button>
-          <button id="iptvOpenBtn" class="hdrActionBtn iptvLaunch" title="Watch live TV" aria-label="Watch live TV"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="6.5" width="17" height="12" rx="2.6" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M8.5 3.2L12 6.5l3.5-3.3M8.5 21h7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span class="hdrActionLabel">TV</span></button>
-          <button id="addUrlBtn" class="hdrActionBtn hdrAddBtn" title="Play a link" aria-label="Play a link"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4.5 4.5 0 0 0 6.36 0l2.5-2.5a4.5 4.5 0 0 0-6.36-6.36l-1.25 1.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" fill="none"/><path d="M14 10a4.5 4.5 0 0 0-6.36 0l-2.5 2.5a4.5 4.5 0 0 0 6.36 6.36l1.25-1.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" fill="none"/></svg><span class="hdrActionLabel">Link</span></button>
+        <div id="hdrActions" class="hdrActions" role="toolbar" aria-label="Quick actions" data-i18n-aria-label="header.quick_actions">
+          <button id="jellyfinOpenBtn" class="hdrActionBtn jfLaunch" title="Browse library" aria-label="Browse library" data-i18n-title="header.browse_aria" data-i18n-aria-label="header.browse_aria"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M10.2 9.3v5.4l4.6-2.7-4.6-2.7z" fill="currentColor"/></svg><span class="hdrActionLabel" data-i18n="header.browse">Browse</span></button>
+          <button id="plexOpenBtn" class="hdrActionBtn plexLaunch" title="Browse library" aria-label="Browse library" data-i18n-title="header.browse_aria" data-i18n-aria-label="header.browse_aria"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M10.2 9.3v5.4l4.6-2.7-4.6-2.7z" fill="currentColor"/></svg><span class="hdrActionLabel" data-i18n="header.browse">Browse</span></button>
+          <button id="seerrOpenBtn" class="hdrActionBtn seerrLaunch" title="Add movies and shows" aria-label="Add movies and shows" data-i18n-title="header.add_movies_and_shows" data-i18n-aria-label="header.add_movies_and_shows"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M12 8.2v7.6M8.2 12h7.6" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg><span class="hdrActionLabel" data-i18n="header.add">Add</span></button>
+          <button id="iptvOpenBtn" class="hdrActionBtn iptvLaunch" title="Watch live TV" aria-label="Watch live TV" data-i18n-title="header.watch_live_tv" data-i18n-aria-label="header.watch_live_tv"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="6.5" width="17" height="12" rx="2.6" stroke="currentColor" stroke-width="1.9" fill="none"/><path d="M8.5 3.2L12 6.5l3.5-3.3M8.5 21h7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span class="hdrActionLabel" data-i18n="header.tv">TV</span></button>
+          <button id="addUrlBtn" class="hdrActionBtn hdrAddBtn" title="Play a link" aria-label="Play a link" data-i18n-title="header.play_a_link" data-i18n-aria-label="header.play_a_link"><svg class="hdrActionIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4.5 4.5 0 0 0 6.36 0l2.5-2.5a4.5 4.5 0 0 0-6.36-6.36l-1.25 1.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" fill="none"/><path d="M14 10a4.5 4.5 0 0 0-6.36 0l-2.5 2.5a4.5 4.5 0 0 0 6.36 6.36l1.25-1.25" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" fill="none"/></svg><span class="hdrActionLabel" data-i18n="header.link">Link</span></button>
         </div>
         <div class="hdrUtils">
-          <button id="notifyOpenBtn" class="hdrNotifyBtn" title="Send notification" aria-label="Send notification">
+          <button id="notifyOpenBtn" class="hdrNotifyBtn" title="Send notification" aria-label="Send notification" data-i18n-title="header.send_notification" data-i18n-aria-label="header.send_notification">
             <svg class="notifyGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.7 21a2 2 0 0 1-3.4 0" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" fill="none"/></svg>
           </button>
           <div id="hdrMenuWrap" class="hdrMenuWrap">
-            <button id="hdrMenuBtn" class="hdrMenuBtn" title="Menu" aria-label="Menu" aria-expanded="false" aria-haspopup="menu" aria-controls="hdrMenuPanel">
+            <button id="hdrMenuBtn" class="hdrMenuBtn" title="Menu" aria-label="Menu" aria-expanded="false" aria-haspopup="menu" aria-controls="hdrMenuPanel" data-i18n-title="header.menu" data-i18n-aria-label="header.menu">
               <svg class="menuGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
             </button>
-            <div id="hdrMenuPanel" class="hdrMenuPanel hidden" role="menu" aria-label="Header menu">
-              <button id="notifyMenuBtn" class="hdrMenuItem" role="menuitem" title="Send notification"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.7 21a2 2 0 0 1-3.4 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>Notification</button>
-              <button id="histBtn" class="hdrMenuItem" role="menuitem" title="History"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5v4H8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.2 9a8 8 0 1 1-1.1 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><path d="M12 8.5V12l2.6 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>History</button>
-              <button id="aboutBtn" class="hdrMenuItem" role="menuitem" title="About RelayTV"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 11.2v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="12" cy="7.9" r="1.15" fill="currentColor"/></svg>About</button>
-              <button id="settingsBtn" class="hdrMenuItem" role="menuitem" title="Settings"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8m6 0h2M4 12h2m6 0h8M4 17h10m6 0h0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="15" cy="7" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="9" cy="12" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="17" cy="17" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/></svg>Settings</button>
-              <div class="hdrMenuTheme" role="group" aria-label="Theme">
-                <span class="mtLabel">Theme</span>
+            <div id="hdrMenuPanel" class="hdrMenuPanel hidden" role="menu" aria-label="Header menu" data-i18n-aria-label="header.header_menu">
+              <button id="notifyMenuBtn" class="hdrMenuItem" role="menuitem" title="Send notification" data-i18n-title="header.send_notification"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.7 21a2 2 0 0 1-3.4 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg><span data-i18n="header.notification">Notification</span></button>
+              <button id="histBtn" class="hdrMenuItem" role="menuitem" title="History" data-i18n-title="header.history"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5v4H8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.2 9a8 8 0 1 1-1.1 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><path d="M12 8.5V12l2.6 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span data-i18n="header.history">History</span></button>
+              <button id="aboutBtn" class="hdrMenuItem" role="menuitem" title="About RelayTV" data-i18n-title="header.about_aria"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 11.2v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="12" cy="7.9" r="1.15" fill="currentColor"/></svg><span data-i18n="header.about">About</span></button>
+              <button id="settingsBtn" class="hdrMenuItem" role="menuitem" title="Settings" data-i18n-title="header.settings"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8m6 0h2M4 12h2m6 0h8M4 17h10m6 0h0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="15" cy="7" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="9" cy="12" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="17" cy="17" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/></svg><span data-i18n="header.settings">Settings</span></button>
+              <div class="hdrMenuTheme" role="group" aria-label="Theme" data-i18n-aria-label="header.theme">
+                <span class="mtLabel" data-i18n="header.theme">Theme</span>
                 <div class="mtSeg">
-                  <button type="button" class="mtBtn" data-theme-mode="auto" role="menuitemradio" aria-checked="true">Auto</button>
-                  <button type="button" class="mtBtn" data-theme-mode="dark" role="menuitemradio" aria-checked="false">Dark</button>
-                  <button type="button" class="mtBtn" data-theme-mode="light" role="menuitemradio" aria-checked="false">Light</button>
+                  <button type="button" class="mtBtn" data-theme-mode="auto" role="menuitemradio" aria-checked="true" data-i18n="common.auto">Auto</button>
+                  <button type="button" class="mtBtn" data-theme-mode="dark" role="menuitemradio" aria-checked="false" data-i18n="header.dark">Dark</button>
+                  <button type="button" class="mtBtn" data-theme-mode="light" role="menuitemradio" aria-checked="false" data-i18n="header.light">Light</button>
                 </div>
               </div>
-              <div id="hdrMenuAndroidSection" class="hdrMenuAndroid hidden" role="group" aria-label="Android app">
-                <button id="androidServersBtn" type="button" class="hdrMenuItem" role="menuitem" title="Switch server"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="6" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="3.5" y="13.5" width="17" height="6" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="7.5" cy="7.5" r="1" fill="currentColor"/><circle cx="7.5" cy="16.5" r="1" fill="currentColor"/></svg>Switch server</button>
-                <button id="androidSettingsBtn" type="button" class="hdrMenuItem" role="menuitem" title="App settings"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="3.5" width="11" height="17" rx="2.4" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M10.5 17.5h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>App settings</button>
-                <button id="androidReloadBtn" type="button" class="hdrMenuItem" role="menuitem" title="Reload"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 6.5v4.5H15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M19 11a7.5 7.5 0 1 0-1.6 5.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>Reload</button>
-                <button id="androidPrivacyBtn" type="button" class="hdrMenuItem" role="menuitem" title="Privacy policy"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 3v5.2c0 4.4-3 7.5-7 8.8-4-1.3-7-4.4-7-8.8V6.5l7-3z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/></svg>Privacy policy</button>
+              <div id="hdrMenuAndroidSection" class="hdrMenuAndroid hidden" role="group" aria-label="Android app" data-i18n-aria-label="header.android_app">
+                <button id="androidServersBtn" type="button" class="hdrMenuItem" role="menuitem" title="Switch server" data-i18n-title="header.switch_server"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="6" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="3.5" y="13.5" width="17" height="6" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="7.5" cy="7.5" r="1" fill="currentColor"/><circle cx="7.5" cy="16.5" r="1" fill="currentColor"/></svg><span data-i18n="header.switch_server">Switch server</span></button>
+                <button id="androidSettingsBtn" type="button" class="hdrMenuItem" role="menuitem" title="App settings" data-i18n-title="header.app_settings"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="3.5" width="11" height="17" rx="2.4" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M10.5 17.5h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg><span data-i18n="header.app_settings">App settings</span></button>
+                <button id="androidReloadBtn" type="button" class="hdrMenuItem" role="menuitem" title="Reload" data-i18n-title="header.reload"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 6.5v4.5H15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M19 11a7.5 7.5 0 1 0-1.6 5.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg><span data-i18n="header.reload">Reload</span></button>
+                <button id="androidPrivacyBtn" type="button" class="hdrMenuItem" role="menuitem" title="Privacy policy" data-i18n-title="header.privacy_policy"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l7 3v5.2c0 4.4-3 7.5-7 8.8-4-1.3-7-4.4-7-8.8V6.5l7-3z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/></svg><span data-i18n="header.privacy_policy">Privacy policy</span></button>
               </div>
               <div class="hdrMenuFoot"><span id="menuDeviceName">RelayTV</span><span id="menuAppVersion"></span></div>
             </div>
@@ -4722,22 +4723,22 @@ def ui():
       </div>
     </header>
 
-    <div id="connBadge" class="connBadge hidden" role="status" aria-live="polite">Reconnecting…</div>
+    <div id="connBadge" class="connBadge hidden" role="status" aria-live="polite" data-i18n="header.reconnecting">Reconnecting…</div>
 
     <!-- Hidden by default: manual URL modal (opened via Link button) -->
     <div id="addBackdrop" class="modalBackdrop hidden" role="dialog" aria-modal="true" aria-labelledby="addModalTitle">
       <div class="modal addModal">
         <div class="modalTop">
-          <div id="addModalTitle" class="modalTitle">Play a link</div>
+          <div id="addModalTitle" class="modalTitle" data-i18n="header.play_a_link">Play a link</div>
           <div class="modalBtns">
-            <button id="addCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="addCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
 
         <section class="amSection">
           <div class="fieldRow">
-            <input id="addUrlInput" class="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video URL…" />
-            <button id="addPasteBtn" class="iconBtn sm" title="Paste from clipboard" aria-label="Paste">
+            <input id="addUrlInput" class="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video URL…"  data-i18n-placeholder="link.paste_a_video_url"/>
+            <button id="addPasteBtn" class="iconBtn sm" title="Paste from clipboard" aria-label="Paste" data-i18n-title="link.paste_from_clipboard" data-i18n-aria-label="link.paste">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                 <path d="M9 4h6a2 2 0 0 1 2 2v2H7V6a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
                 <path d="M7 8H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2h-1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -4745,20 +4746,20 @@ def ui():
             </button>
           </div>
           <div class="modalBtns amActions">
-            <button id="addQueueBtn" title="Add to queue">Queue</button>
-            <button id="addPlayBtn" class="good" title="Play now">Play</button>
-            <button id="addPlaylistBtn" class="hidden" type="button">Add entire playlist</button>
+            <button id="addQueueBtn" title="Add to queue" data-i18n="link.queue" data-i18n-title="queue.add_url">Queue</button>
+            <button id="addPlayBtn" class="good" title="Play now" data-i18n="remote.play" data-i18n-title="queue.play_now">Play</button>
+            <button id="addPlaylistBtn" class="hidden" type="button" data-i18n="link.add_entire_playlist">Add entire playlist</button>
           </div>
           <div id="playlistLinkHint" class="helperTxt hidden"></div>
           <div id="playlistImportPanel" class="amSection hidden">
             <div id="playlistImportStatus" class="helperTxt" role="status" aria-live="polite"></div>
             <div class="modalBtns amActions">
-              <button id="playlistImportCancel" class="hidden" type="button">Cancel import</button>
-              <button id="playlistImportCheck" class="hidden" type="button">Check status</button>
-              <button id="playlistImportDismiss" class="hidden" type="button">Dismiss</button>
+              <button id="playlistImportCancel" class="hidden" type="button" data-i18n="link.cancel_import">Cancel import</button>
+              <button id="playlistImportCheck" class="hidden" type="button" data-i18n="link.check_status">Check status</button>
+              <button id="playlistImportDismiss" class="hidden" type="button" data-i18n="link.dismiss">Dismiss</button>
             </div>
           </div>
-          <div id="addHelperTxt" class="helperTxt" data-default="Tip: Clipboard paste works automatically on modern browsers (https/PWA/localhost only). “Queue” keeps the current playback.">Tip: Clipboard paste works automatically on modern browsers (https/PWA/localhost only). “Queue” keeps the current playback.</div>
+          <div id="addHelperTxt" class="helperTxt" data-default="Tip: Clipboard paste works automatically on modern browsers (https/PWA/localhost only). “Queue” keeps the current playback." data-i18n="link.tip_clipboard_paste_works_automatically">Tip: Clipboard paste works automatically on modern browsers (https/PWA/localhost only). “Queue” keeps the current playback.</div>
         </section>
       </div>
     </div>
@@ -4767,45 +4768,45 @@ def ui():
     <div id="notifyBackdrop" class="modalBackdrop hidden" role="dialog" aria-modal="true" aria-labelledby="notifyModalTitle">
       <div class="modal addModal notifyModal">
         <div class="modalTop">
-          <div id="notifyModalTitle" class="modalTitle">Toast notification</div>
+          <div id="notifyModalTitle" class="modalTitle" data-i18n="notify.toast_notification">Toast notification</div>
           <div class="modalBtns">
-            <button id="notifyCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="notifyCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
 
         <section id="notifySection" class="amSection">
           <div class="notifyField">
-            <label for="notifyTitleInput">Title (optional)</label>
-            <input id="notifyTitleInput" class="notifyInput" type="text" maxlength="120" placeholder="e.g. Smart Home System" />
+            <label for="notifyTitleInput" data-i18n="notify.title_optional">Title (optional)</label>
+            <input id="notifyTitleInput" class="notifyInput" type="text" maxlength="120" placeholder="e.g. Smart Home System"  data-i18n-placeholder="notify.e_g_smart_home_system"/>
           </div>
           <div class="notifyField">
-            <label for="notifyTextInput">Text</label>
-            <textarea id="notifyTextInput" class="notifyInput" maxlength="500" placeholder="Notification text…"></textarea>
+            <label for="notifyTextInput" data-i18n="notify.text">Text</label>
+            <textarea id="notifyTextInput" class="notifyInput" maxlength="500" placeholder="Notification text…" data-i18n-placeholder="notify.notification_text"></textarea>
           </div>
           <div class="notifyGrid">
             <div class="notifyField">
-              <label for="notifyImageInput">Image (optional)</label>
+              <label for="notifyImageInput" data-i18n="notify.image_optional">Image (optional)</label>
               <input id="notifyImageInput" class="notifyFile" type="file" accept="image/*" />
-              <input id="notifyImageUrlInput" class="notifyInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Or paste image URL…" />
+              <input id="notifyImageUrlInput" class="notifyInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Or paste image URL…"  data-i18n-placeholder="notify.or_paste_image_url"/>
             </div>
             <div class="notifyField">
-              <label for="notifyPositionSelect">Screen location</label>
+              <label for="notifyPositionSelect" data-i18n="notify.screen_location">Screen location</label>
               <select id="notifyPositionSelect" class="notifyInput">
-                <option value="top-left" selected>Top left</option>
-                <option value="top-right">Top right</option>
-                <option value="top-center">Top center</option>
-                <option value="bottom-left">Bottom left</option>
-                <option value="bottom-right">Bottom right</option>
+                <option value="top-left" selected data-i18n="notify.top_left">Top left</option>
+                <option value="top-right" data-i18n="notify.top_right">Top right</option>
+                <option value="top-center" data-i18n="notify.top_center">Top center</option>
+                <option value="bottom-left" data-i18n="notify.bottom_left">Bottom left</option>
+                <option value="bottom-right" data-i18n="notify.bottom_right">Bottom right</option>
               </select>
             </div>
             <div class="notifyField">
-              <label for="notifyDurationInput">Seconds</label>
+              <label for="notifyDurationInput" data-i18n="notify.seconds">Seconds</label>
               <input id="notifyDurationInput" class="notifyInput" type="number" inputmode="decimal" min="0.8" max="30" step="0.5" value="5" />
             </div>
           </div>
           <div class="notifyActions">
             <div id="notifyHelperTxt" class="helperTxt" aria-live="polite"></div>
-            <button id="notifySendBtn" class="good" title="Send notification">Send</button>
+            <button id="notifySendBtn" class="good" title="Send notification" data-i18n="notify.send" data-i18n-title="header.send_notification">Send</button>
           </div>
         </section>
       </div>
@@ -4815,10 +4816,10 @@ def ui():
     <div id="histBackdrop" class="modalBackdrop hidden" role="dialog" aria-modal="true">
       <div class="modal histModal">
         <div class="modalTop">
-          <div class="modalTitle">History</div>
+          <div class="modalTitle" data-i18n="header.history">History</div>
           <div class="modalBtns">
-            <button id="histClearBtn" class="danger" title="Clear history">Clear</button>
-            <button id="histCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="histClearBtn" class="danger" title="Clear history" data-i18n="common.clear" data-i18n-title="history.clear_history">Clear</button>
+            <button id="histCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
         <div id="histList" class="histList"></div>
@@ -4895,12 +4896,12 @@ def ui():
     <div id="langBackdrop" class="modalBackdrop hidden" role="dialog" aria-modal="true">
       <div class="modal langModal">
         <div class="modalTop">
-          <div class="modalTitle">Audio Language</div>
+          <div class="modalTitle" data-i18n="tracks.audio_language">Audio Language</div>
           <div class="modalBtns">
-            <button id="langCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="langCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
-        <div id="langCurrent" class="hint">Loading audio tracks…</div>
+        <div id="langCurrent" class="hint" data-i18n="tracks.loading_audio_tracks">Loading audio tracks…</div>
         <div id="langList" class="langList"></div>
         <div id="langMsg" class="helperTxt"></div>
       </div>
@@ -4909,12 +4910,12 @@ def ui():
     <div id="subLangBackdrop" class="modalBackdrop hidden" role="dialog" aria-modal="true">
       <div class="modal langModal">
         <div class="modalTop">
-          <div class="modalTitle">Subtitle Language</div>
+          <div class="modalTitle" data-i18n="tracks.subtitle_language">Subtitle Language</div>
           <div class="modalBtns">
-            <button id="subLangCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="subLangCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
-        <div id="subLangCurrent" class="hint">Loading subtitle tracks…</div>
+        <div id="subLangCurrent" class="hint" data-i18n="tracks.loading_subtitle_tracks">Loading subtitle tracks…</div>
         <div id="subLangList" class="langList"></div>
         <div id="subLangMsg" class="helperTxt"></div>
       </div>
@@ -4923,50 +4924,50 @@ def ui():
     <div id="aboutBackdrop" class="modalBackdrop hidden" role="dialog" aria-modal="true">
       <div class="modal">
         <div class="modalTop">
-          <div class="modalTitle">About RelayTV</div>
+          <div class="modalTitle" data-i18n="header.about_aria">About RelayTV</div>
           <div class="modalBtns">
-            <button id="aboutCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+            <button id="aboutCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
           </div>
         </div>
         <div class="settingsBody">
-          <div class="hint">RelayTV is a local-first TV playback and automation endpoint.</div>
+          <div class="hint" data-i18n="about.relaytv_is_a_local_first">RelayTV is a local-first TV playback and automation endpoint.</div>
           <div class="aboutMeta" aria-live="polite">
             <div class="aboutMetaRow">
-              <div class="aboutMetaKey">Version</div>
-              <div id="aboutVersionValue" class="aboutMetaVal">Loading…</div>
+              <div class="aboutMetaKey" data-i18n="about.version">Version</div>
+              <div id="aboutVersionValue" class="aboutMetaVal" data-i18n="common.loading">Loading…</div>
             </div>
             <div class="aboutMetaRow">
-              <div class="aboutMetaKey">Revision</div>
-              <div id="aboutRevisionValue" class="aboutMetaVal">Loading…</div>
+              <div class="aboutMetaKey" data-i18n="about.revision">Revision</div>
+              <div id="aboutRevisionValue" class="aboutMetaVal" data-i18n="common.loading">Loading…</div>
             </div>
             <div class="aboutMetaRow">
-              <div class="aboutMetaKey">Updated</div>
-              <div id="aboutUpdateValue" class="aboutMetaVal aboutUpdate">Checking…</div>
+              <div class="aboutMetaKey" data-i18n="about.updated">Updated</div>
+              <div id="aboutUpdateValue" class="aboutMetaVal aboutUpdate" data-i18n="about.checking">Checking…</div>
             </div>
           </div>
           <div class="aboutLinks">
             <a id="aboutGithubLink" class="aboutLink" href="https://github.com/mcgeezy/relaytv" target="_blank" rel="noopener noreferrer">
               <span>
-                <strong>GitHub Repository</strong>
-                <small>Source code, issues, releases, and documentation.</small>
+                <strong data-i18n="about.github_repository">GitHub Repository</strong>
+                <small data-i18n="about.source_code_issues_releases_and">Source code, issues, releases, and documentation.</small>
               </span>
               <span aria-hidden="true">↗</span>
             </a>
             <a id="aboutChangelogLink" class="aboutLink" href="https://github.com/mcgeezy/relaytv/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">
               <span>
-                <strong>Changelog</strong>
-                <small>Release notes generated from merged pull requests.</small>
+                <strong data-i18n="about.changelog">Changelog</strong>
+                <small data-i18n="about.release_notes_generated_from_merged">Release notes generated from merged pull requests.</small>
               </span>
               <span aria-hidden="true">↗</span>
             </a>
             <a id="aboutReleaseLink" class="aboutLink" href="https://github.com/mcgeezy/relaytv/releases" target="_blank" rel="noopener noreferrer">
               <span>
-                <strong>Latest Release</strong>
-                <small id="aboutReleaseLinkSub">Tags, release notes, and container image history.</small>
+                <strong data-i18n="about.latest_release">Latest Release</strong>
+                <small id="aboutReleaseLinkSub" data-i18n="about.tags_release_notes_and_container">Tags, release notes, and container image history.</small>
               </span>
               <span aria-hidden="true">↗</span>
             </a>
-            <a id="aboutSupportLink" class="aboutLink aboutSupportLink" href="https://buymeacoffee.com/relaytv" target="_blank" rel="noopener noreferrer" aria-label="Support RelayTV on Buy Me a Coffee">
+            <a id="aboutSupportLink" class="aboutLink aboutSupportLink" href="https://buymeacoffee.com/relaytv" target="_blank" rel="noopener noreferrer" aria-label="Support RelayTV on Buy Me a Coffee" data-i18n-aria-label="about.support_relaytv_on_buy_me">
               <img class="aboutSupportImg" src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%E2%98%95&slug=relaytv&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" alt="Buy Me a Coffee"/>
             </a>
           </div>
@@ -4978,40 +4979,40 @@ def ui():
       <div class="nowCol">
       <section id="nowTopCard" class="card nowCard">
         <div class="nHead">
-          <span class="nHeadTitle">Now Playing</span>
+          <span class="nHeadTitle" data-i18n="remote.now_playing">Now Playing</span>
           <span id="nowStateDot" class="nStateDot" aria-hidden="true"></span>
-          <span id="nowStateTag" class="nStateTag hidden">Paused</span>
-          <button id="nowSkipBtn" class="nSkipBtn hidden" title="Stop current and play next up" aria-label="Play next up">Skip</button>
+          <span id="nowStateTag" class="nStateTag hidden" data-i18n="remote.paused">Paused</span>
+          <button id="nowSkipBtn" class="nSkipBtn hidden" title="Stop current and play next up" aria-label="Play next up" data-i18n="remote.skip" data-i18n-title="remote.stop_current_and_play_next" data-i18n-aria-label="remote.play_next_up">Skip</button>
         </div>
 
         <div class="nHero">
           <div id="nHeroArt" class="nHeroArt" aria-hidden="true"></div>
           <div class="nHeroFade" aria-hidden="true"></div>
           <div class="nHeroBody">
-            <div id="now" class="nTitle">Ready</div>
+            <div id="now" class="nTitle" data-i18n="remote.ready">Ready</div>
             <div class="nMetaRow">
               <span id="picon" class="providerIcon">🎞️</span>
               <div id="nowSub" class="nChan" style="min-width:0;"></div>
               <div class="nTrackBtns">
-                <button id="nowLangBtn" class="nGhostBtn hidden" title="Audio language" aria-label="Audio language">Audio</button>
-                <button id="nowSubLangBtn" class="nGhostBtn hidden" title="Subtitle language" aria-label="Subtitle language">Subs</button>
+                <button id="nowLangBtn" class="nGhostBtn hidden" title="Audio language" aria-label="Audio language" data-i18n="remote.audio" data-i18n-title="remote.audio_language" data-i18n-aria-label="remote.audio_language">Audio</button>
+                <button id="nowSubLangBtn" class="nGhostBtn hidden" title="Subtitle language" aria-label="Subtitle language" data-i18n="remote.subs" data-i18n-title="remote.subtitle_language" data-i18n-aria-label="remote.subtitle_language">Subs</button>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="nIdleMsg" aria-hidden="true">Nothing playing — share a link or pick from the queue</div>
+        <div class="nIdleMsg" aria-hidden="true" data-i18n="remote.nothing_playing_share_a_link">Nothing playing — share a link or pick from the queue</div>
 
         <div id="nowUpNext" class="nUpNext hidden">
-          <span class="nUpNextLabel">Up next</span>
+          <span class="nUpNextLabel" data-i18n="remote.up_next">Up next</span>
           <div class="nUpNextItem">
             <span id="upNextThumb" class="nUpNextThumb" aria-hidden="true"></span>
             <span id="upNextTitle" class="nUpNextTitle"></span>
           </div>
-          <button id="upNextPlayBtn" class="nUpNextPlay" title="Play next in queue" aria-label="Play next in queue">Play</button>
+          <button id="upNextPlayBtn" class="nUpNextPlay" title="Play next in queue" aria-label="Play next in queue" data-i18n="remote.play" data-i18n-title="remote.play_next_in_queue" data-i18n-aria-label="remote.play_next_in_queue">Play</button>
         </div>
 
-        <div id="progress" class="progress" title="Drag to seek (or tap)">
+        <div id="progress" class="progress" title="Drag to seek (or tap)" data-i18n-title="remote.drag_to_seek_or_tap">
           <div id="progFill" class="progressFill"></div>
         </div>
         <div class="nTimeRow"><span id="pos">--:--</span><span id="dur">--:--</span></div>
@@ -5019,38 +5020,38 @@ def ui():
 
       <section id="remoteCard" class="card remoteCard">
         <div class="rGrid">
-          <button id="playPauseBtn" class="rTile rBig" onclick="post('/playback/toggle')" aria-label="Play or pause">
+          <button id="playPauseBtn" class="rTile rBig" onclick="post('/playback/toggle')" aria-label="Play or pause" data-i18n-aria-label="remote.play_or_pause">
             <span class="rRing">
               <svg class="rGlyph rGlyphPlay" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 5.9v12.2a.9.9 0 0 0 1.37.77l9.6-6.1a.9.9 0 0 0 0-1.52l-9.6-6.1a.9.9 0 0 0-1.37.75z" fill="currentColor"/></svg>
               <svg class="rGlyph rGlyphPause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.6" height="14" rx="1.3" fill="currentColor"/><rect x="13.4" y="5" width="3.6" height="14" rx="1.3" fill="currentColor"/></svg>
             </span>
-            <span class="rLabel">Play/Pause</span>
+            <span class="rLabel" data-i18n="remote.play_pause">Play/Pause</span>
           </button>
-          <button class="rTile rBig" onclick="post('/next')" aria-label="Play next">
+          <button class="rTile rBig" onclick="post('/next')" aria-label="Play next" data-i18n-aria-label="remote.play_next">
             <span class="rRing">
               <svg class="rGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6.6v10.8a.85.85 0 0 0 1.3.72l8.2-5.4a.85.85 0 0 0 0-1.44L7.3 5.88A.85.85 0 0 0 6 6.6z" fill="currentColor"/><rect x="16.6" y="5.6" width="2.6" height="12.8" rx="1.1" fill="currentColor"/></svg>
             </span>
-            <span class="rLabel">Next</span>
+            <span class="rLabel" data-i18n="common.next">Next</span>
           </button>
-          <button id="muteBtn" class="rTile rWide rMute" onclick="post('/mute')" aria-label="Toggle mute">
+          <button id="muteBtn" class="rTile rWide rMute" onclick="post('/mute')" aria-label="Toggle mute" data-i18n-aria-label="remote.toggle_mute">
             <span class="rRing">
               <svg class="rGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.6v4.8h3.1l4.6 4V5.6l-4.6 4H4z" fill="currentColor"/><path d="M15.6 9.9l4.2 4.2m0-4.2l-4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
             </span>
-            <span class="rLabel">Mute</span>
+            <span class="rLabel" data-i18n="remote.mute">Mute</span>
           </button>
-          <button id="closeBtn" class="rTile rWide rClose" onclick="post('/close')" aria-label="Close playback">
+          <button id="closeBtn" class="rTile rWide rClose" onclick="post('/close')" aria-label="Close playback" data-i18n-aria-label="remote.close_playback">
             <span class="rRing">
               <svg class="rGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.2 7.2l9.6 9.6m0-9.6l-9.6 9.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             </span>
-            <span class="rLabel">Close</span>
+            <span class="rLabel" data-i18n="common.close">Close</span>
           </button>
-          <button class="rTile rSeek" onclick="post('/seek',{sec:-10})" aria-label="Back 10 seconds">
+          <button class="rTile rSeek" onclick="post('/seek',{sec:-10})" aria-label="Back 10 seconds" data-i18n-aria-label="remote.back_10_seconds">
             <span class="rRing rRingSeek">
               <svg class="rGlyph rGlyphSeek" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8a8.2 8.2 0 1 1-7.5 4.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M4.9 3.2v5h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.4" text-anchor="middle" font-size="8.2" font-weight="700" fill="currentColor">10</text></svg>
             </span>
             <span class="rLabel">−10s</span>
           </button>
-          <button class="rTile rSeek" onclick="post('/seek',{sec:+30})" aria-label="Forward 30 seconds">
+          <button class="rTile rSeek" onclick="post('/seek',{sec:+30})" aria-label="Forward 30 seconds" data-i18n-aria-label="remote.forward_30_seconds">
             <span class="rRing rRingSeek">
               <svg class="rGlyph rGlyphSeek" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8a8.2 8.2 0 1 0 7.5 4.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M19.1 3.2v5h-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.4" text-anchor="middle" font-size="8.2" font-weight="700" fill="currentColor">30</text></svg>
             </span>
@@ -5061,7 +5062,7 @@ def ui():
           <span class="rVolIcon" aria-hidden="true">
             <svg viewBox="0 0 24 24"><path d="M4 9.6v4.8h3.1l4.6 4V5.6l-4.6 4H4z" fill="currentColor"/><path d="M15.3 9.2a4.4 4.4 0 0 1 0 5.6m2.5-8a8 8 0 0 1 0 10.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
           </span>
-          <input id="remoteVolSlider" class="remoteVolumeSlider" type="range" min="0" max="200" step="1" value="100" aria-label="Volume" />
+          <input id="remoteVolSlider" class="remoteVolumeSlider" type="range" min="0" max="200" step="1" value="100" aria-label="Volume"  data-i18n-aria-label="remote.volume"/>
           <div id="remoteVolValue" class="remoteVolumeValue">--%</div>
         </div>
       </section>
@@ -5069,17 +5070,17 @@ def ui():
 
       <aside class="card queueCard">
         <div class="qHead">
-          <span class="qHeadTitle">Queue</span>
+          <span class="qHeadTitle" data-i18n="link.queue">Queue</span>
           <span id="queueCount" class="qCount">0</span>
-          <button id="queueSendBtn" class="qSendBtn hidden" title="Send queue to another device" aria-label="Send queue to another device">
+          <button id="queueSendBtn" class="qSendBtn hidden" title="Send queue to another device" aria-label="Send queue to another device" data-i18n-title="queue.send_queue_to_another_device" data-i18n-aria-label="queue.send_queue_to_another_device">
             <svg class="qSendGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.6 7.6V6.5a1.9 1.9 0 0 1 1.9-1.9h13a1.9 1.9 0 0 1 1.9 1.9v11a1.9 1.9 0 0 1-1.9 1.9h-5.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3.6 19.4h1.1m-1.1-4a4 4 0 0 1 4 4m-4-8a8 8 0 0 1 8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-            <span>Send</span>
+            <span data-i18n="notify.send">Send</span>
           </button>
-          <button id="queueClearBtn" class="qClearBtn hidden" title="Clear queue" onclick="post('/clear')">Clear</button>
+          <button id="queueClearBtn" class="qClearBtn hidden" title="Clear queue" onclick="post('/clear')" data-i18n="common.clear" data-i18n-title="queue.clear_queue">Clear</button>
         </div>
         <ol id="queue" class="queueList"></ol>
         <div class="footerRow">
-          <span>Tip: Share again while playing to enqueue</span>
+          <span data-i18n="queue.tip_share_again_while_playing">Tip: Share again while playing to enqueue</span>
         </div>
       </aside>
     </div>
@@ -5265,101 +5266,123 @@ def ui():
       <div class="modal settingsModal">
         <div class="settingsStickyHead">
           <div class="modalTop">
-            <div id="settingsModalTitle" class="modalTitle">Settings</div>
+            <div id="settingsModalTitle" class="modalTitle" data-i18n="header.settings">Settings</div>
             <div class="modalBtns">
-              <button id="settingsCloseBtn" class="iconBtn sm" title="Close" aria-label="Close">✕</button>
+              <button id="settingsCloseBtn" class="iconBtn sm" title="Close" aria-label="Close" data-i18n-title="common.close" data-i18n-aria-label="common.close">✕</button>
             </div>
           </div>
 
-          <nav id="settingsTabs" class="settingsTabs" role="tablist" aria-label="Settings categories">
-            <button type="button" class="settingsTabBtn active" data-settings-tab="device" role="tab" aria-selected="true">Device &amp; TV</button>
-            <button type="button" class="settingsTabBtn" data-settings-tab="media" role="tab" aria-selected="false">Servers</button>
-            <button type="button" class="settingsTabBtn" data-settings-tab="sources" role="tab" aria-selected="false">Sources</button>
-            <button type="button" class="settingsTabBtn" data-settings-tab="all" role="tab" aria-selected="false">All</button>
+          <nav id="settingsTabs" class="settingsTabs" role="tablist" aria-label="Settings categories" data-i18n-aria-label="settings.settings_categories">
+            <button type="button" class="settingsTabBtn active" data-settings-tab="device" role="tab" aria-selected="true" data-i18n="settings.device_tv">Device &amp; TV</button>
+            <button type="button" class="settingsTabBtn" data-settings-tab="media" role="tab" aria-selected="false" data-i18n="settings.servers">Servers</button>
+            <button type="button" class="settingsTabBtn" data-settings-tab="sources" role="tab" aria-selected="false" data-i18n="settings.sources">Sources</button>
+            <button type="button" class="settingsTabBtn" data-settings-tab="all" role="tab" aria-selected="false" data-i18n="settings.all">All</button>
           </nav>
         </div>
 
         <details class="settingsGroup" id="setPlaybackGroup" data-settings-cat="device" open>
-          <summary><span class="summaryTitle">Playback &amp; Device</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.playback_device">Playback &amp; Device</span></summary>
           <div class="settingsBody">
             <div class="fieldRow">
-              <label class="fieldLbl" for="setDeviceName">Device name</label>
-              <input id="setDeviceName" class="input" placeholder="RelayTV Living Room" maxlength="80" />
-              <div class="hint">Used for UI branding and Jellyfin client/session identity.</div>
+              <label class="fieldLbl" for="setDeviceName" data-i18n="settings.device_name">Device name</label>
+              <input id="setDeviceName" class="input" placeholder="RelayTV Living Room" maxlength="80"  data-i18n-placeholder="settings.relaytv_living_room"/>
+              <div class="hint" data-i18n="settings.used_for_ui_branding_and">Used for UI branding and Jellyfin client/session identity.</div>
             </div>
 
             <div class="fieldRow">
-              <label class="fieldLbl" for="setAudioDev">Audio device</label>
+              <label class="fieldLbl" for="setAudioDev" data-i18n="settings.audio_device">Audio device</label>
               <select id="setAudioDev" class="input"></select>
-              <div class="hint">Auto picks the HDMI ALSA device that best matches the active connector.</div>
+              <div class="hint" data-i18n="settings.auto_picks_the_hdmi_alsa">Auto picks the HDMI ALSA device that best matches the active connector.</div>
             </div>
 
             <div class="fieldGrid2">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setQuality">Quality cap</label>
+                <label class="fieldLbl" for="setQuality" data-i18n="settings.quality_cap">Quality cap</label>
                 <select id="setQuality" class="input">
-                  <option value="">Auto</option>
+                  <option value="" data-i18n="common.auto">Auto</option>
                   <option value="1080">≤1080p</option>
                   <option value="720">≤720p</option>
                   <option value="480">≤480p</option>
                   <option value="360">≤360p</option>
-                  <option value="worst">Worst</option>
+                  <option value="worst" data-i18n="settings.worst">Worst</option>
                 </select>
-                <div class="hint">Capped modes prefer non-AV1 formats with safe fallback.</div>
+                <div class="hint" data-i18n="settings.capped_modes_prefer_non_av1">Capped modes prefer non-AV1 formats with safe fallback.</div>
               </div>
 
               <div class="fieldRow">
-                <label class="fieldLbl" for="setSubs">Subtitles</label>
+                <label class="fieldLbl" for="setSubs" data-i18n="remote.subtitles">Subtitles</label>
                 <select id="setSubs" class="input">
-                  <option value="">Off</option>
-                  <option value="en">English</option>
+                  <option value="" data-i18n="common.off">Off</option>
+                  <option value="en" data-i18n="settings.english">English</option>
                 </select>
-                <div class="hint">Default subtitle preference for direct streams.</div>
+                <div class="hint" data-i18n="settings.default_subtitle_preference_for_direct">Default subtitle preference for direct streams.</div>
               </div>
+            </div>
+
+            <div class="fieldGrid2">
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setUiLocale" data-i18n="settings.remote_language">Remote language (this browser)</label>
+                <select id="setUiLocale" class="input"><option value="auto" data-i18n="settings.remote_language_auto">Auto (browser)</option></select>
+                <div class="hint" data-i18n="settings.remote_language_hint">Changes only this phone or browser without affecting the TV.</div>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setDeviceLocale" data-i18n="settings.tv_language">TV display language</label>
+                <select id="setDeviceLocale" class="input"><option value="auto" data-i18n="settings.tv_language_auto">Auto (English)</option></select>
+                <div class="hint" data-i18n="settings.tv_language_hint">Applies to the TV idle dashboard, weather, and on-screen notifications.</div>
+              </div>
+            </div>
+
+            <div class="fieldRow">
+              <label class="fieldLbl" for="setClockFormat" data-i18n="settings.tv_clock_format">TV clock format</label>
+              <select id="setClockFormat" class="input">
+                <option value="auto" data-i18n="settings.tv_clock_format_auto">Auto</option>
+                <option value="12h" data-i18n="settings.tv_clock_format_12h">12-hour</option>
+                <option value="24h" data-i18n="settings.tv_clock_format_24h">24-hour</option>
+              </select>
             </div>
           </div>
         </details>
 
         <details class="settingsGroup" id="setTvControlGroup" data-settings-cat="device">
-          <summary><span class="summaryTitle">TV Control</span> <span id="setCecStatus" class="sectionStatus unknown">Unknown</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.tv_control">TV Control</span> <span id="setCecStatus" class="sectionStatus unknown" data-i18n="common.unknown">Unknown</span></summary>
           <div class="settingsBody">
-            <div id="setCecAvailabilityHint" class="hint">Checking HDMI-CEC adapter availability.</div>
+            <div id="setCecAvailabilityHint" class="hint" data-i18n="settings.checking_hdmi_cec_adapter_availability">Checking HDMI-CEC adapter availability.</div>
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Enable HDMI-CEC</div>
-                <div class="toggleHint">Allow RelayTV to send TV power, input, and source commands through the host CEC adapter.</div>
+                <div class="toggleTitle" data-i18n="settings.enable_hdmi_cec">Enable HDMI-CEC</div>
+                <div class="toggleHint" data-i18n="settings.allow_relaytv_to_send_tv">Allow RelayTV to send TV power, input, and source commands through the host CEC adapter.</div>
               </div>
-              <label class="toggleSwitch" for="setCecEnabled" title="Enable HDMI-CEC">
+              <label class="toggleSwitch" for="setCecEnabled" title="Enable HDMI-CEC" data-i18n-title="settings.enable_hdmi_cec">
                 <input type="checkbox" id="setCecEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Switch to this HDMI input on playback</div>
-                <div class="toggleHint">When playback starts from a share or play request, announce RelayTV as the active source.</div>
+                <div class="toggleTitle" data-i18n="settings.switch_to_this_hdmi_input">Switch to this HDMI input on playback</div>
+                <div class="toggleHint" data-i18n="settings.when_playback_starts_from_a">When playback starts from a share or play request, announce RelayTV as the active source.</div>
               </div>
-              <label class="toggleSwitch" for="setTvTakeoverEnabled" title="Switch to this HDMI input on playback">
+              <label class="toggleSwitch" for="setTvTakeoverEnabled" title="Switch to this HDMI input on playback" data-i18n-title="settings.switch_to_this_hdmi_input">
                 <input type="checkbox" id="setTvTakeoverEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Pause when TV leaves this input</div>
-                <div class="toggleHint">Pause playback if CEC reports a different active HDMI source.</div>
+                <div class="toggleTitle" data-i18n="settings.pause_when_tv_leaves_this">Pause when TV leaves this input</div>
+                <div class="toggleHint" data-i18n="settings.pause_playback_if_cec_reports">Pause playback if CEC reports a different active HDMI source.</div>
               </div>
-              <label class="toggleSwitch" for="setTvPauseOnInputChange" title="Pause when TV leaves this input">
+              <label class="toggleSwitch" for="setTvPauseOnInputChange" title="Pause when TV leaves this input" data-i18n-title="settings.pause_when_tv_leaves_this">
                 <input type="checkbox" id="setTvPauseOnInputChange" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Resume when TV returns</div>
-                <div class="toggleHint">Resume playback when CEC reports this RelayTV input as active again.</div>
+                <div class="toggleTitle" data-i18n="settings.resume_when_tv_returns">Resume when TV returns</div>
+                <div class="toggleHint" data-i18n="settings.resume_playback_when_cec_reports">Resume playback when CEC reports this RelayTV input as active again.</div>
               </div>
-              <label class="toggleSwitch" for="setTvAutoResumeOnReturn" title="Resume when TV returns">
+              <label class="toggleSwitch" for="setTvAutoResumeOnReturn" title="Resume when TV returns" data-i18n-title="settings.resume_when_tv_returns">
                 <input type="checkbox" id="setTvAutoResumeOnReturn" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
@@ -5368,66 +5391,66 @@ def ui():
         </details>
 
         <details class="settingsGroup" id="setIdleGroup" data-settings-cat="device">
-          <summary><span class="summaryTitle">Idle Dashboard &amp; Weather</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.idle_dashboard_weather">Idle Dashboard &amp; Weather</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Show idle dashboard between plays</div>
-                <div class="toggleHint">Turn off to return to the desktop while RelayTV stays ready for the next play.</div>
+                <div class="toggleTitle" data-i18n="settings.show_idle_dashboard_between_plays">Show idle dashboard between plays</div>
+                <div class="toggleHint" data-i18n="settings.turn_off_to_return_to">Turn off to return to the desktop while RelayTV stays ready for the next play.</div>
               </div>
-              <label class="toggleSwitch" for="setIdleDashboardEnabled" title="Show idle dashboard between plays">
+              <label class="toggleSwitch" for="setIdleDashboardEnabled" title="Show idle dashboard between plays" data-i18n-title="settings.show_idle_dashboard_between_plays">
                 <input type="checkbox" id="setIdleDashboardEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Show toast notifications while idle</div>
-                <div class="toggleHint">Keep a lightweight notification surface available when nothing is playing.</div>
+                <div class="toggleTitle" data-i18n="settings.show_toast_notifications_while_idle">Show toast notifications while idle</div>
+                <div class="toggleHint" data-i18n="settings.keep_a_lightweight_notification_surface">Keep a lightweight notification surface available when nothing is playing.</div>
               </div>
-              <label class="toggleSwitch" for="setIdleNotificationsEnabled" title="Show toast notifications while idle">
+              <label class="toggleSwitch" for="setIdleNotificationsEnabled" title="Show toast notifications while idle" data-i18n-title="settings.show_toast_notifications_while_idle">
                 <input type="checkbox" id="setIdleNotificationsEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
 
             <div class="settingsSubSection">
-              <div class="settingsSubHead">QR Code in Idle</div>
+              <div class="settingsSubHead" data-i18n="settings.qr_code_in_idle">QR Code in Idle</div>
               <div class="toggleRow">
                 <div class="toggleCopy">
-                  <div class="toggleTitle">Show connect QR in idle</div>
-                  <div class="toggleHint">Display a scannable code for the current RelayTV remote URL, with logo center.</div>
+                  <div class="toggleTitle" data-i18n="settings.show_connect_qr_in_idle">Show connect QR in idle</div>
+                  <div class="toggleHint" data-i18n="settings.display_a_scannable_code_for">Display a scannable code for the current RelayTV remote URL, with logo center.</div>
                 </div>
-                <label class="toggleSwitch" for="setIdleQrEnabled" title="Show connect QR in idle">
+                <label class="toggleSwitch" for="setIdleQrEnabled" title="Show connect QR in idle" data-i18n-title="settings.show_connect_qr_in_idle">
                   <input type="checkbox" id="setIdleQrEnabled" />
                   <span class="toggleTrack" aria-hidden="true"></span>
                 </label>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setIdleQrSize">QR size <span id="setIdleQrSizeVal">168px</span></label>
+                <label class="fieldLbl" for="setIdleQrSize">QR size <span id="setIdleQrSizeVal" data-i18n="settings.168px">168px</span></label>
                 <input id="setIdleQrSize" class="input" type="range" min="96" max="280" step="4" value="168" />
-                <div class="hint">Adjusts idle QR size for screen distance and room layout.</div>
+                <div class="hint" data-i18n="settings.adjusts_idle_qr_size_for">Adjusts idle QR size for screen distance and room layout.</div>
               </div>
             </div>
 
             <div class="settingsSubSection">
-              <div class="settingsSubHead">Weather</div>
-              <div class="hint">Powered by Open-Meteo. Choose your city and card layout for the idle screen.</div>
+              <div class="settingsSubHead" data-i18n="settings.weather">Weather</div>
+              <div class="hint" data-i18n="settings.powered_by_open_meteo_choose">Powered by Open-Meteo. Choose your city and card layout for the idle screen.</div>
               <div id="setIdlePanels"></div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setWeatherDays">Forecast range</label>
+                <label class="fieldLbl" for="setWeatherDays" data-i18n="settings.forecast_range">Forecast range</label>
                 <select id="setWeatherDays" class="input">
-                  <option value="1">1 day</option>
-                  <option value="3">3 days</option>
-                  <option value="7">7 days</option>
+                  <option value="1" data-i18n="settings.1_day">1 day</option>
+                  <option value="3" data-i18n="settings.3_days">3 days</option>
+                  <option value="7" data-i18n="settings.7_days">7 days</option>
                 </select>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setWeatherCity">Weather location</label>
+                <label class="fieldLbl" for="setWeatherCity" data-i18n="settings.weather_location">Weather location</label>
                 <div class="weatherLocStack">
                   <div class="weatherLocRow">
-                    <input id="setWeatherCity" class="input" placeholder="City or postal code (e.g. Seattle, WA)" autocomplete="off" />
-                    <button type="button" id="setWeatherFindBtn" class="btn">Find city</button>
+                    <input id="setWeatherCity" class="input" placeholder="City or postal code (e.g. Seattle, WA)" autocomplete="off"  data-i18n-placeholder="settings.city_or_postal_code_e"/>
+                    <button type="button" id="setWeatherFindBtn" class="btn" data-i18n="settings.find_city">Find city</button>
                   </div>
                   <div id="setWeatherLocationMeta" class="weatherLocMeta"></div>
                 </div>
@@ -5437,110 +5460,110 @@ def ui():
         </details>
 
         <details class="settingsGroup hidden" id="setBrowseServersGroup" data-settings-cat="media" open>
-          <summary><span class="summaryTitle">Unified Browse Servers</span> <span id="setBrowseStatus" class="sectionStatus unknown">0 connected</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.unified_browse_servers">Unified Browse Servers</span> <span id="setBrowseStatus" class="sectionStatus unknown" data-i18n="settings.0_connected">0 connected</span></summary>
           <div class="settingsBody">
-            <div class="hint">Combine multiple Jellyfin, Emby, and Plex servers into a single unified Browse library. Duplicate movies and shows are deduplicated automatically across servers.</div>
+            <div class="hint" data-i18n="settings.combine_multiple_jellyfin_emby_and">Combine multiple Jellyfin, Emby, and Plex servers into a single unified Browse library. Duplicate movies and shows are deduplicated automatically across servers.</div>
             <div class="inlineApplyRow">
-              <button type="button" id="setBrowseProbeBtn" class="btn electricBlue">Probe servers</button>
-              <button type="button" id="setBrowseAddServerBtn" class="btn">+ Add server</button>
+              <button type="button" id="setBrowseProbeBtn" class="btn electricBlue" data-i18n="settings.probe_servers">Probe servers</button>
+              <button type="button" id="setBrowseAddServerBtn" class="btn" data-i18n="settings.add_server">+ Add server</button>
               <div id="setBrowseActionMsg" class="inlineApplyMsg" aria-live="polite"></div>
             </div>
             <div id="setBrowseServerList" class="browseServerList"></div>
             <div id="setBrowseServerForm" class="browseServerForm hidden">
-              <h3 id="setBrowseFormTitle">Add media server</h3>
+              <h3 id="setBrowseFormTitle" data-i18n="settings.add_media_server">Add media server</h3>
               <input type="hidden" id="setBrowseFormId" value="" />
               <div class="fieldGrid2">
                 <div class="fieldRow">
-                  <label class="fieldLbl" for="setBrowseFormType">Server type</label>
+                  <label class="fieldLbl" for="setBrowseFormType" data-i18n="settings.server_type">Server type</label>
                   <select id="setBrowseFormType" class="input">
-                    <option value="jellyfin">Jellyfin</option>
-                    <option value="emby">Emby</option>
-                    <option value="plex">Plex</option>
+                    <option value="jellyfin" data-i18n="settings.jellyfin">Jellyfin</option>
+                    <option value="emby" data-i18n="settings.emby">Emby</option>
+                    <option value="plex" data-i18n="settings.plex">Plex</option>
                   </select>
                 </div>
                 <div class="fieldRow">
-                  <label class="fieldLbl" for="setBrowseFormName">Display name</label>
-                  <input id="setBrowseFormName" class="input" placeholder="e.g. NAS Jellyfin" maxlength="80" />
+                  <label class="fieldLbl" for="setBrowseFormName" data-i18n="settings.display_name">Display name</label>
+                  <input id="setBrowseFormName" class="input" placeholder="e.g. NAS Jellyfin" maxlength="80"  data-i18n-placeholder="settings.e_g_nas_jellyfin"/>
                 </div>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setBrowseFormUrl">Server URL</label>
+                <label class="fieldLbl" for="setBrowseFormUrl" data-i18n="settings.server_url">Server URL</label>
                 <input id="setBrowseFormUrl" class="input" type="url" placeholder="http://10.0.55.2:8096" />
               </div>
               <div id="setBrowseFormJfFields">
                 <div class="fieldGrid2">
                   <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormUsername">Username (optional if API key set)</label>
-                    <input id="setBrowseFormUsername" class="input" placeholder="username" />
+                    <label class="fieldLbl" for="setBrowseFormUsername" data-i18n="settings.username_optional_if_api_key">Username (optional if API key set)</label>
+                    <input id="setBrowseFormUsername" class="input" placeholder="username"  data-i18n-placeholder="settings.username"/>
                   </div>
                   <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormPassword">Password</label>
-                    <input id="setBrowseFormPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep)" />
+                    <label class="fieldLbl" for="setBrowseFormPassword" data-i18n="settings.password">Password</label>
+                    <input id="setBrowseFormPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep)"  data-i18n-placeholder="settings.leave_blank_to_keep"/>
                   </div>
                 </div>
                 <div class="fieldGrid2">
                   <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormApiKey">API key (optional)</label>
-                    <input id="setBrowseFormApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep)" />
+                    <label class="fieldLbl" for="setBrowseFormApiKey" data-i18n="settings.api_key_optional">API key (optional)</label>
+                    <input id="setBrowseFormApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep)"  data-i18n-placeholder="settings.leave_blank_to_keep"/>
                   </div>
                   <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormUserId">User ID (optional)</label>
-                    <input id="setBrowseFormUserId" class="input" placeholder="UUID (optional)" />
+                    <label class="fieldLbl" for="setBrowseFormUserId" data-i18n="settings.user_id_optional">User ID (optional)</label>
+                    <input id="setBrowseFormUserId" class="input" placeholder="UUID (optional)"  data-i18n-placeholder="settings.uuid_optional"/>
                   </div>
                 </div>
               </div>
               <div id="setBrowseFormPlexFields" class="hidden">
                 <div class="fieldRow">
-                  <label class="fieldLbl" for="setBrowseFormToken">X-Plex-Token (optional if account linked)</label>
-                  <input id="setBrowseFormToken" class="input" type="password" autocomplete="new-password" placeholder="(uses linked Plex account token if blank)" />
+                  <label class="fieldLbl" for="setBrowseFormToken" data-i18n="settings.x_plex_token_optional_if">X-Plex-Token (optional if account linked)</label>
+                  <input id="setBrowseFormToken" class="input" type="password" autocomplete="new-password" placeholder="(uses linked Plex account token if blank)"  data-i18n-placeholder="settings.uses_linked_plex_account_token"/>
                 </div>
               </div>
               <div class="inlineApplyRow">
-                <button type="button" id="setBrowseFormSaveBtn" class="btn primary electricBlue">Save server</button>
-                <button type="button" id="setBrowseFormCancelBtn" class="btn">Cancel</button>
+                <button type="button" id="setBrowseFormSaveBtn" class="btn primary electricBlue" data-i18n="settings.save_server">Save server</button>
+                <button type="button" id="setBrowseFormCancelBtn" class="btn" data-i18n="common.cancel">Cancel</button>
               </div>
             </div>
           </div>
         </details>
 
         <details class="settingsGroup hidden" id="setJfGroup" data-settings-cat="media">
-          <summary><span class="summaryTitle"><span class="jfBrand">Jellyfin / Emby</span> Integration</span> <span id="setJfStatus" class="sectionStatus unknown">Disabled</span></summary>
+          <summary><span class="summaryTitle"><span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> Integration</span> <span id="setJfStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Enable <span class="jfBrand">Jellyfin / Emby</span> integration</div>
-                <div class="toggleHint">Show <span class="jfBrand">Jellyfin / Emby</span> browsing and playback controls when server settings are configured.</div>
+                <div class="toggleTitle">Enable <span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> integration</div>
+                <div class="toggleHint">Show <span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> browsing and playback controls when server settings are configured.</div>
               </div>
-              <label class="toggleSwitch" for="setJfEnabled" title="Enable media server integration">
+              <label class="toggleSwitch" for="setJfEnabled" title="Enable media server integration" data-i18n-title="settings.enable_media_server_integration">
                 <input type="checkbox" id="setJfEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
 
             <div class="fieldRow">
-              <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand">Jellyfin / Emby</span> server</label>
+              <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span> server</label>
               <input id="setJfServerUrl" class="input" placeholder="http://10.0.55.2:8096" />
               <div class="hint">Use your local Jellyfin or Emby base URL, for example <code>http://10.0.55.2:8096</code>. The server type is detected automatically.</div>
             </div>
 
             <div id="setJfUserAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfClientHeading">
-              <h3 id="setJfClientHeading" class="settingsSubHead">Client login</h3>
-              <div class="hint">Sign in for RelayTV’s media browser, personal library, and resume points. Works alongside the shared cast target below.</div>
+              <h3 id="setJfClientHeading" class="settingsSubHead" data-i18n="settings.client_login">Client login</h3>
+              <div class="hint" data-i18n="settings.sign_in_for_relaytv_s">Sign in for RelayTV’s media browser, personal library, and resume points. Works alongside the shared cast target below.</div>
               <div class="hint statusBanner" id="setJfClientStatus" role="status"></div>
               <div class="fieldGrid2">
                 <div class="fieldRow">
-                  <label class="fieldLbl" for="setJfUsername">Username</label>
-                  <input id="setJfUsername" class="input" placeholder="server username" />
+                  <label class="fieldLbl" for="setJfUsername" data-i18n="settings.username_2">Username</label>
+                  <input id="setJfUsername" class="input" placeholder="server username"  data-i18n-placeholder="settings.server_username"/>
                 </div>
                 <div class="fieldRow">
-                  <label class="fieldLbl" for="setJfPassword">Password</label>
-                  <input id="setJfPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)" />
+                  <label class="fieldLbl" for="setJfPassword" data-i18n="settings.password">Password</label>
+                  <input id="setJfPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)"  data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
                 </div>
               </div>
               <div class="secretFooterRow">
                 <div class="hint secretState" id="setJfPasswordState"></div>
-                <label class="secretClearToggle" for="setJfClearPassword" title="Clear stored password">
-                  <span>Clear stored password</span>
+                <label class="secretClearToggle" for="setJfClearPassword" title="Clear stored password" data-i18n-title="settings.clear_stored_password">
+                  <span data-i18n="settings.clear_stored_password">Clear stored password</span>
                   <span class="toggleSwitch sm">
                     <input type="checkbox" id="setJfClearPassword" />
                     <span class="toggleTrack" aria-hidden="true"></span>
@@ -5548,21 +5571,21 @@ def ui():
                 </label>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setJfUserId">Preferred user ID (optional)</label>
-                <input id="setJfUserId" class="input" placeholder="Server user Id (UUID)" />
-                <div class="hint">Leave blank to use the signed-in account. For API-key-only browsing, enter a server user ID.</div>
+                <label class="fieldLbl" for="setJfUserId" data-i18n="settings.preferred_user_id_optional">Preferred user ID (optional)</label>
+                <input id="setJfUserId" class="input" placeholder="Server user Id (UUID)"  data-i18n-placeholder="settings.server_user_id_uuid"/>
+                <div class="hint" data-i18n="settings.leave_blank_to_use_the">Leave blank to use the signed-in account. For API-key-only browsing, enter a server user ID.</div>
                 <div class="hint" id="setJfUserIdState" role="status"></div>
               </div>
             </div>
 
             <div id="setJfSharedAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfCastHeading">
-              <h3 id="setJfCastHeading" class="settingsSubHead">Shared cast target</h3>
+              <h3 id="setJfCastHeading" class="settingsSubHead" data-i18n="settings.shared_cast_target">Shared cast target</h3>
               <div class="toggleRow">
                 <div class="toggleCopy">
-                  <div class="toggleTitle">Share this cast target using an API key</div>
-                  <div class="toggleHint">Let permitted Jellyfin users cast to this TV independently of the client login.</div>
+                  <div class="toggleTitle" data-i18n="settings.share_this_cast_target_using">Share this cast target using an API key</div>
+                  <div class="toggleHint" data-i18n="settings.let_permitted_jellyfin_users_cast">Let permitted Jellyfin users cast to this TV independently of the client login.</div>
                 </div>
-                <label class="toggleSwitch" for="setJfSharedCastEnabled" title="Enable shared cast target">
+                <label class="toggleSwitch" for="setJfSharedCastEnabled" title="Enable shared cast target" data-i18n-title="settings.enable_shared_cast_target">
                   <input type="checkbox" id="setJfSharedCastEnabled" />
                   <span class="toggleTrack" aria-hidden="true"></span>
                 </label>
@@ -5570,13 +5593,13 @@ def ui():
               <div class="hint" id="setJfAuthModeHint"></div>
               <div class="hint statusBanner" id="setJfCastStatus" role="status"></div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setJfApiKey">Server API key</label>
-                <input id="setJfApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)" />
-                <div class="hint">Create a key in Jellyfin Dashboard → Advanced → API Keys. API keys are administrator-level secrets.</div>
+                <label class="fieldLbl" for="setJfApiKey" data-i18n="settings.server_api_key">Server API key</label>
+                <input id="setJfApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)"  data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
+                <div class="hint" data-i18n="settings.create_a_key_in_jellyfin">Create a key in Jellyfin Dashboard → Advanced → API Keys. API keys are administrator-level secrets.</div>
                 <div class="secretFooterRow">
                   <div class="hint secretState" id="setJfApiKeyState"></div>
-                  <label class="secretClearToggle" for="setJfClearApiKey" title="Clear stored Jellyfin API key">
-                    <span>Clear stored API key</span>
+                  <label class="secretClearToggle" for="setJfClearApiKey" title="Clear stored Jellyfin API key" data-i18n-title="settings.clear_stored_jellyfin_api_key">
+                    <span data-i18n="settings.clear_stored_api_key">Clear stored API key</span>
                     <span class="toggleSwitch sm">
                       <input type="checkbox" id="setJfClearApiKey" />
                       <span class="toggleTrack" aria-hidden="true"></span>
@@ -5588,97 +5611,97 @@ def ui():
 
             <div class="fieldGrid2">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setJfAudioLang">Preferred audio language</label>
-                <input id="setJfAudioLang" class="input" placeholder="e.g. en, pt-BR" />
-                <div class="hint">Used when selecting server audio tracks.</div>
+                <label class="fieldLbl" for="setJfAudioLang" data-i18n="settings.preferred_audio_language">Preferred audio language</label>
+                <input id="setJfAudioLang" class="input" placeholder="e.g. en, pt-BR"  data-i18n-placeholder="settings.e_g_en_pt_br"/>
+                <div class="hint" data-i18n="settings.used_when_selecting_server_audio">Used when selecting server audio tracks.</div>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setJfSubLang">Preferred subtitle language</label>
-                <input id="setJfSubLang" class="input" placeholder="e.g. en, pt-BR, or off" />
-                <div class="hint">Set <code>off</code> to prefer no subtitles by default.</div>
+                <label class="fieldLbl" for="setJfSubLang" data-i18n="settings.preferred_subtitle_language">Preferred subtitle language</label>
+                <input id="setJfSubLang" class="input" placeholder="e.g. en, pt-BR, or off"  data-i18n-placeholder="settings.e_g_en_pt_br_2"/>
+                <div class="hint">Set <code data-i18n="settings.off">off</code> to prefer no subtitles by default.</div>
               </div>
             </div>
             <div class="fieldRow">
-              <label class="fieldLbl" for="setJfPlaybackMode">Playback mode</label>
+              <label class="fieldLbl" for="setJfPlaybackMode" data-i18n="settings.playback_mode">Playback mode</label>
               <select id="setJfPlaybackMode" class="input">
-                <option value="auto">Auto (direct unless compatibility risk)</option>
-                <option value="direct">Direct play preferred</option>
-                <option value="transcode">Always transcode to compatibility stream</option>
+                <option value="auto" data-i18n="settings.auto_direct_unless_compatibility_risk">Auto (direct unless compatibility risk)</option>
+                <option value="direct" data-i18n="settings.direct_play_preferred">Direct play preferred</option>
+                <option value="transcode" data-i18n="settings.always_transcode_to_compatibility_stream">Always transcode to compatibility stream</option>
               </select>
-              <div class="hint">Auto uses host decode profile and display cap to choose direct or transcode.</div>
+              <div class="hint" data-i18n="settings.auto_uses_host_decode_profile">Auto uses host decode profile and display cap to choose direct or transcode.</div>
             </div>
             <div class="inlineApplyRow">
-              <button type="button" id="setJfApplyBtn" class="btn electricBlue">Apply <span class="jfBrand">Jellyfin / Emby</span></button>
-              <button type="button" id="setJfCacheClearBtn" class="btn">Clear Catalog Cache</button>
+              <button type="button" id="setJfApplyBtn" class="btn electricBlue">Apply <span class="jfBrand" data-i18n="settings.jellyfin_emby">Jellyfin / Emby</span></button>
+              <button type="button" id="setJfCacheClearBtn" class="btn" data-i18n="settings.clear_catalog_cache">Clear Catalog Cache</button>
               <div id="setJfApplyResult" class="inlineApplyMsg"></div>
               <div id="setJfCacheClearResult" class="inlineApplyMsg"></div>
             </div>
             <details class="settingsDiag">
-              <summary>Sync &amp; cache diagnostics</summary>
+              <summary data-i18n="settings.sync_cache_diagnostics">Sync &amp; cache diagnostics</summary>
               <div id="setJfSyncDiag" class="hint"></div>
             </details>
           </div>
         </details>
 
         <details class="settingsGroup hidden" id="setPlexGroup" data-settings-cat="media">
-          <summary><span class="summaryTitle">Plex Integration</span> <span id="setPlexStatus" class="sectionStatus unknown">Disabled</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.plex_integration">Plex Integration</span> <span id="setPlexStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Enable Plex</div>
-                <div class="toggleHint">Use the linked Plex account and selected server for RelayTV library access.</div>
+                <div class="toggleTitle" data-i18n="settings.enable_plex">Enable Plex</div>
+                <div class="toggleHint" data-i18n="settings.use_the_linked_plex_account">Use the linked Plex account and selected server for RelayTV library access.</div>
               </div>
-              <label class="toggleSwitch" for="setPlexEnabled" title="Enable Plex integration">
+              <label class="toggleSwitch" for="setPlexEnabled" title="Enable Plex integration" data-i18n-title="settings.enable_plex_integration">
                 <input type="checkbox" id="setPlexEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
 
             <div class="settingsSubSection" role="group" aria-labelledby="setPlexAccountHeading">
-              <h3 id="setPlexAccountHeading" class="settingsSubHead">Plex account</h3>
-              <div class="hint">Link on Plex’s site. RelayTV never asks for or stores your Plex password.</div>
-              <div id="setPlexAccountStatus" class="hint statusBanner" role="status">No account linked.</div>
+              <h3 id="setPlexAccountHeading" class="settingsSubHead" data-i18n="settings.plex_account">Plex account</h3>
+              <div class="hint" data-i18n="settings.link_on_plex_s_site">Link on Plex’s site. RelayTV never asks for or stores your Plex password.</div>
+              <div id="setPlexAccountStatus" class="hint statusBanner" role="status" data-i18n="settings.no_account_linked">No account linked.</div>
               <div class="inlineApplyRow">
-                <button type="button" id="setPlexLinkBtn" class="btn electricBlue">Link Plex account</button>
-                <a id="setPlexLinkUrl" class="btn electricBlue hidden" href="#" target="_blank" rel="noopener noreferrer">Continue on Plex</a>
-                <button type="button" id="setPlexPollBtn" class="btn hidden">Check link</button>
-                <button type="button" id="setPlexCancelBtn" class="btn hidden">Cancel link</button>
-                <button type="button" id="setPlexUnlinkBtn" class="btn danger hidden">Unlink account</button>
+                <button type="button" id="setPlexLinkBtn" class="btn electricBlue" data-i18n="settings.link_plex_account">Link Plex account</button>
+                <a id="setPlexLinkUrl" class="btn electricBlue hidden" href="#" target="_blank" rel="noopener noreferrer" data-i18n="settings.continue_on_plex">Continue on Plex</a>
+                <button type="button" id="setPlexPollBtn" class="btn hidden" data-i18n="settings.check_link">Check link</button>
+                <button type="button" id="setPlexCancelBtn" class="btn hidden" data-i18n="settings.cancel_link">Cancel link</button>
+                <button type="button" id="setPlexUnlinkBtn" class="btn danger hidden" data-i18n="settings.unlink_account">Unlink account</button>
               </div>
             </div>
 
             <div class="fieldRow">
-              <label class="fieldLbl" for="setPlexServer">Library server</label>
+              <label class="fieldLbl" for="setPlexServer" data-i18n="settings.library_server">Library server</label>
               <select id="setPlexServer" class="input">
-                <option value="">Link an account to load servers</option>
+                <option value="" data-i18n="settings.link_an_account_to_load">Link an account to load servers</option>
               </select>
-              <div class="hint">Local connections are preferred. Relay connections are excluded.</div>
+              <div class="hint" data-i18n="settings.local_connections_are_preferred_relay">Local connections are preferred. Relay connections are excluded.</div>
             </div>
             <div class="fieldGrid2">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setPlexPlaybackMode">Playback mode</label>
+                <label class="fieldLbl" for="setPlexPlaybackMode" data-i18n="settings.playback_mode">Playback mode</label>
                 <select id="setPlexPlaybackMode" class="input">
-                  <option value="auto">Automatic</option>
-                  <option value="direct">Direct play</option>
-                  <option value="transcode">Always transcode</option>
+                  <option value="auto" data-i18n="settings.automatic">Automatic</option>
+                  <option value="direct" data-i18n="settings.direct_play">Direct play</option>
+                  <option value="transcode" data-i18n="settings.always_transcode">Always transcode</option>
                 </select>
-                <div class="hint">Automatic prefers direct play and converts when needed.</div>
+                <div class="hint" data-i18n="settings.automatic_prefers_direct_play_and">Automatic prefers direct play and converts when needed.</div>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setPlexMaxBitrate">Maximum video bitrate</label>
+                <label class="fieldLbl" for="setPlexMaxBitrate" data-i18n="settings.maximum_video_bitrate">Maximum video bitrate</label>
                 <select id="setPlexMaxBitrate" class="input">
-                  <option value="0">Original quality</option>
-                  <option value="20000">20 Mbps</option>
-                  <option value="12000">12 Mbps</option>
-                  <option value="8000">8 Mbps</option>
-                  <option value="4000">4 Mbps</option>
+                  <option value="0" data-i18n="settings.original_quality">Original quality</option>
+                  <option value="20000" data-i18n="settings.20_mbps">20 Mbps</option>
+                  <option value="12000" data-i18n="settings.12_mbps">12 Mbps</option>
+                  <option value="8000" data-i18n="settings.8_mbps">8 Mbps</option>
+                  <option value="4000" data-i18n="settings.4_mbps">4 Mbps</option>
                 </select>
-                <div class="hint">Automatic converts files above this limit.</div>
+                <div class="hint" data-i18n="settings.automatic_converts_files_above_this">Automatic converts files above this limit.</div>
               </div>
             </div>
             <div class="inlineApplyRow">
-              <button type="button" id="setPlexApplyBtn" class="btn electricBlue">Apply Plex</button>
-              <button type="button" id="setPlexTestBtn" class="btn">Test server</button>
+              <button type="button" id="setPlexApplyBtn" class="btn electricBlue" data-i18n="settings.apply_plex">Apply Plex</button>
+              <button type="button" id="setPlexTestBtn" class="btn" data-i18n="settings.test_server">Test server</button>
               <div id="setPlexApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
             </div>
             <div id="setPlexDiag" class="hint"></div>
@@ -5686,42 +5709,42 @@ def ui():
         </details>
 
         <details class="settingsGroup hidden" id="setYoutubeGroup" data-settings-cat="sources" open>
-          <summary><span class="summaryTitle">YouTube</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.youtube">YouTube</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Keep yt-dlp up to date</div>
-                <div class="toggleHint">Check for yt-dlp updates every 6 hours (and right away when enabled). Recommended to prevent YouTube playback failures.</div>
+                <div class="toggleTitle" data-i18n="settings.keep_yt_dlp_up_to">Keep yt-dlp up to date</div>
+                <div class="toggleHint" data-i18n="settings.check_for_yt_dlp_updates">Check for yt-dlp updates every 6 hours (and right away when enabled). Recommended to prevent YouTube playback failures.</div>
               </div>
-              <label class="toggleSwitch" for="setYtdlpAutoUpdate" title="Keep yt-dlp up to date">
+              <label class="toggleSwitch" for="setYtdlpAutoUpdate" title="Keep yt-dlp up to date" data-i18n-title="settings.keep_yt_dlp_up_to">
                 <input type="checkbox" id="setYtdlpAutoUpdate" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Use Invidious server for YouTube playback</div>
-                <div class="toggleHint">Resolve YouTube playback through the configured Invidious base URL.</div>
+                <div class="toggleTitle" data-i18n="settings.use_invidious_server_for_youtube">Use Invidious server for YouTube playback</div>
+                <div class="toggleHint" data-i18n="settings.resolve_youtube_playback_through_the">Resolve YouTube playback through the configured Invidious base URL.</div>
               </div>
-              <label class="toggleSwitch" for="setYtUseInvidious" title="Use Invidious server for YouTube playback">
+              <label class="toggleSwitch" for="setYtUseInvidious" title="Use Invidious server for YouTube playback" data-i18n-title="settings.use_invidious_server_for_youtube">
                 <input type="checkbox" id="setYtUseInvidious" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="fieldRow">
-              <label class="fieldLbl" for="setYtInvidiousBase">Invidious server</label>
+              <label class="fieldLbl" for="setYtInvidiousBase" data-i18n="settings.invidious_server">Invidious server</label>
               <input id="setYtInvidiousBase" class="input" placeholder="https://invidious.example.org" />
-              <div class="hint">Used when Invidious mode is enabled. Enter base URL only.</div>
+              <div class="hint" data-i18n="settings.used_when_invidious_mode_is">Used when Invidious mode is enabled. Enter base URL only.</div>
             </div>
             <div class="settingsSubSection">
-              <div class="settingsSubHead">Direct-play cookies.txt</div>
+              <div class="settingsSubHead" data-i18n="settings.direct_play_cookies_txt">Direct-play cookies.txt</div>
               <div class="fieldRow">
-                <input id="setYtCookiesFile" class="input fileInput" type="file" accept=".txt,text/plain" aria-label="Direct-play cookies.txt" />
-                <div class="hint">Upload Netscape-format cookies.txt for yt-dlp (Deno EJS challenge flow).</div>
+                <input id="setYtCookiesFile" class="input fileInput" type="file" accept=".txt,text/plain" aria-label="Direct-play cookies.txt"  data-i18n-aria-label="settings.direct_play_cookies_txt"/>
+                <div class="hint" data-i18n="settings.upload_netscape_format_cookies_txt">Upload Netscape-format cookies.txt for yt-dlp (Deno EJS challenge flow).</div>
               </div>
               <div class="inlineApplyRow">
-                <button type="button" id="setYtCookiesUploadBtn" class="btn electricBlue">Upload cookies.txt</button>
-                <button type="button" id="setYtCookiesClearBtn" class="btn">Clear cookies.txt</button>
+                <button type="button" id="setYtCookiesUploadBtn" class="btn electricBlue" data-i18n="settings.upload_cookies_txt">Upload cookies.txt</button>
+                <button type="button" id="setYtCookiesClearBtn" class="btn" data-i18n="settings.clear_cookies_txt">Clear cookies.txt</button>
                 <div id="setYtCookiesState" class="inlineApplyMsg"></div>
               </div>
             </div>
@@ -5729,16 +5752,16 @@ def ui():
         </details>
 
         <details class="settingsGroup hidden" id="setUploadsGroup" data-settings-cat="sources">
-          <summary><span class="summaryTitle">Uploads</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.uploads">Uploads</span></summary>
           <div class="settingsBody">
-            <div class="hint">Uploaded videos are cleaned up when either limit is reached first.</div>
+            <div class="hint" data-i18n="settings.uploaded_videos_are_cleaned_up">Uploaded videos are cleaned up when either limit is reached first.</div>
             <div class="fieldGrid2">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setUploadMaxSize">Storage max size (GB)</label>
+                <label class="fieldLbl" for="setUploadMaxSize" data-i18n="settings.storage_max_size_gb">Storage max size (GB)</label>
                 <input id="setUploadMaxSize" class="input" type="number" min="0.25" max="500" step="0.25" value="5" />
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setUploadRetentionHours">Retention max hours</label>
+                <label class="fieldLbl" for="setUploadRetentionHours" data-i18n="settings.retention_max_hours">Retention max hours</label>
                 <input id="setUploadRetentionHours" class="input" type="number" min="1" max="2160" step="1" value="24" />
               </div>
             </div>
@@ -5746,45 +5769,45 @@ def ui():
         </details>
 
         <details class="settingsGroup hidden" id="setIptvGroup" data-settings-cat="sources">
-          <summary><span class="summaryTitle">IPTV Integration</span> <span id="setIptvStatus" class="sectionStatus unknown">Disabled</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.iptv_integration">IPTV Integration</span> <span id="setIptvStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
-                <div class="toggleTitle">Enable IPTV</div>
-                <div class="toggleHint">Show searchable live-channel browsing, favorites, visibility controls, and source discovery.</div>
+                <div class="toggleTitle" data-i18n="settings.enable_iptv">Enable IPTV</div>
+                <div class="toggleHint" data-i18n="settings.show_searchable_live_channel_browsing">Show searchable live-channel browsing, favorites, visibility controls, and source discovery.</div>
               </div>
-              <label class="toggleSwitch" for="setIptvEnabled" title="Enable IPTV integration">
+              <label class="toggleSwitch" for="setIptvEnabled" title="Enable IPTV integration" data-i18n-title="settings.enable_iptv_integration">
                 <input type="checkbox" id="setIptvEnabled" />
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
             <div class="hint">Playlists and stream credentials are stored owner-only in <code>/data/iptv.sqlite3</code>, but are not encrypted at rest. Free directory providers are opt-in.</div>
             <div class="inlineApplyRow">
-              <button type="button" id="setIptvApplyBtn" class="btn electricBlue">Apply IPTV</button>
+              <button type="button" id="setIptvApplyBtn" class="btn electricBlue" data-i18n="settings.apply_iptv">Apply IPTV</button>
               <div id="setIptvApplyResult" class="inlineApplyMsg"></div>
             </div>
           </div>
         </details>
 
         <details class="settingsGroup hidden" id="setSeerrGroup" data-settings-cat="sources">
-          <summary><span class="summaryTitle">Seerr Integration</span> <span id="setSeerrStatus" class="sectionStatus unknown">Disabled</span></summary>
+          <summary><span class="summaryTitle" data-i18n="settings.seerr_integration">Seerr Integration</span> <span id="setSeerrStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
-              <div class="toggleCopy"><div class="toggleTitle">Enable Seerr</div><div class="toggleHint">Show RelayTV discovery, search, and request status backed by Seerr.</div></div>
-              <label class="toggleSwitch" for="setSeerrEnabled" title="Enable Seerr integration"><input type="checkbox" id="setSeerrEnabled" /><span class="toggleTrack" aria-hidden="true"></span></label>
+              <div class="toggleCopy"><div class="toggleTitle" data-i18n="settings.enable_seerr">Enable Seerr</div><div class="toggleHint" data-i18n="settings.show_relaytv_discovery_search_and">Show RelayTV discovery, search, and request status backed by Seerr.</div></div>
+              <label class="toggleSwitch" for="setSeerrEnabled" title="Enable Seerr integration" data-i18n-title="settings.enable_seerr_integration"><input type="checkbox" id="setSeerrEnabled" /><span class="toggleTrack" aria-hidden="true"></span></label>
             </div>
             <div class="fieldRow">
-              <label class="fieldLbl" for="setSeerrServerUrl">Seerr server</label>
+              <label class="fieldLbl" for="setSeerrServerUrl" data-i18n="settings.seerr_server">Seerr server</label>
               <input id="setSeerrServerUrl" class="input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://10.0.55.2:5055" />
-              <div class="hint">Use the Seerr base URL. An API key is required only for shared browsing and administrator requests.</div>
+              <div class="hint" data-i18n="settings.use_the_seerr_base_url">Use the Seerr base URL. An API key is required only for shared browsing and administrator requests.</div>
             </div>
             <div class="fieldRow">
-              <label class="fieldLbl" for="setSeerrApiKey">API key</label>
-              <input id="setSeerrApiKey" class="input" type="password" autocomplete="new-password" spellcheck="false" placeholder="(leave blank to keep existing)" />
+              <label class="fieldLbl" for="setSeerrApiKey" data-i18n="settings.api_key">API key</label>
+              <input id="setSeerrApiKey" class="input" type="password" autocomplete="new-password" spellcheck="false" placeholder="(leave blank to keep existing)"  data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
               <div class="secretFooterRow">
                 <div id="setSeerrApiKeyState" class="hint secretState"></div>
-                <label class="secretClearToggle" for="setSeerrClearApiKey" title="Clear stored Seerr API key">
-                  <span>Clear stored API key</span>
+                <label class="secretClearToggle" for="setSeerrClearApiKey" title="Clear stored Seerr API key" data-i18n-title="settings.clear_stored_seerr_api_key">
+                  <span data-i18n="settings.clear_stored_api_key">Clear stored API key</span>
                   <span class="toggleSwitch sm">
                     <input type="checkbox" id="setSeerrClearApiKey" />
                     <span class="toggleTrack" aria-hidden="true"></span>
@@ -5793,22 +5816,22 @@ def ui():
               </div>
             </div>
             <div class="fieldRow">
-              <label class="fieldLbl" for="setSeerrRequestMode">Request identity</label>
+              <label class="fieldLbl" for="setSeerrRequestMode" data-i18n="settings.request_identity">Request identity</label>
               <select id="setSeerrRequestMode" class="input">
-                <option value="disabled">Requests disabled</option>
-                <option value="shared_admin">Shared administrator API</option>
-                <option value="caller_session">Caller-specific sign-in</option>
+                <option value="disabled" data-i18n="settings.requests_disabled">Requests disabled</option>
+                <option value="shared_admin" data-i18n="settings.shared_administrator_api">Shared administrator API</option>
+                <option value="caller_session" data-i18n="settings.caller_specific_sign_in">Caller-specific sign-in</option>
               </select>
-              <div id="setSeerrRequestModeHint" class="hint">Choose exactly which Seerr identity is allowed to create requests.</div>
+              <div id="setSeerrRequestModeHint" class="hint" data-i18n="settings.choose_exactly_which_seerr_identity">Choose exactly which Seerr identity is allowed to create requests.</div>
             </div>
             <div id="setSeerrRequestUserRow" class="fieldRow hidden">
-              <label class="fieldLbl" for="setSeerrRequestUser">Shared request attribution</label>
-              <select id="setSeerrRequestUser" class="input"><option value="">API identity (default)</option></select>
-              <div class="hint">Changes attribution only; the administrator API identity still controls permissions and auto-approval.</div>
+              <label class="fieldLbl" for="setSeerrRequestUser" data-i18n="settings.shared_request_attribution">Shared request attribution</label>
+              <select id="setSeerrRequestUser" class="input"><option value="" data-i18n="settings.api_identity_default">API identity (default)</option></select>
+              <div class="hint" data-i18n="settings.changes_attribution_only_the_administrat">Changes attribution only; the administrator API identity still controls permissions and auto-approval.</div>
             </div>
             <div class="inlineApplyRow">
-              <button type="button" id="setSeerrApplyBtn" class="btn electricBlue">Apply Seerr</button>
-              <button type="button" id="setSeerrTestBtn" class="btn">Test connection</button>
+              <button type="button" id="setSeerrApplyBtn" class="btn electricBlue" data-i18n="settings.apply_seerr">Apply Seerr</button>
+              <button type="button" id="setSeerrTestBtn" class="btn" data-i18n="settings.test_connection">Test connection</button>
               <div id="setSeerrApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
             </div>
             <div id="setSeerrDiag" class="hint"></div>
@@ -5816,14 +5839,16 @@ def ui():
         </details>
 
         <div class="modalBottom">
-          <button type="button" id="settingsCancelBtn" class="btn">Cancel</button>
-          <button id="settingsSaveBtn" class="btn primary electricBlue">Save &amp; Close</button>
+          <button type="button" id="settingsCancelBtn" class="btn" data-i18n="common.cancel">Cancel</button>
+          <button id="settingsSaveBtn" class="btn primary electricBlue" data-i18n="settings.save_close">Save &amp; Close</button>
         </div>
       </div>
     </div>
   </div>
 
   <script>window.RELAYTV_IDLE_PANEL_CATALOG = __IDLE_PANEL_CATALOG__;</script>
+  <script>window.RELAYTV_I18N = __UI_I18N__;</script>
+  <script src="/static/ui/i18n.js?v=__UI_ASSET_V__" defer></script>
   <script src="/static/ui/realtime_transport.js?v=__UI_ASSET_V__" defer></script>
   <script src="/static/ui/playlist_queue.js?v=__UI_ASSET_V__" defer></script>
   <script src="/static/ui/app.js?v=__UI_ASSET_V__" defer></script>
@@ -5841,7 +5866,38 @@ def ui():
         "__IDLE_PANEL_CATALOG__",
         _json.dumps(_idle_panel_catalog(), separators=(",", ":"), ensure_ascii=False),
     )
-    html = html.replace("__UI_ASSET_V__", _ui_asset_version())
+    asset_v = _ui_asset_version()
+    html = html.replace("__UI_ASSET_V__", asset_v)
+    settings_payload = state.get_settings() if hasattr(state, "get_settings") else {}
+    if not isinstance(settings_payload, dict):
+        settings_payload = {}
+    if request is not None:
+        ui_locale = i18n.resolve_ui_locale(
+            query_lang=request.query_params.get("lang"),
+            cookie_lang=request.cookies.get("relaytv_lang"),
+            accept_language=request.headers.get("accept-language"),
+            settings_payload=settings_payload,
+        )
+    else:
+        ui_locale = i18n.DEFAULT_LOCALE
+    i18n_payload = i18n.bootstrap_payload(
+        ui_locale,
+        clock_format=settings_payload.get("clock_format"),
+        asset_version=asset_v,
+    )
+    # json.dumps output is embedded inside a <script> element, so neutralize
+    # sequences that could terminate it or start an HTML comment.
+    i18n_json = (
+        _json.dumps(i18n_payload, separators=(",", ":"), ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+    html = html.replace("__UI_I18N__", i18n_json)
+    html = html.replace("__UI_LANG__", str(i18n_payload.get("locale") or "en"))
+    html = html.replace("__UI_DIR__", str(i18n_payload.get("dir") or "ltr"))
     # The shell must never be cached: it carries the asset version stamp that
     # busts the hour-long static UI asset cache after a deploy.
     return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})

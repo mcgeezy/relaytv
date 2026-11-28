@@ -1,3 +1,29 @@
+// --- i18n helpers (safe when i18n.js is absent, e.g. in isolated test sandboxes)
+function _t(key, vars, fallback){
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.t === 'function'){
+      const out = api.t(key, vars || undefined);
+      if (typeof out === 'string' && out && out !== key) return out;
+    }
+  } catch(_e) {}
+  return (typeof fallback === 'string') ? fallback : String(key);
+}
+
+// Localized language name for a BCP-47/ISO code; uppercase code when unknown.
+function _langLabel(code){
+  const raw = String(code == null ? '' : code).trim();
+  if (!raw) return '';
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.formatLanguageName === 'function'){
+      const out = api.formatLanguageName(raw);
+      if (typeof out === 'string' && out) return out;
+    }
+  } catch(_e) {}
+  return raw.toUpperCase();
+}
+
 // --- Optional API token support (RELAYTV_API_TOKEN, docs/API.md) -----------
 // When the operator enables the write-endpoint token, browsers must send
 // Authorization: Bearer <token>. The token lives in localStorage and is
@@ -43,7 +69,7 @@
       try { wantsBearer = ((res.headers.get('www-authenticate') || '').toLowerCase().indexOf('bearer') === 0); } catch(_e) {}
       if (wantsBearer){
         promptedThisLoad = true;
-        const entered = window.prompt('This RelayTV server requires an API token for control actions.\nEnter the API token (RELAYTV_API_TOKEN):', '');
+        const entered = window.prompt(_t('errors.api_token_prompt', null, 'This RelayTV server requires an API token for control actions.\nEnter the API token (RELAYTV_API_TOKEN):'), '');
         const v = String(entered || '').trim();
         if (v){
           storeToken(v);
@@ -76,8 +102,9 @@ function _fetchWithTimeout(url, opts, timeoutMs){
 
 // Turn a rejected response into one short line worth showing the user.
 async function _commandErrorDetail(response){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const status = Number(response && response.status) || 0;
-  if (status === 401 || status === 403) return 'Not authorized — check API token';
+  if (status === 401 || status === 403) return _tt('errors.not_authorized', null, 'Not authorized — check API token');
   let detail = '';
   try {
     const payload = await response.json();
@@ -88,10 +115,11 @@ async function _commandErrorDetail(response){
   // Collapse to a single short line: it goes in a one-line badge, and the
   // server's detail is free text we do not control the length of.
   detail = detail.replace(/\s+/g, ' ').trim().slice(0, 120);
-  return detail || `Command failed (HTTP ${status || '?'})`;
+  return detail || _tt('errors.command_failed_http', {status: status || '?'}, `Command failed (HTTP ${status || '?'})`);
 }
 
 async function post(path, body, postOpts) {
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const opts = {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
@@ -119,7 +147,7 @@ async function post(path, body, postOpts) {
   }
 
   if (unreachable || !response){
-    _connSignal(false, {sticky: true, message: 'Command failed — check connection'});
+    _connSignal(false, {sticky: true, message: _tt('errors.command_failed_connection', null, 'Command failed — check connection')});
     refresh().catch(() => null);
     return {ok: false, status: 0, detail: 'unreachable', reached: false};
   }
@@ -228,24 +256,24 @@ async function pasteIntoAddUrl(){
   let clip = '';
   let blockedReason = '';
   if (!window.isSecureContext) {
-    blockedReason = 'Paste unavailable here. Use HTTPS/localhost (secure context) to access clipboard.';
+    blockedReason = _t('link.paste_unavailable_secure', null, 'Paste unavailable here. Use HTTPS/localhost (secure context) to access clipboard.');
   } else if (!navigator.clipboard || !navigator.clipboard.readText) {
-    blockedReason = 'Paste unavailable in this browser/runtime (Clipboard API not exposed).';
+    blockedReason = _t('link.paste_unavailable_browser', null, 'Paste unavailable in this browser/runtime (Clipboard API not exposed).');
   } else {
     try {
       clip = (await navigator.clipboard.readText()) || '';
     } catch (_e) {
-      blockedReason = 'Clipboard access blocked. Allow clipboard permissions and retry.';
+      blockedReason = _t('link.clipboard_blocked', null, 'Clipboard access blocked. Allow clipboard permissions and retry.');
     }
   }
   if (clip) {
     inp.value = normalizeUrl(clip);
     window.RelayTVPlaylistQueue?.update();
-    _setAddHelper('Pasted from clipboard.', 'ok');
+    _setAddHelper(_t('link.pasted', null, 'Pasted from clipboard.'), 'ok');
   } else if (blockedReason) {
     _setAddHelper(blockedReason, 'err');
   } else {
-    _setAddHelper('Clipboard is empty.', '');
+    _setAddHelper(_t('link.clipboard_empty', null, 'Clipboard is empty.'), '');
   }
   inp.focus();
   inp.select();
@@ -257,6 +285,7 @@ async function pasteIntoAddUrl(){
 let addUrlSubmitting = false;
 
 async function submitAddUrl(mode){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (addUrlSubmitting) return;
   const inp = document.getElementById('addUrlInput');
   if (!inp) return;
@@ -267,7 +296,7 @@ async function submitAddUrl(mode){
     return;
   }
   if (!looksLikeUrl(url)) {
-    const invalidMsg = 'Please enter a valid URL (starting with http(s)://, rtsp(s)://, or www.)';
+    const invalidMsg = _tt('link.invalid_url', null, 'Please enter a valid URL (starting with http(s)://, rtsp(s)://, or www.)');
     if (typeof _setAddHelper === 'function') _setAddHelper(invalidMsg, 'err');
     alert(invalidMsg);
     inp.focus();
@@ -282,7 +311,7 @@ async function submitAddUrl(mode){
     // Keep the modal open when the server refused, so the link is still there
     // to retry or correct. Closing it used to look exactly like success.
     if (result && result.ok === false){
-      _setAddHelper(result.detail || 'Could not add that link.', 'err');
+      _setAddHelper(result.detail || _tt('link.add_failed', null, 'Could not add that link.'), 'err');
       return;
     }
     closeAddUrl();
@@ -349,7 +378,7 @@ async function submitNotificationToast(){
   const title = String(titleEl?.value || '').trim();
   const text = String(textEl?.value || '').trim();
   if (!text) {
-    _setNotifyHelper('Enter notification text first.', 'err');
+    _setNotifyHelper(_t('notify.enter_text', null, 'Enter notification text first.'), 'err');
     if (textEl) textEl.focus();
     return;
   }
@@ -361,7 +390,7 @@ async function submitNotificationToast(){
   if (title) payload.title = title;
   try {
     if (sendBtn) sendBtn.disabled = true;
-    _setNotifyHelper('Sending…', '');
+    _setNotifyHelper(_t('notify.sending', null, 'Sending…'), '');
     const file = imageEl && imageEl.files && imageEl.files.length ? imageEl.files[0] : null;
     const imageUrl = file ? await readNotifyImageDataUrl(file) : String(imageUrlEl?.value || '').trim();
     if (imageUrl) {
@@ -384,11 +413,11 @@ async function submitNotificationToast(){
       } catch(_e) {}
       throw new Error(detail || `Notification failed (${r.status})`);
     }
-    _setNotifyHelper('Notification sent.', 'ok');
+    _setNotifyHelper(_t('notify.sent', null, 'Notification sent.'), 'ok');
     if (imageEl) imageEl.value = '';
     if (imageUrlEl) imageUrlEl.value = '';
   } catch (e) {
-    _setNotifyHelper(e && e.message ? e.message : 'Notification failed.', 'err');
+    _setNotifyHelper(e && e.message ? e.message : _t('notify.failed', null, 'Notification failed.'), 'err');
   } finally {
     if (sendBtn) sendBtn.disabled = false;
   }
@@ -550,7 +579,7 @@ function _connSignal(ok, opts){
   if (o.sticky) __connBadgeStickyUntil = Date.now() + 2500;
   if (__connFailStreak >= 2 || o.sticky){
     if (badge){
-      badge.textContent = o.message || 'Reconnecting…';
+      badge.textContent = o.message || _t('header.reconnecting', null, 'Reconnecting…');
       badge.classList.remove('cmdErr');
       badge.classList.remove('hidden');
     }
@@ -568,7 +597,7 @@ function _commandRejected(message){
   __connBadgeStickyUntil = Date.now() + 3500;
   const badge = document.getElementById('connBadge');
   if (!badge) return;
-  badge.textContent = String(message || 'Command rejected');
+  badge.textContent = String(message || _t('errors.command_rejected', null, 'Command rejected'));
   badge.classList.add('cmdErr');
   badge.classList.remove('hidden');
 }
@@ -1022,21 +1051,25 @@ function _isNowPlayingLive(np){
 }
 
 function _labelNowAudioLanguage(np){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const lang = String(
     (np && (np.jellyfin_audio_language || np.audio_language)) || ''
   ).trim();
-  if (!lang) return 'Audio';
-  return `Audio: ${lang.toUpperCase()}`;
+  if (!lang) return _tt('remote.audio', null, 'Audio');
+  return _tt('remote.audio_with_language', {language: _ll(lang)}, `Audio: ${_ll(lang)}`);
 }
 
 function _labelNowSubtitleLanguage(np){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const idx = String((np && np.jellyfin_subtitle_stream_index) || '').trim();
   const lang = String(
     (np && (np.jellyfin_subtitle_language || np.subtitle_language)) || ''
   ).trim();
-  if (idx === '-1' || lang.toLowerCase() === 'off') return 'Subs: Off';
-  if (!lang) return 'Subs';
-  return `Subs: ${lang.toUpperCase()}`;
+  if (idx === '-1' || lang.toLowerCase() === 'off') return _tt('remote.subs_off', null, 'Subs: Off');
+  if (!lang) return _tt('remote.subs', null, 'Subs');
+  return _tt('remote.subs_with_language', {language: _ll(lang)}, `Subs: ${_ll(lang)}`);
 }
 
 function _renderNowLanguageButton(st, np, hasNow){
@@ -1201,7 +1234,7 @@ function _updatePreviewTime(pct){
     if (!dvr || !dvr.seekable || dvr.live_edge == null || dvr.buffer_start == null) return;
     const target = dvr.buffer_start + pct * (dvr.live_edge - dvr.buffer_start);
     const delay = Math.max(0, dvr.live_edge - target);
-    posEl.textContent = (delay < 3 || pct >= 0.98) ? 'LIVE' : ('-' + fmtTime(delay));
+    posEl.textContent = (delay < 3 || pct >= 0.98) ? _t('remote.live_badge', null, 'LIVE') : ('-' + fmtTime(delay));
     return;
   }
   const dur = __lastStatus.duration;
@@ -1324,6 +1357,7 @@ async function qRemove(index, queueId){
 }
 
 async function qPlayNow(index, queueId){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   try {
     const request = {index};
     if (queueId) request.queue_id = String(queueId);
@@ -1332,13 +1366,13 @@ async function qPlayNow(index, queueId){
     try { payload = await res.json(); } catch(_) {}
     if (!res.ok) {
       console.warn('queue/play failed', res.status, payload);
-      _showToast((payload && payload.detail) ? String(payload.detail) : 'Could not play that item', {kind:'warn'});
+      _showToast((payload && payload.detail) ? String(payload.detail) : _tt('errors.queue_play_failed', null, 'Could not play that item'), {kind:'warn'});
     } else {
       _applyQueueSnapshot(payload);
     }
   } catch (e) {
     console.warn('queue/play error', e);
-    _showToast('Could not play that item', {kind:'warn'});
+    _showToast(_tt('errors.queue_play_failed', null, 'Could not play that item'), {kind:'warn'});
   }
   await refresh();
 }
@@ -1379,13 +1413,13 @@ function openQueueMenu(index, item, anchor){
   const menu = document.createElement('div');
   menu.className = 'qPopMenu';
   menu.setAttribute('role', 'menu');
-  menu.setAttribute('aria-label', 'Queue item actions');
+  menu.setAttribute('aria-label', _t('queue.item_actions_menu', null, 'Queue item actions'));
   const queueId = String((item && item.queue_id) || '');
-  menu.appendChild(_queueMenuItem('Play now', 'M8 5.5v13l11-6.5z', () => qPlayNow(index, queueId)));
-  menu.appendChild(_queueMenuItem('Send to device', 'M4 12h13m0 0-4.5-4.5M17 12l-4.5 4.5M20 5v14', () => {
+  menu.appendChild(_queueMenuItem(_t('queue.play_now', null, 'Play now'), 'M8 5.5v13l11-6.5z', () => qPlayNow(index, queueId)));
+  menu.appendChild(_queueMenuItem(_t('queue.send_to_device', null, 'Send to device'), 'M4 12h13m0 0-4.5-4.5M17 12l-4.5 4.5M20 5v14', () => {
     if (window.relaytvPeers) window.relaytvPeers.open({index, queueId, title: (item && (item.title || item.url)) || ''});
   }));
-  menu.appendChild(_queueMenuItem('Remove', 'M5 7h14M10 7V5h4v2m-7 0 1 12h8l1-12', () => qSoftRemove(index, queueId), 'danger'));
+  menu.appendChild(_queueMenuItem(_t('common.remove', null, 'Remove'), 'M5 7h14M10 7V5h4v2m-7 0 1 12h8l1-12', () => qSoftRemove(index, queueId), 'danger'));
 
   document.body.appendChild(backdrop);
   document.body.appendChild(menu);
@@ -1467,8 +1501,9 @@ function _flushPendingRemove(){
 }
 
 function qSoftRemove(index, queueId){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (__removeFlushPromise) {
-    _showToast('Finishing the previous removal…', {duration: 2500});
+    _showToast(_tt('queue.finishing_removal', null, 'Finishing the previous removal…'), {duration: 2500});
     return;
   }
   if (__pendingRemove) {
@@ -1476,7 +1511,7 @@ function qSoftRemove(index, queueId){
     // The selected index came from the pre-removal queue. Do not reuse it
     // after the first request shifts the server-side indexes; the refreshed
     // queue will expose a safe target for the user's next action.
-    _showToast('Previous removal saved — select Remove again', {duration: 3000});
+    _showToast(_tt('queue.previous_removal_saved', null, 'Previous removal saved — select Remove again'), {duration: 3000});
     return;
   }
   const tile = document.querySelector(`.qTile[data-index="${index}"]`);
@@ -1488,8 +1523,8 @@ function qSoftRemove(index, queueId){
     if (pending) _commitPendingRemove(pending);
   }, 6000);
   __pendingRemove = { index, queueId: String(queueId || ''), timer };
-  _showToast('Removed from queue', {
-    actionLabel: 'Undo',
+  _showToast(_tt('queue.removed_undo', null, 'Removed from queue'), {
+    actionLabel: _tt('common.undo', null, 'Undo'),
     duration: 6000,
     onAction: () => {
       if (__pendingRemove) clearTimeout(__pendingRemove.timer);
@@ -1594,7 +1629,7 @@ function renderStatus(st) {
   else __nowLastShownNp = null;
   const fav = hasNow ? faviconUrl(np) : '/pwa/brand/logo.svg';
   picon.innerHTML = fav ? `<img src="${fav}" alt="" />` : '🎞️';
-  document.getElementById('now').textContent = hasNow ? (np.title || 'Now Playing') : 'Ready';
+  document.getElementById('now').textContent = hasNow ? (np.title || _t('remote.now_playing', null, 'Now Playing')) : _t('remote.ready', null, 'Ready');
   document.getElementById('nowSub').textContent = hasNow ? (displaySub(np) || '') : '';
   if (picon) picon.classList.toggle('hidden', !hasNow);
   _renderNowLanguageButton(st, np, hasNow);
@@ -1633,10 +1668,10 @@ function renderStatus(st) {
   }
   const stateTag = document.getElementById('nowStateTag');
   if (stateTag) {
-    let tagText = paused ? 'Paused' : (ended ? 'Ended' : 'Live');
+    let tagText = paused ? _t('remote.paused', null, 'Paused') : (ended ? _t('remote.ended', null, 'Ended') : _t('remote.live', null, 'Live'));
     if (liveNow && !paused && dvr && !dvrAtLive) {
-      tagText = 'DVR -' + fmtTime(dvrDelay);
-      stateTag.title = 'Rewound from live — click to return to live';
+      tagText = _t('remote.dvr_behind', {time: fmtTime(dvrDelay)}, 'DVR -' + fmtTime(dvrDelay));
+      stateTag.title = _t('remote.return_to_live', null, 'Rewound from live — click to return to live');
       stateTag.onclick = async (e) => {
         try { if (e) e.preventDefault(); } catch(_){}
         await post('/playback/live');
@@ -1662,10 +1697,10 @@ function renderStatus(st) {
   if (liveNow) {
     if (dvr && !dvrAtLive) {
       posTxt = '-' + fmtTime(dvrDelay);
-      durTxt = 'Live -' + fmtTime(dvrDelay);
+      durTxt = _t('remote.live_behind', {time: fmtTime(dvrDelay)}, 'Live -' + fmtTime(dvrDelay));
     } else {
-      posTxt = 'LIVE';
-      durTxt = paused ? 'Paused' : 'Streaming';
+      posTxt = _t('remote.live_badge', null, 'LIVE');
+      durTxt = paused ? _t('remote.paused', null, 'Paused') : _t('remote.streaming', null, 'Streaming');
     }
   } else {
     posTxt = fmtTime((ended && st.position == null && resumePos != null) ? resumePos : st.position);
@@ -1679,10 +1714,10 @@ function renderStatus(st) {
   if (progressEl) {
     if (liveNow) {
       const seekable = !!(dvr && dvr.seekable);
-      progressEl.title = seekable ? (dvrAtLive ? 'Live stream (Drag to rewind DVR)' : 'DVR rewound (Drag to seek or tap to return)') : 'Live stream';
+      progressEl.title = seekable ? (dvrAtLive ? _t('remote.progress_live_dvr', null, 'Live stream (Drag to rewind DVR)') : _t('remote.progress_dvr_rewound', null, 'DVR rewound (Drag to seek or tap to return)')) : _t('remote.progress_live', null, 'Live stream');
       progressEl.setAttribute('aria-disabled', seekable ? 'false' : 'true');
     } else {
-      progressEl.title = 'Drag to seek (or tap)';
+      progressEl.title = _t('remote.drag_to_seek_or_tap', null, 'Drag to seek (or tap)');
       progressEl.setAttribute('aria-disabled', 'false');
     }
   }
@@ -1693,14 +1728,14 @@ function renderStatus(st) {
   if (mb){
     mb.classList.toggle('muted', mute);
     const muteLbl = mb.querySelector('.rLabel');
-    if (muteLbl) muteLbl.textContent = mute ? 'Unmute' : 'Mute';
+    if (muteLbl) muteLbl.textContent = mute ? _t('remote.unmute', null, 'Unmute') : _t('remote.mute', null, 'Mute');
   }
   const ppb = document.getElementById('playPauseBtn');
   if (ppb) {
     ppb.classList.toggle('isPlaying', !!st.playing && !st.paused);
     // In the ended state the button resumes the closed session; say so.
     const ppLbl = ppb.querySelector('.rLabel');
-    if (ppLbl) ppLbl.textContent = ended ? 'Resume' : 'Play/Pause';
+    if (ppLbl) ppLbl.textContent = ended ? _t('remote.resume', null, 'Resume') : _t('remote.play_pause', null, 'Play/Pause');
   }
   const qCount = document.getElementById('queueCount');
   if (qCount) qCount.textContent = String(st.queue_length || 0);
@@ -1804,7 +1839,7 @@ function renderStatus(st) {
       <svg class="qGrip" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
         <path d="M8 6h8M8 12h8M8 18h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
       </svg>`;
-    handle.title = 'Drag to reorder';
+    handle.title = _t('queue.drag_to_reorder', null, 'Drag to reorder');
 
     const body = document.createElement('div');
     body.className = 'qBody';
@@ -1826,7 +1861,7 @@ function renderStatus(st) {
     if (item && item.available === false){
       const tag = document.createElement('span');
       tag.className = 'qUnavailTag';
-      tag.textContent = 'unavailable';
+      tag.textContent = _t('queue.unavailable', null, 'unavailable');
       chan.appendChild(tag);
     }
 
@@ -1838,8 +1873,8 @@ function renderStatus(st) {
     const menuBtn = document.createElement('button');
     menuBtn.className = 'qMenuBtn';
     menuBtn.type = 'button';
-    menuBtn.title = 'Item actions';
-    menuBtn.setAttribute('aria-label', 'Item actions');
+    menuBtn.title = _t('queue.item_actions', null, 'Item actions');
+    menuBtn.setAttribute('aria-label', _t('queue.item_actions', null, 'Item actions'));
     menuBtn.setAttribute('aria-haspopup', 'menu');
     menuBtn.textContent = '⋯';
     menuBtn.onclick = () => openQueueMenu(idx, item, menuBtn);
@@ -2296,11 +2331,12 @@ function bindHeaderMenu(){
 }
 
 function _syncAndroidBrandAriaLabel(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (!document.documentElement || !document.documentElement.classList || !document.documentElement.classList.contains('android-app')) return;
   const hdrBrand = document.getElementById('hdrBrand');
   if (!hdrBrand) return;
   const brandName = String(document.getElementById('appBrandName')?.textContent || '').trim();
-  hdrBrand.setAttribute('aria-label', brandName ? `${brandName} — Switch RelayTV server` : 'Switch RelayTV server');
+  hdrBrand.setAttribute('aria-label', brandName ? _tt('header.switch_server_named', {name: brandName}, `${brandName} — Switch RelayTV server`) : _tt('header.switch_server_aria', null, 'Switch RelayTV server'));
 }
 
 function bindAndroidBridge(){
@@ -2415,7 +2451,7 @@ async function renderHistory(){
   if (!items.length){
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No history yet.';
+    empty.textContent = _t('history.empty', null, 'No history yet.');
     list.appendChild(empty);
     return;
   }
@@ -2487,18 +2523,18 @@ async function renderHistory(){
     if (it.completed === true){
       const t = document.createElement('span');
       t.className = 'histTag done';
-      t.textContent = 'Completed';
+      t.textContent = _t('history.completed', null, 'Completed');
       tags.appendChild(t);
     } else if (Number.isFinite(resumePos) && resumePos > 0){
       const t = document.createElement('span');
       t.className = 'histTag resume';
-      t.textContent = `Resume ${fmtTime(resumePos)}`;
+      t.textContent = _t('history.resume_at', {time: fmtTime(resumePos)}, `Resume ${fmtTime(resumePos)}`);
       tags.appendChild(t);
     }
     if (!available){
       const t = document.createElement('span');
       t.className = 'histTag gone';
-      t.textContent = 'Upload removed';
+      t.textContent = _t('history.upload_removed', null, 'Upload removed');
       tags.appendChild(t);
     }
 
@@ -2507,7 +2543,7 @@ async function renderHistory(){
 
     const play = document.createElement('button');
     play.className = 'histPlayBtn';
-    play.textContent = 'Play';
+    play.textContent = _t('remote.play', null, 'Play');
     play.disabled = !available;
     play.onclick = async () => {
       if (!available) return;
@@ -2518,7 +2554,7 @@ async function renderHistory(){
 
     const queue = document.createElement('button');
     queue.className = 'histQueueBtn';
-    queue.textContent = 'Queue';
+    queue.textContent = _t('link.queue', null, 'Queue');
     queue.disabled = !available;
     queue.onclick = async () => {
       if (!available) return;
@@ -2556,19 +2592,19 @@ function bindHistoryUi(){
     if (clearBtn.dataset.armed !== '1') {
       clearBtn.dataset.armed = '1';
       clearBtn.dataset.label = clearBtn.textContent;
-      clearBtn.textContent = 'Clear all?';
+      clearBtn.textContent = _t('history.clear_all_confirm', null, 'Clear all?');
       clearBtn.classList.add('armed');
       setTimeout(() => {
         if (clearBtn.dataset.armed === '1') {
           delete clearBtn.dataset.armed;
-          clearBtn.textContent = clearBtn.dataset.label || 'Clear';
+          clearBtn.textContent = clearBtn.dataset.label || _t('common.clear', null, 'Clear');
           clearBtn.classList.remove('armed');
         }
       }, 3500);
       return;
     }
     delete clearBtn.dataset.armed;
-    clearBtn.textContent = clearBtn.dataset.label || 'Clear';
+    clearBtn.textContent = clearBtn.dataset.label || _t('common.clear', null, 'Clear');
     clearBtn.classList.remove('armed');
     await fetch('/history/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body: '{}'});
     await renderHistory();
@@ -2606,9 +2642,9 @@ async function loadAboutInfo(force){
   const now = Date.now();
   if (!force && __aboutInfoLoadedAt && (now - __aboutInfoLoadedAt) < 300000) return;
   __aboutInfoLoadedAt = now;
-  _aboutSetText('aboutVersionValue', 'Loading…');
-  _aboutSetText('aboutRevisionValue', 'Loading…');
-  _aboutSetUpdateState('Checking…', '');
+  _aboutSetText('aboutVersionValue', _t('common.loading', null, 'Loading…'));
+  _aboutSetText('aboutRevisionValue', _t('common.loading', null, 'Loading…'));
+  _aboutSetUpdateState(_t('about.checking', null, 'Checking…'), '');
   try {
     const r = await fetch('/app/info', {cache:'no-store'});
     if (!r.ok) throw new Error('status ' + r.status);
@@ -2627,19 +2663,19 @@ async function loadAboutInfo(force){
     const latestUrl = String(latest.html_url || info.releases_url || '').trim();
     _aboutSetHref('aboutReleaseLink', latestUrl || String(info.releases_url || 'https://github.com/mcgeezy/relaytv/releases'));
     const releaseSub = document.getElementById('aboutReleaseLinkSub');
-    if (releaseSub && latestTag) releaseSub.textContent = `Latest published release: ${latestTag}`;
+    if (releaseSub && latestTag) releaseSub.textContent = _t('about.latest_published', {tag: latestTag}, `Latest published release: ${latestTag}`);
     if (info.update_available === true) {
-      _aboutSetUpdateState(`Update available${latestTag ? `: ${latestTag}` : ''}`, 'warn');
+      _aboutSetUpdateState(latestTag ? _t('about.update_available_tag', {tag: latestTag}, `Update available: ${latestTag}`) : _t('about.update_available', null, 'Update available'), 'warn');
     } else if (info.update_available === false) {
-      _aboutSetUpdateState(`Up to date${latestTag ? ` (${latestTag})` : ''}`, 'ok');
+      _aboutSetUpdateState(latestTag ? _t('about.up_to_date_tag', {tag: latestTag}, `Up to date (${latestTag})`) : _t('about.up_to_date', null, 'Up to date'), 'ok');
     } else {
       const reason = String(info.update_check_error || '').trim();
-      _aboutSetUpdateState(reason === 'disabled' ? 'Update check disabled' : 'Update status unavailable', reason === 'disabled' ? '' : 'err');
+      _aboutSetUpdateState(reason === 'disabled' ? _t('about.update_check_disabled', null, 'Update check disabled') : _t('about.update_status_unavailable', null, 'Update status unavailable'), reason === 'disabled' ? '' : 'err');
     }
   } catch (_e) {
-    _aboutSetText('aboutVersionValue', 'Unavailable');
-    _aboutSetText('aboutRevisionValue', 'Unavailable');
-    _aboutSetUpdateState('Update status unavailable', 'err');
+    _aboutSetText('aboutVersionValue', _t('common.unavailable', null, 'Unavailable'));
+    _aboutSetText('aboutRevisionValue', _t('common.unavailable', null, 'Unavailable'));
+    _aboutSetUpdateState(_t('about.update_status_unavailable', null, 'Update status unavailable'), 'err');
   }
 }
 
@@ -2700,6 +2736,8 @@ async function _fetchNowLanguageOptions(refresh){
 }
 
 function _renderNowLanguageOptions(optionsBody){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const list = document.getElementById('langList');
   const cur = document.getElementById('langCurrent');
   const msg = document.getElementById('langMsg');
@@ -2711,13 +2749,13 @@ function _renderNowLanguageOptions(optionsBody){
   const currentLang = String(optionsBody.current_audio_language || '').trim();
   const currentIdx = optionsBody.current_audio_stream_index;
   const currentIdxText = (currentIdx === 0 || Number.isInteger(currentIdx)) ? String(currentIdx) : '--';
-  cur.textContent = currentLang ? `Current: ${currentLang.toUpperCase()} (#${currentIdxText})` : `Current audio track: #${currentIdxText}`;
+  cur.textContent = currentLang ? _tt('tracks.current_language', {language: _ll(currentLang), index: currentIdxText}, `Current: ${_ll(currentLang)} (#${currentIdxText})`) : _tt('tracks.current_audio_track', {index: currentIdxText}, `Current audio track: #${currentIdxText}`);
 
   const rows = Array.isArray(optionsBody.options) ? optionsBody.options : [];
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No alternate audio streams were reported for this item.';
+    empty.textContent = _tt('tracks.no_audio_streams', null, 'No alternate audio streams were reported for this item.');
     list.appendChild(empty);
     return;
   }
@@ -2731,13 +2769,13 @@ function _renderNowLanguageOptions(optionsBody){
     const lang = String((row && row.language) || '').trim();
     const display = String((row && row.display) || '').trim();
     const suffix = [];
-    if (row && row.is_default) suffix.push('default');
-    if (row && row.is_current) suffix.push('active');
+    if (row && row.is_default) suffix.push(_tt('tracks.default', null, 'default'));
+    if (row && row.is_current) suffix.push(_tt('tracks.active', null, 'active'));
     const idxSpan = document.createElement('span');
     idxSpan.className = 'langOptIdx';
     idxSpan.textContent = `#${idx}`;
     const labelSpan = document.createElement('span');
-    labelSpan.textContent = `${lang ? lang.toUpperCase() : 'Unknown language'}${display ? ` — ${display}` : ''}`;
+    labelSpan.textContent = `${lang ? _ll(lang) : _tt('tracks.unknown_language', null, 'Unknown language')}${display ? ` — ${display}` : ''}`;
     const metaSpan = document.createElement('span');
     metaSpan.className = 'langOptMeta';
     metaSpan.textContent = suffix.join(' · ');
@@ -2748,7 +2786,7 @@ function _renderNowLanguageOptions(optionsBody){
     btn.onclick = async () => {
       const oldText = btn.textContent || '';
       btn.disabled = true;
-      btn.textContent = `Switching to #${idx}…`;
+      btn.textContent = _tt('tracks.switching_to', {index: idx}, `Switching to #${idx}…`);
       try {
         const r = await fetch('/jellyfin/audio/select', {
           method:'POST',
@@ -2763,8 +2801,8 @@ function _renderNowLanguageOptions(optionsBody){
         msg.classList.add('ok');
         const switchedLang = String((b && b.current_audio_language) || '').trim();
         msg.textContent = switchedLang
-          ? `Audio switched to ${switchedLang.toUpperCase()}.`
-          : `Audio switched to track #${idx}.`;
+          ? _tt('tracks.audio_switched_language', {language: _ll(switchedLang)}, `Audio switched to ${_ll(switchedLang)}.`)
+          : _tt('tracks.audio_switched_track', {index: idx}, `Audio switched to track #${idx}.`);
         await refresh();
         const latest = await _fetchNowLanguageOptions(false);
         _renderNowLanguageOptions(latest);
@@ -2773,7 +2811,7 @@ function _renderNowLanguageOptions(optionsBody){
         btn.textContent = oldText;
         msg.classList.remove('ok');
         msg.classList.add('err');
-        msg.textContent = `Switch failed: ${e && e.message ? e.message : e}`;
+        msg.textContent = _tt('tracks.switch_failed', {error: (e && e.message ? e.message : e)}, `Switch failed: ${e && e.message ? e.message : e}`);
       }
     };
     list.appendChild(btn);
@@ -2794,7 +2832,7 @@ async function openNowLanguageModal(){
     msg.classList.remove('ok', 'err');
     msg.textContent = '';
   }
-  cur.textContent = 'Loading audio tracks…';
+  cur.textContent = _t('tracks.loading_audio_tracks', null, 'Loading audio tracks…');
   list.innerHTML = '';
   try {
     const optionsBody = await _fetchNowLanguageOptions(false);
@@ -2802,7 +2840,7 @@ async function openNowLanguageModal(){
   } catch (e) {
     if (msg) {
       msg.classList.add('err');
-      msg.textContent = `Audio tracks unavailable: ${e && e.message ? e.message : e}`;
+      msg.textContent = _t('tracks.audio_unavailable', {error: (e && e.message ? e.message : e)}, `Audio tracks unavailable: ${e && e.message ? e.message : e}`);
     }
   }
 }
@@ -2844,6 +2882,8 @@ async function _fetchNowSubtitleOptions(refresh){
 }
 
 function _renderNowSubtitleOptions(optionsBody){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const list = document.getElementById('subLangList');
   const cur = document.getElementById('subLangCurrent');
   const msg = document.getElementById('subLangMsg');
@@ -2859,14 +2899,14 @@ function _renderNowSubtitleOptions(optionsBody){
     ? 'Off'
     : ((currentIdx === 0 || Number.isInteger(currentIdx)) ? String(currentIdx) : '--');
   cur.textContent = currentOff
-    ? 'Current: Off'
-    : (currentLang ? `Current: ${currentLang.toUpperCase()} (#${currentIdxText})` : `Current subtitle track: #${currentIdxText}`);
+    ? _tt('tracks.current_off', null, 'Current: Off')
+    : (currentLang ? _tt('tracks.current_language', {language: _ll(currentLang), index: currentIdxText}, `Current: ${_ll(currentLang)} (#${currentIdxText})`) : _tt('tracks.current_subtitle_track', {index: currentIdxText}, `Current subtitle track: #${currentIdxText}`));
 
   const rows = Array.isArray(optionsBody.options) ? optionsBody.options : [];
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No subtitle streams were reported for this item.';
+    empty.textContent = _tt('tracks.no_subtitle_streams', null, 'No subtitle streams were reported for this item.');
     list.appendChild(empty);
     return;
   }
@@ -2881,13 +2921,13 @@ function _renderNowSubtitleOptions(optionsBody){
     const lang = String((row && row.language) || '').trim();
     const display = String((row && row.display) || '').trim();
     const suffix = [];
-    if (row && row.is_default) suffix.push('default');
-    if (row && row.is_current) suffix.push('active');
+    if (row && row.is_default) suffix.push(_tt('tracks.default', null, 'default'));
+    if (row && row.is_current) suffix.push(_tt('tracks.active', null, 'active'));
     const idxSpan = document.createElement('span');
     idxSpan.className = 'langOptIdx';
-    idxSpan.textContent = isOff ? 'OFF' : `#${idx}`;
+    idxSpan.textContent = isOff ? _tt('tracks.off_badge', null, 'OFF') : `#${idx}`;
     const labelSpan = document.createElement('span');
-    labelSpan.textContent = `${isOff ? 'Off' : (lang ? lang.toUpperCase() : 'Unknown language')}${display && !isOff ? ` — ${display}` : ''}`;
+    labelSpan.textContent = `${isOff ? _tt('common.off', null, 'Off') : (lang ? _ll(lang) : _tt('tracks.unknown_language', null, 'Unknown language'))}${display && !isOff ? ` — ${display}` : ''}`;
     const metaSpan = document.createElement('span');
     metaSpan.className = 'langOptMeta';
     metaSpan.textContent = suffix.join(' · ');
@@ -2898,7 +2938,7 @@ function _renderNowSubtitleOptions(optionsBody){
     btn.onclick = async () => {
       const oldText = btn.textContent || '';
       btn.disabled = true;
-      btn.textContent = isOff ? 'Turning subtitles off…' : `Switching to #${idx}…`;
+      btn.textContent = isOff ? _tt('tracks.turning_subtitles_off', null, 'Turning subtitles off…') : _tt('tracks.switching_to', {index: idx}, `Switching to #${idx}…`);
       try {
         const r = await fetch('/jellyfin/subtitle/select', {
           method:'POST',
@@ -2914,8 +2954,8 @@ function _renderNowSubtitleOptions(optionsBody){
         const switchedOff = !!(b && b.current_subtitle_off);
         const switchedLang = String((b && b.current_subtitle_language) || '').trim();
         msg.textContent = switchedOff
-          ? 'Subtitles turned off.'
-          : (switchedLang ? `Subtitles switched to ${switchedLang.toUpperCase()}.` : `Subtitles switched to track #${idx}.`);
+          ? _tt('tracks.subtitles_turned_off', null, 'Subtitles turned off.')
+          : (switchedLang ? _tt('tracks.subtitles_switched_language', {language: _ll(switchedLang)}, `Subtitles switched to ${_ll(switchedLang)}.`) : _tt('tracks.subtitles_switched_track', {index: idx}, `Subtitles switched to track #${idx}.`));
         await refresh();
         const latest = await _fetchNowSubtitleOptions(false);
         _renderNowSubtitleOptions(latest);
@@ -2924,7 +2964,7 @@ function _renderNowSubtitleOptions(optionsBody){
         btn.textContent = oldText;
         msg.classList.remove('ok');
         msg.classList.add('err');
-        msg.textContent = `Subtitle switch failed: ${e && e.message ? e.message : e}`;
+        msg.textContent = _tt('tracks.subtitle_switch_failed', {error: (e && e.message ? e.message : e)}, `Subtitle switch failed: ${e && e.message ? e.message : e}`);
       }
     };
     list.appendChild(btn);
@@ -2945,7 +2985,7 @@ async function openNowSubtitleModal(){
     msg.classList.remove('ok', 'err');
     msg.textContent = '';
   }
-  cur.textContent = 'Loading subtitle tracks…';
+  cur.textContent = _t('tracks.loading_subtitle_tracks', null, 'Loading subtitle tracks…');
   list.innerHTML = '';
   try {
     const optionsBody = await _fetchNowSubtitleOptions(false);
@@ -2953,7 +2993,7 @@ async function openNowSubtitleModal(){
   } catch (e) {
     if (msg) {
       msg.classList.add('err');
-      msg.textContent = `Subtitle tracks unavailable: ${e && e.message ? e.message : e}`;
+      msg.textContent = _t('tracks.subtitle_unavailable', {error: (e && e.message ? e.message : e)}, `Subtitle tracks unavailable: ${e && e.message ? e.message : e}`);
     }
   }
 }
@@ -3540,6 +3580,7 @@ function _populateAudioDeviceSelect(audioDev, dev, curAudioDevice){
 var __settingsLoadSeq = 0;
 
 async function loadSettingsUi(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const seq = ++__settingsLoadSeq;
   const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes] = await Promise.all([
     fetch('/devices').catch(() => null),
@@ -3615,10 +3656,11 @@ async function loadSettingsUi(){
   const seerrDiag = document.getElementById('setSeerrDiag');
 
   if (deviceName) deviceName.value = (cur.device_name || 'RelayTV');
+  if (typeof _populateLocaleSelects === 'function') _populateLocaleSelects(cur);
   if (iptvEnabled) iptvEnabled.checked = !!cur.iptv_enabled;
   const iptvBadge = document.getElementById('setIptvStatus');
   if (iptvBadge) {
-    iptvBadge.textContent = cur.iptv_enabled ? 'Enabled' : 'Disabled';
+    iptvBadge.textContent = cur.iptv_enabled ? _tt('common.enabled', null, 'Enabled') : _tt('common.disabled', null, 'Disabled');
     iptvBadge.classList.remove('up', 'down', 'warn', 'unknown');
     iptvBadge.classList.add(cur.iptv_enabled ? 'up' : 'unknown');
   }
@@ -3628,7 +3670,7 @@ async function loadSettingsUi(){
   if (ytCookiesFile) ytCookiesFile.value = '';
   if (ytCookiesState) {
     ytCookiesState.classList.remove('ok', 'err');
-    ytCookiesState.textContent = cur.youtube_cookies_configured ? 'cookies.txt is configured.' : 'No cookies.txt uploaded.';
+    ytCookiesState.textContent = cur.youtube_cookies_configured ? _tt('settings.yt_cookies_configured', null, 'cookies.txt is configured.') : _tt('settings.yt_cookies_missing', null, 'No cookies.txt uploaded.');
   }
   applyJfBranding(
     (jfStatus && jfStatus.server_type) || cur.jellyfin_server_type,
@@ -3805,20 +3847,20 @@ async function loadSettingsUi(){
     if (cecStatus) {
       cecStatus.classList.remove('up', 'down', 'warn', 'unknown');
       cecStatus.classList.add(cecAvailable ? 'up' : (cecKnown ? 'down' : 'unknown'));
-      cecStatus.textContent = cecAvailable ? 'Available' : (cecKnown ? 'Unavailable' : 'Unknown');
+      cecStatus.textContent = cecAvailable ? _tt('settings.cec_available', null, 'Available') : (cecKnown ? _tt('common.unavailable', null, 'Unavailable') : _tt('common.unknown', null, 'Unknown'));
     }
     if (cecAvailabilityHint) {
       const devices = Array.isArray(availability.devices) ? availability.devices : [];
       const adapters = Array.isArray(availability.adapters_reported) ? availability.adapters_reported : [];
       if (cecAvailable) {
-        cecAvailabilityHint.textContent = devices.length ? `Adapter visible: ${devices.join(', ')}` : 'CEC adapter is visible to RelayTV.';
+        cecAvailabilityHint.textContent = devices.length ? _tt('settings.cec_adapter_visible', {devices: devices.join(', ')}, `Adapter visible: ${devices.join(', ')}`) : _tt('settings.cec_adapter_visible_generic', null, 'CEC adapter is visible to RelayTV.');
       } else if (cecKnown) {
-        const reason = availability.last_error ? ` Last error: ${availability.last_error}` : '';
+        const reason = availability.last_error ? ' ' + _tt('settings.cec_last_error', {error: availability.last_error}, `Last error: ${availability.last_error}`) : '';
         cecAvailabilityHint.textContent = devices.length || adapters.length
-          ? `CEC adapter is detected but not usable by the running container.${reason}`
-          : `No CEC adapter is visible to the running container. Enable CEC passthrough during install and recreate the container.${reason}`;
+          ? _tt('settings.cec_detected_unusable', null, 'CEC adapter is detected but not usable by the running container.') + reason
+          : _tt('settings.cec_none_visible', null, 'No CEC adapter is visible to the running container. Enable CEC passthrough during install and recreate the container.') + reason;
       } else {
-        cecAvailabilityHint.textContent = 'CEC status is unavailable.';
+        cecAvailabilityHint.textContent = _tt('settings.cec_status_unavailable', null, 'CEC status is unavailable.');
       }
     }
   }
@@ -3855,6 +3897,7 @@ async function loadSettingsUi(){
 }
 
 function bindSettingsUi(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const btn = document.getElementById('settingsBtn');
   const closeBtn = document.getElementById('settingsCloseBtn');
   const cancelBtn = document.getElementById('settingsCancelBtn');
@@ -4017,7 +4060,7 @@ function bindSettingsUi(){
   if (weatherFindBtn) weatherFindBtn.onclick = async () => {
     const city = weatherCityInput?.value || '';
     if (!city.trim()) {
-      setWeatherLocationMeta('Enter a city to search.');
+      setWeatherLocationMeta(_tt('settings.weather_enter_city', null, 'Enter a city to search.'));
       return;
     }
     setWeatherLocationMeta('Looking up city…');
@@ -4142,7 +4185,7 @@ function bindSettingsUi(){
       if (!r.ok) {
         if (jfApplyMsg) {
           jfApplyMsg.classList.add('err');
-          jfApplyMsg.textContent = 'Apply failed.';
+          jfApplyMsg.textContent = _tt('settings.apply_failed', null, 'Apply failed.');
         }
         return;
       }
@@ -4156,14 +4199,14 @@ function bindSettingsUi(){
       } else {
         if (jfApplyMsg) {
           jfApplyMsg.classList.add('ok');
-          jfApplyMsg.textContent = 'Jellyfin settings applied.';
+          jfApplyMsg.textContent = _tt('settings.jellyfin_applied', null, 'Jellyfin settings applied.');
         }
       }
       await loadSettingsUi();
     } catch (_e) {
       if (jfApplyMsg) {
         jfApplyMsg.classList.add('err');
-        jfApplyMsg.textContent = 'Apply failed.';
+        jfApplyMsg.textContent = _tt('settings.apply_failed', null, 'Apply failed.');
       }
     } finally {
       if (jfApplyBtn) jfApplyBtn.disabled = false;
@@ -4251,7 +4294,7 @@ function bindSettingsUi(){
       if (plexPollBtn) plexPollBtn.classList.remove('hidden');
       if (plexCancelBtn) plexCancelBtn.classList.remove('hidden');
       plexLinkBtn.classList.add('hidden');
-      if (plexAccountStatus) plexAccountStatus.textContent = 'Open Plex, approve RelayTV, then choose Check link.';
+      if (plexAccountStatus) plexAccountStatus.textContent = _tt('settings.plex_approve_hint', null, 'Open Plex, approve RelayTV, then choose Check link.');
       setPlexMessage('Plex link is ready.', 'ok');
     } catch (error) {
       setPlexMessage(error && error.message ? error.message : 'Could not start Plex linking.', 'err');
@@ -4352,7 +4395,7 @@ function bindSettingsUi(){
     const keyConfigured = document.getElementById('setSeerrApiKeyState')?.getAttribute('data-configured') === '1';
     const requestMode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
     const requestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
-    if (enabled && !serverUrl) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = 'Seerr server URL is required.'; } return false; }
+    if (enabled && !serverUrl) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = _tt('settings.seerr_url_required', null, 'Seerr server URL is required.'); } return false; }
     if (enabled && requestMode !== 'caller_session' && !apiKey && (!keyConfigured || clearKey)) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = 'Seerr API key is required for shared browsing.'; } return false; }
     const payload = {
       seerr_enabled: enabled,
@@ -4404,19 +4447,19 @@ function bindSettingsUi(){
       if (!r.ok) {
         if (jfCacheClearMsg) {
           jfCacheClearMsg.classList.add('err');
-          jfCacheClearMsg.textContent = 'Cache clear failed.';
+          jfCacheClearMsg.textContent = _tt('settings.cache_clear_failed', null, 'Cache clear failed.');
         }
         return;
       }
       if (jfCacheClearMsg) {
         jfCacheClearMsg.classList.add('ok');
-        jfCacheClearMsg.textContent = 'Catalog cache cleared.';
+        jfCacheClearMsg.textContent = _tt('settings.catalog_cache_cleared', null, 'Catalog cache cleared.');
       }
       await loadSettingsUi();
     } catch (_e) {
       if (jfCacheClearMsg) {
         jfCacheClearMsg.classList.add('err');
-        jfCacheClearMsg.textContent = 'Cache clear failed.';
+        jfCacheClearMsg.textContent = _tt('settings.cache_clear_failed', null, 'Cache clear failed.');
       }
     } finally {
       if (jfCacheClearBtn) jfCacheClearBtn.disabled = false;
@@ -4478,7 +4521,7 @@ function bindSettingsUi(){
       }
     }
     if (ytUseInvidious && !ytInvidiousBase) {
-      alert('Invidious server URL is required when YouTube Invidious mode is enabled.');
+      alert(_tt('settings.invidious_required', null, 'Invidious server URL is required when YouTube Invidious mode is enabled.'));
       return;
     }
     const jfError = jellyfinCredentialsError({
@@ -4487,11 +4530,12 @@ function bindSettingsUi(){
       user: jfUser, password: jfPass, clearPassword: jfClearPw, passwordConfigured: jfPwConfigured,
     });
     if (jfError) { alert(jfError); return; }
-    if (seerrEnabled && !seerrServerUrl) { alert('Seerr server URL is required.'); return; }
-    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) { alert('Seerr API key is required for shared browsing.'); return; }
+    if (seerrEnabled && !seerrServerUrl) { alert(_tt('settings.seerr_url_required', null, 'Seerr server URL is required.')); return; }
+    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) { alert(_tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.')); return; }
 
     const payload = {
       device_name: deviceName || 'RelayTV',
+      ...((typeof _readDeviceLocaleSettings === 'function') ? _readDeviceLocaleSettings() : {}),
       audio_device: audioDev,
       quality_mode: (qual ? 'manual' : 'auto_profile'),
       quality_cap: (qual && qual !== 'worst') ? qual : '',
@@ -4550,7 +4594,7 @@ function bindSettingsUi(){
     try {
       await selectPlexServerIfChanged(plexMachineId);
     } catch (error) {
-      alert(error && error.message ? error.message : 'Failed to select Plex server');
+      alert(error && error.message ? error.message : _tt('settings.plex_select_failed', null, 'Failed to select Plex server'));
       return;
     }
     const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
@@ -4721,9 +4765,122 @@ function bindAddUrlUi(){
   });
 }
 
+// --- Language & clock settings --------------------------------------------
+// Remote language is browser-local (localStorage + relaytv_lang cookie via
+// RelayTVI18n.setUiLocale); TV language and clock format persist to /settings.
+function _i18nApi(){
+  try { return (typeof window !== 'undefined' && window && window.RelayTVI18n) ? window.RelayTVI18n : null; }
+  catch(_e) { return null; }
+}
+
+function _fillLocaleSelect(sel, supported, value){
+  if (!sel || typeof sel.appendChild !== 'function') return;
+  // Keep the server-rendered (data-i18n) Auto option; rebuild only the locale entries.
+  const existing = Array.from(sel.children || []);
+  existing.forEach((o) => { if (o && o.value !== 'auto') sel.removeChild(o); });
+  if (!existing.some((o) => o && o.value === 'auto')) {
+    const o = document.createElement('option');
+    o.value = 'auto';
+    o.textContent = _t('common.auto', null, 'Auto');
+    sel.appendChild(o);
+  }
+  (supported || []).forEach((entry) => {
+    const code = String((entry && entry.code) || '').trim();
+    if (!code || code === 'auto') return;
+    const o = document.createElement('option');
+    o.value = code;
+    o.textContent = String((entry && entry.native_name) || code);
+    sel.appendChild(o);
+  });
+  sel.value = value || 'auto';
+  if (sel.value !== (value || 'auto')) sel.value = 'auto';
+}
+
+function _populateLocaleSelects(cur){
+  const api = _i18nApi();
+  let supported = [];
+  try { supported = (api && typeof api.getSupportedLocales === 'function') ? api.getSupportedLocales() : []; } catch(_e) {}
+  if (!Array.isArray(supported) || !supported.length) supported = [{code:'en', native_name:'English'}];
+  const remote = document.getElementById('setUiLocale');
+  const device = document.getElementById('setDeviceLocale');
+  const clock = document.getElementById('setClockFormat');
+  let pref = 'auto';
+  try { pref = (api && typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto'; } catch(_e) {}
+  _fillLocaleSelect(remote, supported, pref || 'auto');
+  const cfg = (cur && typeof cur === 'object') ? cur : {};
+  _fillLocaleSelect(device, supported, String(cfg.locale || 'auto') || 'auto');
+  if (clock) clock.value = ['12h', '24h'].includes(String(cfg.clock_format || '')) ? String(cfg.clock_format) : 'auto';
+}
+
+function _readDeviceLocaleSettings(){
+  const out = {};
+  const device = document.getElementById('setDeviceLocale');
+  const clock = document.getElementById('setClockFormat');
+  if (device) out.locale = String(device.value || 'auto') || 'auto';
+  if (clock) out.clock_format = String(clock.value || 'auto') || 'auto';
+  return out;
+}
+
+// Re-render text that JS owns (status, queue, open modals) after a locale switch.
+function _rerenderLocalizedUi(){
+  const api = _i18nApi();
+  try { if (api && typeof api.applyTranslations === 'function') api.applyTranslations(document); } catch(_e) {}
+  try { _syncAndroidBrandAriaLabel(); } catch(_e) {}
+  try {
+    const badge = document.getElementById('connBadge');
+    if (badge && !badge.classList.contains('hidden') && !badge.classList.contains('cmdErr')) {
+      badge.textContent = _t('header.reconnecting', null, 'Reconnecting…');
+    }
+  } catch(_e) {}
+  try { refresh().catch(() => null); } catch(_e) {}
+  const open = (id) => { const el = document.getElementById(id); return !!(el && !el.classList.contains('hidden')); };
+  try { if (open('histBackdrop')) renderHistory().catch(() => null); } catch(_e) {}
+  try { if (open('aboutBackdrop')) loadAboutInfo(true).catch(() => null); } catch(_e) {}
+  try { if (open('settingsBackdrop') && !__settingsDirty) loadSettingsUi().catch(() => null); } catch(_e) {}
+}
+
+async function _applyRemoteLocaleChoice(value){
+  const api = _i18nApi();
+  if (!api || typeof api.setUiLocale !== 'function') return null;
+  const choice = String(value || 'auto') || 'auto';
+  let deviceLocale;
+  try { deviceLocale = (document.getElementById('setDeviceLocale') || {}).value; } catch(_e) {}
+  const result = await api.setUiLocale(choice, {deviceLocale: (deviceLocale && deviceLocale !== 'auto') ? deviceLocale : undefined});
+  _rerenderLocalizedUi();
+  return result;
+}
+
+function _bindLocaleUi(){
+  const remote = document.getElementById('setUiLocale');
+  if (remote && !remote.__relaytvLocaleBound) {
+    remote.__relaytvLocaleBound = true;
+    remote.addEventListener('change', () => {
+      _applyRemoteLocaleChoice(remote.value).catch((e) => console.warn('remote locale change failed', e));
+    });
+  }
+}
+
+async function _bootI18n(){
+  const api = _i18nApi();
+  if (!api) return;
+  try {
+    // The browser preference (localStorage) wins over what the server guessed
+    // when the cookie was missing; re-resolve once if they disagree.
+    const pref = (typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto';
+    if (pref && pref !== 'auto' && typeof api.setUiLocale === 'function') {
+      const matched = String(pref).toLowerCase();
+      const active = String(api.getUiLocale() || '').toLowerCase();
+      if (matched !== active) await api.setUiLocale(pref, {});
+    }
+  } catch(e) { console.warn('i18n boot failed', e); }
+  try { api.applyTranslations(document); } catch(_e) {}
+}
+
 // Bind UI handlers only after the full DOM is parsed. The Settings modal markup
 // is defined after this script block in the HTML template.
 window.addEventListener('DOMContentLoaded', () => {
+  _bootI18n().then(() => { try { _rerenderLocalizedUi(); } catch(_e) {} }).catch(() => {});
+  _bindLocaleUi();
   initScrubber();
   initRemoteVolumeSlider();
   primeRemoteVolumeSlider().catch(() => {});

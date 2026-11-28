@@ -343,3 +343,216 @@ test('formatLanguageName, formatNumber, formatDateTime, and formatClock work cle
   });
   assert.match(formattedDate, /2026/);
 });
+
+// --- Phase 3: web remote language & clock settings wiring -------------------
+
+const APP_JS_SOURCE = fs.readFileSync(
+  path.join(__dirname, '../../app/relaytv_app/static/ui/app.js'),
+  'utf8'
+);
+
+function extractAppFunction(name) {
+  for (const prefix of [`async function ${name}(`, `function ${name}(`]) {
+    const start = APP_JS_SOURCE.indexOf(prefix);
+    if (start === -1) continue;
+    let depth = 0;
+    let seenBody = false;
+    for (let i = start; i < APP_JS_SOURCE.length; i++) {
+      const ch = APP_JS_SOURCE[i];
+      if (ch === '{') {
+        depth++;
+        seenBody = true;
+      } else if (ch === '}') {
+        depth--;
+        if (seenBody && depth === 0) return APP_JS_SOURCE.slice(start, i + 1);
+      }
+    }
+  }
+  throw new Error(`${name} not found in app.js`);
+}
+
+function createFakeSelect(id, initial = []) {
+  const children = initial.map((o) => ({ value: o.value, textContent: o.text }));
+  const select = {
+    id,
+    children,
+    value: '',
+    appendChild(child) {
+      children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) children.splice(idx, 1);
+      return child;
+    },
+    set innerHTML(_v) {
+      throw new Error('innerHTML must not be used for locale selects');
+    },
+  };
+  return select;
+}
+
+function createLocaleSettingsHarness({ supported, preference = 'auto', withI18n = true } = {}) {
+  const calls = [];
+  const elements = {
+    setUiLocale: createFakeSelect('setUiLocale', [{ value: 'auto', text: 'Auto (browser)' }]),
+    setDeviceLocale: createFakeSelect('setDeviceLocale', [{ value: 'auto', text: 'Auto (English)' }]),
+    setClockFormat: createFakeSelect('setClockFormat', [
+      { value: 'auto', text: 'Auto' },
+      { value: '12h', text: '12-hour' },
+      { value: '24h', text: '24-hour' },
+    ]),
+  };
+  // A real <select> clamps value to an existing option; mimic that.
+  for (const sel of Object.values(elements)) {
+    let current = 'auto';
+    Object.defineProperty(sel, 'value', {
+      get: () => current,
+      set: (v) => {
+        current = sel.children.some((o) => o.value === v) ? v : (sel.children[0] || {}).value || '';
+      },
+    });
+  }
+  const api = withI18n
+    ? {
+      t: (key) => ({ 'common.auto': 'Auto' }[key] || key),
+      getSupportedLocales: () => supported,
+      getUiLocalePreference: () => preference,
+      getUiLocale: () => 'en',
+      applyTranslations: () => calls.push('apply'),
+      setUiLocale: async (tag, opts) => {
+        calls.push(['setUiLocale', tag, opts]);
+        return { locale: tag };
+      },
+    }
+    : null;
+  const document = {
+    getElementById: (id) => elements[id] || null,
+    createElement: (tag) => ({ tagName: tag.toUpperCase(), value: '', textContent: '' }),
+  };
+  const sandbox = { document, console, Array, String, Object, Promise };
+  sandbox.window = sandbox;
+  if (api) sandbox.RelayTVI18n = api;
+  vm.createContext(sandbox);
+  for (const fn of [
+    '_t',
+    '_i18nApi',
+    '_fillLocaleSelect',
+    '_populateLocaleSelects',
+    '_readDeviceLocaleSettings',
+    '_applyRemoteLocaleChoice',
+  ]) {
+    vm.runInContext(extractAppFunction(fn), sandbox, { filename: 'app.js' });
+  }
+  // _applyRemoteLocaleChoice re-renders via _rerenderLocalizedUi; keep it inert here.
+  vm.runInContext('function _rerenderLocalizedUi(){ globalThis.__rerendered = (globalThis.__rerendered || 0) + 1; }', sandbox);
+  return { sandbox, elements, calls };
+}
+
+const SUPPORTED_FIXTURE = [
+  { code: 'en', native_name: 'English' },
+  { code: 'pl', native_name: 'Polski' },
+  { code: 'ar', native_name: 'العربية' },
+];
+
+test('settings populate Remote language, TV language, and clock selects without touching innerHTML', () => {
+  const h = createLocaleSettingsHarness({ supported: SUPPORTED_FIXTURE, preference: 'pl' });
+  vm.runInContext(
+    "_populateLocaleSelects({locale: 'ar', clock_format: '24h'})",
+    h.sandbox
+  );
+
+  const codes = (sel) => sel.children.map((o) => o.value);
+  assert.deepEqual(codes(h.elements.setUiLocale), ['auto', 'en', 'pl', 'ar']);
+  assert.deepEqual(codes(h.elements.setDeviceLocale), ['auto', 'en', 'pl', 'ar']);
+  assert.equal(h.elements.setUiLocale.value, 'pl', 'browser-local preference selected');
+  assert.equal(h.elements.setDeviceLocale.value, 'ar', 'TV locale comes from /settings');
+  assert.equal(h.elements.setClockFormat.value, '24h');
+  // The server-rendered Auto option (carrying data-i18n text) is preserved, not rebuilt.
+  assert.equal(h.elements.setUiLocale.children[0].textContent, 'Auto (browser)');
+  assert.equal(h.elements.setUiLocale.children[1].textContent, 'English');
+  assert.equal(h.elements.setUiLocale.children[3].textContent, 'العربية');
+
+  // Re-populating is idempotent (no duplicated entries).
+  vm.runInContext("_populateLocaleSelects({locale: 'auto', clock_format: 'bogus'})", h.sandbox);
+  assert.deepEqual(codes(h.elements.setDeviceLocale), ['auto', 'en', 'pl', 'ar']);
+  assert.equal(h.elements.setDeviceLocale.value, 'auto');
+  assert.equal(h.elements.setClockFormat.value, 'auto');
+});
+
+test('saveSettings payload carries locale and clock_format from the TV controls only', () => {
+  const h = createLocaleSettingsHarness({ supported: SUPPORTED_FIXTURE, preference: 'pl' });
+  vm.runInContext("_populateLocaleSelects({locale: 'pl', clock_format: 'auto'})", h.sandbox);
+  h.elements.setDeviceLocale.value = 'ar';
+  h.elements.setClockFormat.value = '12h';
+  h.elements.setUiLocale.value = 'en'; // browser-local; must never reach /settings
+  const out = vm.runInContext('_readDeviceLocaleSettings()', h.sandbox);
+  assert.deepEqual({ ...out }, { locale: 'ar', clock_format: '12h' });
+  assert.equal('ui_locale' in out, false);
+
+  // saveBtn spreads this helper into the POST /settings payload.
+  assert.match(APP_JS_SOURCE, /\.\.\.\(\(typeof _readDeviceLocaleSettings === 'function'\) \? _readDeviceLocaleSettings\(\) : \{\}\)/);
+  assert.match(APP_JS_SOURCE, /_populateLocaleSelects\(cur\)/);
+});
+
+test('changing Remote language calls RelayTVI18n.setUiLocale and re-renders dynamic text', async () => {
+  const h = createLocaleSettingsHarness({ supported: SUPPORTED_FIXTURE });
+  vm.runInContext("_populateLocaleSelects({locale: 'ar', clock_format: 'auto'})", h.sandbox);
+  const result = await vm.runInContext("_applyRemoteLocaleChoice('pl')", h.sandbox);
+  assert.equal(result.locale, 'pl');
+  const [name, tag, opts] = h.calls.find((c) => Array.isArray(c));
+  assert.equal(name, 'setUiLocale');
+  assert.equal(tag, 'pl');
+  assert.equal(opts.deviceLocale, 'ar', 'Auto resolution can fall back to the TV locale');
+  assert.equal(h.sandbox.__rerendered, 1);
+
+  const auto = await vm.runInContext("_applyRemoteLocaleChoice('auto')", h.sandbox);
+  assert.equal(auto.locale, 'auto');
+  assert.equal(h.calls.filter((c) => Array.isArray(c)).length, 2);
+});
+
+test('app.js helpers degrade to English when i18n.js is absent', async () => {
+  const h = createLocaleSettingsHarness({ supported: SUPPORTED_FIXTURE, withI18n: false });
+  assert.equal(vm.runInContext("_t('remote.ready', null, 'Ready')", h.sandbox), 'Ready');
+  assert.equal(vm.runInContext("_t('remote.ready')", h.sandbox), 'remote.ready');
+  assert.equal(await vm.runInContext("_applyRemoteLocaleChoice('pl')", h.sandbox), null);
+  // Without i18n the selects still get a usable fallback entry.
+  vm.runInContext('_populateLocaleSelects({})', h.sandbox);
+  assert.deepEqual(h.elements.setUiLocale.children.map((o) => o.value), ['auto', 'en']);
+});
+
+test('track labels use RelayTVI18n.formatLanguageName with uppercase-code fallback', () => {
+  const env = createFakeEnvironment({
+    bootstrap: { locale: 'de', messages: { 'common.unknown': 'Unbekannt' } },
+  });
+  const sandbox = { String, RelayTVI18n: env.api };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  for (const fn of ['_t', '_langLabel', '_labelNowAudioLanguage', '_labelNowSubtitleLanguage']) {
+    vm.runInContext(extractAppFunction(fn), sandbox, { filename: 'app.js' });
+  }
+  // Localized display names via Intl.DisplayNames in the active locale.
+  assert.equal(vm.runInContext("_langLabel('fr')", sandbox), 'Französisch');
+  assert.equal(vm.runInContext("_langLabel('qzz')", sandbox), 'QZZ');
+  assert.equal(vm.runInContext("_langLabel('')", sandbox), '');
+  assert.equal(
+    vm.runInContext("_labelNowAudioLanguage({audio_language: 'en'})", sandbox),
+    'Audio: Englisch'
+  );
+  assert.equal(
+    vm.runInContext("_labelNowSubtitleLanguage({subtitle_language: 'off'})", sandbox),
+    'Subs: Off'
+  );
+
+  // No i18n runtime at all: uppercase codes and English labels, as before Phase 3.
+  const bare = { String };
+  bare.window = bare;
+  vm.createContext(bare);
+  for (const fn of ['_t', '_langLabel', '_labelNowAudioLanguage', '_labelNowSubtitleLanguage']) {
+    vm.runInContext(extractAppFunction(fn), bare, { filename: 'app.js' });
+  }
+  assert.equal(vm.runInContext("_langLabel('en')", bare), 'EN');
+  assert.equal(vm.runInContext("_labelNowAudioLanguage({audio_language: 'en'})", bare), 'Audio: EN');
+  assert.equal(vm.runInContext("_labelNowSubtitleLanguage({subtitle_language: 'fr'})", bare), 'Subs: FR');
+});
