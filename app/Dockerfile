@@ -8,6 +8,7 @@ ARG RELAYTV_INSTALL_DENO=1
 ARG RELAYTV_DENO_VERSION=2.9.7
 ARG RELAYTV_INSTALL_IDLE_BROWSER=0
 ARG RELAYTV_INSTALL_OPS_TOOLS=0
+ARG RELAYTV_INSTALL_CJK_FONTS=0
 ARG RELAYTV_IMAGE_SOURCE="https://github.com/mcgeezy/relaytv"
 ARG RELAYTV_IMAGE_REVISION="local"
 ARG RELAYTV_IMAGE_VERSION="local"
@@ -32,7 +33,7 @@ RUN set -eux; \
       candidate="$(apt-cache policy "$1" | awk '/Candidate:/ {print $2}')"; \
       [ -n "$candidate" ] && [ "$candidate" != "(none)" ]; \
     }; \
-    pkgs="mpv libmpv2 cec-utils ca-certificates curl ffmpeg alsa-utils mesa-va-drivers mesa-vulkan-drivers libva-drm2 libdrm2 libgbm1 libegl1 libvulkan1 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgl1-mesa-dri fontconfig fonts-noto-color-emoji"; \
+    pkgs="mpv libmpv2 cec-utils ca-certificates curl ffmpeg alsa-utils mesa-va-drivers mesa-vulkan-drivers libva-drm2 libdrm2 libgbm1 libegl1 libvulkan1 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgl1-mesa-dri fontconfig fonts-noto-core fonts-noto-color-emoji"; \
     # Debian package names differ across releases/architectures. \
     # Prefer Mesa-specific names when truly installable, otherwise use virtual libs. \
     if pkg_is_installable libgl1-mesa-glx; then \
@@ -53,6 +54,9 @@ RUN set -eux; \
     fi; \
     if [ "${RELAYTV_INSTALL_OPS_TOOLS}" = "1" ]; then \
       pkgs="$pkgs mesa-utils procps socat"; \
+    fi; \
+    if [ "${RELAYTV_INSTALL_CJK_FONTS}" = "1" ]; then \
+      pkgs="$pkgs fonts-noto-cjk"; \
     fi; \
     if [ "${RELAYTV_INSTALL_X11_OVERLAY}" = "1" ]; then \
       pkgs="$pkgs python3-gi gir1.2-gtk-3.0"; \
@@ -101,6 +105,15 @@ RUN set -eux; \
     if [ -d "$libdir/dri" ] && [ ! -e "$libdir/mesa" ]; then \
       ln -s "$libdir/dri" "$libdir/mesa"; \
     fi; \
+    mkdir -p /etc/fonts/conf.d /data/fonts; \
+    printf '%s\n' \
+      '<?xml version="1.0"?>' \
+      '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">' \
+      '<fontconfig>' \
+      '  <dir>/data/fonts</dir>' \
+      '</fontconfig>' \
+      > /etc/fonts/conf.d/99-relaytv-data-fonts.conf; \
+    fc-cache -f || true; \
     rm -rf /var/lib/apt/lists/*
 
 # Deno is yt-dlp's only default-enabled JavaScript runtime for YouTube

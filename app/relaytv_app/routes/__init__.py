@@ -1012,6 +1012,79 @@ def _queue_toast_metadata_ready(item: object, fallback_label: str) -> bool:
     )
 
 
+def _tv_locale_settings() -> dict[str, object] | None:
+    """Return active TV settings payload when an explicit device locale is configured."""
+    try:
+        settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else None
+    except Exception:
+        settings_snapshot = None
+    if isinstance(settings_snapshot, dict):
+        raw_locale = settings_snapshot.get("locale")
+        if raw_locale is not None and str(raw_locale).strip().lower() not in ("", "auto"):
+            return settings_snapshot
+    return None
+
+
+def _inline_script_json(payload: object) -> str:
+    """Serialize ``payload`` safely for embedding inside an HTML ``<script>`` block."""
+    raw = _json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return (
+        raw.replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _escape_html_attr(value: object) -> str:
+    return (
+        str(value or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+    )
+
+
+def _tv_i18n_bootstrap() -> tuple[str, str, dict[str, object]]:
+    """Build ``(html_lang, html_dir, bootstrap_payload)`` for TV surfaces."""
+    try:
+        settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
+    except Exception:
+        settings_snapshot = {}
+    if not isinstance(settings_snapshot, dict):
+        settings_snapshot = {}
+
+    raw_locale: object = settings_snapshot.get("locale")
+    if raw_locale is None or str(raw_locale).strip().lower() in ("", "auto"):
+        bus_resolved = i18n.resolve_device_locale(None)
+        if bus_resolved != i18n.DEFAULT_LOCALE:
+            raw_locale = bus_resolved
+
+    clock_format = i18n.normalize_clock_format(settings_snapshot.get("clock_format"))
+    pseudo_ok = i18n.pseudo_locale_enabled()
+    norm_locale = i18n.normalize_locale(raw_locale, allow_auto=True, default=i18n.AUTO_LOCALE)
+    if not norm_locale or norm_locale == i18n.AUTO_LOCALE:
+        effective_locale = i18n.DEFAULT_LOCALE
+    elif norm_locale == i18n.PSEUDO_LOCALE:
+        effective_locale = i18n.PSEUDO_LOCALE if pseudo_ok else i18n.DEFAULT_LOCALE
+    else:
+        effective_locale = norm_locale
+
+    payload = i18n.bootstrap_payload(
+        effective_locale,
+        clock_format=clock_format,
+        asset_version=_ui_asset_version(),
+        allow_pseudo=pseudo_ok,
+    )
+    catalog_locale = str(payload.get("locale") or i18n.DEFAULT_LOCALE)
+    direction = "rtl" if i18n.is_rtl(effective_locale) else "ltr"
+    payload["catalog_locale"] = catalog_locale
+    payload["locale"] = effective_locale
+    payload["dir"] = direction
+    return effective_locale, direction, payload
+
+
 def _push_queue_added_toast(item: object, fallback_label: str) -> None:
     wait_deadline = time.time() + _queue_toast_metadata_wait_sec(item)
     while time.time() < wait_deadline:
@@ -1022,7 +1095,11 @@ def _push_queue_added_toast(item: object, fallback_label: str) -> None:
         return
     queue_label, thumb = _queue_toast_payload(item, fallback_label)
     _push_overlay_toast(
-        text=f"Added to queue: {queue_label}",
+        text=i18n.tv_t(
+            "tv.toast.queue_added",
+            settings_payload=_tv_locale_settings(),
+            title=queue_label,
+        ),
         duration=_playback_notification_display_sec(),
         level="info",
         icon="share",
@@ -1497,7 +1574,7 @@ def _idle_panel_catalog() -> dict[str, dict[str, object]]:
 
 def _idle_html() -> str:
     return r"""<!doctype html>
-<html lang="en">
+<html lang="__HTML_LANG__" dir="__HTML_DIR__">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -1568,7 +1645,7 @@ def _idle_html() -> str:
       justify-items:end;
       align-content:center;
       gap:.625rem;
-      padding-right:.75rem
+      padding-inline-end:.75rem
     }
     .timeDivider{
       display:none
@@ -1577,7 +1654,7 @@ def _idle_html() -> str:
       display:none;
       align-content:center;
       gap:.5rem;
-      padding-left:2.125rem;
+      padding-inline-start:2.125rem;
       position:relative
     }
     .timePanel.hasWeather .weatherHeroPanel{
@@ -1586,7 +1663,7 @@ def _idle_html() -> str:
     .timePanel.hasWeather .weatherHeroPanel::before{
       content:"";
       position:absolute;
-      left:0;
+      inset-inline-start:0;
       top:0;
       bottom:0;
       width:1px;
@@ -1626,7 +1703,7 @@ def _idle_html() -> str:
     .weatherNow{
       margin-top:0;
       position:relative;
-      padding-right:0;
+      padding-inline-end:0;
       display:grid;
       grid-template-columns:auto 1fr;
       gap:1.125rem;
@@ -1690,7 +1767,7 @@ def _idle_html() -> str:
     .weatherDay + .weatherDay::before{
       content:"";
       position:absolute;
-      left:0;
+      inset-inline-start:0;
       top:1.125rem;
       bottom:1.125rem;
       width:1px;
@@ -1734,9 +1811,9 @@ def _idle_html() -> str:
       text-overflow:ellipsis
     }
     /* Keep the status line clear of the fixed QR card */
-    body.hasQr .footer{padding-right:calc(var(--idleQrSizePx,10.5rem) + 1.5rem)}
+    body.hasQr .footer{padding-inline-end:calc(var(--idleQrSizePx,10.5rem) + 1.5rem)}
     @media (max-width:760px){
-      body.hasQr .footer{padding-right:calc(var(--idleQrSizeMobilePx,7.25rem) + 1.25rem)}
+      body.hasQr .footer{padding-inline-end:calc(var(--idleQrSizeMobilePx,7.25rem) + 1.25rem)}
     }
     .footerMeta{
       color:rgba(197,214,235,.56);
@@ -1751,9 +1828,9 @@ def _idle_html() -> str:
       .heroRail{width:100%;justify-self:stretch}
       .heroLogo{width:min(92vw,360px);max-width:calc(100vw - 36px)}
       .timePanel{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto;row-gap:18px;min-height:0;padding-top:0}
-      .timeMain{justify-items:start;padding-right:0}
+      .timeMain{justify-items:start;padding-inline-end:0}
       .timeDivider{display:none}
-      .weatherHeroPanel{padding-left:0}
+      .weatherHeroPanel{padding-inline-start:0}
       .time{font-size:78px}
       .date{font-size:22px}
       .pill{font-size:13px;padding:8px 12px}
@@ -1769,7 +1846,7 @@ def _idle_html() -> str:
     }
     .hidden{display:none !important}
     .idleQrWrap{
-      position:fixed;right:1.125rem;bottom:1.125rem;z-index:40;
+      position:fixed;inset-inline-end:1.125rem;bottom:1.125rem;z-index:40;
       display:flex;flex-direction:column;align-items:center;gap:.5rem;
       background:rgba(8,15,27,.84);border:1px solid rgba(116,162,230,.28);border-radius:.875rem;
       padding:.625rem .625rem .5rem;box-shadow:0 .875rem 1.75rem rgba(0,0,0,.38);backdrop-filter:blur(.375rem)
@@ -1783,7 +1860,7 @@ def _idle_html() -> str:
       white-space:nowrap;overflow:hidden;text-overflow:ellipsis
     }
     @media (max-width:760px){
-      .idleQrWrap{right:10px;bottom:10px;padding:8px 8px 6px}
+      .idleQrWrap{inset-inline-end:10px;bottom:10px;padding:8px 8px 6px}
       .idleQrImg{width:var(--idleQrSizeMobilePx,7.25rem);height:var(--idleQrSizeMobilePx,7.25rem)}
       .idleQrLabel{max-width:calc(var(--idleQrSizeMobilePx,7.25rem) + 2px);font-size:10px}
     }
@@ -1798,9 +1875,9 @@ def _idle_html() -> str:
       <div class="heroRail">
         <section class="timePanel">
           <div class="timeMain">
-            <div id="clock" class="time">--:--</div>
+            <div id="clock" class="time" dir="ltr">--:--</div>
             <div id="date" class="date">---</div>
-            <div id="urls" class="urls"></div>
+            <div id="urls" class="urls" dir="ltr"></div>
           </div>
           <div class="timeDivider"></div>
           <div id="weatherHeroPanel" class="weatherHeroPanel"></div>
@@ -1811,16 +1888,17 @@ def _idle_html() -> str:
     <div class="footer">
       <div id="idleDeviceName" class="deviceName">RelayTV</div>
       <div class="statusWrap">
-        <div id="now" class="footerStatus">Idle</div>
-        <div class="footerMeta">RelayTV Idle Dashboard</div>
+        <div id="now" class="footerStatus" data-i18n="tv.idle.status_idle">__IDLE_STATUS_TEXT__</div>
+        <div id="idleFooterMeta" class="footerMeta" data-i18n="tv.idle.dashboard_subtitle">__IDLE_SUBTITLE_TEXT__</div>
       </div>
     </div>
   </div>
   <div id="idleQrWrap" class="idleQrWrap hidden" aria-hidden="true">
-    <img id="idleQrImg" class="idleQrImg" src="" alt="Scan to open RelayTV remote"/>
-    <div id="idleQrLabel" class="idleQrLabel"></div>
+    <img id="idleQrImg" class="idleQrImg" src="" alt="__IDLE_QR_ALT__" data-i18n-aria-label="tv.idle.scan_qr_alt"/>
+    <div id="idleQrLabel" class="idleQrLabel" dir="ltr"></div>
   </div>
   <script>
+    window.RELAYTV_I18N = __I18N_BOOTSTRAP__;
     const CATALOG = __IDLE_CATALOG__;
     const CLOCK_OFFSET_MINUTES = Number(__CLOCK_OFFSET_MINUTES__) || 0;
     const SERVER_NOW_MS = Number(__SERVER_NOW_MS__) || Date.now();
@@ -1829,20 +1907,237 @@ def _idle_html() -> str:
     let __idleQrSize = 168;
     let __idleQrUrl = '';
 
+    const IDLE_RTL_LANGS = new Set(['ar','dv','fa','he','ku','ps','sd','ug','ur','yi']);
+    const IDLE_RTL_SCRIPTS = new Set(['Arab','Hebr','Syrc','Thaa']);
+    const IDLE_CLOCK_FORMATS = new Set(['auto','12h','24h']);
+
+    function _normIdleLocale(raw, allowAuto=true){
+      if (raw === null || raw === undefined || typeof raw === 'boolean') return allowAuto ? 'auto' : 'en';
+      const txt = String(raw).trim().replace(/_/g, '-');
+      if (!txt) return allowAuto ? 'auto' : 'en';
+      if (txt.toLowerCase() === 'auto') return allowAuto ? 'auto' : 'en';
+      if (txt.toLowerCase() === 'x-pseudo') return 'x-pseudo';
+      if (!/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(txt)) return allowAuto ? 'auto' : 'en';
+      const parts = txt.split('-');
+      parts[0] = parts[0].toLowerCase();
+      for (let i = 1; i < parts.length; i += 1) {
+        if (/^[A-Za-z]{4}$/.test(parts[i])) {
+          parts[i] = parts[i].charAt(0).toUpperCase() + parts[i].slice(1).toLowerCase();
+        } else if (/^(?:[A-Za-z]{2}|[0-9]{3})$/.test(parts[i])) {
+          parts[i] = parts[i].toUpperCase();
+        } else {
+          parts[i] = parts[i].toLowerCase();
+        }
+      }
+      return parts.join('-');
+    }
+
+    function _normIdleClockFormat(raw){
+      const txt = String(raw ?? '').trim().toLowerCase();
+      return IDLE_CLOCK_FORMATS.has(txt) ? txt : 'auto';
+    }
+
+    function _isIdleRtl(locale){
+      const norm = _normIdleLocale(locale, false);
+      if (!norm || norm === 'x-pseudo') return false;
+      const supported = Array.isArray(__i18nState.supported) ? __i18nState.supported : [];
+      const found = supported.find((item) => item && String(item.code || '').toLowerCase() === norm.toLowerCase());
+      if (found && (found.dir === 'rtl' || found.dir === 'ltr')) return found.dir === 'rtl';
+      const parts = norm.split('-');
+      if (IDLE_RTL_LANGS.has(parts[0])) return true;
+      if (parts.length > 1 && IDLE_RTL_SCRIPTS.has(parts[1])) return true;
+      return false;
+    }
+
+    const __bootI18n = (window.RELAYTV_I18N && typeof window.RELAYTV_I18N === 'object') ? window.RELAYTV_I18N : {};
+    const __i18nState = {
+      locale: _normIdleLocale(__bootI18n.locale || 'en', false),
+      catalogLocale: _normIdleLocale(__bootI18n.catalog_locale || __bootI18n.locale || 'en', false),
+      clockFormat: _normIdleClockFormat(__bootI18n.clock_format),
+      assetVersion: String(__bootI18n.asset_version || ''),
+      supported: Array.isArray(__bootI18n.supported) ? __bootI18n.supported : [{code:'en', dir:'ltr'}],
+      messages: Object.assign({}, (__bootI18n.messages && typeof __bootI18n.messages === 'object') ? __bootI18n.messages : {}),
+      fallbackMessages: {},
+      catalogCache: new Map(),
+      pluralCache: new Map(),
+      rev: 0,
+    };
+    if (__i18nState.catalogLocale === 'en') {
+      __i18nState.fallbackMessages = Object.assign({}, __i18nState.messages);
+    }
+    if (Object.keys(__i18nState.messages).length) {
+      __i18nState.catalogCache.set(__i18nState.catalogLocale, Object.assign({}, __i18nState.messages));
+    }
+
+    function _idleIntlLocale(){
+      return (!__i18nState.locale || __i18nState.locale === 'x-pseudo') ? 'en' : __i18nState.locale;
+    }
+
+    function _idlePluralCat(locale, count){
+      const loc = (!locale || locale === 'x-pseudo') ? 'en' : locale;
+      let pr = __i18nState.pluralCache.get(loc);
+      if (!pr) {
+        try { pr = new Intl.PluralRules(loc); } catch (_e) { pr = new Intl.PluralRules('en'); }
+        __i18nState.pluralCache.set(loc, pr);
+      }
+      try { return pr.select(count); } catch (_e) { return count === 1 ? 'one' : 'other'; }
+    }
+
+    function _idleT(key, vars){
+      if (!key) return '';
+      const active = __i18nState.messages || {};
+      const fallback = __i18nState.fallbackMessages || {};
+      let tmpl = null;
+      if (vars && typeof vars === 'object' && typeof vars.count === 'number' && Number.isFinite(vars.count)) {
+        const cat = _idlePluralCat(__i18nState.locale, vars.count);
+        tmpl = active[`${key}_${cat}`] || active[`${key}_other`] || active[key];
+        if (!tmpl) {
+          const enCat = _idlePluralCat('en', vars.count);
+          tmpl = fallback[`${key}_${enCat}`] || fallback[`${key}_other`] || fallback[key];
+        }
+      } else {
+        tmpl = active[key] || fallback[key] || null;
+      }
+      if (typeof tmpl !== 'string' || !tmpl) return key;
+      if (!vars || typeof vars !== 'object' || !tmpl.includes('{')) return tmpl;
+      return tmpl.replace(/\{([A-Za-z0-9_]+)\}/g, (full, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : full
+      ));
+    }
+
+    function _matchIdleCatalogCode(locale){
+      const norm = _normIdleLocale(locale, false);
+      if (norm === 'x-pseudo') return 'x-pseudo';
+      const supported = Array.isArray(__i18nState.supported) ? __i18nState.supported : [];
+      const byLower = new Map();
+      const byBase = new Map();
+      for (const entry of supported) {
+        const code = _normIdleLocale(entry && entry.code, false);
+        if (!code) continue;
+        byLower.set(code.toLowerCase(), code);
+        const base = code.split('-')[0].toLowerCase();
+        if (!byBase.has(base)) byBase.set(base, code);
+      }
+      const parts = norm.split('-');
+      const candidates = [norm];
+      if (parts.length > 2) candidates.push(`${parts[0]}-${parts[1]}`);
+      candidates.push(parts[0]);
+      for (const cand of candidates) {
+        const hit = byLower.get(cand.toLowerCase());
+        if (hit) return hit;
+      }
+      return byBase.get(parts[0].toLowerCase()) || 'en';
+    }
+
+    async function _fetchIdleCatalog(code){
+      if (__i18nState.catalogCache.has(code)) return __i18nState.catalogCache.get(code);
+      const qs = __i18nState.assetVersion ? `?v=${encodeURIComponent(__i18nState.assetVersion)}` : '';
+      const res = await fetch(`/static/locales/${encodeURIComponent(code)}.json${qs}`, {cache:'default'});
+      if (!res.ok) throw new Error(`locale ${code} ${res.status}`);
+      const data = await res.json();
+      if (data && typeof data === 'object') {
+        __i18nState.catalogCache.set(code, Object.assign({}, data));
+        return data;
+      }
+      return null;
+    }
+
+    function _applyIdleStaticChrome(){
+      const metaEl = document.getElementById('idleFooterMeta');
+      const subtitle = _idleT('tv.idle.dashboard_subtitle');
+      if (metaEl && metaEl.textContent !== subtitle) metaEl.textContent = subtitle;
+      const qrImg = document.getElementById('idleQrImg');
+      const qrAlt = _idleT('tv.idle.scan_qr_alt');
+      if (qrImg && qrImg.getAttribute('alt') !== qrAlt) qrImg.setAttribute('alt', qrAlt);
+    }
+
+    async function _syncIdleLocale(settings){
+      const rawLoc = settings && settings.locale !== undefined ? settings.locale : 'auto';
+      const pref = _normIdleLocale(rawLoc, true);
+      const nextLocale = pref === 'auto' ? 'en' : pref;
+      const nextClock = _normIdleClockFormat(settings && settings.clock_format);
+      const nextCatalog = _matchIdleCatalogCode(nextLocale);
+      if (
+        nextLocale === __i18nState.locale
+        && nextClock === __i18nState.clockFormat
+        && nextCatalog === __i18nState.catalogLocale
+      ) {
+        return;
+      }
+      try {
+        if (!Object.keys(__i18nState.fallbackMessages).length && nextCatalog !== 'en') {
+          const enData = await _fetchIdleCatalog('en');
+          if (enData) __i18nState.fallbackMessages = Object.assign({}, enData);
+        }
+        const catData = await _fetchIdleCatalog(nextCatalog);
+        if (catData) {
+          __i18nState.messages = Object.assign({}, __i18nState.fallbackMessages, catData);
+          if (nextCatalog === 'en') __i18nState.fallbackMessages = Object.assign({}, catData);
+          __i18nState.catalogLocale = nextCatalog;
+        }
+      } catch (_e) {
+        if (nextLocale === 'x-pseudo') {
+          // Pseudo-locale is gated off on production servers; fall back to English cleanly.
+          __i18nState.locale = 'en';
+        }
+      }
+      if (!(nextLocale === 'x-pseudo' && __i18nState.catalogLocale !== 'x-pseudo')) {
+        __i18nState.locale = nextLocale;
+      }
+      __i18nState.clockFormat = nextClock;
+      __i18nState.rev += 1;
+      const dir = _isIdleRtl(__i18nState.locale) ? 'rtl' : 'ltr';
+      if (document.documentElement) {
+        document.documentElement.lang = __i18nState.locale;
+        document.documentElement.dir = dir;
+      }
+      if (window.RELAYTV_I18N && typeof window.RELAYTV_I18N === 'object') {
+        window.RELAYTV_I18N.locale = __i18nState.locale;
+        window.RELAYTV_I18N.dir = dir;
+        window.RELAYTV_I18N.clock_format = __i18nState.clockFormat;
+        window.RELAYTV_I18N.messages = __i18nState.messages;
+      }
+      _applyIdleStaticChrome();
+      tick();
+    }
+
     function _serverClockDate(){
       return new Date(Date.now() + CLOCK_SKEW_MS + (CLOCK_OFFSET_MINUTES * 60000));
     }
     function _fmtClockTime(date){
-      const h24 = date.getUTCHours();
-      const h12 = (h24 % 12) || 12;
-      const min = String(date.getUTCMinutes()).padStart(2,'0');
-      const ampm = h24 >= 12 ? 'PM' : 'AM';
-      return `${h12}:${min} ${ampm}`;
+      const deviceLocale = _idleIntlLocale();
+      const fmt = __i18nState.clockFormat;
+      const opts = {
+        timeZone: 'UTC',
+        hour: fmt === '24h' ? '2-digit' : 'numeric',
+        minute: '2-digit',
+      };
+      if (fmt === '12h') opts.hour12 = true;
+      else if (fmt === '24h') opts.hour12 = false;
+      try {
+        return new Intl.DateTimeFormat(deviceLocale, opts).format(date);
+      } catch (_e) {
+        const h24 = date.getUTCHours();
+        const min = String(date.getUTCMinutes()).padStart(2, '0');
+        if (fmt === '24h') return `${String(h24).padStart(2, '0')}:${min}`;
+        const h12 = (h24 % 12) || 12;
+        return `${h12}:${min} ${h24 >= 12 ? 'PM' : 'AM'}`;
+      }
     }
     function _fmtClockDate(date){
-      const dow = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][date.getUTCDay()];
-      const mon = ['January','February','March','April','May','June','July','August','September','October','November','December'][date.getUTCMonth()];
-      return `${dow}, ${mon} ${date.getUTCDate()}`;
+      const deviceLocale = _idleIntlLocale();
+      try {
+        return new Intl.DateTimeFormat(deviceLocale, {
+          timeZone: 'UTC',
+          weekday: 'long',
+          month: 'long',
+          day: 'numeric',
+        }).format(date);
+      } catch (_e) {
+        return date.toISOString().slice(0, 10);
+      }
     }
     function tick(){
       const d=_serverClockDate();
@@ -1857,6 +2152,7 @@ def _idle_html() -> str:
         dateEl.textContent = dateStr;
       }
     }
+    _applyIdleStaticChrome();
     setInterval(tick,1000); tick();
 
     function _applyIdleQrSizing(px){
@@ -1943,22 +2239,24 @@ def _idle_html() -> str:
 
     function wxAssetImg(code, isDay, className='weatherIcon'){
       const asset = wxCodeToAsset(code, isDay);
-      const label = wxCodeToLabel(code);
+      const label = escIdleHtml(wxCodeToLabel(code));
       const theme = wxTheme();
       return `<img class="${className}" src="/pwa/weather/${asset}?theme=${encodeURIComponent(theme)}" alt="${label}" loading="lazy" decoding="async"/>`;
     }
 
     function wxCodeToLabel(code){
-      if (code === 0) return 'Clear';
-      if ([1,2].includes(code)) return 'Partly cloudy';
-      if (code === 3) return 'Overcast';
-      if ([45,48].includes(code)) return 'Fog';
-      if ([51,53,55,56,57].includes(code)) return 'Drizzle';
-      if ([61,63,65,80,81,82].includes(code)) return 'Rain';
-      if ([66,67].includes(code)) return 'Freezing rain';
-      if ([71,73,75,77,85,86].includes(code)) return 'Snow';
-      if ([95,96,99].includes(code)) return 'Thunderstorm';
-      return 'Mixed';
+      const num = Number(code);
+      if (!Number.isFinite(num) || num < 0) return _idleT('tv.weather.weather_unavailable');
+      if (num === 0) return _idleT('tv.weather.clear');
+      if ([1,2].includes(num)) return _idleT('tv.weather.partly_cloudy');
+      if (num === 3) return _idleT('tv.weather.overcast');
+      if ([45,48].includes(num)) return _idleT('tv.weather.fog');
+      if ([51,53,55,56,57].includes(num)) return _idleT('tv.weather.drizzle');
+      if ([61,63,65,80,81,82].includes(num)) return _idleT('tv.weather.rain');
+      if ([66,67].includes(num)) return _idleT('tv.weather.freezing_rain');
+      if ([71,73,75,77,85,86].includes(num)) return _idleT('tv.weather.snow');
+      if ([95,96,99].includes(num)) return _idleT('tv.weather.thunderstorm');
+      return _idleT('tv.weather.mixed');
     }
 
     async function fetchWeather(settings){
@@ -1995,7 +2293,7 @@ def _idle_html() -> str:
       const w = settings?.weather || {};
       const location = String(w.location_name || '').trim();
       const hasCurrent = !!(weatherData && weatherData.current);
-      return `${weatherSignature(settings)}|${location}|${__weatherCacheAt}|${hasCurrent ? '1' : '0'}`;
+      return `${weatherSignature(settings)}|${location}|${__weatherCacheAt}|${hasCurrent ? '1' : '0'}|${__i18nState.locale}|${__i18nState.clockFormat}|${__i18nState.rev}`;
     }
 
     async function weatherForIdle(settings){
@@ -2038,11 +2336,21 @@ def _idle_html() -> str:
       ));
     }
 
+    function _fmtForecastWeekday(isoDate){
+      const d = new Date(`${isoDate}T00:00:00Z`);
+      if (!Number.isFinite(d.getTime())) return '--';
+      try {
+        return new Intl.DateTimeFormat(_idleIntlLocale(), {timeZone: 'UTC', weekday: 'short'}).format(d);
+      } catch (_e) {
+        return d.toLocaleDateString([], {timeZone: 'UTC', weekday: 'short'});
+      }
+    }
+
     function renderWeatherCard(heroCard, forecastCard, panel, settings, weatherData){
       const wset = settings?.weather || {};
       const unitSym = (wset.units === 'metric') ? '°C' : '°F';
       if (!weatherData || !weatherData.current){
-        heroCard.innerHTML = `<div class="cardTitle">Weather</div><div class="cardDesc">Live forecast unavailable</div><div class="cardValue">${wxAssetImg(-1, true, "weatherIcon")} --</div>`;
+        heroCard.innerHTML = `<div class="cardTitle">${escIdleHtml(_idleT('tv.weather.unknown'))}</div><div class="cardDesc">${escIdleHtml(_idleT('tv.weather.live_forecast_unavailable'))}</div><div class="cardValue">${wxAssetImg(-1, true, "weatherIcon")} --</div>`;
         forecastCard.innerHTML = '';
         return;
       }
@@ -2066,10 +2374,14 @@ def _idle_html() -> str:
       const windUnit = (wset.units === 'metric') ? 'km/h' : 'mph';
       const safeTemp = Number.isFinite(temp) ? `${Math.round(temp)}${unitSym}` : '--';
       const safeFeels = Number.isFinite(feelsLike) ? `${Math.round(feelsLike)}${unitSym}` : '--';
-      const safeWind = Number.isFinite(windNow) ? `${Math.round(windNow)} ${windUnit}` : '--';
+      const feelsCopy = escIdleHtml(_idleT('tv.weather.feels_like', {temp: safeFeels}));
+      const windCopy = escIdleHtml(
+        Number.isFinite(windNow)
+          ? _idleT('tv.weather.wind', {speed: Math.round(windNow), unit: windUnit})
+          : _idleT('tv.weather.wind', {speed: '--', unit: ''}).trim()
+      );
       const forecast = times.slice(0, days).map((t, i) => {
-        const d = new Date(`${t}T00:00:00`);
-        const dow = escIdleHtml(Number.isFinite(d.getTime()) ? d.toLocaleDateString([], {weekday:'short'}) : '--');
+        const dow = escIdleHtml(_fmtForecastWeekday(t));
         const lo = Number(mins[i]);
         const hi = Number(maxs[i]);
         const c = Number(codes[i]);
@@ -2077,22 +2389,25 @@ def _idle_html() -> str:
         const wind = Number(winds[i]);
         const condLabel = escIdleHtml(wxCodeToLabel(c));
         const range = `${Number.isFinite(hi) ? Math.round(hi) : '--'}${unitSym}/${Number.isFinite(lo) ? Math.round(lo) : '--'}${unitSym}`;
-        return `<div class="weatherDay"><div class="weatherDow">${dow}</div><div class="weatherCond">${wxAssetImg(c, true)}<div class="weatherLabel">${condLabel}</div></div><div class="weatherRange">${range}</div><div class="weatherDatapoint rain">Rain ${Number.isFinite(rain) ? Math.round(rain) + '%' : '--'}</div><div class="weatherDatapoint wind">Wind ${Number.isFinite(wind) ? Math.round(wind) + ' ' + windUnit : '--'}</div></div>`;
+        const rainText = escIdleHtml(Number.isFinite(rain) ? _idleT('tv.weather.rain_chance', {percent: Math.round(rain)}) : '--');
+        const windText = escIdleHtml(Number.isFinite(wind) ? _idleT('tv.weather.wind', {speed: Math.round(wind), unit: windUnit}) : '--');
+        return `<div class="weatherDay"><div class="weatherDow">${dow}</div><div class="weatherCond">${wxAssetImg(c, true)}<div class="weatherLabel">${condLabel}</div></div><div class="weatherRange" dir="ltr">${range}</div><div class="weatherDatapoint rain">${rainText}</div><div class="weatherDatapoint wind">${windText}</div></div>`;
       }).join('');
       heroCard.innerHTML = `
         <div class="weatherHero">
           <div class="weatherNow">
             <div class="wxHero">${icon}</div>
             <div class="weatherCurrent">
-              <div class="weatherTemp">${safeTemp}</div>
+              <div class="weatherTemp" dir="ltr">${safeTemp}</div>
               <div class="weatherSummary">${escIdleHtml(wxCodeToLabel(code))}</div>
-              <div class="cardDesc">${location || 'Open-Meteo local forecast'}</div>
-              <div class="weatherMeta"><span><b>Feels</b> ${safeFeels}</span><span><b>Wind</b> ${safeWind}</span></div>
+              <div class="cardDesc">${location || escIdleHtml(_idleT('tv.weather.local_forecast'))}</div>
+              <div class="weatherMeta"><span>${feelsCopy}</span><span>${windCopy}</span></div>
             </div>
           </div>
         </div>
       `;
-      forecastCard.innerHTML = `<div class="weatherDays">${forecast || '<div class="weatherDay"><div class="weatherDow">--</div><img class="weatherIcon" src="/pwa/weather/not-available.svg" alt="Unavailable"/><div class="weatherRange">--</div></div>'}</div>`;
+      const unavailAlt = escIdleHtml(_idleT('tv.weather.weather_unavailable'));
+      forecastCard.innerHTML = `<div class="weatherDays">${forecast || `<div class="weatherDay"><div class="weatherDow">--</div><img class="weatherIcon" src="/pwa/weather/not-available.svg" alt="${unavailAlt}"/><div class="weatherRange">--</div></div>`}</div>`;
     }
 
     function renderPanels(cfg, settings, weatherData){
@@ -2119,7 +2434,7 @@ def _idle_html() -> str:
 
     async function getSettings(){
       const now = Date.now();
-      if (__cachedSettings && (now - __cachedSettingsAt) < 20000) {
+      if (__cachedSettings && (now - __cachedSettingsAt) < 4000) {
         return __cachedSettings;
       }
       try {
@@ -2133,6 +2448,7 @@ def _idle_html() -> str:
     async function refresh(){
       try{
         const [settings, stRes] = await Promise.all([getSettings(), fetch('/status',{cache:'no-store'})]);
+        await _syncIdleLocale(settings);
         const st=await stRes.json();
         const name = (settings.device_name || st.device_name || 'RelayTV');
         const dn = document.getElementById('idleDeviceName');
@@ -2150,12 +2466,14 @@ def _idle_html() -> str:
         // Only live sessions may say Now Playing; a retained item after close
         // is "Ended", not something still on the screen.
         const sessState = String(st.state || '').trim().toLowerCase();
-        const npTitle = np ? String(np.title || np.url || 'Playing') : '';
-        let nowText = 'Idle';
+        const npTitle = np ? String(np.title || np.url || _idleT('remote.play')) : '';
+        let nowText = _idleT('tv.idle.status_idle');
         if (np && (st.playing || st.paused || sessState === 'playing' || sessState === 'paused')) {
-          nowText = `${(st.paused || sessState === 'paused') ? 'Paused' : 'Now Playing'}: ${npTitle}`;
+          nowText = (st.paused || sessState === 'paused')
+            ? _idleT('tv.idle.status_paused', {title: npTitle})
+            : _idleT('tv.idle.status_now_playing', {title: npTitle});
         } else if (np && sessState === 'closed') {
-          nowText = `Ended: ${npTitle}`;
+          nowText = _idleT('tv.idle.status_ended', {title: npTitle});
         }
         const nowEl = document.getElementById('now');
         if (nowEl && nowEl.textContent !== nowText) {
@@ -2170,7 +2488,7 @@ def _idle_html() -> str:
 
 
 _X11_OVERLAY_HTML = r"""<!doctype html>
-<html>
+<html lang="__HTML_LANG__" dir="__HTML_DIR__">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -2359,7 +2677,7 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
     }
     .toastTile svg{width:var(--toast-icon-size);height:var(--toast-icon-size);display:block;overflow:visible;}
 
-    .tContent{display:flex;flex-direction:column;justify-content:center;gap:var(--toast-text-gap);min-width:0;flex:1 1 auto;padding-right:var(--toast-content-pad-right);}
+    .tContent{display:flex;flex-direction:column;justify-content:center;gap:var(--toast-text-gap);min-width:0;flex:1 1 auto;padding-inline-end:var(--toast-content-pad-right);}
     .tTitle{
       font-size:var(--toast-title-font);
       font-weight:600;
@@ -2421,6 +2739,7 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
 
   <script src="/static/ui/realtime_transport.js?v=__UI_ASSET_V__"></script>
   <script>
+    window.RELAYTV_I18N = __I18N_BOOTSTRAP__;
     const $ = (id)=>document.getElementById(id);
     let _toastSvgSeq = 0;
     function buildToastIconSvg(iconKey, level){
@@ -2695,13 +3014,38 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
       'playback failed': 'Playback Failed',
     };
 
+    function _overlayI18nText(key, fallback){
+      try{
+        const boot = (typeof globalThis !== 'undefined' && globalThis && globalThis.RELAYTV_I18N) ? globalThis.RELAYTV_I18N : null;
+        const val = boot && boot.messages && boot.messages[key];
+        if(typeof val === 'string' && val) return val;
+      }catch(_e){}
+      return fallback;
+    }
+
+    function _overlayTextDir(){
+      try{
+        const boot = (typeof globalThis !== 'undefined' && globalThis && globalThis.RELAYTV_I18N) ? globalThis.RELAYTV_I18N : null;
+        if(boot && (boot.dir === 'rtl' || boot.dir === 'ltr')) return boot.dir;
+        if(typeof document !== 'undefined' && document && document.documentElement && document.documentElement.dir){
+          return document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr';
+        }
+      }catch(_e){}
+      return '';
+    }
+
     function resolveToastCopy(msg){
       const explicitTitle = String(msg?.title || '').trim();
       const rawText = String(msg?.text || '').trim();
       if(explicitTitle){
         return {title: explicitTitle, body: rawText === explicitTitle ? '' : rawText};
       }
-      if(!rawText) return {title: '', body: ''};
+      if(!rawText){
+        if(String(msg?.image_url || '').trim()){
+          return {title: _overlayI18nText('tv.toast.image_fallback', '[image]'), body: ''};
+        }
+        return {title: '', body: ''};
+      }
       if(rawText.includes('\n')){
         const lines = rawText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
         if(lines.length >= 2){
@@ -2709,7 +3053,7 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
         }
         return {title: lines[0] || rawText, body: ''};
       }
-      const colonMatch = /^([A-Za-z][A-Za-z0-9 /_-]{2,28}):\s+(.+)$/.exec(rawText);
+      const colonMatch = /^(\[?\p{L}[^\n:：]{1,48}?)\s*(?::\s+|：\s*)(.+)$/u.exec(rawText);
       if(colonMatch){
         const rawPrefix = colonMatch[1].trim();
         const mapped = _knownPrefixTitles[rawPrefix.toLowerCase()] || rawPrefix;
@@ -2735,6 +3079,8 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
         const level = String(msg.level || 'info').toLowerCase();
         const levelCls = level === 'success' ? 'success' : level === 'warn' ? 'warn' : level === 'error' ? 'error' : '';
         el.className = levelCls ? `toast ${levelCls}` : 'toast';
+        const toastDir = (msg && (msg.dir === 'rtl' || msg.dir === 'ltr')) ? msg.dir : _overlayTextDir();
+        if(toastDir) el.dir = toastDir;
 
         const top = document.createElement('div');
         top.className = 'toastTop';
@@ -3384,7 +3730,11 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
 @router.get("/x11/overlay")
 def x11_overlay_page():
     """Transparent X11 overlay page (hidden while playing; toast-capable)."""
+    html_lang, html_dir, i18n_payload = _tv_i18n_bootstrap()
     html = _X11_OVERLAY_HTML
+    html = html.replace("__HTML_LANG__", _escape_html_attr(html_lang))
+    html = html.replace("__HTML_DIR__", _escape_html_attr(html_dir))
+    html = html.replace("__I18N_BOOTSTRAP__", _inline_script_json(i18n_payload))
     html = html.replace("__PLAYBACK_NOTIFY_FADE_MS__", str(_playback_notification_fade_ms()))
     html = html.replace(
         "__PLAYBACK_NOTIFY_DISPLAY_SEC__", str(_playback_notification_display_sec())
@@ -3406,9 +3756,21 @@ def x11_overlay_page():
 
 @router.get("/idle")
 def idle_page():
-    html = _idle_html().replace(
+    html_lang, html_dir, i18n_payload = _tv_i18n_bootstrap()
+    messages = i18n_payload.get("messages") if isinstance(i18n_payload.get("messages"), dict) else {}
+    status_text = str(messages.get("tv.idle.status_idle") or "Idle")
+    subtitle_text = str(messages.get("tv.idle.dashboard_subtitle") or "RelayTV Idle Dashboard")
+    qr_alt_text = str(messages.get("tv.idle.scan_qr_alt") or "QR code to open RelayTV remote")
+    html = _idle_html()
+    html = html.replace("__HTML_LANG__", _escape_html_attr(html_lang))
+    html = html.replace("__HTML_DIR__", _escape_html_attr(html_dir))
+    html = html.replace("__I18N_BOOTSTRAP__", _inline_script_json(i18n_payload))
+    html = html.replace("__IDLE_STATUS_TEXT__", _escape_html_attr(status_text))
+    html = html.replace("__IDLE_SUBTITLE_TEXT__", _escape_html_attr(subtitle_text))
+    html = html.replace("__IDLE_QR_ALT__", _escape_html_attr(qr_alt_text))
+    html = html.replace(
         "__IDLE_CATALOG__",
-        _json.dumps(_idle_panel_catalog(), separators=(",", ":"), ensure_ascii=False),
+        _inline_script_json(_idle_panel_catalog()),
     )
     now = datetime.datetime.now().astimezone()
     offset_minutes = int((now.utcoffset() or datetime.timedelta(0)).total_seconds() // 60)
