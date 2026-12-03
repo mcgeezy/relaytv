@@ -86,7 +86,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `MPV_AUDIO_DEVICE` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `MPV_DEBUG` | `player.py`<br>`qt_shell_app.py` | - | child process input |
 | `MPV_EXTRA_ARGS` | `player.py` | - | static env |
-| `MPV_IPC_PATH` | `player.py`<br>`qt_shell_app.py`<br>`routes/__init__.py` | - | child process input |
+| `MPV_IPC_PATH` | `player.py`<br>`qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
 | `MPV_LOG_FILE` | `player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_ACCESS_LOG` | `debug.py` | - | static env |
 | `RELAYTV_ACCESS_LOG_HOT_PATHS` | `debug.py` | - | static env |
@@ -127,7 +127,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_HISTORY_FILE` | `state.py` | - | static env |
 | `RELAYTV_HISTORY_LIMIT` | `state.py` | - | static env |
 | `RELAYTV_HOST_PROFILE` | `container_entrypoint.py` | - | pre-app entrypoint |
-| `RELAYTV_HOST_SESSION_TYPE` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_app.py`<br>`routes/__init__.py` | - | child process input, entrypoint input |
+| `RELAYTV_HOST_SESSION_TYPE` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input, entrypoint input |
 | `RELAYTV_I18N_PSEUDO` | `i18n.py` | - | static env |
 | `RELAYTV_IDLE_BROWSER` | `player.py` | - | static env |
 | `RELAYTV_IDLE_DASHBOARD_ENABLED` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py`<br>`x11_overlay.py` | `main.py`<br>`routes/settings.py` | settings bus |
@@ -196,7 +196,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_JELLYFIN_WS_RETRY_MAX_SEC` | `integrations/jellyfin_ws.py` | - | static env |
 | `RELAYTV_LOCALE` | `config.py`<br>`i18n.py`<br>`main.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_LOGO_IMAGE` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_LOGO_PATH` | `routes/__init__.py`<br>`routes/assets.py` | - | static env |
+| `RELAYTV_LOGO_PATH` | `routes/assets.py`<br>`routes/idle.py` | - | static env |
 | `RELAYTV_LOG_LEVEL` | `debug.py` | - | static env |
 | `RELAYTV_MDNS_BROWSE_ENABLED` | `discovery_mdns.py` | - | static env |
 | `RELAYTV_MDNS_BROWSE_REFRESH_SEC` | `discovery_mdns.py` | - | static env |
@@ -206,7 +206,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_MDNS_INSTANCE_SUFFIX` | `discovery_mdns.py` | - | static env |
 | `RELAYTV_MDNS_SERVER` | `discovery_mdns.py` | - | static env |
 | `RELAYTV_MDNS_SERVICE_TYPE` | `discovery_mdns.py` | - | static env |
-| `RELAYTV_MODE` | `container_entrypoint.py`<br>`player.py`<br>`routes/__init__.py` | `container_entrypoint.py` | entrypoint input |
+| `RELAYTV_MODE` | `container_entrypoint.py`<br>`player.py`<br>`routes/capabilities.py` | `container_entrypoint.py` | entrypoint input |
 | `RELAYTV_MPV_AUTO_TUNE` | `player.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRIES` | `player.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC` | `player.py` | - | static env |
@@ -223,17 +223,17 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_NATURAL_IDLE_ENSURE_DELAY_SEC` | `player.py` | - | static env |
 | `RELAYTV_NATURAL_IDLE_SETTLE_SEC` | `player.py` | - | static env |
 | `RELAYTV_OVERLAY_CLICKTHROUGH` | `overlay_app.py`<br>`x11_overlay.py` | - | child process input |
-| `RELAYTV_OVERLAY_DEBUG_BG` | `routes/__init__.py` | - | static env |
+| `RELAYTV_OVERLAY_DEBUG_BG` | `routes/overlay.py` | - | static env |
 | `RELAYTV_OVERLAY_LOG` | `x11_overlay.py` | - | static env |
-| `RELAYTV_OVERLAY_OSD_DEBUG` | `player.py`<br>`routes/__init__.py` | - | static env |
-| `RELAYTV_OVERLAY_TOAST_IMAGES` | `routes/__init__.py` | - | static env |
+| `RELAYTV_OVERLAY_OSD_DEBUG` | `player.py`<br>`routes/overlay.py` | - | static env |
+| `RELAYTV_OVERLAY_TOAST_IMAGES` | `routes/overlay.py` | - | static env |
 | `RELAYTV_OVERLAY_URL` | `overlay_app.py` | - | child process input |
 | `RELAYTV_PEERS_FILE` | `peers.py` | - | static env |
 | `RELAYTV_PI_GENERATION` | `video_profile.py` | - | static env |
 | `RELAYTV_PLAYBACK_END_MARGIN_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_IDLE_CONFIRM_SEC` | `player.py` | - | static env |
-| `RELAYTV_PLAYBACK_NOTIFY_DISPLAY_SEC` | `routes/__init__.py` | - | static env |
-| `RELAYTV_PLAYBACK_NOTIFY_FADE_MS` | `routes/__init__.py` | - | static env |
+| `RELAYTV_PLAYBACK_NOTIFY_DISPLAY_SEC` | `routes/overlay.py` | - | static env |
+| `RELAYTV_PLAYBACK_NOTIFY_FADE_MS` | `routes/overlay.py` | - | static env |
 | `RELAYTV_PLAYBACK_RUNTIME_GAP_CONFIRM_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_START_TIMEOUT_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_TRANSITION_SEC` | `player.py` | - | static env |
@@ -257,16 +257,16 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_QT_LIBMPV` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_QT_LIBMPV_FRAME_MS` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_QT_LIBMPV_TOPLEVEL_OVERLAY` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_NATIVE_IDLE` | `qt_shell_app.py`<br>`routes/__init__.py` | - | child process input |
+| `RELAYTV_QT_NATIVE_IDLE` | `qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
 | `RELAYTV_QT_NATIVE_IDLE_TOPLEVEL` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_NATIVE_TOASTS` | `qt_shell_app.py`<br>`routes/__init__.py` | - | child process input |
+| `RELAYTV_QT_NATIVE_TOASTS` | `qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
 | `RELAYTV_QT_NATIVE_TOASTS_TOPLEVEL` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_OVERLAY_ENABLED` | `qt_shell_app.py`<br>`routes/__init__.py` | - | child process input |
+| `RELAYTV_QT_OVERLAY_ENABLED` | `qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
 | `RELAYTV_QT_OVERLAY_HEADLESS` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_QT_OVERLAY_MAX_RSS_MB` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_OVERLAY_SOFTWARE` | `overlay_app.py`<br>`qt_shell_app.py`<br>`routes/__init__.py` | - | child process input |
+| `RELAYTV_QT_OVERLAY_SOFTWARE` | `overlay_app.py`<br>`qt_shell_app.py`<br>`routes/overlay.py` | - | child process input |
 | `RELAYTV_QT_OVERLAY_TOPLEVEL` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_OVERLAY_URL` | `player.py`<br>`qt_shell_app.py`<br>`routes/__init__.py` | - | child process input |
+| `RELAYTV_QT_OVERLAY_URL` | `player.py`<br>`qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
 | `RELAYTV_QT_OVERLAY_WATCHDOG` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_QT_OVERLAY_WATCHDOG_INTERVAL_MS` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_QT_RESOLVE_PRESTOP` | `player.py` | - | static env |
@@ -282,7 +282,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_QT_SHELL_FD_CRITICAL_THRESHOLD` | `player.py` | - | static env |
 | `RELAYTV_QT_SHELL_FD_LIMIT` | `player.py` | - | static env |
 | `RELAYTV_QT_SHELL_FD_WARN_THRESHOLD` | `player.py` | - | static env |
-| `RELAYTV_QT_SHELL_MODULE` | `container_entrypoint.py`<br>`player.py`<br>`routes/__init__.py` | - | entrypoint input |
+| `RELAYTV_QT_SHELL_MODULE` | `container_entrypoint.py`<br>`player.py`<br>`routes/capabilities.py` | - | entrypoint input |
 | `RELAYTV_QT_SHELL_MPV_ARGS` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input, entrypoint input |
 | `RELAYTV_QT_SHELL_SUPERVISOR` | `player.py` | - | static env |
 | `RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC` | `player.py` | - | static env |
@@ -297,14 +297,14 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_QUEUE_HANDOFF_SUPPRESS_SEC` | `player.py` | - | static env |
 | `RELAYTV_QUEUE_PREFETCH_PROVIDERS` | `player.py` | - | static env |
 | `RELAYTV_QUEUE_PREFETCH_TTL_SEC` | `player.py` | - | static env |
-| `RELAYTV_QUEUE_TOAST_LIGHTWEIGHT_WAIT_SEC` | `routes/__init__.py` | - | static env |
-| `RELAYTV_QUEUE_TOAST_METADATA_WAIT_SEC` | `routes/__init__.py` | - | static env |
+| `RELAYTV_QUEUE_TOAST_LIGHTWEIGHT_WAIT_SEC` | `routes/overlay.py` | - | static env |
+| `RELAYTV_QUEUE_TOAST_METADATA_WAIT_SEC` | `routes/overlay.py` | - | static env |
 | `RELAYTV_RESOLVER_LOG_LEVEL` | `debug.py` | - | static env |
 | `RELAYTV_RESOLVE_PLAYBACK_TRANSITION_SEC` | `player.py` | - | static env |
 | `RELAYTV_RTSP_TRANSPORT` | `player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_SEAMLESS_REPLACE_RETRIES` | `player.py` | - | static env |
 | `RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC` | `player.py` | - | static env |
-| `RELAYTV_SEEK_TRANSITION_HOLD_SEC` | `routes/__init__.py` | - | static env |
+| `RELAYTV_SEEK_TRANSITION_HOLD_SEC` | `routes/_shared.py` | - | static env |
 | `RELAYTV_SEERR_API_KEY` | `config.py`<br>`integrations/seerr_client.py`<br>`main.py`<br>`routes/settings.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_SEERR_ENABLED` | `config.py`<br>`integrations/seerr_client.py`<br>`main.py`<br>`routes/settings.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_SEERR_REQUEST_MODE` | `config.py`<br>`integrations/seerr_client.py`<br>`main.py`<br>`routes/settings.py` | `main.py`<br>`routes/settings.py` | settings bus |
@@ -325,7 +325,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_SPLASH_X11` | `player.py` | - | static env |
 | `RELAYTV_STATE_DIR` | `state.py` | - | static env |
 | `RELAYTV_STATIC_DIR` | `i18n.py`<br>`routes/assets.py` | - | static env |
-| `RELAYTV_STATUS_INCLUDE_MPV_LOG` | `routes/__init__.py` | - | static env |
+| `RELAYTV_STATUS_INCLUDE_MPV_LOG` | `routes/status.py` | - | static env |
 | `RELAYTV_SUB_LANG` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_THUMB_DIR` | `qt_shell_app.py`<br>`thumb_cache.py` | - | child process input |
 | `RELAYTV_THUMB_FAILURE_BACKOFF_SEC` | `thumb_cache.py` | - | static env |
@@ -349,10 +349,10 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_UPLOAD_PROGRESSIVE_MP4_READY_MB` | `upload_store.py` | - | static env |
 | `RELAYTV_UPLOAD_PROGRESSIVE_WEBM_READY_MB` | `upload_store.py` | - | static env |
 | `RELAYTV_UPLOAD_RETENTION_HOURS` | `config.py`<br>`main.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
-| `RELAYTV_VIDEO_MODE` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/__init__.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`player.py`<br>`routes/settings.py` | settings bus |
+| `RELAYTV_VIDEO_MODE` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/capabilities.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`player.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_VIDEO_PROFILE_ALLOW_AV1` | `video_profile.py` | - | static env |
 | `RELAYTV_VIDEO_PROFILE_TTL_SEC` | `video_profile.py` | - | static env |
-| `RELAYTV_X11_OVERLAY` | `player.py`<br>`routes/__init__.py`<br>`x11_overlay.py` | - | static env |
+| `RELAYTV_X11_OVERLAY` | `player.py`<br>`routes/capabilities.py`<br>`x11_overlay.py` | - | static env |
 | `RELAYTV_YOUTUBE_PROGRESSIVE_FIRST` | `ytdlp_format_policy.py` | - | static env |
 | `RELAYTV_YTDLP_AUTO_UPDATE` | `config.py`<br>`container_entrypoint.py`<br>`main.py`<br>`routes/settings.py`<br>`state.py`<br>`ytdlp_update.py` | `main.py`<br>`routes/settings.py` | settings bus, entrypoint input |
 | `RELAYTV_YTDLP_AUTO_UPDATE_INTERVAL_HOURS` | `container_entrypoint.py` | - | pre-app entrypoint |

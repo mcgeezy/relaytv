@@ -2235,14 +2235,15 @@ def test_qt_overlay_watchdog_implementation_guards() -> None:
 
 
 def test_idle_and_overlay_html_freeze_prevention_guards() -> None:
-    routes_text = (ROOT_DIR / "app/relaytv_app/routes/__init__.py").read_text()
-    assert "clockEl.textContent !== timeStr" in routes_text
-    assert "dateEl.textContent !== dateStr" in routes_text
-    assert "__cachedSettings" in routes_text
+    idle_js = (ROOT_DIR / "app/relaytv_app/static/idle/idle.js").read_text()
+    overlay_js = (ROOT_DIR / "app/relaytv_app/static/overlay/x11_overlay.js").read_text()
+    assert "clockEl.textContent !== timeStr" in idle_js
+    assert "dateEl.textContent !== dateStr" in idle_js
+    assert "__cachedSettings" in idle_js
 
-    assert "_overlayLastReportTs" in routes_text
-    assert "stream_ping" in routes_text
-    assert "nextDelay = 2500" in routes_text
+    assert "_overlayLastReportTs" in overlay_js
+    assert "stream_ping" in overlay_js
+    assert "nextDelay = 2500" in overlay_js
 
 
 def test_idle_dashboard_inline_script_is_valid_javascript() -> None:

@@ -30,7 +30,7 @@ function fixture(){
   }
   // Use only real IDs from the served settings markup, so removed selectors
   // cannot quietly remain available to the event handlers under test.
-  const markup = fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/routes/__init__.py'), 'utf8');
+  const markup = fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/static/ui/index.html'), 'utf8');
   for (const match of markup.matchAll(/id="((?:set|settings)[^"]+)"/g)) element(match[1]);
   const requests = [];
   const alerts = [];

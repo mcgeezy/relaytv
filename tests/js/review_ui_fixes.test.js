@@ -12,8 +12,8 @@ const PLEX_JS = fs.readFileSync(path.join(UI_DIR, 'plex.js'), 'utf8');
 const JELLYFIN_JS = fs.readFileSync(path.join(UI_DIR, 'jellyfin.js'), 'utf8');
 const IPTV_JS = fs.readFileSync(path.join(UI_DIR, 'iptv.js'), 'utf8');
 const SEERR_JS = fs.readFileSync(path.join(UI_DIR, 'seerr.js'), 'utf8');
-const ROUTES_INIT_PY = fs.readFileSync(
-  path.join(__dirname, '../../app/relaytv_app/routes/__init__.py'),
+const OVERLAY_JS = fs.readFileSync(
+  path.join(__dirname, '../../app/relaytv_app/static/overlay/x11_overlay.js'),
   'utf8',
 );
 
@@ -567,9 +567,9 @@ test('_ensureUiEventStream preserves backoff timer and in-flight connects; poll 
   assert.equal(sseCalls, 0);
   assert.equal(reconnectScheduled, 2);
 
-  // Overlay inline JS also guards selected === 'sse' and capabilities?.sse?.enabled !== false
-  assert.match(ROUTES_INIT_PY, /else if\(selected === 'sse'\) openOverlaySse\(capabilities, generation\);/);
-  assert.match(ROUTES_INIT_PY, /if\(capabilities\?\.sse\?\.enabled !== false\) openOverlaySse\(capabilities, generation\);/);
+  // Overlay JS also guards selected === 'sse' and capabilities?.sse?.enabled !== false
+  assert.match(OVERLAY_JS, /else if\(selected === 'sse'\) openOverlaySse\(capabilities, generation\);/);
+  assert.match(OVERLAY_JS, /if\(capabilities\?\.sse\?\.enabled !== false\) openOverlaySse\(capabilities, generation\);/);
 });
 
 // --- 6. Audio dropdown 'auto' normalization, Bearer fetch wrapper, async races & URL hygiene ---
