@@ -116,8 +116,13 @@ async function applyState(page, mock, state) {
   await page.evaluate(() => { __lastStatusFullFetchTs = 0; return refresh(); });
 }
 
-async function lastAction(mock, path, since) {
-  const hit = mock.actions.slice(since).find((a) => a.path === path);
+async function lastAction(page, mock, path, since) {
+  const deadline = Date.now() + 5000;
+  let hit = mock.actions.slice(since).find((a) => a.path === path);
+  while (!hit && Date.now() < deadline) {
+    await page.waitForTimeout(25);
+    hit = mock.actions.slice(since).find((a) => a.path === path);
+  }
   check(hit, `expected a POST ${path}; saw ${JSON.stringify(mock.actions.slice(since))}`);
   return hit;
 }
@@ -135,19 +140,19 @@ async function remoteAndNowPlaying(ctx, label) {
 
   let mark = mock.actions.length;
   await page.locator('#playPauseBtn').click();
-  await lastAction(mock, '/playback/toggle', mark);
+  await lastAction(page, mock, '/playback/toggle', mark);
   mark = mock.actions.length;
   await page.locator('button[aria-label="Play next"]').click();
-  await lastAction(mock, '/next', mark);
+  await lastAction(page, mock, '/next', mark);
   mark = mock.actions.length;
   await page.locator('button[aria-label="Back 10 seconds"]').click();
-  check((await lastAction(mock, '/seek', mark)).body.sec === -10, `${label}: back seek is not -10`);
+  check((await lastAction(page, mock, '/seek', mark)).body.sec === -10, `${label}: back seek is not -10`);
   mark = mock.actions.length;
   await page.locator('button[aria-label="Forward 30 seconds"]').click();
-  check((await lastAction(mock, '/seek', mark)).body.sec === 30, `${label}: forward seek is not +30`);
+  check((await lastAction(page, mock, '/seek', mark)).body.sec === 30, `${label}: forward seek is not +30`);
   mark = mock.actions.length;
   await page.locator('#muteBtn').click();
-  await lastAction(mock, '/mute', mark);
+  await lastAction(page, mock, '/mute', mark);
 
   // Volume slider: label tracks input immediately, POST commits on change.
   mark = mock.actions.length;
@@ -157,10 +162,11 @@ async function remoteAndNowPlaying(ctx, label) {
   });
   check((await page.locator('#remoteVolValue').textContent()).trim() === '120%', `${label}: volume label did not follow the slider`);
   await page.locator('#remoteVolSlider').evaluate((el) => el.dispatchEvent(new Event('change', { bubbles: true })));
-  check((await lastAction(mock, '/volume', mark)).body.set === 120, `${label}: volume POST did not carry set=120`);
+  check((await lastAction(page, mock, '/volume', mark)).body.set === 120, `${label}: volume POST did not carry set=120`);
 
+  mark = mock.actions.length;
   await page.locator('#closeBtn').click();
-  check(mock.actions.some((a) => a.path === '/close'), `${label}: Close did not POST /close`);
+  await lastAction(page, mock, '/close', mark);
 
   // Paused state tag.
   await applyState(page, mock, { ...VOD, playing: false, paused: true, state: 'paused' });
@@ -178,7 +184,7 @@ async function remoteAndNowPlaying(ctx, label) {
   await page.waitForFunction(() => /DVR\s*-\s*0?0:42/.test(document.querySelector('#nowStateTag')?.textContent || ''));
   mark = mock.actions.length;
   await page.locator('#nowStateTag').click();
-  await lastAction(mock, '/playback/live', mark);
+  await lastAction(page, mock, '/playback/live', mark);
   await applyState(page, mock, { ...live, dvr: { ...live.dvr, is_at_live: true, delay_sec: 0 } });
   await page.waitForFunction(() => /^live$/i.test((document.querySelector('#nowStateTag')?.textContent || '').trim()));
   check(!/DVR/.test(await page.locator('#nowStateTag').textContent()), `${label}: DVR tag stuck after returning to live`);
