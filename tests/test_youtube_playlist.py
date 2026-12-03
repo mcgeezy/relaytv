@@ -374,7 +374,7 @@ def test_malformed_shared_links_return_400_without_side_effects(imports, monkeyp
     response = client.post(path, json=body)
 
     assert response.status_code == 400, response.text
-    assert response.json() == {"detail": "Invalid url"}
+    assert response.json() == {"detail": "Invalid url", "error_code": "invalid_url"}
     assert state.NOW_PLAYING is current and state.SESSION_STATE == "playing"
     assert state.QUEUE == [queued]
     assert player.current_playback_intent() == intent
