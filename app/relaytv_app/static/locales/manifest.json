@@ -6,6 +6,36 @@
       "native_name": "English",
       "dir": "ltr",
       "plural_rule": "en"
+    },
+    {
+      "code": "fr",
+      "native_name": "Français",
+      "dir": "ltr",
+      "plural_rule": "fr"
+    },
+    {
+      "code": "pt-BR",
+      "native_name": "Português (Brasil)",
+      "dir": "ltr",
+      "plural_rule": "pt-BR"
+    },
+    {
+      "code": "ja",
+      "native_name": "日本語",
+      "dir": "ltr",
+      "plural_rule": "ja"
+    },
+    {
+      "code": "pl",
+      "native_name": "Polski",
+      "dir": "ltr",
+      "plural_rule": "pl"
+    },
+    {
+      "code": "ar",
+      "native_name": "العربية",
+      "dir": "rtl",
+      "plural_rule": "ar"
     }
   ]
 }
