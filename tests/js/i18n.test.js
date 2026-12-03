@@ -1142,3 +1142,291 @@ test('_bootI18n preserves explicit ?lang= query override over saved localStorage
   await ctx._bootI18n();
   assert.deepEqual(setCalls, ['de']);
 });
+
+// --- Review fix regression tests -------------------------------------------
+
+test('all UI stylesheets have balanced braces and mobile .fieldGrid2 stays inside @media', () => {
+  const uiDir = path.join(__dirname, '../../app/relaytv_app/static/ui');
+  const cssFiles = fs.readdirSync(uiDir).filter((f) => f.endsWith('.css')).sort();
+  assert.ok(cssFiles.length >= 6);
+
+  for (const file of cssFiles) {
+    const raw = fs.readFileSync(path.join(uiDir, file), 'utf8');
+    // Strip CSS comments and quoted strings before walking brace depth.
+    const clean = raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+    let depth = 0;
+    const lines = clean.split(/\r?\n/);
+    let mobileFieldGridDepth = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (file === 'app.css' && line.includes('.fieldGrid2{') && lines[i + 1] && lines[i + 1].includes('grid-template-columns: 1fr')) {
+        mobileFieldGridDepth = depth;
+      }
+      for (const ch of line) {
+        if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          assert.ok(depth >= 0, `${file}:${i + 1} has an unmatched closing brace`);
+        }
+      }
+    }
+    assert.equal(depth, 0, `${file} ended with unclosed brace depth=${depth}`);
+    if (file === 'app.css') {
+      assert.ok(mobileFieldGridDepth !== null && mobileFieldGridDepth >= 1,
+        `expected mobile .fieldGrid2 rule inside @media, found depth=${mobileFieldGridDepth}`);
+    }
+  }
+});
+
+test('setUiLocale falls back to en on unsupported explicit tag and lazily populates fallbackMessages from en.json', async () => {
+  const requested = [];
+  const catalogs = {
+    en: { 'common.close': 'Close', 'common.only_in_en': 'English Fallback' },
+    es: { 'common.close': 'Cerrar', 'common.only_in_en': 'English Fallback' },
+    de: { 'common.close': 'Schließen' }, // Partial catalog missing common.only_in_en
+  };
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'es',
+      dir: 'ltr',
+      messages: catalogs.es,
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'es', native_name: 'Español', dir: 'ltr', plural_rule: 'es' },
+        { code: 'de', native_name: 'Deutsch', dir: 'ltr', plural_rule: 'de' },
+      ],
+    },
+    fetchImpl: async (url) => {
+      requested.push(String(url));
+      const match = /\/static\/locales\/([^.?]+)\.json/.exec(String(url));
+      const code = match ? decodeURIComponent(match[1]) : '';
+      if (!catalogs[code]) {
+        return { ok: false, status: 404, async json() { return {}; } };
+      }
+      return { ok: true, async json() { return catalogs[code]; } };
+    },
+  });
+
+  // 1. Unsupported explicit tag ('it-IT') resolves to 'en' instead of requesting it-IT.json (404).
+  const itRes = await env.api.setUiLocale('it-IT');
+  assert.equal(itRes.locale, 'en');
+  assert.equal(env.api.getUiLocale(), 'en');
+  assert.ok(!requested.some((u) => u.includes('it-IT')), `unexpected fetch for unsupported locale: ${requested}`);
+  assert.equal(env.api.t('common.only_in_en'), 'English Fallback');
+
+  // 2. Fresh SSR boot on non-English ('es') switching to partial 'de' lazily loads en.json fallback.
+  requested.length = 0;
+  const nonEnBoot = createFakeEnvironment({
+    bootstrap: {
+      locale: 'es',
+      dir: 'ltr',
+      messages: catalogs.es,
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'es', native_name: 'Español', dir: 'ltr', plural_rule: 'es' },
+        { code: 'de', native_name: 'Deutsch', dir: 'ltr', plural_rule: 'de' },
+      ],
+    },
+    fetchImpl: async (url) => {
+      requested.push(String(url));
+      const match = /\/static\/locales\/([^.?]+)\.json/.exec(String(url));
+      const code = match ? decodeURIComponent(match[1]) : '';
+      return { ok: Boolean(catalogs[code]), async json() { return catalogs[code] || {}; } };
+    },
+  });
+
+  const deRes = await nonEnBoot.api.setUiLocale('de');
+  assert.equal(deRes.locale, 'de');
+  assert.ok(requested.some((u) => u.includes('/en.json')), `expected lazy en.json fetch: ${requested}`);
+  assert.equal(nonEnBoot.api.t('common.close'), 'Schließen');
+  assert.equal(nonEnBoot.api.t('common.only_in_en'), 'English Fallback');
+});
+
+test('changing #setUiLocale does not mark __settingsDirty while changing #setDeviceLocale does', () => {
+  const listeners = new Map();
+  const makeNode = (id, tagName = 'DIV') => ({
+    id,
+    tagName,
+    classList: { contains: () => false, add() {}, remove() {}, toggle() {} },
+    addEventListener(evt, fn) {
+      if (!listeners.has(evt)) listeners.set(evt, []);
+      listeners.get(evt).push(fn);
+    },
+    getAttribute: () => null,
+    setAttribute() {},
+  });
+  const bd = makeNode('settingsBackdrop', 'DIV');
+  const uiSel = makeNode('setUiLocale', 'SELECT');
+  const devSel = makeNode('setDeviceLocale', 'SELECT');
+  const noopBtn = makeNode('noopBtn', 'BUTTON');
+  const byId = new Map([
+    ['settingsBackdrop', bd],
+    ['setUiLocale', uiSel],
+    ['setDeviceLocale', devSel],
+    ['settingsBtn', noopBtn],
+    ['settingsCloseBtn', noopBtn],
+    ['settingsCancelBtn', noopBtn],
+    ['settingsSaveBtn', noopBtn],
+  ]);
+
+  const ctx = vm.createContext({
+    console,
+    Array,
+    String,
+    Object,
+    __activeSettingsTab: 'device',
+    __settingsDirty: false,
+    document: { getElementById: (id) => byId.get(id) || null, querySelectorAll: () => [] },
+    window: { addEventListener() {} },
+    openSettings() {},
+    closeSettings() {},
+    _selectSettingsTab() {},
+  });
+  vm.runInContext(extractAppFunction('bindSettingsUi'), ctx, { filename: 'app.js' });
+  ctx.bindSettingsUi();
+
+  const changeHandlers = listeners.get('change') || [];
+  assert.ok(changeHandlers.length >= 1);
+
+  // Remote browser-local select must leave __settingsDirty === false.
+  changeHandlers.forEach((fn) => fn({ target: uiSel }));
+  assert.equal(ctx.__settingsDirty, false);
+
+  // Server-persisted TV locale select must flip __settingsDirty === true.
+  changeHandlers.forEach((fn) => fn({ target: devSel }));
+  assert.equal(ctx.__settingsDirty, true);
+});
+
+test('_bootI18n handles ?lang=auto override and skips redundant fetch for regional localStorage match', async () => {
+  const calls = [];
+  const baseEnv = createFakeEnvironment({
+    bootstrap: {
+      locale: 'es',
+      dir: 'ltr',
+      messages: { 'common.close': 'Cerrar' },
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'es', native_name: 'Español', dir: 'ltr', plural_rule: 'es' },
+        { code: 'de', native_name: 'Deutsch', dir: 'ltr', plural_rule: 'de' },
+      ],
+    },
+  });
+  const wrappedApi = Object.assign({}, baseEnv.api, {
+    getUiLocalePreference: () => 'es-419',
+    getUiLocale: () => 'es',
+    setUiLocale: async (tag, opts) => { calls.push({ tag, opts }); return { locale: tag }; },
+    applyTranslations: () => {},
+  });
+
+  const ctx = vm.createContext({
+    console,
+    String,
+    URLSearchParams,
+    document: {},
+    window: {
+      RelayTVI18n: wrappedApi,
+      location: { search: '' },
+    },
+  });
+  vm.runInContext(extractAppFunction('_i18nApi'), ctx, { filename: 'app.js' });
+  vm.runInContext(extractAppFunction('_bootI18n'), ctx, { filename: 'app.js' });
+
+  // Regional preference 'es-419' resolves to already-active 'es' -> zero redundant fetch.
+  await ctx._bootI18n();
+  assert.deepEqual(calls, []);
+
+  // Explicit ?lang=auto overrides saved preference without persisting 'auto' over localStorage.
+  ctx.window.location.search = '?lang=auto';
+  await ctx._bootI18n();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ tag: 'auto', opts: { persist: false } }]);
+});
+
+test('syncBrowseLaunchButtons, _uploadBadge, and renderIdlePanelSettings localize copy cleanly', () => {
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'es',
+      dir: 'ltr',
+      messages: {
+        'header.browse_libraries_aria': 'Explorar bibliotecas multimedia',
+        'history.badge_uploaded': 'Subido',
+        'history.badge_removed': 'Eliminado',
+        'settings.weather': 'Clima',
+        'settings.idle_panel_weather_desc': 'Actual + pronóstico breve',
+        'settings.idle_card_layout': 'Diseño de tarjeta',
+        'settings.idle_layout_split': 'dividido',
+        'settings.idle_layout_minimal': 'mínimo',
+      },
+    },
+  });
+  function mkDomNode(tag = 'div') {
+    const attrs = new Map();
+    const children = [];
+    const classes = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      title: '',
+      disabled: false,
+      textContent: '',
+      innerHTML: '',
+      children,
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      appendChild: (c) => { children.push(c); return c; },
+    };
+  }
+  const jfBtn = mkDomNode('button');
+  const plexBtn = mkDomNode('button');
+  const host = mkDomNode('div');
+  const byId = new Map([
+    ['jellyfinOpenBtn', jfBtn],
+    ['plexOpenBtn', plexBtn],
+    ['setIdlePanels', host],
+  ]);
+
+  const ctx = vm.createContext({
+    console,
+    Object,
+    String,
+    __jfLaunchVisible: true,
+    __plexReady: false,
+    IDLE_PANEL_CATALOG: {
+      weather: { title: 'Weather', desc: 'Current + short outlook', layouts: ['split', 'minimal'] },
+    },
+    document: {
+      getElementById: (id) => byId.get(id) || null,
+      createElement: (tag) => mkDomNode(tag),
+    },
+    window: { RelayTVI18n: env.api },
+  });
+  vm.runInContext(extractAppFunction('_t'), ctx, { filename: 'app.js' });
+  vm.runInContext(extractAppFunction('syncBrowseLaunchButtons'), ctx, { filename: 'app.js' });
+  vm.runInContext(extractAppFunction('_uploadBadge'), ctx, { filename: 'app.js' });
+  vm.runInContext(extractAppFunction('renderIdlePanelSettings'), ctx, { filename: 'app.js' });
+
+  ctx.syncBrowseLaunchButtons();
+  assert.equal(jfBtn.title, 'Explorar bibliotecas multimedia');
+  assert.equal(jfBtn.getAttribute('aria-label'), 'Explorar bibliotecas multimedia');
+  assert.equal(jfBtn.getAttribute('data-i18n-aria-label'), 'header.browse_libraries_aria');
+
+  assert.equal(ctx._uploadBadge({ provider: 'upload', available: true }), '<span class="mediaBadge">Subido</span>');
+  assert.equal(ctx._uploadBadge({ provider: 'upload', available: false }), '<span class="mediaBadge unavailable">Eliminado</span>');
+
+  ctx.renderIdlePanelSettings({ weather: { enabled: true, layout: 'split' } });
+  const renderedRow = host.children[0];
+  assert.ok(renderedRow.innerHTML.includes('Clima'));
+  assert.ok(renderedRow.innerHTML.includes('Actual + pronóstico breve'));
+  assert.equal(renderedRow.children[0].textContent, 'Diseño de tarjeta');
+  assert.deepEqual(
+    renderedRow.children[1].children.map((o) => [o.value, o.textContent]),
+    [['split', 'dividido'], ['minimal', 'mínimo']],
+  );
+});

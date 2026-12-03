@@ -2447,8 +2447,13 @@ function _fmtTsFull(ts){
 
 function _uploadBadge(item){
   if (!item || String(item.provider || '').trim().toLowerCase() !== 'upload') return '';
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const unavailable = item.available === false;
-  return `<span class="mediaBadge${unavailable ? ' unavailable' : ''}">${unavailable ? 'Removed' : 'Uploaded'}</span>`;
+  const label = unavailable
+    ? _tt('history.badge_removed', null, 'Removed')
+    : _tt('history.badge_uploaded', null, 'Uploaded');
+  const safeLabel = String(label || '').replace(/[&<>'"]/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
+  return `<span class="mediaBadge${unavailable ? ' unavailable' : ''}">${safeLabel}</span>`;
 }
 
 function openHistory(){
@@ -3078,21 +3083,25 @@ const IDLE_PANEL_CATALOG = window.RELAYTV_IDLE_PANEL_CATALOG || {};
 function renderIdlePanelSettings(cfg){
   const host = document.getElementById('setIdlePanels');
   if (!host) return;
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>'"]/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
   host.innerHTML = '';
   Object.entries(IDLE_PANEL_CATALOG).forEach(([key, meta]) => {
     const panel = (cfg && cfg[key]) || {};
     const enabled = !!panel.enabled;
     const layout = panel.layout || (meta.layouts && meta.layouts[0]) || 'default';
+    const titleText = key === 'weather' ? _tt('settings.weather', null, meta.title || 'Weather') : String(meta.title || key);
+    const descText = key === 'weather' ? _tt('settings.idle_panel_weather_desc', null, meta.desc || '') : String(meta.desc || '');
 
     const row = document.createElement('div');
     row.className = 'fieldRow';
     row.innerHTML = `
       <div class="toggleRow">
         <div class="toggleCopy">
-          <div class="toggleTitle">${meta.title}</div>
-          <div class="toggleHint">${meta.desc || ''}</div>
+          <div class="toggleTitle">${esc(titleText)}</div>
+          <div class="toggleHint">${esc(descText)}</div>
         </div>
-        <label class="toggleSwitch" title="${meta.title}">
+        <label class="toggleSwitch" title="${esc(titleText)}">
           <input type="checkbox" data-idle-enable="${key}" ${enabled ? 'checked' : ''}/>
           <span class="toggleTrack" aria-hidden="true"></span>
         </label>
@@ -3100,7 +3109,7 @@ function renderIdlePanelSettings(cfg){
 
     const lbl = document.createElement('label');
     lbl.className = 'fieldLbl';
-    lbl.textContent = 'Card layout';
+    lbl.textContent = _tt('settings.idle_card_layout', null, 'Card layout');
     row.appendChild(lbl);
 
     const sel = document.createElement('select');
@@ -3109,7 +3118,11 @@ function renderIdlePanelSettings(cfg){
     (meta.layouts || ['default']).forEach((opt) => {
       const o = document.createElement('option');
       o.value = opt;
-      o.textContent = opt;
+      o.textContent = opt === 'split'
+        ? _tt('settings.idle_layout_split', null, 'split')
+        : opt === 'minimal'
+          ? _tt('settings.idle_layout_minimal', null, 'minimal')
+          : opt;
       sel.appendChild(o);
     });
     sel.value = layout;
@@ -4013,6 +4026,7 @@ function bindSettingsUi(){
     const markSettingsDirty = (e) => {
       const t = e && e.target;
       if (t === bd) return;
+      if (t && t.id === 'setUiLocale') return;
       const tag = String((t && t.tagName) || '').toUpperCase();
       if (!tag || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(t && t.isContentEditable)) {
         __settingsDirty = true;
@@ -4791,6 +4805,7 @@ function _setPreferredBrowseProvider(provider){
 }
 
 function syncBrowseLaunchButtons(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const jfBtn = document.getElementById('jellyfinOpenBtn');
   const plexBtn = document.getElementById('plexOpenBtn');
   const jfReady = (typeof __jfLaunchVisible !== 'undefined' && !!__jfLaunchVisible) || !!(jfBtn && jfBtn.classList.contains('show'));
@@ -4800,8 +4815,11 @@ function syncBrowseLaunchButtons(){
     jfBtn.classList.toggle('show', anyReady);
     jfBtn.classList.remove('browseAltHidden');
     jfBtn.disabled = !anyReady;
-    jfBtn.title = 'Browse media libraries';
-    jfBtn.setAttribute('aria-label', 'Browse media libraries');
+    const browseLabel = _tt('header.browse_libraries_aria', null, 'Browse media libraries');
+    jfBtn.title = browseLabel;
+    jfBtn.setAttribute('aria-label', browseLabel);
+    jfBtn.setAttribute('data-i18n-title', 'header.browse_libraries_aria');
+    jfBtn.setAttribute('data-i18n-aria-label', 'header.browse_libraries_aria');
   }
   if (plexBtn) {
     plexBtn.classList.add('browseAltHidden');
@@ -4947,6 +4965,7 @@ function _readDeviceLocaleSettings(){
 function _rerenderLocalizedUi(){
   const api = _i18nApi();
   try { if (api && typeof api.applyTranslations === 'function') api.applyTranslations(document); } catch(_e) {}
+  try { syncBrowseLaunchButtons(); } catch(_e) {}
   try { _syncAndroidBrandAriaLabel(); } catch(_e) {}
   try {
     const badge = document.getElementById('connBadge');
@@ -4991,22 +5010,34 @@ async function _bootI18n(){
     try {
       const search = (typeof window !== 'undefined' && window && window.location && window.location.search) || '';
       if (search && typeof URLSearchParams === 'function') {
-        const rawQueryLang = new URLSearchParams(search).get('lang');
-        if (rawQueryLang) {
-          const norm = (typeof api.normalizeLocale === 'function')
-            ? api.normalizeLocale(rawQueryLang, {allowAuto: true, defaultValue: ''})
-            : String(rawQueryLang).trim();
-          if (norm && norm !== 'auto') explicitQueryLang = norm;
+        const params = new URLSearchParams(search);
+        if (params.has('lang')) {
+          const rawQueryLang = params.get('lang');
+          if (rawQueryLang) {
+            const norm = (typeof api.normalizeLocale === 'function')
+              ? api.normalizeLocale(rawQueryLang, {allowAuto: true, defaultValue: ''})
+              : String(rawQueryLang).trim();
+            if (norm) explicitQueryLang = norm;
+          }
         }
       }
     } catch(_e) {}
-    // The browser preference (localStorage) wins over what the server guessed
-    // when the cookie was missing; re-resolve once if they disagree.
-    const pref = (typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto';
-    if (!explicitQueryLang && pref && pref !== 'auto' && typeof api.setUiLocale === 'function') {
-      const matched = String(pref).toLowerCase();
-      const active = String(api.getUiLocale() || '').toLowerCase();
-      if (matched !== active) await api.setUiLocale(pref, {});
+    if (explicitQueryLang === 'auto') {
+      if (typeof api.setUiLocale === 'function') {
+        await api.setUiLocale('auto', {persist: false});
+      }
+    } else if (!explicitQueryLang) {
+      // The browser preference (localStorage) wins over what the server guessed
+      // when the cookie was missing; re-resolve once if they disagree.
+      const pref = (typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto';
+      if (pref && pref !== 'auto' && typeof api.setUiLocale === 'function') {
+        const expected = (typeof api.resolveSupportedLocale === 'function')
+          ? api.resolveSupportedLocale(pref)
+          : pref;
+        const matched = String(expected || '').toLowerCase();
+        const active = String(api.getUiLocale() || '').toLowerCase();
+        if (matched && matched !== active) await api.setUiLocale(pref, {});
+      }
     }
   } catch(e) { console.warn('i18n boot failed', e); }
   try { api.applyTranslations(document); } catch(_e) {}

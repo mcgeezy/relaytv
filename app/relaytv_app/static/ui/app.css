@@ -3250,26 +3250,6 @@ html[dir="rtl"] .settingsBody select.input{
     font-size: 11.5px;
     line-height: 22px;
   }
-}
-@media (max-width: 380px){
-  .settingsTabs{
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-/* --- BiDi / RTL adjustments & media time-axis LTR preservation --- */
-#progress,
-.nTimeRow,
-.rSeek,
-#pos,
-#dur,
-input[type="url"],
-.urlInput{
-  direction: ltr;
-}
-html[dir="rtl"] .hdrMenuPanel{
-  transform-origin: top left;
-}
   .settingsBody{
     padding: 4px 11px 12px;
   }
@@ -3295,6 +3275,25 @@ html[dir="rtl"] .hdrMenuPanel{
   .settingsModal .modalBottom .btn{
     flex: 1 1 0;
   }
+}
+@media (max-width: 380px){
+  .settingsTabs{
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* --- BiDi / RTL adjustments & media time-axis LTR preservation --- */
+#progress,
+.nTimeRow,
+.rSeek,
+#pos,
+#dur,
+input[type="url"],
+.urlInput{
+  direction: ltr;
+}
+html[dir="rtl"] .hdrMenuPanel{
+  transform-origin: top left;
 }
 @media (prefers-color-scheme: light){
   .modal.settingsModal{

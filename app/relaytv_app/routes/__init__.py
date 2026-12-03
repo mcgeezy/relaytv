@@ -908,6 +908,9 @@ def _push_overlay_toast(
     """Deliver a toast through the active notification runtime."""
     image_url = _native_qt_toast_image_url(image_url)
     clean_title = str(title or "").strip() or None
+    tv_locale = i18n.resolve_device_locale(_tv_locale_settings())
+    tv_dir = "rtl" if i18n.is_rtl(tv_locale) else "ltr"
+    image_fallback = i18n.t("tv.toast.image_fallback", locale=tv_locale)
     payload = {
         "type": "toast",
         "title": clean_title,
@@ -921,6 +924,9 @@ def _push_overlay_toast(
         "position": position,
         "style": style or {},
         "image_url": image_url,
+        "locale": tv_locale,
+        "dir": tv_dir,
+        "image_fallback": image_fallback,
         "ts": time.time(),
     }
     if _overlay_prefers_native_qt_toast(image_url):
@@ -3098,7 +3104,10 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
       }
       if(!rawText){
         if(String(msg?.image_url || '').trim()){
-          return {title: _overlayI18nText('tv.toast.image_fallback', '[image]'), body: ''};
+          const imgFallback = (typeof msg?.image_fallback === 'string' && msg.image_fallback)
+            ? msg.image_fallback
+            : _overlayI18nText('tv.toast.image_fallback', '[image]');
+          return {title: imgFallback, body: ''};
         }
         return {title: '', body: ''};
       }
@@ -3136,6 +3145,15 @@ _X11_OVERLAY_HTML = r"""<!doctype html>
         const levelCls = level === 'success' ? 'success' : level === 'warn' ? 'warn' : level === 'error' ? 'error' : '';
         el.className = levelCls ? `toast ${levelCls}` : 'toast';
         const toastDir = (msg && (msg.dir === 'rtl' || msg.dir === 'ltr')) ? msg.dir : _overlayTextDir();
+        const toastLocale = (msg && typeof msg.locale === 'string' && msg.locale.trim()) ? msg.locale.trim() : '';
+        if(typeof document !== 'undefined' && document && document.documentElement){
+          if(toastLocale) document.documentElement.lang = toastLocale;
+          if(toastDir) document.documentElement.dir = toastDir;
+        }
+        if(typeof globalThis !== 'undefined' && globalThis && globalThis.RELAYTV_I18N && typeof globalThis.RELAYTV_I18N === 'object'){
+          if(toastLocale) globalThis.RELAYTV_I18N.locale = toastLocale;
+          if(toastDir) globalThis.RELAYTV_I18N.dir = toastDir;
+        }
         if(toastDir) el.dir = toastDir;
 
         const top = document.createElement('div');
@@ -5746,7 +5764,7 @@ def ui(request: Request = None):
               <div class="fieldRow">
                 <label class="fieldLbl" for="setDeviceLocale" data-i18n="settings.tv_language">TV display language</label>
                 <select id="setDeviceLocale" class="input"><option value="auto" data-i18n="settings.tv_language_auto">Auto (English)</option></select>
-                <div class="hint" data-i18n="settings.tv_language_hint">Applies to the TV idle dashboard, weather, and on-screen notifications.</div>
+                <div class="hint" data-i18n="settings.tv_language_hint">Applies to the TV idle dashboard, weather, and on-screen notifications. CJK scripts require fonts in /data/fonts or RELAYTV_INSTALL_CJK_FONTS=1.</div>
               </div>
             </div>
 

@@ -164,8 +164,8 @@ def test_ui_smoke() -> None:
     assert "arrowMovedFocus" in plex_playwright
     assert "focusReturned" in plex_playwright
     assert "nestedInteractive" in plex_playwright
-    assert '<option value="shared_admin">Shared administrator API</option>' in response.text
-    assert '<option value="caller_session">Caller-specific sign-in</option>' in response.text
+    assert '<option value="shared_admin" data-i18n="settings.shared_administrator_api">Shared administrator API</option>' in response.text
+    assert '<option value="caller_session" data-i18n="settings.caller_specific_sign_in">Caller-specific sign-in</option>' in response.text
     assert "administrator API identity and may auto-approve" in js
     assert "function _seerrAbortBrowse" in seerr_js
     assert "new AbortController()" in seerr_js
@@ -215,10 +215,10 @@ def test_ui_smoke() -> None:
     assert 'id="notifyCloseBtn"' in response.text
     assert 'id="jfSwitchToPlexBtn"' in response.text
     assert 'id="plexSwitchToJfBtn"' in response.text
-    assert '<span class="hdrActionLabel">Browse</span>' in response.text
-    assert '<span class="hdrActionLabel">Add</span>' in response.text
-    assert '<span class="hdrActionLabel">TV</span>' in response.text
-    assert '<span class="hdrActionLabel">Link</span>' in response.text
+    assert '<span class="hdrActionLabel" data-i18n="header.browse">Browse</span>' in response.text
+    assert '<span class="hdrActionLabel" data-i18n="header.add">Add</span>' in response.text
+    assert '<span class="hdrActionLabel" data-i18n="header.tv">TV</span>' in response.text
+    assert '<span class="hdrActionLabel" data-i18n="header.link">Link</span>' in response.text
     assert response.text.index('id="addBackdrop"') < response.text.index('id="notifyBackdrop"')
     assert response.text.index('id="notifyBackdrop"') < response.text.index('id="notifySection"')
     assert "function openNotifyModal()" in js
@@ -231,7 +231,7 @@ def test_ui_smoke() -> None:
     assert 'id="notifyImageUrlInput"' in response.text
     assert 'placeholder="Or paste image URL…"' in response.text
     assert 'id="notifyPositionSelect"' in response.text
-    assert '<option value="top-left" selected>Top left</option>' in response.text
+    assert '<option value="top-left" selected data-i18n="notify.top_left">Top left</option>' in response.text
     assert 'id="notifyDurationInput"' in response.text
     assert 'id="notifySendBtn"' in response.text
     assert "async function submitNotificationToast()" in js
@@ -263,7 +263,7 @@ def test_ui_smoke() -> None:
     assert 'id="jfAlphaIndicator"' in response.text
     assert 'id="jfConnection"' in response.text
     assert 'class="jfWorkspace"' in response.text
-    assert 'class="jfShellEyebrow">RelayTV library' in response.text
+    assert 'class="jfShellEyebrow" data-i18n="browse.jellyfin.relaytv_library">RelayTV library' in response.text
     assert 'id="remoteVolSlider"' in response.text
     assert 'id="remoteVolValue"' in response.text
     assert 'id="setUploadMaxSize"' in response.text
@@ -280,10 +280,13 @@ def test_ui_smoke() -> None:
     assert js.count("payload.jellyfin_api_key = jfClearApiKey ? '' : jfApiKey;") == 2
     assert js.count("jellyfin_auth_mode: jfAuthMode") == 2
     assert 'id="setJfClearPassword"' in response.text
-    assert "menu.appendChild(_queueMenuItem('Remove'" in js
+    assert "_queueMenuItem(_t('common.remove', null, 'Remove')" in js
     assert "qDelBtn" not in js
-    assert 'id="setJfStatus" class="sectionStatus unknown">Disabled</span>' in response.text
-    assert "castScope === 'shared' ? 'Shared Cast' : 'Cast Ready'" in js
+    assert 'id="setJfStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span>' in response.text
+    assert (
+        "_tt('settings.jf_status_shared_cast', null, 'Shared Cast')" in js
+        and "_tt('settings.jf_status_cast_ready', null, 'Cast Ready')" in js
+    )
     assert 'class="toggleSwitch"' in response.text
     assert 'data-idle-enable="${key}"' in js
     assert 'class="chk"' not in response.text
@@ -300,7 +303,7 @@ def test_ui_smoke() -> None:
     assert "Show idle dashboard between plays" in response.text
     assert "Use Invidious server for YouTube playback" in response.text
     assert "Show connect QR in idle" in response.text
-    assert 'Enable <span class="jfBrand">Jellyfin / Emby</span> integration' in response.text
+    assert '<span data-i18n="settings.enable_prefix">Enable</span> <span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.integration_lower">integration</span>' in response.text
     assert "function _uploadBadge(item)" in js
     assert "function _uploadSummary(item)" in js
     assert "function _formatUploadSize(bytes)" in js
@@ -335,12 +338,12 @@ def test_ui_smoke() -> None:
     assert "id: 'tv_series_header'" in jellyfin_js
     assert "id: 'tv_season_chooser'" in jellyfin_js
     assert (
-        "itTitle.textContent = itemType === 'episode' ? (subtitleText || 'Episode') : titleText;"
+        "itTitle.textContent = itemType === 'episode' ? (subtitleText || _t('browse.jellyfin.type_episode', null, 'Episode')) : titleText;"
         in jellyfin_js
     )
     assert "itSub.textContent = itemType === 'episode' ? titleText : subtitleText;" in jellyfin_js
     assert "item.backdrop || item.poster_local" in jellyfin_js
-    assert "mkBtn('Queue Last', 'play_last')" in jellyfin_js
+    assert "mkBtn(_t('browse.jellyfin.queue_last', null, 'Queue Last'), 'play_last')" in jellyfin_js
     assert "params.get('jfui')" not in jellyfin_js
     assert "relaytv_jellyfin_ui" not in jellyfin_js
     assert "const __JF_CATALOG_PAGE_SIZE = 48;" in jellyfin_js

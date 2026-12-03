@@ -444,18 +444,33 @@
       return data;
     }
 
+    function resolveSupportedLocale(tag, resolveOpts){
+      const cfg = (resolveOpts && typeof resolveOpts === 'object') ? resolveOpts : {};
+      const pref = normalizeLocale(tag, { allowAuto: true, defaultValue: AUTO_LOCALE }) || AUTO_LOCALE;
+      if(pref === AUTO_LOCALE) return resolveAutoLocale(cfg.deviceLocale);
+      const codes = supportedCodes();
+      if(pref === PSEUDO_LOCALE){
+        return codes.includes(PSEUDO_LOCALE) ? PSEUDO_LOCALE : DEFAULT_LOCALE;
+      }
+      return matchSupportedLocale(pref, codes) || DEFAULT_LOCALE;
+    }
+
     async function setUiLocale(tag, setOpts){
       const seq = ++switchSeq;
       const cfg = (setOpts && typeof setOpts === 'object') ? setOpts : {};
       const preference = normalizeLocale(tag, { allowAuto: true, defaultValue: AUTO_LOCALE }) || AUTO_LOCALE;
       const codes = supportedCodes();
       let targetLocale;
-      if(preference === AUTO_LOCALE){
+      if(cfg.messages && typeof cfg.messages === 'object'){
+        targetLocale = preference === AUTO_LOCALE
+          ? resolveAutoLocale(cfg.deviceLocale)
+          : (normalizeLocale(preference, { allowAuto: false, defaultValue: DEFAULT_LOCALE }) || DEFAULT_LOCALE);
+      }else if(preference === AUTO_LOCALE){
         targetLocale = resolveAutoLocale(cfg.deviceLocale);
       }else if(preference === PSEUDO_LOCALE){
         targetLocale = PSEUDO_LOCALE;
       }else{
-        targetLocale = matchSupportedLocale(preference, codes) || preference;
+        targetLocale = matchSupportedLocale(preference, codes) || DEFAULT_LOCALE;
       }
 
       if(cfg.persist !== false){
@@ -463,12 +478,30 @@
       }
 
       let nextMessages = null;
+      let lazyEn = null;
       if(cfg.messages && typeof cfg.messages === 'object'){
         nextMessages = Object.assign({}, cfg.messages);
         catalogCache.set(targetLocale, nextMessages);
       }else if(cfg.fetch !== false){
+        if(targetLocale !== DEFAULT_LOCALE && !Object.keys(fallbackMessages).length && envFetch){
+          try{
+            lazyEn = await fetchCatalog(DEFAULT_LOCALE);
+          }catch(_enErr){
+            lazyEn = null;
+          }
+          if(seq !== switchSeq){
+            return {
+              locale: activeLocale,
+              preference,
+              dir: isRtl(activeLocale) ? 'rtl' : 'ltr',
+              stale: true,
+            };
+          }
+        }
         if(catalogCache.has(targetLocale)){
           nextMessages = catalogCache.get(targetLocale);
+        }else if(targetLocale === DEFAULT_LOCALE && Object.keys(fallbackMessages).length){
+          nextMessages = fallbackMessages;
         }else if(envFetch){
           try{
             nextMessages = await fetchCatalog(targetLocale);
@@ -481,7 +514,32 @@
                 stale: true,
               };
             }
-            throw err;
+            if(targetLocale === PSEUDO_LOCALE){
+              targetLocale = DEFAULT_LOCALE;
+              if(catalogCache.has(DEFAULT_LOCALE)){
+                nextMessages = catalogCache.get(DEFAULT_LOCALE);
+              }else if(Object.keys(fallbackMessages).length){
+                nextMessages = fallbackMessages;
+              }else if(lazyEn){
+                nextMessages = lazyEn;
+              }else{
+                try{
+                  nextMessages = await fetchCatalog(DEFAULT_LOCALE);
+                }catch(_enFallbackErr){
+                  nextMessages = null;
+                }
+                if(seq !== switchSeq){
+                  return {
+                    locale: activeLocale,
+                    preference,
+                    dir: isRtl(activeLocale) ? 'rtl' : 'ltr',
+                    stale: true,
+                  };
+                }
+              }
+            }else{
+              throw err;
+            }
           }
         }
       }
@@ -495,6 +553,9 @@
         };
       }
 
+      if(lazyEn && !Object.keys(fallbackMessages).length){
+        fallbackMessages = Object.assign({}, lazyEn);
+      }
       activeLocale = targetLocale;
       if(nextMessages){
         activeMessages = Object.assign({}, fallbackMessages, nextMessages);
@@ -631,6 +692,7 @@
       normalizeLocale,
       normalizeClockFormat,
       resolveLocaleChain,
+      resolveSupportedLocale,
       isRtl,
       t,
       applyTranslations,

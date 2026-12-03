@@ -1362,3 +1362,119 @@ vm.runInContext(SCRIPT_SOURCE, sandbox, { filename: 'idle_race.js' });
     proc = subprocess.run(["node", "-e", runner], check=False, capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "RACE_OK" in proc.stdout
+
+
+def test_push_overlay_toast_syncs_x11_overlay_locale_dir_and_image_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pushed: list[dict[str, object]] = []
+    monkeypatch.setattr(routes, "_overlay_prefers_native_qt_toast", lambda _img=None: False)
+    monkeypatch.setattr(routes, "_x11_overlay_push", lambda ev: pushed.append(dict(ev)))
+    monkeypatch.setattr(routes.state, "get_settings", lambda: {"locale": "ar"})
+    runtime_config.set_value("RELAYTV_LOCALE", "ar")
+
+    try:
+        mode = routes._push_overlay_toast(text="", image_url="https://example.com/cam.jpg")
+        assert mode == "overlay"
+        assert len(pushed) == 1
+        ev = pushed[0]
+        assert ev["locale"] == "ar"
+        assert ev["dir"] == "rtl"
+        assert ev["image_fallback"] == i18n.t("tv.toast.image_fallback", locale="ar")
+
+        # Verify _X11_OVERLAY_HTML applies event locale/dir and image_fallback dynamically.
+        html = routes.x11_overlay_page().body.decode("utf-8")
+        # Extract the main inline overlay script (the one defining addToast).
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        overlay_script = next(s for s in scripts if "function addToast" in s)
+        # Stub out realtime transport network connect for isolated Node DOM execution.
+        overlay_script = overlay_script.replace(
+            "connectEvents();", "// skipped connectEvents"
+        ).replace("refreshNowPlaying();", "// skipped refreshNowPlaying")
+
+        harness = r"""
+const vm = require('vm');
+const assert = require('assert');
+function mkEl(tag) {
+  const attrs = {};
+  const classes = new Set();
+  const children = [];
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    className: '',
+    textContent: '',
+    innerHTML: '',
+    dir: '',
+    children,
+    style: { setProperty() {} },
+    classList: {
+      add: (...c) => c.forEach((x) => classes.add(x)),
+      remove: (...c) => c.forEach((x) => classes.delete(x)),
+      toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+      contains: (c) => classes.has(c),
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    appendChild: (c) => { children.push(c); return c; },
+    append: (...cs) => cs.forEach((c) => children.push(c)),
+    prepend: (c) => children.unshift(c),
+    remove: () => {},
+  };
+  Object.defineProperty(el, 'lastElementChild', { get: () => children[children.length - 1] || null });
+  return el;
+}
+const toastsRoot = mkEl('div');
+toastsRoot.id = 'toasts';
+const docEl = { lang: 'en', dir: 'ltr', style: { setProperty() {} } };
+const body = mkEl('body');
+const sandbox = {
+  window: { innerWidth: 1920, innerHeight: 1080, addEventListener() {}, WebSocket: null },
+  document: {
+    documentElement: docEl,
+    body,
+    getElementById: (id) => (id === 'toasts' ? toastsRoot : null),
+    querySelector: () => null,
+    querySelectorAll: () => toastsRoot.children,
+    createElement: mkEl,
+  },
+  RelayTVRealtime: { createPolicy: () => ({ select: () => 'sse' }) },
+  Intl,
+  Date,
+  Map,
+  Set,
+  Number,
+  String,
+  Object,
+  Array,
+  Math,
+  RegExp,
+  Promise,
+  Error,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: () => Promise.resolve({ ok: true, json: async () => ({}) }),
+};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(SCRIPT_SOURCE, sandbox, { filename: 'x11_overlay.js' });
+sandbox.addToast(EVENT_PAYLOAD);
+assert.strictEqual(docEl.lang, 'ar');
+assert.strictEqual(docEl.dir, 'rtl');
+assert.strictEqual(toastsRoot.children.length, 1);
+assert.strictEqual(toastsRoot.children[0].dir, 'rtl');
+const titleEl = toastsRoot.children[0].children[0].children[1].children[0];
+assert.strictEqual(titleEl.textContent, EVENT_PAYLOAD.image_fallback);
+console.log('OVERLAY_SYNC_OK');
+"""
+        runner = (
+            f"const SCRIPT_SOURCE = {json.dumps(overlay_script)};\n"
+            f"const EVENT_PAYLOAD = {json.dumps(ev)};\n"
+            f"{harness}"
+        )
+        proc = subprocess.run(["node", "-"], input=runner, check=False, capture_output=True, text=True)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        assert "OVERLAY_SYNC_OK" in proc.stdout
+    finally:
+        runtime_config.set_value("RELAYTV_LOCALE", "auto")
