@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from .config import runtime_config
 import platform
 import threading
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlencode
 
 from fastapi import HTTPException
 
 from .debug import debug_log, get_logger
 from .thumb_cache import attach_local_thumbnail
+from . import media_identity
 from . import public_media
 from . import upload_store
 from . import url_boundary
@@ -285,8 +286,8 @@ def _rumble_impersonation_unavailable(error_text: str) -> bool:
 # URL helpers
 # =========================
 
-USER_MEDIA_URL_SCHEMES = ("http", "https", "rtsp", "rtsps")
-RESOLVED_HTTP_STREAM_SCHEMES = ("http", "https")
+USER_MEDIA_URL_SCHEMES = media_identity.MEDIA_URL_SCHEMES
+RESOLVED_HTTP_STREAM_SCHEMES = media_identity.HTTP_MEDIA_URL_SCHEMES
 
 
 def extract_first_url(text: str) -> str:
@@ -368,86 +369,26 @@ def validate_resolved_stream_url(raw: object) -> str:
     return u
 
 
-# Provider domains, matched at a dot boundary. Order is significant: the first
-# entry that matches wins, mirroring the if/elif chain this replaced.
-#
-# The YouTube tuple is wider than youtube.com on purpose. The substring test it
-# replaces ("youtu" in host) also matched youtube-nocookie.com and
-# youtubekids.com, and dropping them would be a silent behavior change; only
-# the lookalikes it matched by accident are gone.
-_PROVIDER_DOMAINS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("youtube", ("youtube.com", "youtu.be", "youtube-nocookie.com", "youtubekids.com")),
-    ("rumble", ("rumble.com",)),
-    ("twitch", ("twitch.tv",)),
-    ("tiktok", ("tiktok.com",)),
-    ("bitchute", ("bitchute.com",)),
-    ("odysee", ("odysee.com", "lbry.tv")),
-    ("vimeo", ("vimeo.com",)),
-)
-
-_YOUTUBE_DOMAINS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
-
-
 def url_hostname(u: object) -> str:
     """Return the lowercased hostname, or "" when the URL is malformed."""
-    parsed = url_boundary.parse_url(u)
-    return parsed.hostname if parsed is not None else ""
+    return media_identity.url_hostname(u)
 
 
 def is_youtube_url(u: str) -> bool:
-    return url_boundary.host_matches_any(url_hostname(u), _YOUTUBE_DOMAINS)
+    return media_identity.is_youtube_url(u)
 
 
 def youtube_id_from_url(u: str) -> str | None:
     """Extract a YouTube video id from common URL shapes."""
-    try:
-        p = urlparse(u)
-        host = url_hostname(u)
-
-        if url_boundary.host_matches(host, "youtu.be"):
-            vid = p.path.strip("/").split("/")[0]
-            return vid or None
-
-        if url_boundary.host_matches_any(host, ("youtube.com", "youtube-nocookie.com")):
-            q = parse_qs(p.query)
-            if "v" in q and q["v"]:
-                return q["v"][0]
-            if p.path.startswith("/shorts/"):
-                parts = p.path.split("/")
-                if len(parts) >= 3:
-                    return parts[2] or None
-            if p.path.startswith("/embed/"):
-                parts = p.path.split("/")
-                if len(parts) >= 3:
-                    return parts[2] or None
-            if p.path.startswith("/live/"):
-                parts = p.path.split("/")
-                if len(parts) >= 3:
-                    return parts[2] or None
-    except Exception:
-        pass
-    return None
+    return media_identity.youtube_id_from_url(u)
 
 
 def provider_from_url(u: str) -> str:
-    """Classify a URL's provider.
-
-    Described as "UI niceness" when it was a substring match, but the result
-    also selects resolver strategy and transport fallbacks, so a lookalike
-    domain could steer a URL into the wrong provider's handling.
-    """
-    if upload_store.is_upload_url(u):
-        return "upload"
-    parsed = url_boundary.parse_url(u)
-    if parsed is not None and parsed.scheme in ("rtsp", "rtsps"):
-        return "rtsp"
-    host = parsed.hostname if parsed is not None else ""
-    if not host:
-        return "other"
-    for provider, domains in _PROVIDER_DOMAINS:
-        if url_boundary.host_matches_any(host, domains):
-            return provider
-    return "other"
+    """Classify a URL's provider via canonical ``media_identity`` rules."""
+    return media_identity.classify_provider(
+        u,
+        is_upload_url_fn=upload_store.is_upload_url,
+    )
 
 
 # =========================
@@ -1420,31 +1361,17 @@ def resolve_title(url: str) -> str:
 
 def _provider_display_name(provider: str) -> str:
     prov = str(provider or "").strip().lower()
+    server_type = ""
     if prov == "jellyfin":
         # The jellyfin provider covers both server products; the configured
         # server type decides which brand the user actually sees.
         try:
             from . import state as _state
 
-            if (
-                str(_state.get_settings().get("jellyfin_server_type") or "").strip().lower()
-                == "emby"
-            ):
-                return "Emby"
+            server_type = str(_state.get_settings().get("jellyfin_server_type") or "")
         except Exception:
-            pass
-        return "Jellyfin"
-    labels = {
-        "youtube": "YouTube",
-        "rumble": "Rumble",
-        "bitchute": "BitChute",
-        "odysee": "Odysee",
-        "vimeo": "Vimeo",
-        "twitch": "Twitch",
-        "tiktok": "TikTok",
-        "rtsp": "RTSP",
-    }
-    return labels.get(prov, prov.title() if prov else "Video")
+            server_type = ""
+    return media_identity.provider_display_name(prov, jellyfin_server_type=server_type)
 
 
 def _info_is_currently_live(info: object) -> bool:

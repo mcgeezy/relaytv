@@ -32,7 +32,15 @@ import urllib.request
 import uuid
 from urllib.parse import urlsplit, urlunsplit
 
-from . import device_identity, discovery_mdns, public_media, state, upload_store, url_boundary
+from . import (
+    device_identity,
+    discovery_mdns,
+    media_identity,
+    public_media,
+    state,
+    upload_store,
+    url_boundary,
+)
 from .config import env_str
 from .debug import get_logger
 
@@ -181,11 +189,8 @@ def normalize_base_url(value: object) -> str:
 
 
 def _url_origin(value: object) -> tuple[str, str, int]:
-    parsed = url_boundary.parse_url(value)
-    if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return ("", "", 0)
-    default_port = 443 if parsed.scheme == "https" else 80
-    return (parsed.scheme, parsed.hostname, int(parsed.port or default_port))
+    origin = media_identity.http_url_origin_tuple(value)
+    return origin if origin is not None else ("", "", 0)
 
 
 def _clean_name(value: object, *, fallback: str = "") -> str:
@@ -554,7 +559,7 @@ def _item_label(item: object) -> str:
         val = str(item.get(key) or "").strip()
         if not val:
             continue
-        if val.lower().startswith(("http://", "https://", "rtsp://", "rtsps://")):
+        if val.lower().startswith(media_identity.USER_MEDIA_SCHEME_PREFIXES):
             sanitized = public_media.sanitize_public_url(val)
             if sanitized:
                 return sanitized
@@ -565,7 +570,19 @@ def _item_label(item: object) -> str:
 
 def wire_item(item: object) -> dict | None:
     """Serialize one queue item for transfer, or None when it cannot travel."""
-    if public_media.rtsp_item_has_credentials(item):
+    raw_provider = (
+        media_identity.classify_provider(
+            item.get("url") or item.get("input") or "",
+            item=item,
+            is_upload_url_fn=upload_store.is_upload_url,
+        )
+        if isinstance(item, dict)
+        else "other"
+    )
+    if (
+        media_identity.provider_peer_transfer_policy(raw_provider) == "credential_gated_url"
+        and public_media.rtsp_item_has_credentials(item)
+    ):
         # RTSP URLs carrying inline credentials must stay on this device:
         # stripping credentials would hand the peer a broken 401 URL while the
         # sender deletes its local copy on Move/Handoff.
@@ -573,13 +590,14 @@ def wire_item(item: object) -> dict | None:
     public = public_media.public_media_item(upload_store.annotate_item(item))
     if not isinstance(public, dict):
         return None
-    if str(public.get("provider") or "").strip().lower() == "plex":
-        # A Plex entry's URL is the durable placeholder, which resolves only
-        # against this device's own account and server. Sending it would hand
-        # the peer something it can never play while the sender drops its own
-        # copy as "accepted" — the item would simply be lost. Transferring
-        # Plex needs the peer contract that exchanges catalog ids and resolves
-        # them with the destination's account; until then it stays here.
+    public_provider = str(public.get("provider") or raw_provider or "").strip().lower()
+    if (
+        media_identity.provider_peer_transfer_policy(public_provider) == "forbidden"
+        or media_identity.is_sentinel_media_url(public.get("url")) is not None
+    ):
+        # Catalog sentinels (Plex, IPTV) resolve only against this device's own
+        # account/catalog. Sending a placeholder would hand the peer something
+        # it can never play while the sender drops its own copy as "accepted".
         return None
     url = _absolute_media_url(public.get("url"))
     if not url:
@@ -617,7 +635,11 @@ def wire_entries(items: list[object] | None) -> tuple[list[dict], list[dict], li
             sources.append(item)
             continue
         provider = (
-            str((item or {}).get("provider") or "").strip().lower()
+            media_identity.classify_provider(
+                item.get("url") or item.get("input") or "",
+                item=item,
+                is_upload_url_fn=upload_store.is_upload_url,
+            )
             if isinstance(item, dict)
             else ""
         )
