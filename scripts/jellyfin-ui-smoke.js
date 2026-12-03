@@ -261,7 +261,9 @@ async function main() {
     { name: 'phone-dark', viewport: { width: 390, height: 844 }, colorScheme: 'dark', mobile: true },
     { name: 'desktop-light', viewport: { width: 1440, height: 1000 }, colorScheme: 'light', mobile: false },
   ];
-  const browser = await chromium.connect(wsEndpoint);
+  const browser = option('local', '0') === '1'
+    ? await chromium.launch({ headless: true })
+    : await chromium.connect(wsEndpoint);
   try {
     const results = [];
     for (const scenario of scenarios) {
