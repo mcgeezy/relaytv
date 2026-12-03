@@ -24,8 +24,8 @@ jobs:
           node-version: '24'
       - run: pip install -e '.[dev]'
       - run: ruff check app tests
-      - name: Check UI JavaScript syntax
-        run: for f in app/relaytv_app/static/ui/*.js; do node --check "$f"; done
+      - name: Check UI and TV surface JavaScript syntax
+        run: for f in app/relaytv_app/static/ui/*.js app/relaytv_app/static/idle/*.js app/relaytv_app/static/overlay/*.js; do node --check "$f"; done
       - name: Check generated X11 overlay JavaScript
         run: >-
           PYTHONPATH=app python3 -c

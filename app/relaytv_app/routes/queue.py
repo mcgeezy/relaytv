@@ -9,6 +9,19 @@ from pydantic import BaseModel, Field
 
 from .. import player, playback_service, public_media, resolver, state, youtube_playlist
 from ..debug import get_logger
+from ._shared import (
+    _annotate_upload_item as _shared_annotate_upload_item,
+    _canonical_jellyfin_item_id as _shared_canonical_jellyfin_item_id,
+    _canonical_jellyfin_url_key as _shared_canonical_jellyfin_url_key,
+    _routes_seam,
+    _smart_item_from_url as _shared_smart_item_from_url,
+    _tv_locale_settings as _shared_tv_locale_settings,
+)
+from .overlay import (
+    _push_overlay_toast as _overlay_push_overlay_toast,
+    _push_queue_added_toast_async as _overlay_push_queue_added_toast_async,
+)
+from .realtime import _ui_event_push_queue as _realtime_ui_event_push_queue
 
 
 router = APIRouter()
@@ -89,15 +102,16 @@ class HistoryPlayReq(BaseModel):
 
 
 def _smart_item_from_url(url: str, *, lightweight: bool = False) -> dict:
-    from . import _smart_item_from_url as build_item
-
-    return build_item(url, lightweight=lightweight)
+    build_item = _routes_seam("_smart_item_from_url", _shared_smart_item_from_url)
+    if lightweight:
+        return build_item(url, lightweight=True)
+    return build_item(url)
 
 
 def _push_queue_added_toast_async(item: object, fallback_label: str) -> None:
-    from . import _push_queue_added_toast_async as push_toast
-
-    push_toast(item, fallback_label)
+    _routes_seam("_push_queue_added_toast_async", _overlay_push_queue_added_toast_async)(
+        item, fallback_label
+    )
 
 
 def _ui_event_push_queue(
@@ -106,22 +120,24 @@ def _ui_event_push_queue(
     queue_length: int | None = None,
     source: str = "api",
 ) -> None:
-    from . import _ui_event_push_queue as push_queue_event
-
-    push_queue_event(action, queue=queue, queue_length=queue_length, source=source)
+    _routes_seam("_ui_event_push_queue", _realtime_ui_event_push_queue)(
+        action, queue=queue, queue_length=queue_length, source=source
+    )
 
 
 def _play_now_from_history(payload: dict[str, object]) -> dict:
-    from . import PlayNowReq, play_now
+    from .playback import PlayNowReq, play_now as default_play_now
 
-    return play_now(PlayNowReq(**payload))
+    play_now_fn = _routes_seam("play_now", default_play_now)
+    return play_now_fn(PlayNowReq(**payload))
 
 
 def _play_now_queue_item(item: dict[str, object], *, resume_pos: float | None) -> dict:
-    from . import _play_now_item
+    from .playback import _play_now_item as default_play_now_item
 
+    play_now_item_fn = _routes_seam("_play_now_item", default_play_now_item)
     url = str(item.get("url") or "").strip()
-    return _play_now_item(
+    return play_now_item_fn(
         item,
         request_url=url,
         preserve_current=True,
@@ -133,9 +149,7 @@ def _play_now_queue_item(item: dict[str, object], *, resume_pos: float | None) -
 
 
 def _annotate_upload_item(item: object) -> object:
-    from . import _annotate_upload_item as annotate_upload_item
-
-    return annotate_upload_item(item)
+    return _routes_seam("_annotate_upload_item", _shared_annotate_upload_item)(item)
 
 
 def _annotate_upload_items(items: list[object] | None) -> list[object]:
@@ -182,9 +196,7 @@ def enqueue(req: EnqueueReq):
         item = _smart_item_from_url(req.url or "", lightweight=True)
     except TypeError:
         # Compatibility for tests/patches that mock _smart_item_from_url(url).
-        from . import _smart_item_from_url as build_item
-
-        item = build_item(req.url or "")
+        item = _smart_item_from_url(req.url or "")
     qlen, queue_snapshot = playback_service.queue_item(item)
     try:
         _push_queue_added_toast_async(
@@ -203,9 +215,9 @@ def enqueue(req: EnqueueReq):
 
 def _tv_toast_t(key: str, *, count: int | float | None = None, **variables: object) -> str:
     from .. import i18n
-    from . import _tv_locale_settings
 
-    return i18n.tv_t(key, settings_payload=_tv_locale_settings(), count=count, **variables)
+    tv_locale_fn = _routes_seam("_tv_locale_settings", _shared_tv_locale_settings)
+    return i18n.tv_t(key, settings_payload=tv_locale_fn(), count=count, **variables)
 
 
 def _format_playlist_import_toast(job: dict) -> str:
@@ -278,9 +290,7 @@ def queue_playlist_cancel(job_id: UUID):
 
 
 def _push_overlay_toast(**kwargs) -> None:
-    from . import _push_overlay_toast as push_toast
-
-    push_toast(**kwargs)
+    _routes_seam("_push_overlay_toast", _overlay_push_overlay_toast)(**kwargs)
 
 
 def _peer_hosted_media_item(url: str, entry: QueueImportItem) -> dict:
@@ -812,12 +822,14 @@ def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
     provider = str(item.get("provider") or "").strip().lower()
     url = str(item.get("url") or "").strip()
     if provider == "jellyfin":
-        from . import _canonical_jellyfin_item_id, _canonical_jellyfin_url_key
-
-        iid = _canonical_jellyfin_item_id(item.get("jellyfin_item_id"))
+        iid = _routes_seam(
+            "_canonical_jellyfin_item_id", _shared_canonical_jellyfin_item_id
+        )(item.get("jellyfin_item_id"))
         if iid:
             return ("jellyfin_id", iid)
-        ukey = _canonical_jellyfin_url_key(url)
+        ukey = _routes_seam(
+            "_canonical_jellyfin_url_key", _shared_canonical_jellyfin_url_key
+        )(url)
         if ukey:
             return ("jellyfin_url", ukey)
     if url:

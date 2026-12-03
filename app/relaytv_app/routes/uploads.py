@@ -10,6 +10,17 @@ from starlette.concurrency import run_in_threadpool
 
 from .. import player, playback_service, public_media, state, upload_store
 from ..debug import get_logger
+from ._shared import (
+    _routes_seam,
+    _smart_item_from_url as _shared_smart_item_from_url,
+    _tv_locale_settings as _shared_tv_locale_settings,
+)
+from .overlay import (
+    _playback_notification_display_sec as _overlay_playback_notification_display_sec,
+    _push_overlay_toast as _overlay_push_overlay_toast,
+    _push_queue_added_toast_async as _overlay_push_queue_added_toast_async,
+)
+from .realtime import _ui_event_push_queue as _realtime_ui_event_push_queue
 
 
 router = APIRouter()
@@ -96,29 +107,26 @@ def get_uploaded_media(upload_id: str, filename: str):
 
 
 def _playback_notification_display_sec() -> float:
-    from . import _playback_notification_display_sec as playback_notification_display_sec
-
-    return playback_notification_display_sec()
+    return _routes_seam(
+        "_playback_notification_display_sec", _overlay_playback_notification_display_sec
+    )()
 
 
 def _push_overlay_toast(**kwargs) -> None:
-    from . import _push_overlay_toast as push_overlay_toast
-
-    push_overlay_toast(**kwargs)
+    _routes_seam("_push_overlay_toast", _overlay_push_overlay_toast)(**kwargs)
 
 
 def _smart_item_from_url(url: str, *, lightweight: bool = False) -> dict:
-    from . import _smart_item_from_url as smart_item_from_url
-
+    smart_item_from_url = _routes_seam("_smart_item_from_url", _shared_smart_item_from_url)
     if lightweight:
         return smart_item_from_url(url, lightweight=True)
     return smart_item_from_url(url)
 
 
 def _push_queue_added_toast_async(item: object, fallback_label: str) -> None:
-    from . import _push_queue_added_toast_async as push_queue_added_toast_async
-
-    push_queue_added_toast_async(item, fallback_label)
+    _routes_seam("_push_queue_added_toast_async", _overlay_push_queue_added_toast_async)(
+        item, fallback_label
+    )
 
 
 def _ui_event_push_queue(
@@ -127,9 +135,9 @@ def _ui_event_push_queue(
     queue_length: int | None = None,
     source: str = "api",
 ) -> None:
-    from . import _ui_event_push_queue as push_queue_event
-
-    push_queue_event(action, queue=queue, queue_length=queue_length, source=source)
+    _routes_seam("_ui_event_push_queue", _realtime_ui_event_push_queue)(
+        action, queue=queue, queue_length=queue_length, source=source
+    )
 
 
 def _uploaded_media_title(title: str | None, filename: str, public_name: str) -> str:
@@ -160,12 +168,12 @@ def _uploaded_media_meta(
 def _progressive_fallback_toast() -> None:
     try:
         from .. import i18n
-        from . import _tv_locale_settings
 
+        tv_locale_fn = _routes_seam("_tv_locale_settings", _shared_tv_locale_settings)
         _push_overlay_toast(
             text=i18n.tv_t(
                 "tv.toast.upload_waiting_full_file",
-                settings_payload=_tv_locale_settings(),
+                settings_payload=tv_locale_fn(),
             ),
             duration=_playback_notification_display_sec(),
             level="warn",

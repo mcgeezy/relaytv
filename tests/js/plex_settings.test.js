@@ -33,7 +33,7 @@ function fixture(){
     return elements.get(id);
   }
   const markup = fs.readFileSync(
-    path.join(__dirname, '../../app/relaytv_app/routes/__init__.py'),
+    path.join(__dirname, '../../app/relaytv_app/static/ui/index.html'),
     'utf8',
   );
   for (const match of markup.matchAll(/id="((?:set|settings)[^"]+)"/g)) element(match[1]);
