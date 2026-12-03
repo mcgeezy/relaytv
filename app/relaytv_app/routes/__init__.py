@@ -2066,18 +2066,31 @@ def _idle_html() -> str:
       ) {
         return;
       }
+      let loadedCatalog = false;
       try {
         if (!Object.keys(__i18nState.fallbackMessages).length && nextCatalog !== 'en') {
-          const enData = await _fetchIdleCatalog('en');
-          if (enData) __i18nState.fallbackMessages = Object.assign({}, enData);
+          try {
+            const enData = await _fetchIdleCatalog('en');
+            if (enData) __i18nState.fallbackMessages = Object.assign({}, enData);
+          } catch (_enErr) {
+            // Preserve existing fallbackMessages if English catalog fetch fails.
+          }
         }
         const catData = await _fetchIdleCatalog(nextCatalog);
         if (catData) {
           __i18nState.messages = Object.assign({}, __i18nState.fallbackMessages, catData);
           if (nextCatalog === 'en') __i18nState.fallbackMessages = Object.assign({}, catData);
           __i18nState.catalogLocale = nextCatalog;
+          loadedCatalog = true;
         }
       } catch (_e) {
+        // Fall through to English fallback reset below.
+      }
+      if (!loadedCatalog) {
+        if (Object.keys(__i18nState.fallbackMessages).length) {
+          __i18nState.messages = Object.assign({}, __i18nState.fallbackMessages);
+          __i18nState.catalogLocale = 'en';
+        }
         if (nextLocale === 'x-pseudo') {
           // Pseudo-locale is gated off on production servers; fall back to English cleanly.
           __i18nState.locale = 'en';
@@ -5099,7 +5112,7 @@ def ui(request: Request = None):
 
         <section class="amSection">
           <div class="fieldRow">
-            <input id="addUrlInput" class="urlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video URL…"  data-i18n-placeholder="link.paste_a_video_url"/>
+            <input id="addUrlInput" class="urlInput" type="url" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a video URL…"  data-i18n-placeholder="link.paste_a_video_url"/>
             <button id="addPasteBtn" class="iconBtn sm" title="Paste from clipboard" aria-label="Paste" data-i18n-title="link.paste_from_clipboard" data-i18n-aria-label="link.paste">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                 <path d="M9 4h6a2 2 0 0 1 2 2v2H7V6a2 2 0 0 1 2-2Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
@@ -5149,7 +5162,7 @@ def ui(request: Request = None):
             <div class="notifyField">
               <label for="notifyImageInput" data-i18n="notify.image_optional">Image (optional)</label>
               <input id="notifyImageInput" class="notifyFile" type="file" accept="image/*" />
-              <input id="notifyImageUrlInput" class="notifyInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Or paste image URL…"  data-i18n-placeholder="notify.or_paste_image_url"/>
+              <input id="notifyImageUrlInput" class="notifyInput" type="url" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Or paste image URL…"  data-i18n-placeholder="notify.or_paste_image_url"/>
             </div>
             <div class="notifyField">
               <label for="notifyPositionSelect" data-i18n="notify.screen_location">Screen location</label>
@@ -5223,7 +5236,7 @@ def ui(request: Request = None):
           <div id="peersAddForm" class="pmAddForm hidden">
             <label class="pmField">
               <span class="pmFieldLabel" data-i18n="peers.address">Address</span>
-              <input id="peerUrlInput" class="pmInput" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.42:8787" />
+              <input id="peerUrlInput" class="pmInput" type="url" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.42:8787" />
             </label>
             <label class="pmField">
               <span class="pmFieldLabel"><span data-i18n="peers.name">Name</span> <small data-i18n="peers.optional">optional</small></span>
@@ -5374,10 +5387,10 @@ def ui(request: Request = None):
           <button id="upNextPlayBtn" class="nUpNextPlay" title="Play next in queue" aria-label="Play next in queue" data-i18n="remote.play" data-i18n-title="remote.play_next_in_queue" data-i18n-aria-label="remote.play_next_in_queue">Play</button>
         </div>
 
-        <div id="progress" class="progress" title="Drag to seek (or tap)" data-i18n-title="remote.drag_to_seek_or_tap">
+        <div id="progress" class="progress" dir="ltr" title="Drag to seek (or tap)" data-i18n-title="remote.drag_to_seek_or_tap">
           <div id="progFill" class="progressFill"></div>
         </div>
-        <div class="nTimeRow"><span id="pos">--:--</span><span id="dur">--:--</span></div>
+        <div class="nTimeRow" dir="ltr"><span id="pos" dir="ltr">--:--</span><span id="dur" dir="ltr">--:--</span></div>
       </section>
 
       <section id="remoteCard" class="card remoteCard">
@@ -5407,13 +5420,13 @@ def ui(request: Request = None):
             </span>
             <span class="rLabel" data-i18n="common.close">Close</span>
           </button>
-          <button class="rTile rSeek" onclick="post('/seek',{sec:-10})" aria-label="Back 10 seconds" data-i18n-aria-label="remote.back_10_seconds">
+          <button class="rTile rSeek" dir="ltr" onclick="post('/seek',{sec:-10})" aria-label="Back 10 seconds" data-i18n-aria-label="remote.back_10_seconds">
             <span class="rRing rRingSeek">
               <svg class="rGlyph rGlyphSeek" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8a8.2 8.2 0 1 1-7.5 4.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M4.9 3.2v5h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.4" text-anchor="middle" font-size="8.2" font-weight="700" fill="currentColor">10</text></svg>
             </span>
             <span class="rLabel">−10s</span>
           </button>
-          <button class="rTile rSeek" onclick="post('/seek',{sec:+30})" aria-label="Forward 30 seconds" data-i18n-aria-label="remote.forward_30_seconds">
+          <button class="rTile rSeek" dir="ltr" onclick="post('/seek',{sec:+30})" aria-label="Forward 30 seconds" data-i18n-aria-label="remote.forward_30_seconds">
             <span class="rRing rRingSeek">
               <svg class="rGlyph rGlyphSeek" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8a8.2 8.2 0 1 0 7.5 4.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M19.1 3.2v5h-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.4" text-anchor="middle" font-size="8.2" font-weight="700" fill="currentColor">30</text></svg>
             </span>
@@ -5486,7 +5499,7 @@ def ui(request: Request = None):
             <div class="iptvAddBody">
               <div class="iptvFormGrid">
                 <input id="iptvSourceName" class="input" maxlength="120" placeholder="Source name" data-i18n-placeholder="browse.iptv.source_name" />
-                <input id="iptvSourceUrl" class="input" type="url" placeholder="https://example.com/channels.m3u" />
+                <input id="iptvSourceUrl" class="input" type="url" dir="ltr" placeholder="https://example.com/channels.m3u" />
               </div>
               <details><summary data-i18n="browse.iptv.or_paste_m3u">Or paste an M3U playlist</summary><textarea id="iptvSourceContent" class="input" rows="5" placeholder="#EXTM3U…"></textarea></details>
               <div class="iptvFormActions"><button id="iptvAddSourceBtn" class="good" type="button" data-i18n="browse.iptv.add_and_refresh">Add and refresh</button><span id="iptvSourceMsg" aria-live="polite"></span></div>
@@ -5850,7 +5863,7 @@ def ui(request: Request = None):
               </div>
               <div class="fieldRow">
                 <label class="fieldLbl" for="setBrowseFormUrl" data-i18n="settings.server_url">Server URL</label>
-                <input id="setBrowseFormUrl" class="input" type="url" placeholder="http://10.0.55.2:8096" />
+                <input id="setBrowseFormUrl" class="input" type="url" dir="ltr" placeholder="http://10.0.55.2:8096" />
               </div>
               <div id="setBrowseFormJfFields">
                 <div class="fieldGrid2">
@@ -5904,7 +5917,7 @@ def ui(request: Request = None):
 
             <div class="fieldRow">
               <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.server_suffix">server</span></label>
-              <input id="setJfServerUrl" class="input" placeholder="http://10.0.55.2:8096" />
+              <input id="setJfServerUrl" class="input" dir="ltr" placeholder="http://10.0.55.2:8096" />
               <div class="hint"><span data-i18n="settings.jf_server_url_hint_prefix">Use your local Jellyfin or Emby base URL, for example</span> <code>http://10.0.55.2:8096</code>. <span data-i18n="settings.jf_server_url_hint_suffix">The server type is detected automatically.</span></div>
             </div>
 
@@ -6095,7 +6108,7 @@ def ui(request: Request = None):
             </div>
             <div class="fieldRow">
               <label class="fieldLbl" for="setYtInvidiousBase" data-i18n="settings.invidious_server">Invidious server</label>
-              <input id="setYtInvidiousBase" class="input" placeholder="https://invidious.example.org" />
+              <input id="setYtInvidiousBase" class="input" dir="ltr" placeholder="https://invidious.example.org" />
               <div class="hint" data-i18n="settings.used_when_invidious_mode_is">Used when Invidious mode is enabled. Enter base URL only.</div>
             </div>
             <div class="settingsSubSection">
@@ -6160,7 +6173,7 @@ def ui(request: Request = None):
             </div>
             <div class="fieldRow">
               <label class="fieldLbl" for="setSeerrServerUrl" data-i18n="settings.seerr_server">Seerr server</label>
-              <input id="setSeerrServerUrl" class="input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://10.0.55.2:5055" />
+              <input id="setSeerrServerUrl" class="input" type="url" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://10.0.55.2:5055" />
               <div class="hint" data-i18n="settings.use_the_seerr_base_url">Use the Seerr base URL. An API key is required only for shared browsing and administrator requests.</div>
             </div>
             <div class="fieldRow">

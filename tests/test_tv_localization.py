@@ -264,8 +264,10 @@ globalThis.fetch = async (url) => {{
         + script_under_test
         + """
 (async () => {
-  // Register 'de' in supported so live catalog fetch exercises /static/locales/de.json
+  // Register 'de' and 'ar' in supported; 'de.json' succeeds while 'ar.json' returns 404
+  // to verify failed-fetch live switching resets stale German messages back to English!
   __i18nState.supported.push({ code: 'de', native_name: 'Deutsch', dir: 'ltr', plural_rule: 'de' });
+  __i18nState.supported.push({ code: 'ar', native_name: 'العربية', dir: 'rtl', plural_rule: 'ar' });
   await refresh();
   const enSnap = {
     clock: nodes.clock.textContent,
@@ -301,6 +303,8 @@ globalThis.fetch = async (url) => {{
     dir: docEl.dir,
     clock: nodes.clock.textContent,
     now: nodes.now.textContent,
+    subtitle: nodes.idleFooterMeta.textContent,
+    catalogLocale: __i18nState.catalogLocale,
   };
 
   console.log(JSON.stringify({ enSnap, deSnap, arSnap, fetchedUrls }));
@@ -338,10 +342,14 @@ globalThis.fetch = async (url) => {{
     assert "Lokale Vorhersage" in result["deSnap"]["heroHtml"]
     assert "Regen 15%" in result["deSnap"]["forecastHtml"]
 
-    # Live switch to Arabic flips document direction to RTL
+    # Live switch to Arabic flips document direction to RTL and, because ar.json
+    # returns 404, resets stale German catalog strings back to English fallback.
+    assert any("/static/locales/ar.json" in u for u in result["fetchedUrls"])
     assert result["arSnap"]["lang"] == "ar"
     assert result["arSnap"]["dir"] == "rtl"
+    assert result["arSnap"]["catalogLocale"] == "en"
     assert result["arSnap"]["now"] == "Ended: Alpen Dokumentation"
+    assert result["arSnap"]["subtitle"] == "RelayTV Idle Dashboard"
 
 
 def test_x11_overlay_script_handles_unicode_prefixes_rtl_and_image_fallback(

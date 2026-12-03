@@ -104,14 +104,44 @@ function _fetchWithTimeout(url, opts, timeoutMs){
 async function _commandErrorDetail(response){
   const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const status = Number(response && response.status) || 0;
+  let payload = null;
+  try {
+    const parsed = await response.json();
+    if (parsed && typeof parsed === 'object') payload = parsed;
+  } catch(_e) {}
+  if (payload){
+    const rawCode = payload.error_code
+      || (payload.error && typeof payload.error === 'object' ? payload.error.code : '')
+      || (payload.detail && typeof payload.detail === 'object' ? payload.detail.code : '');
+    const code = String(rawCode || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (code){
+      const key = `errors.${code}`;
+      const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
+        || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
+        || null;
+      if (api && typeof api.t === 'function'){
+        try {
+          const translated = api.t(key);
+          if (typeof translated === 'string' && translated && translated !== key){
+            return translated.replace(/\s+/g, ' ').trim().slice(0, 120);
+          }
+        } catch(_e) {}
+      }
+    }
+  }
   if (status === 401 || status === 403) return _tt('errors.not_authorized', null, 'Not authorized — check API token');
   let detail = '';
-  try {
-    const payload = await response.json();
-    if (payload && typeof payload === 'object'){
-      detail = String(payload.detail || payload.message || '').trim();
+  if (payload){
+    if (typeof payload.detail === 'string'){
+      detail = payload.detail;
+    } else if (payload.detail && typeof payload.detail === 'object' && typeof payload.detail.message === 'string'){
+      detail = payload.detail.message;
+    } else if (payload.error && typeof payload.error === 'object' && typeof payload.error.message === 'string'){
+      detail = payload.error.message;
+    } else if (typeof payload.message === 'string'){
+      detail = payload.message;
     }
-  } catch(_e) {}
+  }
   // Collapse to a single short line: it goes in a one-line badge, and the
   // server's detail is free text we do not control the length of.
   detail = detail.replace(/\s+/g, ' ').trim().slice(0, 120);

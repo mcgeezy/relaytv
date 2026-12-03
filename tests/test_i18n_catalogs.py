@@ -690,3 +690,51 @@ def test_ui_route_honors_lang_cookie_accept_language_and_settings(monkeypatch, t
         assert "</script>" not in html.split("window.RELAYTV_I18N =", 1)[1].split(";</script>", 1)[0]
     finally:
         i18n.clear_caches()
+
+
+def test_structured_api_error_codes_preserve_detail_and_map_to_en_catalog(
+    monkeypatch, tmp_path
+) -> None:
+    from relaytv_app import upload_store
+    from relaytv_app.main import _infer_http_error_code
+
+    monkeypatch.setattr(upload_store, "uploads_root", lambda: str(tmp_path / "uploads"))
+    en_catalog = json.loads((LOCALES_DIR / "en.json").read_text(encoding="utf-8"))
+    client = TestClient(create_app(testing=True))
+
+    # 1. Cross-site 403 rejection emits error_code while preserving detail verbatim.
+    res_403 = client.post(
+        "/pause",
+        headers={"Origin": "https://evil.example", "Host": "relaytv.local"},
+    )
+    assert res_403.status_code == 403
+    body_403 = res_403.json()
+    assert body_403["detail"] == "cross-site write request rejected"
+    assert body_403["error_code"] == "not_authorized"
+    assert f"errors.{body_403['error_code']}" in en_catalog
+
+    # 2. Missing URL 400 on /share emits invalid_url while preserving detail verbatim.
+    res_400 = client.post("/share", json={})
+    assert res_400.status_code == 400
+    body_400 = res_400.json()
+    assert body_400["detail"] == "Missing url or link"
+    assert body_400["error_code"] == "invalid_url"
+    assert f"errors.{body_400['error_code']}" in en_catalog
+
+    # 3. Unsupported upload media type emits unsupported_media while preserving detail.
+    res_media = client.post(
+        "/ingest/media",
+        files={"file": ("notes.txt", b"hello world", "text/plain")},
+    )
+    assert res_media.status_code == 400
+    body_media = res_media.json()
+    assert "Unsupported media type" in body_media["detail"]
+    assert body_media["error_code"] == "unsupported_media"
+    assert f"errors.{body_media['error_code']}" in en_catalog
+
+    # 4. 413 upload limit maps to upload_too_large and exists in en.json.
+    assert (
+        _infer_http_error_code(413, "Uploaded media exceeds configured storage size limit")
+        == "upload_too_large"
+    )
+    assert "errors.upload_too_large" in en_catalog

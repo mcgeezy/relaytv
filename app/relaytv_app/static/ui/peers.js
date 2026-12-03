@@ -273,6 +273,7 @@
     const meta = document.createElement('span');
     const info = peerMeta(peer);
     meta.className = info.kind ? `pmMeta ${info.kind}` : 'pmMeta';
+    if (!info.kind && state.sending !== peer.id && info.text) meta.setAttribute('dir', 'ltr');
     meta.textContent = state.sending === peer.id ? _t('peers.sending', null, 'Sending…') : info.text;
     text.appendChild(name);
     text.appendChild(meta);
@@ -304,6 +305,7 @@
     name.textContent = candidate.device_name || candidate.name || 'RelayTV';
     const meta = document.createElement('span');
     meta.className = 'pmMeta';
+    meta.setAttribute('dir', 'ltr');
     meta.textContent = hostLabel(candidate.base_url);
     text.appendChild(name);
     text.appendChild(meta);

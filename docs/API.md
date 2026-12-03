@@ -116,6 +116,10 @@ must not control the WebSocket origin check.
 - `GET /ui/events`
   - compatible Server-Sent Events fallback for the main web UI and companion clients
 - `GET /static/ui/{asset_name}`: static CSS/JavaScript used by `/ui`
+- `GET /static/locales/{asset_name}`: JSON translation catalogs (`<locale>.json`)
+  and locale registry (`manifest.json`) served for live `/ui` and `/idle` locale
+  switching. When `RELAYTV_I18N_PSEUDO=1` is enabled for testing,
+  `/static/locales/x-pseudo.json` is generated dynamically.
 - `GET /idle`: idle dashboard HTML
 - `GET /idle/weather`: Open-Meteo current conditions and forecast proxy used by
   idle surfaces
@@ -827,12 +831,18 @@ native Qt control surface.
 ## Settings and configuration
 
 - `GET /settings`
-  - returns a UI-safe settings view
+  - returns a UI-safe settings view (including `locale` and `clock_format` for
+    the TV display)
   - secrets are masked; configured-state flags are exposed instead
 - `POST /settings`
   - partial settings update
   - request body supports the current `SettingsReq` fields, including:
     - `device_name`
+    - `locale` (`auto` or a validated BCP-47 tag such as `en`, `es`, `de`,
+      `pt-BR`, `ja`, `ar`; sets the shared TV display language for native Qt
+      idle/toasts, `/idle`, `/x11/overlay`, and server-originated TV toasts
+      without changing per-browser `/ui` language overrides)
+    - `clock_format` (`auto | 12h | 24h`; controls TV idle clock formatting)
     - `video_mode`
     - `drm_connector`
     - `drm_mode`
@@ -1177,6 +1187,46 @@ common statuses are `400` for invalid input/configuration, `403` for disabled
 requests or permission failures, `404` for missing items/expired flows, `409`
 for duplicates or unavailable playback validation, `502` for upstream/auth
 failures, `503` for a disabled/unconfigured integration, and `504` for timeouts.
+
+## Localization and error codes
+
+RelayTV separates the shared TV display locale (`settings.locale` and
+`settings.clock_format`, also configurable via `RELAYTV_LOCALE` and
+`RELAYTV_CLOCK_FORMAT`) from each browser's `/ui` controller locale (`?lang=`,
+`localStorage['relaytv_ui_locale']` + `relaytv_lang` cookie, `Accept-Language`,
+falling back to `settings.locale` and then `en`).
+
+Translation catalogs and the locale registry live under
+`app/relaytv_app/static/locales/` and are served at
+`GET /static/locales/{asset_name}` (`manifest.json` and `<locale>.json`).
+
+### Structured error codes
+
+High-frequency user-facing JSON error responses may include an optional
+top-level `error_code` field alongside the existing English `detail` string
+(for example `{"detail": "Uploaded media exceeds configured storage size limit", "error_code": "upload_too_large"}`,
+`unsupported_media`, `invalid_url`, or `not_authorized`). Existing `detail`
+strings are preserved for backward compatibility with companion apps and
+automation clients.
+
+The `/ui` client checks `payload.error_code`, `payload.error.code`, or
+`payload.detail.code` against `errors.<code>` in the active translation catalog
+and falls back cleanly to the verbatim `detail` / `message` string or a generic
+HTTP failure message when no catalog entry matches.
+
+### Adding a Translation
+
+1. Copy `app/relaytv_app/static/locales/en.json` to
+   `app/relaytv_app/static/locales/<locale>.json` (using a canonical BCP-47 tag
+   such as `es`, `de`, `pt-BR`, `ja`, or `ar`) and translate the values while
+   preserving all `{placeholder}` names verbatim.
+2. Register the locale in `app/relaytv_app/static/locales/manifest.json` with
+   its `code`, `native_name`, `dir` (`ltr` or `rtl`), and `plural_rule`.
+3. Validate key parity, placeholder parity, and fallback behavior with:
+
+```bash
+PYTHONPATH=app pytest tests/test_i18n_catalogs.py
+```
 
 ## Operational notes
 

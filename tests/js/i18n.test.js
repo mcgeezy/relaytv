@@ -941,3 +941,111 @@ test('IPTV, Seerr, and Peers controllers pluralize counts, avoid innerHTML, and 
   assert.match(dom.elements.get('seerrDetail').textContent, /Season 2 · 12 episodios/);
   assert.equal(dom.elements.get('peersSubtitle').textContent, 'Reproduciendo + 2 elementos');
 });
+
+// --- Phase 5A/6A: CSS logical/RTL guards & structured API error codes -------
+
+test('UI stylesheets use CSS logical properties and preserve RTL/LTR guards', () => {
+  const uiDir = path.join(__dirname, '../../app/relaytv_app/static/ui');
+  const appCss = fs.readFileSync(path.join(uiDir, 'app.css'), 'utf8');
+  const jellyfinCss = fs.readFileSync(path.join(uiDir, 'jellyfin.css'), 'utf8');
+  const plexCss = fs.readFileSync(path.join(uiDir, 'plex.css'), 'utf8');
+  const iptvCss = fs.readFileSync(path.join(uiDir, 'iptv.css'), 'utf8');
+  const seerrCss = fs.readFileSync(path.join(uiDir, 'seerr.css'), 'utf8');
+  const peersCss = fs.readFileSync(path.join(uiDir, 'peers.css'), 'utf8');
+
+  // Logical inline positioning & text alignment across stylesheets
+  assert.match(appCss, /inset-inline-end:\s*0/);
+  assert.match(appCss, /padding-inline:/);
+  assert.match(appCss, /\.hdrActionLabel\s*\{[^}]*text-overflow:\s*ellipsis/);
+  assert.match(iptvCss, /inset-inline-start:\s*16px/);
+  assert.match(iptvCss, /padding-inline-start:\s*44px/);
+  assert.match(iptvCss, /text-align:\s*end/);
+  assert.match(jellyfinCss, /inset-inline-start|padding-inline-start|margin-inline-end/);
+  assert.match(plexCss, /inset-inline-start|padding-inline|margin-inline|text-align:\s*start/);
+  assert.match(peersCss, /padding-inline|margin-inline|text-align:\s*start/);
+
+  // Explicit RTL direction overrides and LTR-locked codes/URLs
+  assert.match(seerrCss, /html\[dir="rtl"\]/);
+  assert.match(seerrCss, /\.seerrConnectCode\{[^}]*direction:ltr/);
+});
+
+test('_commandErrorDetail resolves error_code, error.code, and detail.code via RelayTVI18n and falls back to verbatim detail', async () => {
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'de',
+      dir: 'ltr',
+      messages: {
+        'errors.upload_too_large': 'Datei überschreitet die maximale Größe',
+        'errors.peer_unreachable': 'Gerät nicht erreichbar',
+        'errors.invalid_url': 'Gültige http- oder https-URL eingeben',
+        'errors.not_authorized': 'Nicht autorisiert — API-Token prüfen',
+        'errors.command_failed_http': 'Befehl fehlgeschlagen (HTTP {status})',
+      },
+    },
+  });
+
+  const ctx = vm.createContext({
+    console,
+    Number,
+    String,
+    window: { RelayTVI18n: env.api },
+  });
+  vm.runInContext(extractAppFunction('_t'), ctx, { filename: 'app.js' });
+  vm.runInContext(extractAppFunction('_commandErrorDetail'), ctx, { filename: 'app.js' });
+
+  const makeRes = (status, payload) => ({
+    ok: false,
+    status,
+    json: async () => payload,
+  });
+
+  // 1. Top-level error_code resolves via RelayTVI18n.t('errors.<code>')
+  assert.equal(
+    await ctx._commandErrorDetail(makeRes(413, {
+      detail: 'Uploaded media exceeds configured storage size limit',
+      error_code: 'upload_too_large',
+    })),
+    'Datei überschreitet die maximale Größe',
+  );
+
+  // 2. Nested error.code resolves via RelayTVI18n.t('errors.<code>')
+  assert.equal(
+    await ctx._commandErrorDetail(makeRes(502, {
+      error: { code: 'peer_unreachable', message: 'Connection refused' },
+    })),
+    'Gerät nicht erreichbar',
+  );
+
+  // 3. Nested detail.code (e.g. Seerr structured detail) resolves via RelayTVI18n.t('errors.<code>')
+  assert.equal(
+    await ctx._commandErrorDetail(makeRes(400, {
+      detail: { code: 'invalid_url', message: 'Bad URL' },
+    })),
+    'Gültige http- oder https-URL eingeben',
+  );
+
+  // 4. Unknown error_code falls back cleanly to verbatim payload.detail / message
+  assert.equal(
+    await ctx._commandErrorDetail(makeRes(409, {
+      detail: 'No active playback for snapshot',
+      error_code: 'unregistered_future_code',
+    })),
+    'No active playback for snapshot',
+  );
+  assert.equal(
+    await ctx._commandErrorDetail(makeRes(400, {
+      detail: { code: 'unregistered_code', message: 'Season already requested' },
+    })),
+    'Season already requested',
+  );
+
+  // 5. Missing/unparseable body falls back to localized HTTP status message
+  assert.equal(
+    await ctx._commandErrorDetail({
+      ok: false,
+      status: 503,
+      json: async () => { throw new Error('not json'); },
+    }),
+    'Befehl fehlgeschlagen (HTTP 503)',
+  );
+});

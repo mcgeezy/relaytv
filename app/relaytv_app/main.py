@@ -5,8 +5,9 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from .player import (
     ensure_qt_shell_idle,
@@ -41,6 +42,26 @@ from .debug import (
     slow_request_threshold_ms,
     skip_slow_request_logging,
 )
+
+
+def _infer_http_error_code(status_code: int, detail: object) -> str | None:
+    """Map high-frequency HTTPException responses to stable i18n error codes."""
+    if not isinstance(detail, str):
+        return None
+    low = detail.strip().lower()
+    if not low:
+        return None
+    if status_code == 413 or "exceeds configured storage size limit" in low:
+        return "upload_too_large"
+    if status_code == 415 or low.startswith("unsupported media type"):
+        return "unsupported_media"
+    if status_code == 400 and (
+        low in {"missing url or link", "missing url or link query parameter"}
+        or "valid http" in low
+        or "invalid url" in low
+    ):
+        return "invalid_url"
+    return None
 
 
 def create_app(*, testing: bool = False) -> FastAPI:
@@ -268,6 +289,17 @@ def create_app(*, testing: bool = False) -> FastAPI:
     app = FastAPI(lifespan=_lifespan)
     app.state.testing = bool(testing)
 
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(_request: Request, exc: StarletteHTTPException):
+        headers = getattr(exc, "headers", None)
+        if exc.status_code in {204, 304} or exc.status_code < 200:
+            return Response(status_code=exc.status_code, headers=headers)
+        body: dict[str, object] = {"detail": exc.detail}
+        error_code = _infer_http_error_code(exc.status_code, exc.detail)
+        if error_code:
+            body["error_code"] = error_code
+        return JSONResponse(body, status_code=exc.status_code, headers=headers)
+
     # Registered before the slow-request logger so the logger middleware sits
     # outermost and rejected writes still show up in request logging.
     @app.middleware("http")
@@ -292,7 +324,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
             host=request.headers.get("host"),
         ):
             return JSONResponse(
-                {"detail": "cross-site write request rejected"},
+                {"detail": "cross-site write request rejected", "error_code": "not_authorized"},
                 status_code=403,
             )
         if api_auth.write_request_allowed(
