@@ -2328,6 +2328,7 @@ def main(argv: list[str] | None = None) -> int:
             self._last_settings_payload: dict[str, object] | None = None
             self._last_weather_payload: dict[str, object] | None = None
             self._weather_signature = ""
+            self._weather_req_gen = 0
             self.setAttribute(Qt.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             self.setStyleSheet("background: transparent;")
@@ -2373,6 +2374,7 @@ def main(argv: list[str] | None = None) -> int:
             time_col.setSpacing(4)
             self._time_label = QLabel(rail)
             self._time_label.setAlignment(Qt.AlignLeading | Qt.AlignVCenter)
+            self._time_label.setLayoutDirection(Qt.LeftToRight)
             self._time_label.setStyleSheet(
                 "font-size:86px;font-weight:760;letter-spacing:-2px;color:rgba(240,247,255,0.98);"
             )
@@ -2404,6 +2406,7 @@ def main(argv: list[str] | None = None) -> int:
             self._weather_location.setWordWrap(True)
             self._weather_location.setStyleSheet("font-size:13px;color:rgba(197,214,235,0.76);")
             self._weather_temp = QLabel("--", self._weather_frame)
+            self._weather_temp.setLayoutDirection(Qt.LeftToRight)
             self._weather_temp.setStyleSheet(
                 "font-size:58px;font-weight:780;letter-spacing:-2px;color:rgba(240,247,255,0.98);"
             )
@@ -2585,8 +2588,9 @@ def main(argv: list[str] | None = None) -> int:
                 self._refresh_weather(payload)
                 _eprint(f"qt-shell native-idle device-name={device_name or '-'}")
             else:
-                self._locale = _resolve_native_tv_locale()
-                self._clock_format = _resolve_native_tv_clock_format()
+                if self._last_settings_payload is None:
+                    self._locale = _resolve_native_tv_locale()
+                    self._clock_format = _resolve_native_tv_clock_format()
                 self._apply_layout_direction()
                 self._update_clock()
                 self._qr_size = _native_idle_qr_size(None, self._qr_size)
@@ -2648,15 +2652,27 @@ def main(argv: list[str] | None = None) -> int:
             idle_panels = payload.get("idle_panels") if isinstance(payload, dict) else {}
             weather_panel = idle_panels.get("weather") if isinstance(idle_panels, dict) else {}
             if not (isinstance(weather_panel, dict) and weather_panel.get("enabled")):
+                self._weather_req_gen += 1
                 self._apply_weather(None, payload)
                 return
             sig = _native_idle_weather_signature(payload)
             if (not force) and sig == self._weather_signature and self._weather_frame.isVisible():
                 return
             self._weather_signature = sig
-            self._request_json(
-                "/idle/weather", lambda data, p=dict(payload): self._apply_weather(data, p)
-            )
+            self._weather_req_gen += 1
+            req_gen = self._weather_req_gen
+
+            def _on_weather(data: object, gen: int = req_gen, fallback_settings=dict(payload)):
+                if gen != self._weather_req_gen:
+                    return
+                active_settings = (
+                    self._last_settings_payload
+                    if isinstance(self._last_settings_payload, dict)
+                    else fallback_settings
+                )
+                self._apply_weather(data, active_settings)
+
+            self._request_json("/idle/weather", _on_weather)
 
         def _apply_weather(self, payload: object, settings_payload: object | None) -> None:
             settings = settings_payload if isinstance(settings_payload, dict) else {}
@@ -2791,6 +2807,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{int(round(lo)) if lo is not None else '--'}{unit_sym}",
                     col,
                 )
+                range_label.setLayoutDirection(Qt.LeftToRight)
                 range_label.setStyleSheet(
                     "font-size:14px;font-weight:700;color:rgba(243,248,255,0.98);"
                 )

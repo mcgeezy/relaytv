@@ -1026,10 +1026,19 @@ def _tv_locale_settings() -> dict[str, object] | None:
 
 
 def _inline_script_json(payload: object) -> str:
-    """Serialize ``payload`` safely for embedding inside an HTML ``<script>`` block."""
+    """Serialize ``payload`` safely for embedding inside an HTML ``<script>`` block.
+
+    Every ``<``, ``>``, and ``&`` becomes a JSON ``\\uXXXX`` escape so no catalog
+    string can close the element (``</script>``) or push the HTML tokenizer into
+    the escaped-script states (``<!--`` / ``<script``) that swallow the real
+    closing tag. U+2028/U+2029 are escaped for pre-ES2019 JavaScript engines.
+    The output is still valid JSON and parses back to the identical payload.
+    """
     raw = _json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     return (
-        raw.replace("</", "<\\/")
+        raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
@@ -1961,6 +1970,9 @@ def _idle_html() -> str:
       catalogCache: new Map(),
       pluralCache: new Map(),
       rev: 0,
+      syncGen: 0,
+      pendingKey: '',
+      pendingPromise: null,
     };
     if (__i18nState.catalogLocale === 'en') {
       __i18nState.fallbackMessages = Object.assign({}, __i18nState.messages);
@@ -2054,11 +2066,24 @@ def _idle_html() -> str:
     }
 
     async function _syncIdleLocale(settings){
+      // refresh() runs on a 4s interval and can overlap a slow catalog fetch
+      // (weather alone may take 9s), so every new target claims a generation.
+      // Duplicate polls for the same in-flight target coalesce onto it, while
+      // any newer different target -- even a no-op return to the current
+      // locale -- invalidates older in-flight switches so a late catalog never
+      // overwrites the locale the TV was told to show more recently.
       const rawLoc = settings && settings.locale !== undefined ? settings.locale : 'auto';
       const pref = _normIdleLocale(rawLoc, true);
       const nextLocale = pref === 'auto' ? 'en' : pref;
       const nextClock = _normIdleClockFormat(settings && settings.clock_format);
       const nextCatalog = _matchIdleCatalogCode(nextLocale);
+      const targetKey = `${nextLocale}|${nextClock}|${nextCatalog}`;
+      if (__i18nState.pendingPromise && __i18nState.pendingKey === targetKey) {
+        return await __i18nState.pendingPromise;
+      }
+      const gen = ++__i18nState.syncGen;
+      __i18nState.pendingKey = '';
+      __i18nState.pendingPromise = null;
       if (
         nextLocale === __i18nState.locale
         && nextClock === __i18nState.clockFormat
@@ -2066,54 +2091,72 @@ def _idle_html() -> str:
       ) {
         return;
       }
-      let loadedCatalog = false;
-      try {
-        if (!Object.keys(__i18nState.fallbackMessages).length && nextCatalog !== 'en') {
+      const run = (async () => {
+        let loadedCatalog = nextCatalog === __i18nState.catalogLocale;
+        let catData = null;
+        if (!loadedCatalog) {
           try {
-            const enData = await _fetchIdleCatalog('en');
-            if (enData) __i18nState.fallbackMessages = Object.assign({}, enData);
-          } catch (_enErr) {
-            // Preserve existing fallbackMessages if English catalog fetch fails.
+            if (!Object.keys(__i18nState.fallbackMessages).length && nextCatalog !== 'en') {
+              try {
+                const enData = await _fetchIdleCatalog('en');
+                if (enData && !Object.keys(__i18nState.fallbackMessages).length) {
+                  __i18nState.fallbackMessages = Object.assign({}, enData);
+                }
+              } catch (_enErr) {
+                // Preserve existing fallbackMessages if English catalog fetch fails.
+              }
+            }
+            catData = await _fetchIdleCatalog(nextCatalog);
+          } catch (_e) {
+            catData = null;
           }
         }
-        const catData = await _fetchIdleCatalog(nextCatalog);
+        if (gen !== __i18nState.syncGen) return;
         if (catData) {
           __i18nState.messages = Object.assign({}, __i18nState.fallbackMessages, catData);
           if (nextCatalog === 'en') __i18nState.fallbackMessages = Object.assign({}, catData);
           __i18nState.catalogLocale = nextCatalog;
           loadedCatalog = true;
         }
-      } catch (_e) {
-        // Fall through to English fallback reset below.
-      }
-      if (!loadedCatalog) {
-        if (Object.keys(__i18nState.fallbackMessages).length) {
-          __i18nState.messages = Object.assign({}, __i18nState.fallbackMessages);
-          __i18nState.catalogLocale = 'en';
+        if (!loadedCatalog) {
+          if (Object.keys(__i18nState.fallbackMessages).length) {
+            __i18nState.messages = Object.assign({}, __i18nState.fallbackMessages);
+            __i18nState.catalogLocale = 'en';
+          }
+          if (nextLocale === 'x-pseudo') {
+            // Pseudo-locale is gated off on production servers; fall back to English cleanly.
+            __i18nState.locale = 'en';
+          }
         }
-        if (nextLocale === 'x-pseudo') {
-          // Pseudo-locale is gated off on production servers; fall back to English cleanly.
-          __i18nState.locale = 'en';
+        if (!(nextLocale === 'x-pseudo' && __i18nState.catalogLocale !== 'x-pseudo')) {
+          __i18nState.locale = nextLocale;
+        }
+        __i18nState.clockFormat = nextClock;
+        __i18nState.rev += 1;
+        const dir = _isIdleRtl(__i18nState.locale) ? 'rtl' : 'ltr';
+        if (document.documentElement) {
+          document.documentElement.lang = __i18nState.locale;
+          document.documentElement.dir = dir;
+        }
+        if (window.RELAYTV_I18N && typeof window.RELAYTV_I18N === 'object') {
+          window.RELAYTV_I18N.locale = __i18nState.locale;
+          window.RELAYTV_I18N.dir = dir;
+          window.RELAYTV_I18N.clock_format = __i18nState.clockFormat;
+          window.RELAYTV_I18N.messages = __i18nState.messages;
+        }
+        _applyIdleStaticChrome();
+        tick();
+      })();
+      __i18nState.pendingKey = targetKey;
+      __i18nState.pendingPromise = run;
+      try {
+        await run;
+      } finally {
+        if (__i18nState.pendingPromise === run) {
+          __i18nState.pendingKey = '';
+          __i18nState.pendingPromise = null;
         }
       }
-      if (!(nextLocale === 'x-pseudo' && __i18nState.catalogLocale !== 'x-pseudo')) {
-        __i18nState.locale = nextLocale;
-      }
-      __i18nState.clockFormat = nextClock;
-      __i18nState.rev += 1;
-      const dir = _isIdleRtl(__i18nState.locale) ? 'rtl' : 'ltr';
-      if (document.documentElement) {
-        document.documentElement.lang = __i18nState.locale;
-        document.documentElement.dir = dir;
-      }
-      if (window.RELAYTV_I18N && typeof window.RELAYTV_I18N === 'object') {
-        window.RELAYTV_I18N.locale = __i18nState.locale;
-        window.RELAYTV_I18N.dir = dir;
-        window.RELAYTV_I18N.clock_format = __i18nState.clockFormat;
-        window.RELAYTV_I18N.messages = __i18nState.messages;
-      }
-      _applyIdleStaticChrome();
-      tick();
     }
 
     function _serverClockDate(){
@@ -6239,7 +6282,7 @@ def ui(request: Request = None):
 """
     html = html.replace(
         "__IDLE_PANEL_CATALOG__",
-        _json.dumps(_idle_panel_catalog(), separators=(",", ":"), ensure_ascii=False),
+        _inline_script_json(_idle_panel_catalog()),
     )
     asset_v = _ui_asset_version()
     html = html.replace("__UI_ASSET_V__", asset_v)
@@ -6262,17 +6305,9 @@ def ui(request: Request = None):
     )
     # json.dumps output is embedded inside a <script> element, so neutralize
     # sequences that could terminate it or start an HTML comment.
-    i18n_json = (
-        _json.dumps(i18n_payload, separators=(",", ":"), ensure_ascii=False)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
-    html = html.replace("__UI_I18N__", i18n_json)
-    html = html.replace("__UI_LANG__", str(i18n_payload.get("locale") or "en"))
-    html = html.replace("__UI_DIR__", str(i18n_payload.get("dir") or "ltr"))
+    html = html.replace("__UI_I18N__", _inline_script_json(i18n_payload))
+    html = html.replace("__UI_LANG__", _escape_html_attr(str(i18n_payload.get("locale") or "en")))
+    html = html.replace("__UI_DIR__", _escape_html_attr(str(i18n_payload.get("dir") or "ltr")))
     # The shell must never be cached: it carries the asset version stamp that
     # busts the hour-long static UI asset cache after a deploy.
     return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})

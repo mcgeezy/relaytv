@@ -933,11 +933,52 @@ def test_qt_native_idle_and_toast_layers_apply_rtl_and_live_settings(
     assert toast_layer._locale == "ar"
     # Forecast weekday immediately updated from "Sat" to Arabic "السبت"
     assert idle_layer._forecast_box.items[0]._own_layout.items[0].text == "السبت"
+    # Numeric clock, hero temp, and forecast high/low remain LTR even in RTL Arabic mode
+    assert idle_layer._time_label.layout_direction == "LTR"
+    assert idle_layer._weather_temp.layout_direction == "LTR"
+    assert idle_layer._forecast_box.items[0]._own_layout.items[2].layout_direction == "LTR"
+
+    # Transient /settings failure (payload=None) must preserve live-switched locale & clock_format
+    idle_layer._apply_settings(None)
+    assert idle_layer._locale == "ar"
+    assert idle_layer._clock_format == "24h"
+    assert idle_layer.layout_direction == "RTL"
 
     # Native toast frame inherits RTL while toast layer container stays LTR for physical anchors
     toast_layer.show_toast({"text": "قيد التشغيل", "position": "top-left"})
     assert toast_layer.layout_direction == "LTR"
     assert toast_layer._toasts[0].layout_direction == "RTL"
+
+    # Out-of-order stale /idle/weather response from an older locale must not overwrite newer locale
+    pending_weather_cbs: list[object] = []
+
+    def _capture_weather(path, cb):
+        if path == "/idle/weather":
+            pending_weather_cbs.append(cb)
+
+    idle_layer._request_json = _capture_weather
+    idle_layer._apply_settings(
+        {
+            "locale": "de",
+            "clock_format": "24h",
+            "idle_panels": {"weather": {"enabled": True}},
+            "weather": {"units": "metric"},
+        }
+    )
+    idle_layer._apply_settings(
+        {
+            "locale": "es",
+            "clock_format": "24h",
+            "idle_panels": {"weather": {"enabled": True}},
+            "weather": {"units": "metric"},
+        }
+    )
+    assert len(pending_weather_cbs) == 2
+    # Newer Spanish weather arrives first, then older German weather arrives late:
+    pending_weather_cbs[1](weather_data)
+    assert idle_layer._forecast_box.items[0]._own_layout.items[0].text == "sáb"
+    pending_weather_cbs[0](weather_data)
+    assert idle_layer._forecast_box.items[0]._own_layout.items[0].text == "sáb"
 
     # Image-only toast localizes [image] via i18n
     toast_layer.set_locale("x-pseudo")
@@ -1136,6 +1177,8 @@ def test_dockerfile_and_operator_docs_include_fonts_and_locale_controls() -> Non
     assert 'if [ "${RELAYTV_INSTALL_CJK_FONTS}" = "1" ]' in dockerfile
     assert "fonts-noto-cjk" in dockerfile
     assert "/etc/fonts/conf.d/99-relaytv-data-fonts.conf" in dockerfile
+    assert "chmod 0644 /etc/fonts/conf.d/99-relaytv-data-fonts.conf" in dockerfile
+    assert "chmod 0755 /data/fonts" in dockerfile
     assert "<dir>/data/fonts</dir>" in dockerfile
 
     # Extract and parse the generated fontconfig XML snippet to ensure well-formed XML.
@@ -1156,3 +1199,166 @@ def test_dockerfile_and_operator_docs_include_fonts_and_locale_controls() -> Non
     ):
         assert token in install_doc, f"{token} missing from docs/INSTALL.md"
         assert token in ops_doc, f"{token} missing from docs/NATIVE_RUNTIME_OPERATIONS.md"
+
+
+def test_inline_script_json_escapes_script_breakout_across_all_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app.routes import _inline_script_json, idle_page, ui, x11_overlay_page
+
+    hostile = "</script><!--<script>alert(1)</script>\u2028\u2029&"
+    encoded = _inline_script_json({"v": hostile})
+    for forbidden in ("<", ">", "&", "\u2028", "\u2029"):
+        assert forbidden not in encoded
+    assert json.loads(encoded) == {"v": hostile}
+
+    orig_bootstrap = i18n.bootstrap_payload
+
+    def _poisoned_bootstrap(*args, **kwargs):
+        payload = orig_bootstrap(*args, **kwargs)
+        payload["messages"] = dict(payload.get("messages") or {})
+        payload["messages"]["tv.idle.status_idle"] = hostile
+        return payload
+
+    monkeypatch.setattr(i18n, "bootstrap_payload", _poisoned_bootstrap)
+
+    for html in (
+        ui().body.decode("utf-8"),
+        idle_page().body.decode("utf-8"),
+        x11_overlay_page().body.decode("utf-8"),
+    ):
+        assert "</script><!--<script>" not in html
+        assert "<!--<script>" not in html
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+        i18n_scripts = [s for s in scripts if "window.RELAYTV_I18N" in s]
+        assert len(i18n_scripts) == 1
+        i18n_block = i18n_scripts[0]
+        assert "alert(1)" in i18n_block
+        assert "\u2028" not in i18n_block
+        assert "\u2029" not in i18n_block
+        # Verify the embedded script parses cleanly in Node without syntax error.
+        proc = subprocess.run(
+            ["node", "--check", "-"],
+            input=i18n_block,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_idle_sync_locale_ignores_out_of_order_fetches_and_coalesces_same_target() -> None:
+    from relaytv_app.routes import idle_page
+
+    html = idle_page().body.decode("utf-8")
+    script = re.findall(r"<script>(.*?)</script>", html, re.S)[0]
+    harness = r"""
+const vm = require('vm');
+const assert = require('assert');
+
+class FakeEl {
+  constructor(id) {
+    this.id = id;
+    this.textContent = '';
+    this.innerHTML = '';
+    this.attrs = {};
+    this.style = { setProperty() {} };
+    this.classList = { add() {}, remove() {}, toggle() {} };
+  }
+  getAttribute(k) { return this.attrs[k] || null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+}
+
+const byId = {};
+for (const id of ['clock','date','urls','now','idleDeviceName','idleFooterMeta','idleQrWrap','idleQrImg','idleQrLabel','weatherHeroPanel','forecastStrip']) {
+  byId[id] = new FakeEl(id);
+}
+const docEl = { lang: 'en', dir: 'ltr', style: { setProperty() {} } };
+const document = {
+  documentElement: docEl,
+  body: { classList: { toggle() {} } },
+  getElementById: (id) => byId[id] || null,
+  querySelector: () => new FakeEl('timePanel'),
+  createElement: (tag) => new FakeEl(tag),
+};
+
+const pendingFetches = [];
+const fetchCounts = { de: 0, es: 0, fr: 0 };
+const sandbox = {
+  window: { matchMedia: () => ({ matches: false }) },
+  document,
+  Intl,
+  Date,
+  Map,
+  Set,
+  Number,
+  String,
+  Object,
+  Array,
+  Math,
+  Promise,
+  Error,
+  encodeURIComponent,
+  setInterval: () => 1,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  fetch: (url) => {
+    const u = String(url);
+    if (u.startsWith('/static/locales/de.json')) {
+      fetchCounts.de += 1;
+      return new Promise((resolve) => pendingFetches.push({ code: 'de', resolve }));
+    }
+    if (u.startsWith('/static/locales/es.json')) {
+      fetchCounts.es += 1;
+      return new Promise((resolve) => pendingFetches.push({ code: 'es', resolve }));
+    }
+    if (u.startsWith('/static/locales/fr.json')) {
+      fetchCounts.fr += 1;
+      return new Promise((resolve) => pendingFetches.push({ code: 'fr', resolve }));
+    }
+    return Promise.resolve({ ok: true, json: async () => ({}) });
+  },
+};
+sandbox.globalThis = sandbox;
+sandbox.window.document = document;
+vm.createContext(sandbox);
+vm.runInContext(SCRIPT_SOURCE, sandbox, { filename: 'idle_race.js' });
+
+(async () => {
+  // 1. Out-of-order race: de (slow) -> es (slow) -> en (already active no-op)
+  const pDe = sandbox._syncIdleLocale({ locale: 'de', clock_format: 'auto' });
+  const pEs = sandbox._syncIdleLocale({ locale: 'es', clock_format: 'auto' });
+  await sandbox._syncIdleLocale({ locale: 'en', clock_format: 'auto' });
+
+  // Resolve slow es and de AFTER en has already been requested.
+  for (const item of pendingFetches.splice(0)) {
+    const msg = item.code === 'de'
+      ? { 'tv.idle.dashboard_subtitle': 'RelayTV Ruhebildschirm' }
+      : { 'tv.idle.dashboard_subtitle': 'Panel en espera de RelayTV' };
+    item.resolve({ ok: true, json: async () => msg });
+  }
+  await Promise.all([pDe, pEs]);
+  assert.strictEqual(docEl.lang, 'en');
+  assert.strictEqual(byId.idleFooterMeta.textContent, 'RelayTV Idle Dashboard');
+
+  // 2. Duplicate 4s refresh poll for same in-flight target coalesces instead of livelocking
+  const pFr1 = sandbox._syncIdleLocale({ locale: 'fr', clock_format: '24h' });
+  const pFr2 = sandbox._syncIdleLocale({ locale: 'fr', clock_format: '24h' });
+  assert.strictEqual(fetchCounts.fr, 1);
+  pendingFetches.shift().resolve({
+    ok: true,
+    json: async () => ({ 'tv.idle.dashboard_subtitle': 'Tableau de veille RelayTV' }),
+  });
+  await Promise.all([pFr1, pFr2]);
+  assert.strictEqual(docEl.lang, 'fr');
+  assert.strictEqual(byId.idleFooterMeta.textContent, 'Tableau de veille RelayTV');
+  console.log('RACE_OK');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    runner = f"const SCRIPT_SOURCE = {json.dumps(script)};\n{harness}"
+    proc = subprocess.run(["node", "-e", runner], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "RACE_OK" in proc.stdout

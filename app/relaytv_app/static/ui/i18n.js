@@ -220,6 +220,7 @@
     const pluralRulesCache = new Map();
     const displayNamesCache = new Map();
     const listeners = new Set();
+    let switchSeq = 0;
 
     let activeMessages = (bootstrap.messages && typeof bootstrap.messages === 'object')
       ? Object.assign({}, bootstrap.messages)
@@ -444,6 +445,7 @@
     }
 
     async function setUiLocale(tag, setOpts){
+      const seq = ++switchSeq;
       const cfg = (setOpts && typeof setOpts === 'object') ? setOpts : {};
       const preference = normalizeLocale(tag, { allowAuto: true, defaultValue: AUTO_LOCALE }) || AUTO_LOCALE;
       const codes = supportedCodes();
@@ -468,8 +470,29 @@
         if(catalogCache.has(targetLocale)){
           nextMessages = catalogCache.get(targetLocale);
         }else if(envFetch){
-          nextMessages = await fetchCatalog(targetLocale);
+          try{
+            nextMessages = await fetchCatalog(targetLocale);
+          }catch(err){
+            if(seq !== switchSeq){
+              return {
+                locale: activeLocale,
+                preference,
+                dir: isRtl(activeLocale) ? 'rtl' : 'ltr',
+                stale: true,
+              };
+            }
+            throw err;
+          }
         }
+      }
+
+      if(seq !== switchSeq){
+        return {
+          locale: activeLocale,
+          preference,
+          dir: isRtl(activeLocale) ? 'rtl' : 'ltr',
+          stale: true,
+        };
       }
 
       activeLocale = targetLocale;

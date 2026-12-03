@@ -4968,7 +4968,7 @@ async function _applyRemoteLocaleChoice(value){
   let deviceLocale;
   try { deviceLocale = (document.getElementById('setDeviceLocale') || {}).value; } catch(_e) {}
   const result = await api.setUiLocale(choice, {deviceLocale: (deviceLocale && deviceLocale !== 'auto') ? deviceLocale : undefined});
-  _rerenderLocalizedUi();
+  if (!result || !result.stale) _rerenderLocalizedUi();
   return result;
 }
 
@@ -4986,10 +4986,24 @@ async function _bootI18n(){
   const api = _i18nApi();
   if (!api) return;
   try {
+    // Explicit ?lang=<tag> query overrides win over saved browser preference.
+    let explicitQueryLang = '';
+    try {
+      const search = (typeof window !== 'undefined' && window && window.location && window.location.search) || '';
+      if (search && typeof URLSearchParams === 'function') {
+        const rawQueryLang = new URLSearchParams(search).get('lang');
+        if (rawQueryLang) {
+          const norm = (typeof api.normalizeLocale === 'function')
+            ? api.normalizeLocale(rawQueryLang, {allowAuto: true, defaultValue: ''})
+            : String(rawQueryLang).trim();
+          if (norm && norm !== 'auto') explicitQueryLang = norm;
+        }
+      }
+    } catch(_e) {}
     // The browser preference (localStorage) wins over what the server guessed
     // when the cookie was missing; re-resolve once if they disagree.
     const pref = (typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto';
-    if (pref && pref !== 'auto' && typeof api.setUiLocale === 'function') {
+    if (!explicitQueryLang && pref && pref !== 'auto' && typeof api.setUiLocale === 'function') {
       const matched = String(pref).toLowerCase();
       const active = String(api.getUiLocale() || '').toLowerCase();
       if (matched !== active) await api.setUiLocale(pref, {});

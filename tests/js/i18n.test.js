@@ -1049,3 +1049,96 @@ test('_commandErrorDetail resolves error_code, error.code, and detail.code via R
     'Befehl fehlgeschlagen (HTTP 503)',
   );
 });
+
+test('setUiLocale ignores stale out-of-order catalog responses and stale rejections (de -> es -> en)', async () => {
+  const deferred = new Map();
+  const fetchMock = (url) => new Promise((resolve, reject) => {
+    const match = /\/static\/locales\/([^.?]+)\.json/.exec(String(url));
+    const code = match ? decodeURIComponent(match[1]) : String(url);
+    deferred.set(code, { resolve, reject });
+  });
+
+  const env = createFakeEnvironment({
+    bootstrap: {
+      locale: 'en',
+      dir: 'ltr',
+      messages: { 'common.close': 'Close' },
+      supported: [
+        { code: 'en', native_name: 'English', dir: 'ltr', plural_rule: 'en' },
+        { code: 'de', native_name: 'Deutsch', dir: 'ltr', plural_rule: 'de' },
+        { code: 'es', native_name: 'Español', dir: 'ltr', plural_rule: 'es' },
+        { code: 'ar', native_name: 'العربية', dir: 'rtl', plural_rule: 'ar' },
+      ],
+    },
+    fetchImpl: fetchMock,
+  });
+
+  const btn = createFakeElement('button', { 'data-i18n': 'common.close' });
+  env.elements.push(btn);
+
+  const changeLog = [];
+  env.api.onChange((ev) => changeLog.push(ev.locale));
+
+  // Rapidly switch: de (slow) -> ar (slow, will reject) -> es (slow) -> en (cached, immediate)
+  const pDe = env.api.setUiLocale('de');
+  const pAr = env.api.setUiLocale('ar');
+  const pEs = env.api.setUiLocale('es');
+  const pEn = env.api.setUiLocale('en');
+
+  const enRes = await pEn;
+  assert.equal(enRes.locale, 'en');
+  assert.equal(enRes.stale, undefined);
+  assert.equal(env.api.getUiLocale(), 'en');
+  assert.equal(btn.textContent, 'Close');
+
+  // Now resolve the slower out-of-order fetches after 'en' already won.
+  deferred.get('es').resolve({ ok: true, json: async () => ({ 'common.close': 'Cerrar' }) });
+  deferred.get('ar').reject(new Error('network blip'));
+  deferred.get('de').resolve({ ok: true, json: async () => ({ 'common.close': 'Schließen' }) });
+
+  const [deRes, arRes, esRes] = await Promise.all([pDe, pAr, pEs]);
+  assert.equal(deRes.stale, true);
+  assert.equal(arRes.stale, true);
+  assert.equal(esRes.stale, true);
+
+  // Active state, DOM, direction, and change listeners must remain strictly on 'en'.
+  assert.equal(env.api.getUiLocale(), 'en');
+  assert.equal(env.documentElement.lang, 'en');
+  assert.equal(env.documentElement.dir, 'ltr');
+  assert.equal(btn.textContent, 'Close');
+  assert.deepEqual(changeLog, ['en']);
+});
+
+test('_bootI18n preserves explicit ?lang= query override over saved localStorage preference', async () => {
+  const setCalls = [];
+  let applied = 0;
+  const fakeApi = {
+    normalizeLocale: i18nModule.normalizeLocale,
+    getUiLocalePreference: () => 'de',
+    getUiLocale: () => 'es',
+    setUiLocale: async (tag) => { setCalls.push(tag); return { locale: tag }; },
+    applyTranslations: () => { applied += 1; },
+  };
+
+  const ctx = vm.createContext({
+    console,
+    String,
+    URLSearchParams,
+    document: {},
+    window: {
+      RelayTVI18n: fakeApi,
+      location: { search: '?lang=es' },
+    },
+  });
+  vm.runInContext(extractAppFunction('_i18nApi'), ctx, { filename: 'app.js' });
+  vm.runInContext(extractAppFunction('_bootI18n'), ctx, { filename: 'app.js' });
+
+  await ctx._bootI18n();
+  assert.deepEqual(setCalls, []);
+  assert.equal(applied, 1);
+
+  // Without ?lang=, saved localStorage preference reconciles when it disagrees with active locale.
+  ctx.window.location.search = '';
+  await ctx._bootI18n();
+  assert.deepEqual(setCalls, ['de']);
+});

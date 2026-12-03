@@ -113,6 +113,8 @@ RUN set -eux; \
       '  <dir>/data/fonts</dir>' \
       '</fontconfig>' \
       > /etc/fonts/conf.d/99-relaytv-data-fonts.conf; \
+    chmod 0644 /etc/fonts/conf.d/99-relaytv-data-fonts.conf; \
+    chmod 0755 /data/fonts; \
     fc-cache -f || true; \
     rm -rf /var/lib/apt/lists/*
 

@@ -274,12 +274,15 @@ def _read_json_cached(path: Path) -> tuple[tuple[int, int], object | None]:
         if cached is not None and (cached[0], cached[1]) == sig:
             return sig, cached[2]
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as fh:
+            fstat = os.fstat(fh.fileno())
+            read_sig = (fstat.st_mtime_ns, fstat.st_size)
+            data = json.loads(fh.read().decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return (0, 0), None
     with _CACHE_LOCK:
-        _JSON_FILE_CACHE[key] = (sig[0], sig[1], data)
-    return sig, data
+        _JSON_FILE_CACHE[key] = (read_sig[0], read_sig[1], data)
+    return read_sig, data
 
 
 def clear_caches() -> None:
@@ -620,9 +623,17 @@ def _find_best_catalog_code(
     base_dir = _resolve_locales_dir(locales_dir)
     for candidate in resolve_locale_chain(normalized, allow_pseudo=allow_pseudo):
         if candidate == DEFAULT_LOCALE:
-            return DEFAULT_LOCALE
+            break
         if (base_dir / f"{candidate}.json").is_file():
             return candidate
+    # Base-language regional fallback (e.g., "pt" or "pt-PT" -> supported "pt-BR").
+    matched = _match_supported_locale(
+        normalized,
+        supported_locale_codes(include_pseudo=False, locales_dir=base_dir),
+        allow_pseudo=False,
+    )
+    if matched and matched != DEFAULT_LOCALE and (base_dir / f"{matched}.json").is_file():
+        return matched
     return DEFAULT_LOCALE
 
 
@@ -671,6 +682,17 @@ def _decimal_plural_operands(count: int | float) -> tuple[Decimal, int, int]:
         d = Decimal(int(count))
     elif isinstance(count, int):
         d = Decimal(abs(count))
+    elif isinstance(count, float):
+        if not math.isfinite(count):
+            d = Decimal(0)
+        elif count.is_integer():
+            # Match JS Intl.PluralRules where whole-valued floats (e.g. 1.0) have v=0.
+            d = Decimal(abs(int(count)))
+        else:
+            try:
+                d = abs(Decimal(str(count)))
+            except (InvalidOperation, ValueError):
+                d = Decimal(0)
     else:
         try:
             d = abs(Decimal(str(count)))
@@ -744,7 +766,7 @@ def select_plural_category(locale: object, count: int | float) -> str:
         return "other"
 
     if base == "he":
-        if i == 1 and v == 0:
+        if (i == 1 and v == 0) or (i == 0 and v != 0):
             return "one"
         if i == 2 and v == 0:
             return "two"

@@ -738,3 +738,38 @@ def test_structured_api_error_codes_preserve_detail_and_map_to_en_catalog(
         == "upload_too_large"
     )
     assert "errors.upload_too_large" in en_catalog
+
+
+def test_regional_base_language_catalog_fallback_and_float_plurals() -> None:
+    # Base/regional Portuguese tags ("pt", "pt-PT") must resolve to supported pt-BR catalog.
+    pt_br = i18n.load_catalog("pt-BR")
+    assert i18n.load_catalog("pt")["common.close"] == pt_br["common.close"]
+    assert i18n.t("common.close", locale="pt-PT") == pt_br["common.close"]
+    assert i18n.t("common.close", locale="pt-PT") != "Close"
+    boot = i18n.bootstrap_payload("pt-PT")
+    assert boot["locale"] == "pt-BR"
+    assert boot["messages"]["common.close"] == pt_br["common.close"]
+
+    # Whole-valued floats (e.g. JSON-parsed 1.0) match JS Intl.PluralRules ('one'), not 'other'.
+    for loc in ("en", "de", "pl", "he"):
+        assert i18n.select_plural_category(loc, 1.0) == "one"
+    assert i18n.select_plural_category("he", 0.5) == "one"
+
+
+def test_catalog_cache_thread_safety_under_concurrent_workers() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    i18n.clear_caches()
+    locales = ["en", "es", "de", "fr", "pt-BR", "ja", "pl", "ar"]
+
+    def _worker(idx: int) -> str:
+        loc = locales[idx % len(locales)]
+        cat = i18n.load_catalog(loc)
+        # Mutating returned dict must never corrupt the shared cache.
+        cat["common.close"] = "MUTATED"
+        return i18n.t("common.close", locale=loc)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(64)))
+
+    assert all(r and r != "MUTATED" and r != "common.close" for r in results)
