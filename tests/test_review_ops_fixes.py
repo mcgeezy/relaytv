@@ -357,4 +357,8 @@ def test_ci_workflow_gates_docker_image_on_test_scopes_push_to_main_and_checks_a
     ci_text = (ROOT_DIR / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "branches: [main]" in ci_text
     assert "needs: test" in ci_text
-    assert 'for f in app/relaytv_app/static/ui/*.js; do node --check "$f"; done' in ci_text
+    assert (
+        "for f in app/relaytv_app/static/ui/*.js "
+        "app/relaytv_app/static/idle/*.js "
+        'app/relaytv_app/static/overlay/*.js; do node --check "$f"; done'
+    ) in ci_text

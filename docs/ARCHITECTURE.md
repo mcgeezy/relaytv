@@ -1,30 +1,60 @@
 # RelayTV Architecture
 
 Current-state architecture reference: module ownership, service
-boundaries, the machine-checked guardrails that keep them honest, and the
-open follow-ups. Distilled from the 2026-06/07 architecture review and
-its six-phase refactor (PRs #21–#26, merged 2026-07-03/04); the per-phase
-milestone logs live in git history.
+boundaries, the machine-checked guardrails that keep them honest, and
+deferred product enhancements. Distilled from the 2026-06/07 architecture
+review, its six-phase refactor (PRs #21–#26, merged 2026-07-03/04), and
+the post-review architecture follow-ups; per-phase milestone logs live in
+git history.
 
 ## Module Ownership
 
-- `app/relaytv_app/routes/`: FastAPI route modules and compatibility
-  aggregation. Domain routers own public endpoint registration; the
-  aggregate package (`routes/__init__.py`) still owns shared route
-  helpers and cross-domain glue.
-- `app/relaytv_app/static/ui/`: browser UI assets loaded by `/ui`.
-  `app.js`/`app.css` own the shared remote, `playlist_queue.js` owns the
-  YouTube playlist Link dialog controller, `jellyfin.js`/`jellyfin.css` own
-  the unified multi-server and Jellyfin/Emby browse shell, `plex.js`/`plex.css`
-  own the standalone Plex browse shell, `iptv.js`/`iptv.css` own the IPTV live
-  TV browser, `seerr.js`/`seerr.css` own the Seerr discovery and request shell,
-  and `peers.js`/`peers.css` own the send-to-device sheet. These controllers
-  consume public route payloads and do not own catalog, request-policy, or
-  playback product behavior.
+- `app/relaytv_app/routes/`: FastAPI domain routers, downward-only shared
+  helpers, and thin router aggregation. `routes/__init__.py` stays a thin
+  (`<255`-line) aggregation and legacy re-export shim with zero direct
+  `@router.*` endpoints; domain modules (`ui.py`, `idle.py`, `overlay.py`,
+  `status.py`, `capabilities.py`, `realtime.py`, `playback.py`, `queue.py`,
+  `settings.py`, `uploads.py`, `assets.py`, `app_info.py`, `health.py`,
+  `devices.py`, `snapshots.py`, `postlive.py`, `youtube_stream.py`,
+  `browse.py`, `iptv.py`, `jellyfin.py`, `plex.py`, `seerr.py`, `peers.py`)
+  own public endpoint registration and import shared route helpers downwards
+  from `routes/_shared.py`.
+- `app/relaytv_app/static/ui/`, `static/idle/`, `static/overlay/`, and
+  `static/locales/`: plain static HTML/CSS/JS surfaces and localization
+  catalogs. `static/ui/` (`index.html`, `app.js`/`app.css`, `i18n.js`,
+  `realtime_transport.js`, `playlist_queue.js`, `jellyfin.js`/`jellyfin.css`,
+  `plex.js`/`plex.css`, `iptv.js`/`iptv.css`, `seerr.js`/`seerr.css`,
+  `peers.js`/`peers.css`) owns the `/ui` web remote and integration browse
+  shells; `static/idle/` (`idle.html`, `idle.css`, `idle.js`) owns `/idle`;
+  `static/overlay/` (`x11_overlay.html`, `x11_overlay.js`) owns `/x11/overlay`;
+  and `static/locales/` holds `manifest.json` and per-locale translation JSON
+  catalogs. Browser controllers consume public route payloads and do not own
+  catalog, request-policy, or playback product behavior.
+- `app/relaytv_app/i18n.py` and `app/relaytv_app/static/ui/i18n.js` +
+  `static/locales/`: dual-scope localization — persisted device-wide TV locale
+  for `/idle`, native/web overlay toasts, and TV-facing copy, alongside
+  independent per-browser controller locale preferences in `/ui` with English
+  (`en`) fallback and RTL layout metadata.
 - `app/relaytv_app/config.py`: runtime config service — typed env
   parsing, the settings bus, and the explicit subprocess env-mirroring
   boundary. Runtime code reads configuration through it instead of
   mutating `os.environ`.
+- `app/relaytv_app/media_identity.py`: strictly leaf-level `ProviderSpec`
+  capability registry and canonical URL, CDN stream host, opaque sentinel
+  (`iptv.invalid` / `plex.invalid`), loopback relay, and live-semantics
+  classification. Imports only stdlib and `url_boundary` so `resolver.py`,
+  `player.py`, `public_media.py`, `state.py`, and `peers.py` share one
+  source of truth without circular dependencies.
+- `app/relaytv_app/state_schema.py` and `app/relaytv_app/state.py`:
+  persisted queue, history, session, and settings data — owns the globals,
+  their setters, out-of-order publication guards, and versioned JSON
+  persistence (`schema_version` envelopes, deterministic `v0 -> v1` migration
+  table, `.v<N>.bak` forward-version downgrade protection, and mode-`0600`
+  `.corrupt-*` quarantine surfaced through `persistence_health()`).
+- `app/relaytv_app/public_media.py` and `app/relaytv_app/thumb_cache.py`:
+  credential- and signing-token-redacting public media serializer for `/status`,
+  `/queue`, `/history`, and realtime snapshots, paired with the bounded,
+  SSRF-guarded local thumbnail cache.
 - `app/relaytv_app/playback_service.py`: playback transition commands
   (play-now, queue, close, advance, resume, natural end, stop) — the
   only writer of playback session state outside `state.py`. Also owns the
@@ -34,9 +64,25 @@ milestone logs live in git history.
   resolution stay outside both. Remaining local entries advance through the
   existing autoplay worker after teardown.
 - `app/relaytv_app/player.py`: playback process/runtime adapter (mpv
-  lifecycle, Qt shell, CEC, track/property control). Queue Play-now opts into an
-  explicit superseded exception so canceled resolution can use revision-guarded
-  queue rollback; legacy player callers retain their normal return contract.
+  lifecycle, Qt shell coordination, CEC, track/property control, diagnostic log
+  extraction). Queue Play-now opts into an explicit superseded exception so
+  canceled resolution can use revision-guarded queue rollback; legacy player
+  callers retain their normal return contract.
+- `app/relaytv_app/qt_shell_app.py`, `app/relaytv_app/x11_overlay.py`,
+  `app/relaytv_app/overlay_app.py`, and `app/relaytv_app/display_credentials.py`:
+  native Qt TV shell (`libmpv` embedded OpenGL and subprocess modes, persistent
+  cursor hiding, WebEngine overlay watchdog, and live mpv log rotation), X11
+  click-through GTK/Qt WebEngine notification/idle overlay fallback, and X11 /
+  Wayland display authority discovery and refresh.
+- `app/relaytv_app/video_profile.py`, `app/relaytv_app/ytdlp_format_policy.py`,
+  and `app/relaytv_app/ytdlp_update.py`: host GPU/Pi generation hardware decode
+  profiles, provider- and profile-aware `yt-dlp` format selection and fallback
+  policy, and the managed persistent-volume `yt-dlp` update worker coordinated
+  with `container_entrypoint.py`.
+- `app/relaytv_app/upload_store.py` and `app/relaytv_app/routes/uploads.py`:
+  bounded local media upload storage, `schema_version`-stamped upload and
+  progressive-ingest session metadata, range-capable playback serving, and
+  coordinated active-upload vs retention cleanup.
 - `app/relaytv_app/postlive_relay.py`: local relay for still-processing
   YouTube replays (see `POSTLIVE_REPLAY.md`).
 - `app/relaytv_app/youtube_stream.py` and `app/relaytv_app/routes/youtube_stream.py`:
@@ -45,12 +91,10 @@ milestone logs live in git history.
   signed upstream URLs remain server-side.
 - `app/relaytv_app/url_boundary.py`: shared URL validation, redirect policy, and
   connect-time DNS-rebinding / private-range SSRF guards across resolver, peer,
-  and integration HTTP transports.
+  thumbnail, and integration HTTP transports.
 - `app/relaytv_app/devices.py`: DRM connector, CEC adapter, and curated audio
   output discovery (PipeWire, PulseAudio, and confirmed ALSA HDMI/analog/optical
   sinks).
-- `app/relaytv_app/state.py`: persisted queue, history, session, and
-  settings data — owns the globals, their setters, and persistence.
 - `app/relaytv_app/device_identity.py`: this install's stable identity —
   `device_id` (persisted outside `settings.json` so it survives a settings
   reset), display name, LAN address, and the identity payload advertised to
@@ -72,7 +116,7 @@ milestone logs live in git history.
   tokens never cross devices. A peer's API token is stored only in the
   mode-0600 peer file, never returned by an endpoint, and never logged.
 - `app/relaytv_app/resolver.py`: URL validation, provider
-  classification, and stream resolution.
+  classification re-exports, and `yt-dlp`/provider stream resolution.
 - `app/relaytv_app/youtube_playlist.py`: finite YouTube playlist enumeration
   and bounded, process-local queue import jobs. Flat metadata creates ordinary
   video entries; imports append through the playback service in one batch.
@@ -87,24 +131,36 @@ milestone logs live in git history.
   unified multi-server browse registry (`/data/media_servers.json`), latency
   probing, cross-server catalog aggregation and deduplication across Jellyfin,
   Emby, and Plex, and unified playback/queue dispatch via `playback_service.py`.
+- `app/relaytv_app/integrations/iptv_service.py`,
+  `app/relaytv_app/integrations/iptv_store.py`, and
+  `app/relaytv_app/routes/iptv.py`: SQLite-backed versioned IPTV catalog
+  (`iptv.db`), M3U playlist ingest and refresh, channel search/favorites,
+  opaque `iptv.invalid` queue/history references so upstream stream credentials
+  never persist in clear queue payloads, and live channel playback.
 - `app/relaytv_app/integrations/jellyfin_service.py`: Jellyfin/Emby
-  product behavior — command ingress, stream selection and transcode
-  policy, track preferences, metadata enrichment, stopped/progress
-  payloads. Slow queue preference lookups publish field updates by stable
-  queue ID only while the captured URL is still current; they never replace
-  the live queue with their earlier snapshot.
+  product behavior — provenance-checked command ingress (`command_source`
+  distinguishing trusted `server_ws` and authenticated `seerr_caller` casts from
+  untrusted `http_api` `ControllingUserId` overrides), stream selection and
+  transcode policy, track preferences, metadata enrichment, stopped/progress
+  payloads, and throttled caller watch-state attribution (`jellyfin_cast_watch_attribution`)
+  across persisted `jellyfin_controlling_user_id` queue/session items. Slow
+  queue preference lookups publish field updates by stable queue ID only while
+  the captured URL is still current; they never replace the live queue with
+  their earlier snapshot.
 - `app/relaytv_app/integrations/jellyfin_receiver.py`: Jellyfin/Emby
-  transport, auth, server-type detection, status, catalog cache, and
-  progress/stopped calls.
+  transport, auth, server-type detection, active-user verification, status,
+  catalog cache, `/Sessions/Playing*` session reporting, and user-scoped
+  `/Users/{userId}/PlayingItems` watch-state transport on `shared_api_key`
+  targets.
 - `app/relaytv_app/integrations/jellyfin_ws.py`: the control socket that
   makes the device a cast target. Transport only, like the receiver: it
   normalizes inbound `Play`/`Playstate`/`GeneralCommand` messages and hands
-  them to a command sink the routes package registers, so the socket reuses
-  the same ingress as `POST /integrations/jellyfin/command` rather than
-  carrying a second copy of command handling. Each connection generation
-  owns its threads, queue, and stop flag, and configuration changes run as
-  transactions that suspend the socket — a retired generation can never be
-  restarted, publish status, or reach the player.
+  them to the registered command sink with `command_source="server_ws"`,
+  reusing the same product handler as `POST /integrations/jellyfin/command`
+  without granting HTTP callers arbitrary `ControllingUserId` authority. Each
+  connection generation owns its threads, queue, and stop flag, and
+  configuration changes run as transactions that suspend the socket — a retired
+  generation can never be restarted, publish status, or reach the player.
 - `app/relaytv_app/integrations/plex_auth.py`: Plex device identity, account
   linking and renewal, server discovery and selection, encrypted reference
   keys, and credential generation checks. Private account and server state is
@@ -123,8 +179,9 @@ milestone logs live in git history.
   RelayTV errors.
 - `app/relaytv_app/integrations/seerr_service.py`: Seerr product behavior —
   discovery, search, item/request normalization, request policy, and the
-  validated Jellyfin playback bridge. It exposes an allowlisted product model,
-  never a generic upstream proxy.
+  validated Jellyfin playback bridge (forwarding verified Quick Connect caller
+  identity via `command_source="seerr_caller"`). It exposes an allowlisted
+  product model, never a generic upstream proxy.
 - `app/relaytv_app/integrations/seerr_sessions.py`: bounded, memory-only
   caller sessions created through Seerr's Jellyfin Quick Connect flow. The
   browser receives only an opaque RelayTV cookie; upstream cookies and flow
@@ -133,7 +190,8 @@ milestone logs live in git history.
   request models. Playback enters through the Jellyfin command sink and the
   established playback service; neither the route nor Seerr service writes
   playback globals.
-- `scripts/`: install, doctor, host operations, and release support.
+- `scripts/`: install, doctor, host operations, hermetic Playwright UI smoke
+  harnesses, and release support.
 
 ## Concurrency Boundaries
 
@@ -151,27 +209,50 @@ milestone logs live in git history.
 
 ## Machine-Checked Guardrails
 
-Each boundary above is pinned by a test; five of them regenerate a
+Each boundary above is pinned by automated tests; five of them regenerate a
 companion inventory doc (rerun with the test's `--write` mode after
 intentional changes and commit the diff):
 
 - Route surface: `tests/test_route_inventory.py` (hand-maintained
   method/path/function list; public paths and aliases must stay stable).
+- Route package bounds & static JS syntax:
+  `tests/test_routes_package_bounds.py` (`routes/__init__.py` stays `<300` lines
+  with zero direct `@router.*` endpoints, domain routers import downwards from
+  `routes/_shared.py`, and every `static/**/*.js` asset passes `node --check`).
 - Env/config boundary: `tests/test_env_inventory.py` →
   `ENV_INVENTORY.md`. Also pins the subprocess mirroring contract:
   settings-bus values are consumed in-process, and only pinned
   operator-provided variables are mirrored to child processes.
 - Playback transition writers: `tests/test_transition_inventory.py` →
   `TRANSITION_INVENTORY.md`. Playback session globals are written only
-  by `state.py` and `playback_service.py`.
-- Jellyfin route surface: `tests/test_jellyfin_inventory.py` →
-  `JELLYFIN_INVENTORY.md`. Product logic belongs in
-  `jellyfin_service.py`; the receiver stays transport-only.
+  by `state.py` and `playback_service.py` (plus pinned adapter exceptions).
+- Provider & media URL capability matrix: `tests/test_media_identity.py`
+  (pins `ProviderSpec` capabilities, lookalike-host boundaries, and `player.py`
+  URL-classification containment).
+- State schema migrations & quarantine: `tests/test_state_migrations.py`
+  (pins `v0 -> v1` persisted state envelope migrations, `.v<N>.bak`
+  forward-version downgrade protection, and `.corrupt-*` quarantine).
+- Localization catalog & key parity: `tests/test_i18n_catalogs.py`
+  (verifies locale manifest/catalog key parity, placeholder safety, and
+  `/ui` + TV template bindings).
+- Jellyfin route surface & cast attribution: `tests/test_jellyfin_inventory.py`
+  → `JELLYFIN_INVENTORY.md` and `tests/test_jellyfin_cast_attribution.py`.
+  Product logic belongs in `jellyfin_service.py`; the receiver and WebSocket
+  stay transport-only, and `ControllingUserId` requires trusted provenance.
 - Plex route surface: `tests/test_plex_inventory.py` →
   `PLEX_INVENTORY.md`. Route registration stays in `routes/plex.py`; account,
   transport, and product behavior stay in the Plex integration modules.
 - Runtime profiles: `tests/test_runtime_matrix.py` →
   `OPERATIONS_TEST_MATRIX.md` decision table.
+- Behavioral test-suite hygiene: `tests/test_smoke.py`
+  (`test_smoke_suite_bounds_and_no_pr_grab_bags` caps `test_smoke.py` at
+  `<= 600` lines and forbids `test_pr[0-9]*.py` grab-bag files so coverage
+  lands in behavioral domain modules).
+- Hermetic Playwright browser smoke in CI: `scripts/run-ui-smoke-suite.sh`
+  (runs `core-ui-smoke.js`, `tv-surfaces-smoke.js`, `iptv-ui-smoke.js`,
+  `seerr-ui-smoke.js`, `playlist-ui-smoke.js`, and `peers-ui-smoke.js` against
+  isolated local RelayTV instances covering `/ui`, `/idle`, `/x11/overlay`,
+  IPTV, Seerr, playlist import, and peer transfer).
 
 ## API Trust Boundary
 
@@ -212,22 +293,20 @@ indefinitely is preferable to breaking slowly updated companion installations.
 
 ## Open Follow-Ups
 
-Carried from the review, in rough value order:
+All six post-refactor follow-ups carried from the 2026-06/07 architecture
+review — shared Jellyfin cast caller authorization and `/Users/{userId}/PlayingItems`
+watch-state attribution, hermetic CI browser smoke across core `/ui` and TV
+surfaces, versioned persisted state envelopes and migrations,
+`routes/__init__.py` decomposition and static surface extraction, unified
+`media_identity.py` provider/URL classification, and splitting `test_smoke.py`
+into behavioral domain suites — are complete.
 
-1. Define caller-specific authorization and watch-state attribution for shared
-   Jellyfin casts. The API-key receiver remains userless, and
-   `jellyfin_auth_mode=user_login` is one operator-configured account rather
-   than the initiating controller's identity.
-2. Extend the checked-in browser smoke beyond the Jellyfin, Plex, IPTV, Seerr,
-   playlist-import, and send-to-device shells to settings, general queue
-   actions, and the remaining `/ui` surfaces.
-3. Versioned models for queue/history/session/settings — migrations
-   remain implicit.
-4. Continue shrinking `routes/__init__.py` (shared helpers, overlay/idle
-   behavior, status payload construction).
-5. Consolidate provider/URL classification, still duplicated between
-   resolver and player paths.
-6. Keep splitting `test_smoke.py` by behavior.
+Remaining work is deferred multi-repo / catalog-language product enhancement
+rather than structural debt:
+
+- Unified media audio/subtitle track language priority lists and catalog
+  metadata language preferences coordinated across direct `mpv` streams,
+  Jellyfin/Emby, Plex, Seerr, and companion clients.
 
 ## Non-Goals
 
