@@ -4,6 +4,7 @@ import mimetypes
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -14,6 +15,16 @@ from urllib.parse import unquote, urlparse
 from fastapi import HTTPException
 
 from .debug import get_logger
+from .state_schema import (
+    StateSchemaError,
+    UPLOAD_META_SCHEMA_VERSION,
+    UPLOAD_SESSION_SCHEMA_VERSION,
+    backup_forward_version_file,
+    decode_state_envelope,
+    quarantine_corrupt_file,
+    wrap_upload_meta_envelope,
+    wrap_upload_session_envelope,
+)
 
 
 logger = get_logger("uploads")
@@ -250,48 +261,90 @@ def session_path(upload_id: str) -> str:
     return os.path.join(base, "session.json") if base else ""
 
 
-def load_metadata(upload_id: str) -> dict | None:
-    path = metadata_path(upload_id)
+def _load_upload_json(store: str, path: str) -> dict | None:
+    if not path:
+        return None
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception:
+            raw = json.load(fh)
+    except FileNotFoundError:
         return None
-    return data if isinstance(data, dict) else None
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        quarantine_corrupt_file(path, reason="invalid_json")
+        logger.warning("upload_state_invalid_json store=%s path=%s error=%s", store, path, exc)
+        return None
+    except OSError:
+        return None
+
+    try:
+        decoded = decode_state_envelope(store, raw)
+    except StateSchemaError as exc:
+        quarantine_corrupt_file(path, reason="invalid_structure")
+        logger.warning("upload_state_invalid_schema store=%s path=%s error=%s", store, path, exc)
+        return None
+
+    if decoded.forward_version:
+        logger.warning(
+            "upload_state_forward_schema_version store=%s path=%s schema_version=%d supported=%d",
+            store,
+            path,
+            decoded.source_version,
+            decoded.target_version,
+        )
+    return decoded.payload if isinstance(decoded.payload, dict) else None
+
+
+def _write_upload_json(path: str, document: dict, *, supported_version: int) -> None:
+    if not path:
+        raise ValueError("invalid upload id")
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    backup_forward_version_file(path, supported_version=supported_version)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            dir=directory,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(document, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def load_metadata(upload_id: str) -> dict | None:
+    return _load_upload_json("upload_meta", metadata_path(upload_id))
 
 
 def write_metadata(upload_id: str, meta: dict) -> None:
-    path = metadata_path(upload_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    _write_upload_json(
+        metadata_path(upload_id),
+        wrap_upload_meta_envelope(meta),
+        supported_version=UPLOAD_META_SCHEMA_VERSION,
+    )
 
 
 def load_session(upload_id: str) -> dict | None:
-    path = session_path(upload_id)
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
+    return _load_upload_json("upload_session", session_path(upload_id))
 
 
 def write_session(upload_id: str, session: dict) -> None:
-    path = session_path(upload_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(session, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    _write_upload_json(
+        session_path(upload_id),
+        wrap_upload_session_envelope(session),
+        supported_version=UPLOAD_SESSION_SCHEMA_VERSION,
+    )
 
 
 def progressive_ready_threshold_bytes(content_type: object) -> int | None:
