@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from pathlib import Path
+import sys
+
 import pytest
 
 from relaytv_app.config import runtime_config
+
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
 
 @pytest.fixture(autouse=True)

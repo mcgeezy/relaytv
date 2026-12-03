@@ -1,0 +1,1188 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Native Qt shell modes, libmpv/subprocess handoff, cursor hiding, overlay watchdog, and supervisor."""
+
+import threading
+import pytest
+from relaytv_app import player
+from relaytv_app import qt_shell_app
+from relaytv_app import routes
+from relaytv_app.routes import _notification_capabilities
+from relaytv_app.routes import _overlay_prefers_native_qt_toast
+from relaytv_app.qt_shell_app import _cursor_hidden_refresh_ms
+from relaytv_app.qt_shell_app import _cursor_mode
+from relaytv_app.qt_shell_app import _embedded_web_overlay_enabled
+from relaytv_app.qt_shell_app import _libmpv_enabled
+from relaytv_app.qt_shell_app import _native_idle_overlay_enabled
+from relaytv_app.qt_shell_app import _native_overlay_toasts_enabled
+from relaytv_app.qt_shell_app import _overlay_software_mode_enabled
+from relaytv_app.qt_shell_app import _native_idle_weather_layout
+from relaytv_app.qt_shell_app import _overlay_watchdog_enabled
+from relaytv_app.qt_shell_app import _overlay_max_rss_mb
+from relaytv_app.qt_shell_app import _overlay_watchdog_interval_ms
+from smoke_support import ROOT_DIR
+
+pytestmark = pytest.mark.native
+
+
+def test_native_idle_weather_layout_normalizes_to_supported_values() -> None:
+    assert _native_idle_weather_layout({}) == "split"
+    assert (
+        _native_idle_weather_layout({"idle_panels": {"weather": {"layout": "minimal"}}})
+        == "minimal"
+    )
+    assert (
+        _native_idle_weather_layout({"idle_panels": {"weather": {"layout": "hourly"}}}) == "split"
+    )
+    assert (
+        _native_idle_weather_layout({"idle_panels": {"weather": {"layout": "unexpected"}}})
+        == "split"
+    )
+
+
+def test_qt_idle_defaults_prefer_browser_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_ENABLED", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_NATIVE_IDLE", raising=False)
+
+    assert _embedded_web_overlay_enabled() is True
+    assert _native_idle_overlay_enabled() is False
+
+
+def test_qt_runtime_defaults_prefer_libmpv_and_overlay_toasts_on_x86(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RELAYTV_QT_LIBMPV", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_NATIVE_TOASTS", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_SOFTWARE", raising=False)
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.delenv("RELAYTV_HOST_SESSION_TYPE", raising=False)
+    monkeypatch.setattr("relaytv_app.qt_shell_app.platform.machine", lambda: "x86_64")
+
+    assert _libmpv_enabled() is True
+    assert _native_overlay_toasts_enabled() is False
+    assert _overlay_software_mode_enabled() is False
+
+
+def test_qt_overlay_software_mode_defaults_on_for_wayland(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_SOFTWARE", raising=False)
+    monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setattr("relaytv_app.qt_shell_app.platform.machine", lambda: "x86_64")
+
+    assert _overlay_software_mode_enabled() is True
+
+
+def test_qt_overlay_software_mode_defaults_on_for_pi(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_SOFTWARE", raising=False)
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setattr("relaytv_app.qt_shell_app.platform.machine", lambda: "aarch64")
+
+    assert _overlay_software_mode_enabled() is True
+
+
+def test_qt_cursor_defaults_to_persistent_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_CURSOR_MODE", raising=False)
+    monkeypatch.delenv("RELAYTV_CURSOR_MODE", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_CURSOR_AUTOHIDE", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_CURSOR_REFRESH_MS", raising=False)
+
+    assert _cursor_mode() == "hidden"
+    assert _cursor_hidden_refresh_ms() == 1000
+
+
+def test_qt_cursor_mode_supports_autohide_and_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "autohide")
+    assert _cursor_mode() == "autohide"
+
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "visible")
+    assert _cursor_mode() == "visible"
+
+    monkeypatch.delenv("RELAYTV_QT_CURSOR_MODE", raising=False)
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_AUTOHIDE", "1")
+    assert _cursor_mode() == "autohide"
+
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_AUTOHIDE", "0")
+    assert _cursor_mode() == "visible"
+
+
+def test_qt_cursor_manager_uses_persistent_sweep() -> None:
+    text = (ROOT_DIR / "app/relaytv_app/qt_shell_app.py").read_text()
+
+    assert "cursor_mode = _cursor_mode()" in text
+    assert 'cursor_sweep_timer.timeout.connect(lambda: _hide_cursor(reason="sweep"))' in text
+    assert "QApplication.allWidgets()" in text
+    assert "app.changeOverrideCursor(blank)" in text
+
+
+def test_qt_overlay_fallback_hides_cursor() -> None:
+    text = (ROOT_DIR / "app/relaytv_app/overlay_app.py").read_text()
+
+    assert "from PySide6.QtGui import QCursor" in text
+    assert "blank_cursor = QCursor(Qt.BlankCursor)" in text
+    assert "cursor_timer.timeout.connect(_hide_cursor)" in text
+
+
+def test_qt_overlay_watchdog_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_WATCHDOG", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_MAX_RSS_MB", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_WATCHDOG_INTERVAL_MS", raising=False)
+
+    assert _overlay_watchdog_enabled() is True
+    assert _overlay_max_rss_mb() == 600.0
+    assert _overlay_watchdog_interval_ms() == 15000
+
+
+def test_qt_overlay_watchdog_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_WATCHDOG", "0")
+    assert _overlay_watchdog_enabled() is False
+
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_WATCHDOG", "1")
+    assert _overlay_watchdog_enabled() is True
+
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_MAX_RSS_MB", "850.5")
+    assert _overlay_max_rss_mb() == 850.5
+
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_WATCHDOG_INTERVAL_MS", "5000")
+    assert _overlay_watchdog_interval_ms() == 5000
+
+
+def test_qt_overlay_watchdog_implementation_guards() -> None:
+    text = (ROOT_DIR / "app/relaytv_app/qt_shell_app.py").read_text()
+
+    assert "overlay.renderProcessTerminated.connect(_on_overlay_render_process_terminated)" in text
+    assert "def _recycle_overlay(" in text
+    assert "def _check_overlay_watchdog(" in text
+    assert 'overlay.page().runJavaScript("Date.now()", _on_heartbeat_response)' in text
+    assert '"qt_overlay_watchdog_enabled": bool(overlay_health.get("watchdog_enabled"))' in text
+    assert '"qt_overlay_heartbeat_ok": overlay_health.get("heartbeat_ok")' in text
+    assert (
+        '"qt_overlay_renderer_rss_mb": float(overlay_health.get("renderer_rss_mb") or 0.0)' in text
+    )
+
+
+def test_qt_runtime_defaults_disable_libmpv_on_pi(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_LIBMPV", raising=False)
+    monkeypatch.setattr("relaytv_app.qt_shell_app.platform.machine", lambda: "aarch64")
+
+    assert _libmpv_enabled() is False
+
+
+def test_pi_qt_mpv_args_do_not_use_fast_profile_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_ARM_FAST_PROFILE", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_SHELL_MPV_ARGS", raising=False)
+    monkeypatch.delenv("MPV_ARGS", raising=False)
+    monkeypatch.setattr("relaytv_app.qt_shell_app.platform.machine", lambda: "aarch64")
+
+    args = qt_shell_app._build_mpv_args("https://example.com/video.mp4", 123)
+
+    assert "--profile=fast" not in args
+
+
+def test_qt_subprocess_mpv_args_keep_player_alive_after_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RELAYTV_QT_SHELL_MPV_ARGS", raising=False)
+    monkeypatch.delenv("MPV_ARGS", raising=False)
+
+    args = qt_shell_app._build_mpv_args("https://example.com/video.mp4", 123)
+
+    # mpv must survive `stop`/EOF so the Qt shell heartbeat (which quits when
+    # the mpv child dies) keeps the shell alive for the idle surface.
+    assert "--idle=yes" in args
+
+
+def test_pi_qt_mpv_args_allow_explicit_fast_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RELAYTV_ARM_FAST_PROFILE", "1")
+    monkeypatch.delenv("RELAYTV_QT_SHELL_MPV_ARGS", raising=False)
+    monkeypatch.delenv("MPV_ARGS", raising=False)
+    monkeypatch.setattr("relaytv_app.qt_shell_app.platform.machine", lambda: "aarch64")
+
+    args = qt_shell_app._build_mpv_args("https://example.com/video.mp4", 123)
+
+    assert "--profile=fast" in args
+
+
+def test_qt_libmpv_initial_stream_waits_for_render_context() -> None:
+    text = (ROOT_DIR / "app/relaytv_app/qt_shell_app.py").read_text()
+
+    assert "Initial media is loaded after QOpenGLWidget.initializeGL() creates the" in text
+    assert "def render_context_ready(self) -> bool:" in text
+    assert "if not libmpv_player.render_context_ready():" in text
+    assert "QTimer.singleShot(50, _load_initial_libmpv_stream)" in text
+    assert 'self.load_stream((stream or "").strip()' not in text
+
+
+def test_is_playing_ignores_idle_qt_socket_with_stale_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda props: {
+            "core-idle": True,
+            "eof-reached": False,
+            "path": "https://example.com/stale.m3u8",
+        },
+    )
+    monkeypatch.setattr(player, "_qt_runtime_active", lambda require_active_session=True: False)
+
+    assert player._is_playing() is False
+
+
+def test_qt_toasts_follow_overlay_by_default_on_pi(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_QT_NATIVE_TOASTS", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_OVERLAY_ENABLED", raising=False)
+    monkeypatch.setattr("relaytv_app.routes._qt_shell_runtime_running", lambda: True)
+    monkeypatch.setattr(
+        "relaytv_app.routes.video_profile.get_profile", lambda: {"decode_profile": "arm_safe"}
+    )
+
+    assert _overlay_prefers_native_qt_toast() is False
+
+
+def test_qt_external_mpv_args_keep_grouped_file_spec(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(player.state, "get_settings", lambda: {"volume": 75})
+    monkeypatch.setattr(player, "_effective_audio_device", lambda settings=None: "")
+    monkeypatch.setattr(player, "_x11_mode_active", lambda selected_mode=None: False)
+    monkeypatch.setattr(player, "_x11_overlay_enabled", lambda: False)
+    monkeypatch.setattr(player, "_provider_hint_for_stream", lambda *_a, **_k: "generic")
+    monkeypatch.setattr(player, "_should_force_ytdl_off", lambda *_a, **_k: False)
+    monkeypatch.setattr(player, "_effective_ytdl_format", lambda *_a, **_k: "")
+
+    args = player._build_qt_external_mpv_args(
+        "https://example.com/video.mp4", "https://example.com/audio.m4a", start_pos=42.5
+    )
+
+    # The grouped per-file spec must stay intact and the media URL must appear
+    # exactly once (not duplicated by an unclosed --{ group).
+    assert args[-1] == "--}"
+    assert args.count("https://example.com/video.mp4") == 1
+    assert args[args.index("--{") :] == [
+        "--{",
+        "--audio-file=https://example.com/audio.m4a",
+        "--start=42.5",
+        "https://example.com/video.mp4",
+        "--}",
+    ]
+
+    plain = player._build_qt_external_mpv_args("https://example.com/video.mp4", None)
+    assert "--{" not in plain
+    assert plain[-1] == "https://example.com/video.mp4"
+
+
+def test_qt_subprocess_mpv_args_scope_audio_and_start_to_first_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RELAYTV_QT_SHELL_MPV_ARGS", raising=False)
+    monkeypatch.delenv("MPV_ARGS", raising=False)
+
+    args = qt_shell_app._build_mpv_args(
+        "https://example.com/video.mp4",
+        123,
+        audio="https://example.com/audio.m4a",
+        start_pos=12.0,
+    )
+
+    # The Pi's --idle=yes subprocess is reused across queue items via
+    # `loadfile ... replace`; file-scoped options must not leak into later loads.
+    assert args[args.index("--{") :] == [
+        "--{",
+        "--audio-file=https://example.com/audio.m4a",
+        "--start=12",
+        "https://example.com/video.mp4",
+        "--}",
+    ]
+
+    plain = qt_shell_app._build_mpv_args("https://example.com/video.mp4", 123)
+    assert plain[-1] == "https://example.com/video.mp4"
+    assert "--{" not in plain
+
+
+def test_startup_session_restore_waits_for_ready_qt_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(player.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(
+        player.state, "NOW_PLAYING", {"url": "https://example.com/resume.mp4"}, raising=False
+    )
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_display_stable", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: False)
+
+    assert player._startup_session_restore_waiting_for_qt_runtime() is True
+
+    monkeypatch.setattr(player, "_qt_shell_display_stable", lambda: True)
+    assert player._startup_session_restore_waiting_for_qt_runtime() is True
+
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda max_age_sec=3.0: {
+            "freshness": "fresh",
+            "alive": True,
+            "qt_overlay_enabled": True,
+            "qt_overlay_load_ok": True,
+            "control_file": "/tmp/relaytv-qt-runtime-control.json",
+        },
+    )
+    assert player._startup_session_restore_waiting_for_qt_runtime() is False
+
+
+def test_startup_session_restore_does_not_wait_without_pending_qt_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(player, "_qt_shell_display_stable", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "idle", raising=False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", None, raising=False)
+
+    assert player._startup_session_restore_waiting_for_qt_runtime() is False
+
+    monkeypatch.setattr(player.state, "SESSION_STATE", "paused", raising=False)
+    monkeypatch.setattr(
+        player.state, "NOW_PLAYING", {"url": "https://example.com/resume.mp4"}, raising=False
+    )
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    assert player._startup_session_restore_waiting_for_qt_runtime() is False
+
+
+def test_seek_routes_use_time_pos_setter_for_qt_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    marked: list[float] = []
+    mpv_commands: list[list[object]] = []
+    set_calls: list[tuple[str, float]] = []
+
+    monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(
+        routes.player,
+        "_mark_playback_transition",
+        lambda sec=None: marked.append(float(sec or 0.0)),
+    )
+    monkeypatch.setattr(routes.player, "_qt_shell_runtime_accepts_mpv_commands", lambda: True)
+    monkeypatch.setattr(
+        routes.player, "mpv_get_many", lambda props: {"time-pos": 90.0, "duration": 120.0}
+    )
+    monkeypatch.setattr(
+        routes.player,
+        "mpv_set_result",
+        lambda prop, value: (
+            set_calls.append((prop, float(value))) or {"error": "success", "request_id": "seek-set"}
+        ),
+    )
+    monkeypatch.setattr(
+        routes.player,
+        "mpv_command",
+        lambda cmd: mpv_commands.append(list(cmd)) or {"error": "success"},
+    )
+
+    seek_resp = routes.seek(routes.SeekReq(sec=30))
+    seek_abs_resp = routes.seek_abs(routes.SeekAbsReq(sec=200))
+
+    assert seek_resp["ok"] is True
+    assert seek_abs_resp["ok"] is True
+    assert marked == [6.0, 6.0]
+    assert set_calls == [("time-pos", 120.0), ("time-pos", 120.0)]
+    assert mpv_commands == []
+
+
+def test_qt_runtime_seek_uses_extended_ack_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[float | None] = []
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_accepts_mpv_commands", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_command",
+        lambda cmd: {"error": "success", "request_id": "seek-ok"},
+    )
+
+    def fake_finalize(result, *, timeout_sec=None):
+        captured.append(timeout_sec)
+        return {
+            "error": "success",
+            "request_id": "seek-ok",
+            "ack_observed": True,
+            "ack_reason": "control_acknowledged",
+        }
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_finalize_control_result", fake_finalize)
+
+    result = player.mpv_command(["seek", 180.0, "absolute"])
+
+    assert result["error"] == "success"
+    assert captured == [3.5]
+
+
+def test_qt_runtime_serializes_the_control_file_until_ack(monkeypatch: pytest.MonkeyPatch) -> None:
+    first_waiting_for_ack = threading.Event()
+    release_first_ack = threading.Event()
+    second_command_published = threading.Event()
+    command_calls: list[list[object]] = []
+    results: list[dict[str, object]] = []
+    errors: list[BaseException] = []
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_accepts_mpv_commands", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
+
+    def fake_command(cmd: list[object]) -> dict[str, object]:
+        command_calls.append(list(cmd))
+        request_id = f"control-{len(command_calls)}"
+        if request_id == "control-2":
+            second_command_published.set()
+        return {"error": "success", "request_id": request_id}
+
+    def fake_finalize(result: dict[str, object], *, timeout_sec=None) -> dict[str, object]:
+        if result["request_id"] == "control-1":
+            first_waiting_for_ack.set()
+            if not release_first_ack.wait(2.0):
+                raise TimeoutError("test did not release first acknowledgement")
+        return {**result, "ack_observed": True, "ack_reason": "control_acknowledged"}
+
+    def send_volume(value: int) -> None:
+        try:
+            results.append(player.mpv_command(["set_property", "volume", value]))
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_command", fake_command)
+    monkeypatch.setattr(player, "_qt_shell_runtime_finalize_control_result", fake_finalize)
+
+    first = threading.Thread(target=send_volume, args=(20,))
+    second = threading.Thread(target=send_volume, args=(80,))
+    first.start()
+    assert first_waiting_for_ack.wait(1.0)
+    second.start()
+    try:
+        assert not second_command_published.wait(0.2)
+        assert command_calls == [["set_property", "volume", 20]]
+    finally:
+        release_first_ack.set()
+        first.join(2.0)
+        second.join(2.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert command_calls == [
+        ["set_property", "volume", 20],
+        ["set_property", "volume", 80],
+    ]
+    assert [result["request_id"] for result in results] == ["control-1", "control-2"]
+
+
+def test_qt_toast_override_can_force_native_toasts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RELAYTV_QT_NATIVE_TOASTS", "1")
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_ENABLED", "1")
+    monkeypatch.setattr("relaytv_app.routes._qt_shell_runtime_running", lambda: True)
+
+    assert _overlay_prefers_native_qt_toast() is True
+
+
+def test_notification_capabilities_expose_native_qt_deprecation_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RELAYTV_QT_NATIVE_IDLE", raising=False)
+    monkeypatch.delenv("RELAYTV_QT_NATIVE_TOASTS", raising=False)
+    monkeypatch.setattr("relaytv_app.routes._qt_shell_runtime_running", lambda: True)
+
+    caps = _notification_capabilities()
+
+    assert caps["native_qt_idle_deprecated"] is True
+    assert caps["native_qt_idle_status"] == "override_only"
+    assert caps["native_qt_idle_override_enabled"] is False
+    assert caps["native_qt_toasts_deprecated"] is True
+    assert caps["native_qt_toasts_status"] == "override_only"
+    assert caps["native_qt_toasts_override_enabled"] is False
+
+
+def test_qt_shell_supervisor_repairs_stale_idle_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    monkeypatch.setenv("RELAYTV_QT_SHELL_BOOT_GRACE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_THREAD_STARTED", True, raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_display_available", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_is_playing", lambda: False)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **_: {"selected": True, "available": False, "freshness": "stale", "alive": False},
+    )
+    monkeypatch.setattr(player, "_stop_qt_shell", lambda: calls.append("stop_shell"))
+    monkeypatch.setattr(
+        player, "ensure_qt_shell_idle", lambda force=False: calls.append(f"ensure:{force}")
+    )
+
+    assert player._qt_shell_supervisor_tick() is True
+
+    supervisor = player.qt_shell_supervisor_state()
+    assert calls == ["stop_shell", "ensure:True"]
+    assert supervisor["last_action"] == "restarted_idle_shell"
+    assert supervisor["last_reason"] == "idle_telemetry_stale"
+
+
+def test_qt_shell_supervisor_repairs_idle_overlay_load_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    monkeypatch.setenv("RELAYTV_QT_SHELL_BOOT_GRACE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_THREAD_STARTED", True, raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_display_available", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_is_playing", lambda: False)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **_: {
+            "selected": True,
+            "available": True,
+            "freshness": "fresh",
+            "alive": True,
+            "qt_overlay_enabled": True,
+            "qt_overlay_load_ok": False,
+        },
+    )
+    monkeypatch.setattr(player, "_stop_qt_shell", lambda: calls.append("stop_shell"))
+    monkeypatch.setattr(
+        player, "ensure_qt_shell_idle", lambda force=False: calls.append(f"ensure:{force}")
+    )
+
+    assert player._qt_shell_supervisor_tick() is True
+
+    supervisor = player.qt_shell_supervisor_state()
+    assert calls == ["stop_shell", "ensure:True"]
+    assert supervisor["last_action"] == "restarted_idle_shell"
+    assert supervisor["last_reason"] == "idle_overlay_load_failed"
+
+
+def test_ensure_qt_shell_idle_waits_for_boot_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(
+        player, "_idle_qt_shell_enabled", lambda allow_notification_fallback=False: True
+    )
+    monkeypatch.setattr(player, "_has_x11_display", lambda: False)
+    monkeypatch.setattr(player, "_has_wayland_display", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_boot_grace_remaining", lambda: 30.0)
+    monkeypatch.setattr(player, "_start_qt_shell", lambda *args, **kwargs: calls.append("start"))
+
+    player.ensure_qt_shell_idle()
+
+    assert calls == []
+    assert player.qt_shell_supervisor_state()["display_ready"] is False
+
+
+def test_ensure_qt_shell_idle_starts_after_boot_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(
+        player, "_idle_qt_shell_enabled", lambda allow_notification_fallback=False: True
+    )
+    monkeypatch.setattr(player, "_has_x11_display", lambda: False)
+    monkeypatch.setattr(player, "_has_wayland_display", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_boot_grace_remaining", lambda: 0.0)
+    monkeypatch.setattr(player, "_start_qt_shell", lambda *args, **kwargs: calls.append("start"))
+
+    player.ensure_qt_shell_idle()
+
+    assert calls == ["start"]
+
+
+def test_qt_shell_supervisor_recovers_active_audio_without_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, object]] = []
+    now = {
+        "url": "https://jellyfin.example/items/1/stream",
+        "title": "Movie",
+        "stream": "https://jellyfin.example/resolved/video.m3u8",
+        "audio": "https://jellyfin.example/resolved/audio.m4a",
+        "started": player.time.time() - 30,
+        "resume_pos": 12.0,
+    }
+
+    monkeypatch.setenv("RELAYTV_QT_SHELL_BOOT_GRACE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_VIDEO_GRACE_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_THREAD_STARTED", True, raising=False)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", dict(now), raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_display_available", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **_: {"selected": True, "available": True, "freshness": "fresh", "alive": True},
+    )
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_output_state",
+        lambda max_age_sec=2.0: {
+            "path": "https://jellyfin.example/resolved/video.m3u8",
+            "current_vo": "",
+            "current_ao": "pulse",
+            "aid": 1,
+            "playback_active": True,
+            "stream_loaded": True,
+            "playback_started": True,
+            "sample_detail": "",
+        },
+    )
+    monkeypatch.setattr(player, "mpv_get", lambda prop: 42.5 if prop == "time-pos" else False)
+
+    def fake_start_mpv(stream: str, audio_url: str | None = None, start_pos: float | None = None):
+        calls.append(("start_mpv", {"stream": stream, "audio": audio_url, "start_pos": start_pos}))
+
+    def fake_set_now_playing(payload: dict):
+        player.state.NOW_PLAYING = dict(payload)
+        calls.append(("now", dict(payload)))
+
+    monkeypatch.setattr(player, "start_mpv", fake_start_mpv)
+    monkeypatch.setattr(player.state, "set_now_playing", fake_set_now_playing)
+    monkeypatch.setattr(
+        player.state, "set_session_state", lambda value: calls.append(("state", value))
+    )
+    monkeypatch.setattr(
+        player.state, "set_session_position", lambda value: calls.append(("position", value))
+    )
+
+    assert player._qt_shell_supervisor_tick() is True
+
+    supervisor = player.qt_shell_supervisor_state()
+    assert calls[0] == (
+        "start_mpv",
+        {
+            "stream": "https://jellyfin.example/resolved/video.m3u8",
+            "audio": "https://jellyfin.example/resolved/audio.m4a",
+            "start_pos": 42.5,
+        },
+    )
+    assert player.state.NOW_PLAYING["mode"] == "supervisor_recover"
+    assert player.state.NOW_PLAYING["resume_pos"] == 42.5
+    assert supervisor["last_action"] == "restarted_active_playback"
+    assert supervisor["last_reason"] == "active_audio_without_video"
+
+
+def test_stop_playback_keep_qt_shell_clears_mpv_playlist_before_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
+    monkeypatch.setattr(
+        player, "_persist_runtime_volume_before_stop", lambda: calls.append("persist_volume")
+    )
+    monkeypatch.setattr(
+        player, "_clear_mpv_playlist_before_current", lambda: calls.append("clear_before")
+    )
+    monkeypatch.setattr(
+        player, "_clear_mpv_playlist_after_current", lambda: calls.append("clear_after")
+    )
+    monkeypatch.setattr(
+        player, "mpv_command", lambda cmd: calls.append(list(cmd)) or {"error": "success"}
+    )
+    monkeypatch.setattr(player, "_reset_mpv_up_next_state", lambda: calls.append("reset_up_next"))
+    monkeypatch.setattr(
+        player, "_mpv_cache_update", lambda payload: calls.append(("cache", dict(payload)))
+    )
+
+    assert player.stop_playback_keep_qt_shell() is True
+
+    assert calls[:5] == [
+        "persist_volume",
+        ["playlist-clear"],
+        "clear_before",
+        "clear_after",
+        ["stop"],
+    ]
+    assert "reset_up_next" in calls
+    assert any(isinstance(call, tuple) and call[0] == "cache" for call in calls)
+
+
+def test_idle_qt_shell_can_be_reused_for_stream_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    observed: dict[str, object] = {}
+
+    monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_snapshot",
+        lambda max_age_sec=3.0: {
+            "control_file": "/tmp/relaytv-qt-runtime-control.json",
+            "mpv_runtime_core_idle": True,
+            "mpv_runtime_playback_active": False,
+            "mpv_runtime_stream_loaded": False,
+            "mpv_runtime_playback_started": False,
+            "mpv_runtime_error": "",
+            "mpv_runtime_sample_detail": "heartbeat",
+        },
+    )
+    monkeypatch.setattr(player, "_qt_runtime_active", lambda require_active_session=False: False)
+    monkeypatch.setattr(player.os.path, "exists", lambda path: False)
+
+    def fake_load(stream_url: str, audio_url: str | None = None):
+        observed["load"] = {"stream": stream_url, "audio": audio_url}
+        return {"error": "success"}
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_load_stream", fake_load)
+    monkeypatch.setattr(
+        player, "_reset_mpv_up_next_state", lambda: observed.setdefault("reset", True)
+    )
+
+    assert (
+        player._load_stream_in_existing_mpv(
+            "https://example.com/stream.m3u8",
+            audio_url="https://example.com/audio.m4a",
+        )
+        is True
+    )
+    assert observed["load"] == {
+        "stream": "https://example.com/stream.m3u8",
+        "audio": "https://example.com/audio.m4a",
+    }
+    assert observed["reset"] is True
+
+
+def test_idle_qt_shell_can_be_reused_for_video_only_stream_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: dict[str, object] = {}
+
+    monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_snapshot",
+        lambda max_age_sec=3.0: {
+            "alive": True,
+            "control_file": "/tmp/relaytv-qt-runtime-control.json",
+            "mpv_runtime_core_idle": True,
+            "mpv_runtime_playback_active": False,
+            "mpv_runtime_stream_loaded": False,
+            "mpv_runtime_playback_started": False,
+            "mpv_runtime_error": "",
+            "mpv_runtime_sample_detail": "",
+        },
+    )
+    monkeypatch.setattr(player, "_qt_runtime_active", lambda require_active_session=False: False)
+    monkeypatch.setattr(player.os.path, "exists", lambda path: False)
+
+    def fake_load(stream_url: str, audio_url: str | None = None):
+        observed["load"] = {"stream": stream_url, "audio": audio_url}
+        return {"error": "success"}
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_load_stream", fake_load)
+    monkeypatch.setattr(
+        player, "_reset_mpv_up_next_state", lambda: observed.setdefault("reset", True)
+    )
+
+    assert player._load_stream_in_existing_mpv("https://example.com/stream.m3u8") is True
+    assert observed["load"] == {
+        "stream": "https://example.com/stream.m3u8",
+        "audio": None,
+    }
+    assert observed["reset"] is True
+
+
+def test_idle_qt_shell_is_not_reused_when_idle_dashboard_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_idle_dashboard_enabled", lambda: False)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "idle", raising=False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", None, raising=False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_snapshot",
+        lambda max_age_sec=3.0: {
+            "alive": True,
+            "control_file": "/tmp/relaytv-qt-runtime-control.json",
+            "mpv_runtime_core_idle": True,
+            "mpv_runtime_playback_active": False,
+            "mpv_runtime_stream_loaded": False,
+            "mpv_runtime_playback_started": False,
+            "mpv_runtime_error": "",
+            "mpv_runtime_sample_detail": "",
+        },
+    )
+
+    assert player._load_stream_in_existing_mpv("https://example.com/stream.m3u8") is False
+
+
+def test_idle_qt_shell_can_be_reused_without_fresh_snapshot_control_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: dict[str, object] = {}
+
+    monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_snapshot", lambda max_age_sec=3.0: {})
+    monkeypatch.setattr(
+        player, "_qt_shell_runtime_control_file", lambda: "/tmp/relaytv-qt-runtime-control.json"
+    )
+    monkeypatch.setattr(player, "_qt_runtime_active", lambda require_active_session=False: False)
+    monkeypatch.setattr(player.os.path, "exists", lambda path: False)
+
+    def fake_load(stream_url: str, audio_url: str | None = None):
+        observed["load"] = {"stream": stream_url, "audio": audio_url}
+        return {"error": "success"}
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_load_stream", fake_load)
+    monkeypatch.setattr(
+        player, "_reset_mpv_up_next_state", lambda: observed.setdefault("reset", True)
+    )
+
+    assert player._load_stream_in_existing_mpv("https://example.com/stream.m3u8") is True
+    assert observed["load"] == {
+        "stream": "https://example.com/stream.m3u8",
+        "audio": None,
+    }
+    assert observed["reset"] is True
+
+
+def test_qt_runtime_active_treats_paused_loaded_stream_as_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(player.state, "SESSION_STATE", "paused", raising=False)
+    monkeypatch.setattr(
+        player.state, "NOW_PLAYING", {"url": "https://example.com/video.mp4"}, raising=False
+    )
+    monkeypatch.setattr(player, "_QT_RUNTIME_ACTIVE_LAST_TS", 0.0, raising=False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_snapshot",
+        lambda max_age_sec=3.0: {
+            "mpv_runtime_playback_active": False,
+            "mpv_runtime_stream_loaded": True,
+            "mpv_runtime_playback_started": False,
+            "mpv_runtime_paused": True,
+            "mpv_runtime_core_idle": True,
+            "mpv_runtime_eof_reached": False,
+        },
+    )
+
+    assert player._qt_runtime_active(require_active_session=True) is True
+
+
+def test_the_mpv_log_is_rotated_while_the_player_keeps_running(monkeypatch, tmp_path) -> None:
+    """mpv runs --idle=yes and is reused across loadfiles.
+
+    A size check that only happens at launch never runs again on a device that
+    stays up for weeks, and /tmp is tmpfs. Removing the file alone is not
+    enough either — mpv holds the descriptor — so the log-file option has to be
+    re-set to make it reopen.
+    """
+    from relaytv_app import qt_shell_app
+
+    log = tmp_path / "mpv.log"
+    log.write_bytes(b"x" * 10)
+    monkeypatch.setenv("MPV_LOG_FILE", str(log))
+    monkeypatch.setattr(qt_shell_app, "_mpv_log_last_check", 0.0)
+
+    reopened: list[str] = []
+    qt_shell_app._rotate_mpv_log_if_needed(reopened.append)
+    assert log.exists() and reopened == [], "a small log was rotated needlessly"
+
+    log.write_bytes(b"x" * (qt_shell_app._MPV_LOG_MAX_BYTES + 1))
+    monkeypatch.setattr(qt_shell_app, "_mpv_log_last_check", 0.0)
+    qt_shell_app._rotate_mpv_log_if_needed(reopened.append)
+
+    assert not log.exists()
+    assert reopened == [str(log)], "mpv was never told to reopen its log"
+
+
+def test_rotation_follows_an_operator_log_file_override(monkeypatch, tmp_path) -> None:
+    """_build_mpv_args suppresses its own --log-file when an operator supplies one.
+
+    Rotating the default path then leaves the log mpv is really writing to
+    growing unbounded for the life of the idle player — on tmpfs.
+    """
+    from relaytv_app import qt_shell_app
+
+    monkeypatch.delenv("MPV_LOG_FILE", raising=False)
+    monkeypatch.delenv("MPV_ARGS", raising=False)
+    custom = tmp_path / "custom-mpv.log"
+    monkeypatch.setenv("RELAYTV_QT_SHELL_MPV_ARGS", f"--gpu-api=opengl --log-file={custom}")
+
+    assert qt_shell_app._effective_mpv_log_path() == str(custom)
+
+    custom.write_bytes(b"x" * (qt_shell_app._MPV_LOG_MAX_BYTES + 1))
+    monkeypatch.setattr(qt_shell_app, "_mpv_log_last_check", 0.0)
+    reopened: list[str] = []
+    qt_shell_app._rotate_mpv_log_if_needed(reopened.append)
+
+    assert not custom.exists(), "the operator's log was left to grow unbounded"
+    assert reopened == [str(custom)]
+
+
+def test_qt_shell_supervisor_recovers_stalled_active_playback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, object]] = []
+    stalled_pos = 2436.083333
+    now = {
+        "history_id": "hist-stalled",
+        "url": "https://www.youtube.com/watch?v=qD3xYUIPS5U",
+        "title": "Stalled Stream",
+        "stream": "https://video.example/stalled.mp4",
+        "audio": "https://audio.example/stalled.m4a",
+        "started": player.time.time() - 60,
+        "resume_pos": stalled_pos,
+        "duration_sec": 2534.633333,
+    }
+
+    player._reset_qt_shell_playback_progress_state()
+    monkeypatch.setenv("RELAYTV_QT_SHELL_BOOT_GRACE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_VIDEO_GRACE_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_THREAD_STARTED", True, raising=False)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", dict(now), raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_display_available", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **_: {
+            "selected": True,
+            "available": True,
+            "freshness": "fresh",
+            "alive": True,
+        },
+    )
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_snapshot",
+        lambda max_age_sec=3.0: {
+            "mpv_runtime_path": "https://video.example/stalled.mp4",
+            "mpv_runtime_current_vo": "libmpv",
+            "mpv_runtime_current_ao": "alsa",
+            "mpv_runtime_aid": 1,
+            "mpv_runtime_playback_active": True,
+            "mpv_runtime_stream_loaded": True,
+            "mpv_runtime_playback_started": True,
+            "mpv_runtime_paused": False,
+            "mpv_runtime_time_pos": stalled_pos,
+            "mpv_runtime_duration": 2534.633333,
+            "mpv_runtime_core_idle": False,
+            "mpv_runtime_eof_reached": False,
+            "mpv_runtime_sample_detail": "",
+        },
+    )
+    monkeypatch.setattr(
+        player, "mpv_get", lambda prop: stalled_pos if prop == "time-pos" else False
+    )
+
+    def fake_start_mpv(stream: str, audio_url: str | None = None, start_pos: float | None = None):
+        calls.append(("start_mpv", {"stream": stream, "audio": audio_url, "start_pos": start_pos}))
+
+    def fake_set_now_playing(payload: dict):
+        player.state.NOW_PLAYING = dict(payload)
+        calls.append(("now", dict(payload)))
+
+    monkeypatch.setattr(player, "start_mpv", fake_start_mpv)
+    monkeypatch.setattr(player.state, "set_now_playing", fake_set_now_playing)
+    monkeypatch.setattr(
+        player.state, "set_session_state", lambda value: calls.append(("state", value))
+    )
+    monkeypatch.setattr(
+        player.state, "set_session_position", lambda value: calls.append(("position", value))
+    )
+
+    assert player._qt_shell_supervisor_tick(now_mono=100.0) is False
+    assert calls == []
+    assert player._qt_shell_supervisor_tick(now_mono=106.0) is False
+    assert calls == []
+    assert player._qt_shell_supervisor_tick(now_mono=112.0) is True
+
+    supervisor = player.qt_shell_supervisor_state()
+    assert calls[0] == (
+        "start_mpv",
+        {
+            "stream": "https://video.example/stalled.mp4",
+            "audio": "https://audio.example/stalled.m4a",
+            "start_pos": stalled_pos,
+        },
+    )
+    assert player.state.NOW_PLAYING["mode"] == "supervisor_recover"
+    assert player.state.NOW_PLAYING["resume_pos"] == stalled_pos
+    assert supervisor["last_action"] == "restarted_active_playback"
+    assert supervisor["last_reason"] == "active_playback_stalled"
+
+
+def test_qt_shell_supervisor_ignores_advancing_paused_or_live_playback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+    state_snapshot = {
+        "pos": 10.0,
+        "paused": False,
+        "is_live": False,
+    }
+    now = {
+        "history_id": "hist-normal",
+        "url": "https://www.youtube.com/watch?v=normal",
+        "title": "Normal Stream",
+        "stream": "https://video.example/normal.mp4",
+        "started": player.time.time() - 60,
+        "resume_pos": 10.0,
+        "duration_sec": 300.0,
+    }
+
+    player._reset_qt_shell_playback_progress_state()
+    monkeypatch.setenv("RELAYTV_QT_SHELL_BOOT_GRACE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC", "0")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_VIDEO_GRACE_SEC", "0")
+    monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_THREAD_STARTED", True, raising=False)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", dict(now), raising=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_display_available", lambda: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **_: {"selected": True, "available": True, "freshness": "fresh", "alive": True},
+    )
+    monkeypatch.setattr(
+        player,
+        "_qt_shell_runtime_output_state",
+        lambda max_age_sec=2.0: {
+            "path": "https://video.example/normal.mp4",
+            "current_vo": "libmpv",
+            "current_ao": "alsa",
+            "aid": 1,
+            "playback_active": True,
+            "stream_loaded": True,
+            "playback_started": True,
+            "paused": state_snapshot["paused"],
+            "time_pos": state_snapshot["pos"],
+            "duration": 300.0,
+            "core_idle": False,
+            "eof_reached": False,
+            "sample_detail": "",
+        },
+    )
+    monkeypatch.setattr(player, "start_mpv", lambda *a, **k: calls.append(("start_mpv", a, k)))
+
+    for idx in range(5):
+        state_snapshot["pos"] = 10.0 + idx * 3.0
+        assert player._qt_shell_supervisor_tick(now_mono=200.0 + idx * 6.0) is False
+
+    state_snapshot["paused"] = True
+    assert player._qt_shell_supervisor_tick(now_mono=300.0) is False
+    assert player._qt_shell_supervisor_tick(now_mono=320.0) is False
+
+    state_snapshot["paused"] = False
+    player.state.NOW_PLAYING["is_live"] = True
+    assert player._qt_shell_supervisor_tick(now_mono=400.0) is False
+    assert player._qt_shell_supervisor_tick(now_mono=420.0) is False
+
+    assert calls == []
+
+
+def test_qt_libmpv_disables_demuxer_buffer_donation(monkeypatch: pytest.MonkeyPatch) -> None:
+    opts: list[tuple[str, str]] = []
+
+    class FakeLib:
+        @staticmethod
+        def mpv_create() -> int:
+            return 1
+
+        @staticmethod
+        def mpv_initialize(_handle: object) -> int:
+            return 0
+
+    mpv_player = qt_shell_app._QtLibMpvPlayer(debug=False)
+    monkeypatch.setattr(mpv_player, "_bind_api", lambda: None)
+    mpv_player._lib = FakeLib()
+    monkeypatch.setattr(mpv_player, "_set_opt", lambda name, value: opts.append((name, value)))
+
+    mpv_player.start(
+        stream="https://video.example/stream.mp4",
+        audio="https://audio.example/stream.m4a",
+        start_pos=None,
+        ipc_path=None,
+        audio_device=None,
+        sub_lang=None,
+        volume=None,
+        ytdl_enabled=False,
+        ytdl_path=None,
+        ytdl_format=None,
+        ytdl_raw_options=None,
+        user_agent=None,
+        referrer=None,
+    )
+
+    assert ("demuxer-donate-buffer", "no") in opts

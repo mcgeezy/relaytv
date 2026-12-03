@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import stat
 import threading
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from relaytv_app import routes
+from relaytv_app import routes, state
+from relaytv_app.config import runtime_config
 from relaytv_app.main import create_app
+from relaytv_app.routes import queue as queue_routes
 
 
 def _client_with_queue_patches(monkeypatch):
@@ -500,3 +503,31 @@ def test_queue_play_validates_index_and_item(monkeypatch) -> None:
     assert len(routes.state.queue_item_id(routes.state.QUEUE[1])) == 32
     assert events == []
     assert routes.state.HISTORY == []
+
+
+def test_history_replay_keeps_credentials_after_disk_reload(monkeypatch, tmp_path):
+    url = "https://user:password@media.invalid/movie.mp4?token=replay-secret"
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "HISTORY_STATE_FILE", "history.json")
+    monkeypatch.setattr(state, "QUEUE_STATE_FILE", "queue.json")
+    monkeypatch.setattr(state, "HISTORY", [{"url": url, "title": "Movie"}])
+    state.persist_history()
+    assert stat.S_IMODE((tmp_path / "history.json").stat().st_mode) == 0o600
+    state.HISTORY.clear()
+    state._load_persisted_state()
+    replayed = []
+
+    def play(payload):
+        replayed.append(payload["url"])
+        return {"ok": True}
+
+    monkeypatch.setattr(queue_routes, "_play_now_from_history", play)
+    monkeypatch.setenv("RELAYTV_API_TOKEN", "")
+    runtime_config.refresh_from_env()
+    client = TestClient(create_app(testing=True))
+    public = client.get("/history")
+    assert public.status_code == 200
+    assert "replay-secret" not in public.text
+    assert "password" not in public.text
+    assert client.post("/history/play", json={"index": 0}).status_code == 200
+    assert replayed == [url]
