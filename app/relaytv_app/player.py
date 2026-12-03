@@ -25,7 +25,17 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, url
 from typing import Any, Callable
 from fastapi import HTTPException
 
-from . import state, devices, postlive_relay, public_media, ytdlp_format_policy, video_profile, youtube_stream
+from . import (
+    devices,
+    media_identity,
+    postlive_relay,
+    public_media,
+    state,
+    url_boundary,
+    video_profile,
+    youtube_stream,
+    ytdlp_format_policy,
+)
 from .integrations import jellyfin_receiver
 from .debug import debug_log, get_logger
 from .resolver import (
@@ -1946,13 +1956,11 @@ def _effective_ytdl_format(settings: dict | None = None, provider: str | None = 
 
 def _provider_hint_for_stream(stream_url: str, fallback_now_playing: bool = True) -> str:
     prov = provider_from_url(stream_url or "")
-    if prov == "other":
-        try:
-            host = (urlparse(stream_url or "").netloc or "").lower()
-            if any(x in host for x in ("tiktokcdn", "byteoversea", "byteimg", "tiktokv", "muscdn")):
-                prov = "tiktok"
-        except Exception:
-            pass
+    if not prov or prov == "other":
+        prov = media_identity.classify_provider(
+            stream_url or "",
+            include_cdn_hosts=True,
+        )
     if prov and prov != "other":
         return prov
     if fallback_now_playing:
@@ -1987,7 +1995,7 @@ _ACTIVE_YTDL_OVERRIDES: dict[str, str] = {}
 def _redacted_mpv_args(args: list[str]) -> str:
     """Format launch arguments without logging stream headers or media URLs."""
     sensitive = ("--user-agent=", "--referrer=", "--http-header-fields=")
-    media_schemes = ("http://", "https://", "rtsp://", "rtsps://")
+    media_schemes = media_identity.USER_MEDIA_SCHEME_PREFIXES
     audio_file_schemes = tuple(f"--audio-file={scheme}" for scheme in media_schemes)
     redacted = []
     for arg in args:
@@ -2004,37 +2012,11 @@ def _redacted_mpv_args(args: list[str]) -> str:
 
 
 def _signed_direct_url(url: str) -> bool:
-    try:
-        p = urlparse(url or "")
-        host = (p.netloc or "").lower()
-        path = (p.path or "").lower()
-        q = parse_qs(p.query or "")
-    except Exception:
-        return False
-    if not host:
-        return False
-    if not (
-        path.endswith(".mp4") or path.endswith(".m3u8") or "/stream" in path or "/video" in path
-    ):
-        return False
-    # Common signed URL query markers used by CDN direct links.
-    signed_markers = (
-        "sig",
-        "signature",
-        "x-signature",
-        "expires",
-        "expire",
-        "x-expires",
-        "token",
-        "auth",
-    )
-    keys = {k.lower() for k in q.keys()}
-    return any(k in keys for k in signed_markers)
+    return media_identity.looks_like_signed_direct_stream(url)
 
 
 def _is_rtsp_stream(stream_url: str, provider_hint: str | None = None) -> bool:
-    raw = str(stream_url or "").strip().lower()
-    if raw.startswith(("rtsp://", "rtsps://")):
+    if media_identity.is_rtsp_url(stream_url):
         return True
     return str(provider_hint or "").strip().lower() == "rtsp"
 
@@ -3657,7 +3639,7 @@ def _load_stream_in_existing_mpv(
             loadfile_opts.append(f"start={start_value}")
         if audio_url:
             loadfile_opts.append(_mpv_format_loadfile_opt("audio-files-append", audio_url))
-        if str(stream_url or "").strip().lower().startswith(("rtsp://", "rtsps://")):
+        if _is_rtsp_stream(stream_url):
             loadfile_opts.append("ytdl=no")
         if loadfile_opts:
             cmd.extend(["-1", ",".join(loadfile_opts)])
@@ -4388,108 +4370,21 @@ def _queue_prefetch_ttl_sec() -> float:
 
 
 def _queue_prefetch_providers() -> set[str]:
-    raw = (
-        (
-            os.getenv("RELAYTV_QUEUE_PREFETCH_PROVIDERS")
-            or "youtube,rumble,twitch,tiktok,bitchute,odysee,vimeo"
-        )
-        .strip()
-        .lower()
-    )
+    raw = (os.getenv("RELAYTV_QUEUE_PREFETCH_PROVIDERS") or "").strip().lower()
+    if not raw:
+        return set(media_identity.default_queue_prefetch_providers())
     return {p.strip() for p in raw.split(",") if p.strip()}
 
 
-def _value_truthy(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return float(value) != 0.0
-    return str(value or "").strip().lower() in ("1", "true", "yes", "on", "live")
-
-
 def _url_looks_like_live_stream(url: str, provider: str) -> bool:
-    if provider == "rtsp":
-        return True
-    try:
-        parsed = urlparse(str(url or "").strip())
-        path = (parsed.path or "").strip().lower()
-        host = (parsed.netloc or "").strip().lower()
-    except Exception:
-        return False
-    if not path:
-        return False
-
-    if provider == "youtube":
-        if "/live" in path:
-            return True
-        try:
-            q = parse_qs(parsed.query or "")
-            live_q = str((q.get("live") or [""])[0] or "").strip().lower()
-            if live_q in ("1", "true", "yes", "on"):
-                return True
-        except Exception:
-            pass
-        return False
-
-    if provider == "twitch":
-        if host.startswith("clips.twitch.tv"):
-            return False
-        if (
-            path.startswith("/videos/")
-            or "/videos/" in path
-            or "/clip/" in path
-            or path.startswith("/clips/")
-        ):
-            return False
-        segs = [s for s in path.split("/") if s]
-        if not segs:
-            return False
-        if segs[0] in {
-            "directory",
-            "downloads",
-            "jobs",
-            "p",
-            "settings",
-            "subscriptions",
-            "wallet",
-        }:
-            return False
-        return True
-
-    return False
+    return media_identity.url_looks_like_live_stream(url, provider)
 
 
 def _item_looks_like_live_stream(item: object) -> bool:
-    if not isinstance(item, dict):
-        return False
-    provider = str(item.get("provider") or "").strip().lower()
-    if provider in {"iptv", "rtsp"}:
-        return True
-    for key in (
-        "is_live",
-        "live",
-        "live_stream",
-        "is_live_stream",
-        "livestream",
-        "stream_live",
-    ):
-        if _value_truthy(item.get(key)):
-            return True
-    live_status = str(item.get("live_status") or "").strip().lower()
-    if live_status in {"was_live", "not_live", "post_live", "is_upcoming"}:
-        return False
-    if live_status in {"is_live", "live"}:
-        return True
-    for key in ("jellyfin_stream_mode", "jellyfin_stream_reason", "stream_mode", "stream_reason"):
-        val = str(item.get(key) or "").strip().lower()
-        if "live" in val:
-            return True
-
-    url = _queue_item_play_url(item)
-    if not url:
-        return False
-    provider = str(provider or provider_from_url(url) or "").strip().lower()
-    return _url_looks_like_live_stream(url, provider)
+    return media_identity.classify_item_live_semantics(
+        item,
+        play_url=_queue_item_play_url(item),
+    ).is_live
 
 
 def _provider_item_is_live_stream(item: object, url: str, provider: str) -> bool:
@@ -4618,14 +4513,10 @@ def _item_supports_metadata_prefetch(item: object) -> bool:
     ):
         return False
     url = str(item.get("url") or "").strip()
-    if not url or url in {
-        "https://plex.invalid/item",
-        "https://iptv.invalid/channel",
-        "https://jellyfin.invalid/item",
-    }:
+    if not url or media_identity.is_sentinel_media_url(url) is not None:
         return False
     provider = str(item.get("provider") or provider_from_url(url) or "").strip().lower()
-    if provider in {"jellyfin", "plex", "iptv", "upload", "rtsp"}:
+    if not media_identity.get_provider_spec(provider).uses_ytdlp:
         return False
     return True
 
@@ -4984,7 +4875,7 @@ def _mpv_up_next_eligible_item(item: object) -> bool:
     # concurrent connections so queued feeds must not be pre-opened, and any
     # header-bearing item needs its per-channel headers installed. mpv's direct
     # playlist handoff does none of these, so route them through play_item.
-    if provider in {"iptv", "plex", "rtsp"}:
+    if not media_identity.provider_supports_mpv_up_next(provider):
         return False
     if isinstance(item, dict) and _item_http_headers(item):
         return False
@@ -6237,7 +6128,9 @@ def _consume_mpv_queued_next_if_started(
 
 def _providers_forced_to_resolve() -> set[str]:
     """Providers that should bypass mpv's yt-dlp hook and use server-side resolving."""
-    raw = (os.getenv("RELAYTV_FORCE_RESOLVE_PROVIDERS") or "rumble,bitchute").strip().lower()
+    raw = (os.getenv("RELAYTV_FORCE_RESOLVE_PROVIDERS") or "").strip().lower()
+    if not raw:
+        return set(media_identity.default_force_resolve_providers())
     return {p.strip() for p in raw.split(",") if p.strip()}
 
 
@@ -6293,7 +6186,7 @@ def _add_history_entry(now: dict) -> None:
         entry["iptv_source_id"] = iptv_sid
         entry["iptv_channel_id"] = iptv_cid
     elif is_plex:
-        entry["url"] = "https://plex.invalid/item"
+        entry["url"] = media_identity.build_plex_sentinel_url()
     elif now.get("_resolved_source_url") == now.get("url") and now.get("_resolved_stream"):
         # Cache resolved streams only for ordinary URL providers.
         entry["_resolved_source_url"] = now.get("_resolved_source_url")
@@ -6568,19 +6461,7 @@ def active_playback_seek_baseline(now: dict | None = None) -> tuple[float, float
 
 def _item_is_completable_live_stream(now: dict | None) -> bool:
     """Return true for active non-IPTV/non-RTSP live broadcasts (excluding archived VODs)."""
-    if not isinstance(now, dict):
-        return False
-    provider = str(now.get("provider") or "").strip().lower()
-    if not provider:
-        provider = str(provider_from_url(str(now.get("url") or "")) or "").strip().lower()
-    if provider in {"iptv", "rtsp"}:
-        return False
-    live_status = str(now.get("live_status") or "").strip().lower()
-    if live_status in {"was_live", "not_live", "post_live", "is_upcoming"}:
-        return False
-    if live_status in {"is_live", "live"}:
-        return True
-    return _item_looks_like_live_stream(now)
+    return media_identity.classify_item_live_semantics(now).is_completable_broadcast
 
 
 def _unbounded_stream_completion_plausible(now: dict | None) -> bool:
@@ -7151,9 +7032,13 @@ def _play_item_owned(
         )
         debug_log("player", f"resolved_stream={safe_stream!r} audio={safe_audio!r}")
 
-    if provider == "rtsp":
+    if not media_identity.provider_allows_start_pos(provider):
         start_pos = None
-    resume_start_pos = None if provider == "rtsp" else _normalize_start_pos(start_pos)
+    resume_start_pos = (
+        None
+        if not media_identity.provider_allows_start_pos(provider)
+        else _normalize_start_pos(start_pos)
+    )
     player_start_pos = resume_start_pos
     if plex_playback and str(item.get("plex_stream_mode") or "").strip().lower() in {
         "remux",
@@ -8469,16 +8354,40 @@ def _emit_plex_timeline_from_now(
         pass
 
 
-def _looks_like_jellyfin_media_url(url: str) -> bool:
+def _configured_primary_jellyfin_url() -> str:
     try:
-        p = urlsplit(str(url or "").strip())
-        path = (p.path or "").lower()
-        if "/items/" in path or "/videos/" in path:
-            return True
-        host = (p.netloc or "").lower()
-        return "jellyfin" in host
+        from .integrations import jellyfin_service
+
+        return str(jellyfin_service._active_configured_server_url() or "").strip()
     except Exception:
+        pass
+    try:
+        st = jellyfin_receiver.status()
+        if isinstance(st, dict) and ("enabled" not in st or bool(st.get("enabled"))):
+            return str(st.get("server_url") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _looks_like_jellyfin_media_url(url: str, item: dict | None = None) -> bool:
+    if media_identity.item_has_explicit_jellyfin_identity(item):
+        parsed = url_boundary.parse_url(url)
+        if parsed is None:
+            return False
+        if parsed.scheme and parsed.scheme not in media_identity.HTTP_MEDIA_URL_SCHEMES:
+            return False
+        return True
+    if isinstance(item, dict):
+        browse_sid = str(item.get("browse_server_id") or "").strip()
+        if browse_sid and browse_sid != "jf_primary":
+            return False
+    if not media_identity.has_jellyfin_media_path(url):
         return False
+    configured_url = _configured_primary_jellyfin_url()
+    if not configured_url:
+        return False
+    return media_identity.same_http_origin(url, configured_url)
 
 
 def _is_generic_runtime_title(title: object, url: object) -> bool:
@@ -8504,15 +8413,17 @@ def _is_generic_runtime_title(title: object, url: object) -> bool:
 def _hydrate_jellyfin_resume_metadata(now: dict) -> dict:
     out = dict(now)
     src = str(out.get("url") or out.get("input") or "").strip()
-    item_id = str(out.get("jellyfin_item_id") or "").strip()
     if not src:
         return out
+    if not _looks_like_jellyfin_media_url(src, out):
+        return out
+    item_id = str(out.get("jellyfin_item_id") or "").strip()
     if not item_id:
         try:
             item_id = str(jellyfin_receiver.extract_item_id_from_url(src) or "").strip()
         except Exception:
             item_id = ""
-    if not item_id and not _looks_like_jellyfin_media_url(src):
+    if not item_id:
         return out
 
     browse_sid = str(out.get("browse_server_id") or "").strip()
@@ -9446,8 +9357,9 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
             # 404. Keep the durable encrypted catalog references and let
             # play_item resolve a fresh stream before replacing the old one.
             target = current
-            target["input"] = "https://plex.invalid/item"
-            target["url"] = "https://plex.invalid/item"
+            plex_sentinel = media_identity.build_plex_sentinel_url()
+            target["input"] = plex_sentinel
+            target["url"] = plex_sentinel
             for key in (
                 "stream",
                 "audio",
@@ -9465,7 +9377,7 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                 target["iptv_source_id"] = iptv_sid
                 target["iptv_channel_id"] = iptv_cid
                 if not str(target.get("url") or "").strip():
-                    target["url"] = f"https://iptv.invalid/{iptv_sid}/{iptv_cid}"
+                    target["url"] = media_identity.build_iptv_sentinel_url(iptv_sid, iptv_cid)
             else:
                 target["url"] = inp
             target["title"] = str(current.get("title") or inp or "IPTV channel")
@@ -9546,7 +9458,9 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
             target = item
         # capture position if possible (skip live RTSP feeds so restart joins live edge)
         pos = None
-        if provider != "rtsp" and provider_from_url(inp) != "rtsp":
+        if media_identity.provider_allows_start_pos(
+            provider
+        ) and media_identity.provider_allows_start_pos(provider_from_url(inp)):
             try:
                 if is_playing():
                     pos = mpv_get("time-pos")
