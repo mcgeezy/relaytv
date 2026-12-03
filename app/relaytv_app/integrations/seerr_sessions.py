@@ -10,6 +10,7 @@ import secrets
 import threading
 import time
 
+from . import jellyfin_receiver
 from .seerr_client import SeerrClient, SeerrConfig, SeerrError
 
 COOKIE_NAME = "relaytv_seerr_session"
@@ -34,6 +35,7 @@ class CallerSession:
     server_url: str
     identity: dict[str, object]
     expires_at: float
+    jellyfin_user_id: str = ""
 
 
 _LOCK = threading.RLock()
@@ -129,6 +131,12 @@ def complete(flow_id: str) -> tuple[str | None, dict[str, object]]:
             status_code=502,
         )
     identity = _identity(authenticated.data)
+    raw_jf_uid = str(
+        authenticated.data.get("jellyfinUserId")
+        or authenticated.data.get("jellyfin_user_id")
+        or ""
+    ).strip()
+    jellyfin_user_id = raw_jf_uid if jellyfin_receiver.is_server_user_id(raw_jf_uid) else ""
     session_id = secrets.token_urlsafe(32)
     with _LOCK:
         _prune_locked(time.monotonic())
@@ -138,6 +146,7 @@ def complete(flow_id: str) -> tuple[str | None, dict[str, object]]:
             server_url=config.server_url,
             identity=identity,
             expires_at=time.monotonic() + SESSION_TTL_SEC,
+            jellyfin_user_id=jellyfin_user_id,
         )
     return session_id, {
         "connected": True,

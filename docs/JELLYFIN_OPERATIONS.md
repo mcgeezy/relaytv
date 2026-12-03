@@ -218,14 +218,46 @@ userless, so the API-key name appears as the client suffix on the first row.
 
 ### Caller-specific watch state
 
-A command from another Jellyfin user reaches the shared target, including its
-`ControllingUserId`, but RelayTV does not yet use that identity to change the
-catalog profile or attribute playback reports. The on-device catalog continues
-to use the client login or configured preferred user, and resume/played state
-is not guaranteed to update for the person who initiated a remote cast.
-User-login mode is one fixed operator-configured account, not per-browser
-caller identity. Dynamically attributing shared casts to the initiating caller
-remains a follow-up.
+RelayTV enforces command provenance and attributes shared-cast watch state to
+the initiating Jellyfin user:
+
+- **Trusted command provenance:** `ControllingUserId` is only honored on
+  internal trusted paths:
+  - Inbound Jellyfin control-socket (`server_ws`) commands: accepted when
+    `ControllingUserId` is a valid server user GUID and verified active via a
+    bounded-TTL `GET /Users/{userId}` lookup (`Policy.IsDisabled != true`,
+    invalidated on server/config generation changes; fails closed to unscoped
+    playback if rejected or unreachable).
+  - Authenticated Seerr Quick Connect caller sessions (`seerr_caller`): passes
+    the caller's verified Jellyfin `user_id` into playback dispatch.
+  - Direct HTTP calls to `POST /integrations/jellyfin/command` (`http_api`):
+    ignore arbitrary `ControllingUserId` values unless they match the
+    already-configured local `catalog_user_id` (`preferred` or
+    `authenticated`), preventing LAN callers from querying another user's
+    library or writing their watch state through a shared admin API key.
+- **Persistent caster identity:** Validated `jellyfin_controlling_user_id`
+  values (server GUIDs only — never tokens or usernames) persist across
+  `NOW_PLAYING`, queued playlist items, interrupt-preserved items,
+  `history.json`, and `session.json`, and are threaded into background stream
+  preference retargeting and startup track hydration. Public media payloads
+  (`/status`, `/queue`, `/history`, realtime) and peer transfers
+  (`peers.wire_item`) strip `jellyfin_controlling_user_id`.
+- **User-scoped watch-state sync:** While live session reporting continues via
+  `/Sessions/Playing`, `/Sessions/Playing/Progress`, and
+  `/Sessions/Playing/Stopped` so the Jellyfin dashboard and casting remote stay
+  in sync, shared API-key sessions (`jellyfin_auth_mode == "shared_api_key"`)
+  with `jellyfin_cast_watch_attribution="initiating_user"` (default) also mirror
+  start (`POST /Users/{userId}/PlayingItems/{itemId}`), throttled progress
+  checkpoints (`POST /Users/{userId}/PlayingItems/{itemId}/Progress`, at most
+  every 30s or on pause/seek changes), and stop
+  (`DELETE /Users/{userId}/PlayingItems/{itemId}`, plus
+  `POST /Users/{userId}/PlayedItems/{itemId}` when completion snapping reaches
+  full runtime) for the initiating user. Set
+  `jellyfin_cast_watch_attribution="off"` (or
+  `RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION=off`) to disable user-scoped sync
+  while keeping `/Sessions/Playing*` intact.
+- The on-device catalog continues to use the configured client login or
+  preferred user; remote casts do not change the local browse profile.
 
 ## Required Environment
 
@@ -281,6 +313,9 @@ Optional playback compatibility policy:
   - `auto`: use direct stream unless RelayTV detects compatibility risk (for example AV1 not allowed by current host profile, or source exceeds display cap).
   - `direct`: always prefer Jellyfin direct stream URL.
   - `transcode`: always request Jellyfin transcoding stream URL.
+- `RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION=initiating_user|off` (default `initiating_user`)
+  - `initiating_user`: on shared API-key cast targets, mirror playback start, throttled progress, and stop/played state to `/Users/{userId}/PlayingItems/{itemId}` for the verified initiating user.
+  - `off`: suppress `/Users/{userId}/PlayingItems` sync while keeping `/Sessions/Playing*` active.
 
 ## Emby Servers
 
@@ -394,6 +429,9 @@ Episode adjacency resilience:
 - `control_auth_source` (`api_key`, `user_session`, or `none`)
 - `cast_target_scope` (`shared`, `user_scoped`, or `unavailable`)
 - `cast_target_ready`
+- `cast_watch_attribution_mode` (`initiating_user` or `off`)
+- `active_cast_user_attributed` (`bool`; whether current playback is attributed to an initiating user, without exposing raw user IDs or usernames)
+- `last_user_watch_sync_ok` (`bool | null`; outcome of the last `/Users/{userId}/PlayingItems` sync)
 - `catalog_auth_source` (`user_session`, `api_key`, or `none`)
 - `catalog_ready`
 - `last_register_ts`, `last_register_ok`, `last_register_error`

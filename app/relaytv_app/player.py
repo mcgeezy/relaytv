@@ -6042,6 +6042,7 @@ def _consume_mpv_queued_next_if_started(
             now_item["subtitle_streams"] = list(consumed["subtitle_streams"])
         for jf_key in (
             "jellyfin_play_session_id",
+            "jellyfin_controlling_user_id",
             "browse_server_id",
             "browse_server_type",
             "audio_language",
@@ -6155,6 +6156,7 @@ def _add_history_entry(now: dict) -> None:
         "channel",
         "jellyfin_item_id",
         "jellyfin_media_source_id",
+        "jellyfin_controlling_user_id",
         "plex_item_id",
         "plex_part_id",
         "plex_audio_id",
@@ -7279,6 +7281,11 @@ def _play_item_owned(
             else {}
         ),
         **(
+            {"jellyfin_controlling_user_id": item.get("jellyfin_controlling_user_id")}
+            if item.get("jellyfin_controlling_user_id")
+            else {}
+        ),
+        **(
             {"_jellyfin_metadata_user_id": item.get("_jellyfin_metadata_user_id")}
             if item.get("_jellyfin_metadata_user_id")
             else {}
@@ -8320,9 +8327,16 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
         except Exception:
             pass
         try:
-            jellyfin_receiver.send_playback_stopped_once(payload)
+            stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
         except Exception:
-            pass
+            stop_res = None
+        if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
+            try:
+                from .integrations import jellyfin_service
+
+                jellyfin_service.sync_user_watch_stopped(now, payload)
+            except Exception:
+                pass
 
     try:
         threading.Thread(target=_run, daemon=True, name="relaytv-jellyfin-stopped-player").start()

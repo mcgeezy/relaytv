@@ -14,6 +14,7 @@ through `playback_service`; mpv control goes through `player`.
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import threading
@@ -21,11 +22,11 @@ import time
 
 from fastapi import HTTPException
 
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .. import playback_service, player, resolver, state, url_boundary, video_profile
-from ..config import runtime_config
+from ..config import normalize_jellyfin_cast_watch_attribution, runtime_config
 from ..debug import get_logger
 from ..thumb_cache import attach_local_thumbnail
 from . import jellyfin_receiver
@@ -39,6 +40,303 @@ _EXTERNAL_PLAY_COMMANDS = {
     "play_next": "PlayNext",
     "play_last": "PlayLast",
 }
+
+
+CommandSource = Literal["server_ws", "seerr_caller", "http_api"]
+_VALID_COMMAND_SOURCES = frozenset({"server_ws", "seerr_caller", "http_api"})
+
+USER_WATCH_PROGRESS_MIN_INTERVAL_SEC = 30.0
+_USER_WATCH_SYNC_LOCK = threading.Lock()
+_USER_WATCH_SYNC_STATE: dict[str, object] = {
+    "user_id": "",
+    "item_id": "",
+    "play_session_id": "",
+    "last_progress_mono": 0.0,
+    "last_is_paused": None,
+    "last_pos_ticks": None,
+}
+
+
+def cast_watch_attribution_mode() -> str:
+    raw = runtime_config.snapshot().raw("RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION")
+    if raw is None:
+        try:
+            raw = (state.get_settings() if hasattr(state, "get_settings") else {}).get(
+                "jellyfin_cast_watch_attribution"
+            )
+        except Exception:
+            raw = None
+    return normalize_jellyfin_cast_watch_attribution(raw)
+
+
+def _watch_attribution_user_id(
+    now: dict | None, *, server_status: dict | None = None
+) -> str:
+    if cast_watch_attribution_mode() != "initiating_user":
+        return ""
+    if not isinstance(now, dict):
+        return ""
+    item_id = str(now.get("jellyfin_item_id") or "").strip()
+    if not item_id or not _belongs_to_primary_jellyfin(now):
+        return ""
+    uid = str(now.get("jellyfin_controlling_user_id") or "").strip()
+    if not jellyfin_receiver.is_server_user_id(uid):
+        return ""
+    st = server_status if isinstance(server_status, dict) else jellyfin_receiver.status()
+    auth_mode = str(st.get("auth_mode") or "").strip().lower()
+    control_auth_source = str(st.get("control_auth_source") or "").strip().lower()
+    if auth_mode != "shared_api_key" and control_auth_source != "api_key":
+        return ""
+    return uid
+
+
+def active_cast_user_attributed(server_status: dict | None = None) -> bool:
+    """True when active primary-server playback is attributed to an initiating user."""
+    try:
+        if not bool(player.is_playing()):
+            return False
+    except Exception:
+        return False
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    return bool(_watch_attribution_user_id(now, server_status=server_status))
+
+
+def _authorize_command_user_id(
+    raw_user_id: object,
+    *,
+    command_source: str,
+    server_status: dict | None,
+) -> str:
+    """Authorize ``ControllingUserId`` strictly by internal command provenance.
+
+    - ``server_ws``: accept only valid server user IDs verified active on the server.
+    - ``seerr_caller``: accept verified Quick Connect caller server user IDs.
+    - ``http_api``: reject/ignore arbitrary overrides unless matching the already-
+      configured local ``catalog_user_id`` (``preferred`` or ``authenticated``).
+    """
+    uid = str(raw_user_id or "").strip()
+    if not uid:
+        return ""
+    source = str(command_source or "http_api").strip().lower()
+    if source not in _VALID_COMMAND_SOURCES:
+        source = "http_api"
+    if not jellyfin_receiver.is_server_user_id(uid):
+        logger.warning(
+            "jellyfin_cast_user_rejected source=%s reason=invalid_user_id",
+            source,
+        )
+        return ""
+    if source == "server_ws":
+        if not jellyfin_receiver.verify_server_user_active(uid):
+            logger.warning(
+                "jellyfin_cast_user_rejected source=server_ws reason=user_inactive_or_unverified"
+            )
+            return ""
+        return uid
+    if source == "seerr_caller":
+        return uid
+    st = server_status if isinstance(server_status, dict) else {}
+    uid_norm = uid.replace("-", "").lower()
+    for candidate in (
+        str(st.get("catalog_user_id") or "").strip(),
+        str(st.get("auth_user_id") or "").strip(),
+    ):
+        if (
+            candidate
+            and jellyfin_receiver.is_server_user_id(candidate)
+            and candidate.replace("-", "").lower() == uid_norm
+        ):
+            return candidate
+    logger.warning("jellyfin_cast_user_rejected source=http_api reason=unauthorized_override")
+    return ""
+
+
+def _reset_user_watch_sync_state() -> None:
+    with _USER_WATCH_SYNC_LOCK:
+        _USER_WATCH_SYNC_STATE.update(
+            {
+                "user_id": "",
+                "item_id": "",
+                "play_session_id": "",
+                "last_progress_mono": 0.0,
+                "last_is_paused": None,
+                "last_pos_ticks": None,
+            }
+        )
+
+
+def sync_user_watch_start(
+    now: dict | None, payload: dict | None
+) -> dict[str, object] | None:
+    """Mirror playback start to ``POST /Users/{uid}/PlayingItems/{iid}`` when attributed."""
+    uid = _watch_attribution_user_id(now)
+    if not uid or not isinstance(now, dict):
+        return None
+    item_id = _first_nonempty_str(
+        [
+            (payload or {}).get("ItemId") if isinstance(payload, dict) else "",
+            now.get("jellyfin_item_id"),
+        ]
+    )
+    if not item_id:
+        return None
+    media_source_id = _first_nonempty_str(
+        [
+            (payload or {}).get("MediaSourceId") if isinstance(payload, dict) else "",
+            now.get("jellyfin_media_source_id"),
+        ]
+    )
+    play_session_id = _first_nonempty_str(
+        [
+            (payload or {}).get("PlaySessionId") if isinstance(payload, dict) else "",
+            now.get("jellyfin_play_session_id"),
+        ]
+    )
+    is_paused = bool((payload or {}).get("IsPaused")) if isinstance(payload, dict) else False
+    pos_ticks = (payload or {}).get("PositionTicks") if isinstance(payload, dict) else None
+    result = jellyfin_receiver.send_user_playing_start_once(
+        uid,
+        item_id,
+        media_source_id=media_source_id,
+        play_session_id=play_session_id,
+        audio_stream_index=now.get("jellyfin_audio_stream_index"),
+        subtitle_stream_index=now.get("jellyfin_subtitle_stream_index"),
+        play_method=play_method(now),
+        can_seek=True,
+    )
+    with _USER_WATCH_SYNC_LOCK:
+        _USER_WATCH_SYNC_STATE.update(
+            {
+                "user_id": uid,
+                "item_id": item_id,
+                "play_session_id": play_session_id,
+                "last_progress_mono": time.monotonic(),
+                "last_is_paused": is_paused,
+                "last_pos_ticks": int(pos_ticks) if pos_ticks is not None else None,
+            }
+        )
+    return result
+
+
+def sync_user_watch_progress(
+    now: dict | None, payload: dict | None, *, force: bool = False
+) -> dict[str, object] | None:
+    """Mirror throttled playback progress to ``POST /Users/{uid}/PlayingItems/{iid}/Progress``."""
+    uid = _watch_attribution_user_id(now)
+    if not uid or not isinstance(now, dict) or not isinstance(payload, dict):
+        return None
+    item_id = _first_nonempty_str([payload.get("ItemId"), now.get("jellyfin_item_id")])
+    if not item_id:
+        return None
+    media_source_id = _first_nonempty_str(
+        [payload.get("MediaSourceId"), now.get("jellyfin_media_source_id")]
+    )
+    play_session_id = _first_nonempty_str(
+        [payload.get("PlaySessionId"), now.get("jellyfin_play_session_id")]
+    )
+    is_paused = bool(payload.get("IsPaused"))
+    raw_ticks = payload.get("PositionTicks")
+    pos_ticks = max(0, int(raw_ticks)) if raw_ticks is not None else None
+    now_mono = time.monotonic()
+
+    with _USER_WATCH_SYNC_LOCK:
+        same_target = (
+            _USER_WATCH_SYNC_STATE.get("user_id") == uid
+            and _USER_WATCH_SYNC_STATE.get("item_id") == item_id
+            and _USER_WATCH_SYNC_STATE.get("play_session_id") == play_session_id
+        )
+        last_mono = float(_USER_WATCH_SYNC_STATE.get("last_progress_mono") or 0.0)
+        elapsed = now_mono - last_mono if last_mono > 0.0 else USER_WATCH_PROGRESS_MIN_INTERVAL_SEC
+        last_paused = _USER_WATCH_SYNC_STATE.get("last_is_paused")
+        last_ticks = _USER_WATCH_SYNC_STATE.get("last_pos_ticks")
+        seek_jumped = False
+        if same_target and pos_ticks is not None and last_ticks is not None:
+            expected_delta_sec = 0.0 if is_paused else max(0.0, elapsed)
+            actual_delta_sec = (pos_ticks - int(last_ticks)) / 10_000_000.0
+            if abs(actual_delta_sec - expected_delta_sec) >= 15.0:
+                seek_jumped = True
+        due = (
+            force
+            or not same_target
+            or last_paused != is_paused
+            or seek_jumped
+            or elapsed >= USER_WATCH_PROGRESS_MIN_INTERVAL_SEC
+        )
+        if not due:
+            return {"ok": True, "throttled": True}
+        _USER_WATCH_SYNC_STATE.update(
+            {
+                "user_id": uid,
+                "item_id": item_id,
+                "play_session_id": play_session_id,
+                "last_progress_mono": now_mono,
+                "last_is_paused": is_paused,
+                "last_pos_ticks": pos_ticks,
+            }
+        )
+
+    return jellyfin_receiver.send_user_playing_progress_once(
+        uid,
+        item_id,
+        position_ticks=pos_ticks,
+        is_paused=is_paused,
+        media_source_id=media_source_id,
+        play_session_id=play_session_id,
+        play_method=str(payload.get("PlayMethod") or play_method(now)),
+    )
+
+
+def sync_user_watch_stopped(
+    now: dict | None, payload: dict | None
+) -> dict[str, object] | None:
+    """Mirror playback stop to ``DELETE /Users/{uid}/PlayingItems/{iid}`` (and PlayedItems on completion)."""
+    uid = _watch_attribution_user_id(now)
+    if not uid or not isinstance(now, dict) or not isinstance(payload, dict):
+        return None
+    item_id = _first_nonempty_str([payload.get("ItemId"), now.get("jellyfin_item_id")])
+    if not item_id:
+        return None
+    media_source_id = _first_nonempty_str(
+        [payload.get("MediaSourceId"), now.get("jellyfin_media_source_id")]
+    )
+    play_session_id = _first_nonempty_str(
+        [payload.get("PlaySessionId"), now.get("jellyfin_play_session_id")]
+    )
+    raw_ticks = payload.get("PositionTicks")
+    pos_ticks = max(0, int(raw_ticks)) if raw_ticks is not None else None
+    raw_run = payload.get("RunTimeTicks")
+    run_ticks = int(raw_run) if raw_run is not None else None
+    mark_played = bool(
+        pos_ticks is not None and run_ticks is not None and run_ticks > 0 and pos_ticks >= run_ticks
+    )
+    with _USER_WATCH_SYNC_LOCK:
+        if (
+            _USER_WATCH_SYNC_STATE.get("user_id") == uid
+            and _USER_WATCH_SYNC_STATE.get("item_id") == item_id
+        ):
+            _USER_WATCH_SYNC_STATE.update(
+                {
+                    "user_id": "",
+                    "item_id": "",
+                    "play_session_id": "",
+                    "last_progress_mono": 0.0,
+                    "last_is_paused": None,
+                    "last_pos_ticks": None,
+                }
+            )
+    return jellyfin_receiver.send_user_playing_stopped_once(
+        uid,
+        item_id,
+        position_ticks=pos_ticks,
+        media_source_id=media_source_id,
+        play_session_id=play_session_id,
+        mark_played=mark_played,
+    )
+
+
+def _on_receiver_progress_payload(payload: dict) -> None:
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    sync_user_watch_progress(now, payload)
 
 
 class CommandReqLike(Protocol):
@@ -1341,6 +1639,7 @@ def dispatch_external_item(
     *,
     command: str,
     guard: Callable[[], bool] | None = None,
+    caller_user_id: str = "",
 ) -> dict[str, object]:
     """Dispatch a previously validated item through the registered command sink."""
     item_id = str((validated or {}).get("item_id") or "").strip()
@@ -1364,11 +1663,34 @@ def dispatch_external_item(
 
     if generation < 0 or not still_current():
         return {"ok": False, "reason": "config_changed"}
-    result = jellyfin_receiver.dispatch_command(
-        "Play",
-        {"ItemId": item_id, "PlayCommand": _EXTERNAL_PLAY_COMMANDS[selected]},
-        guard=still_current,
-    )
+    payload: dict[str, object] = {
+        "ItemId": item_id,
+        "PlayCommand": _EXTERNAL_PLAY_COMMANDS[selected],
+    }
+    clean_caller_uid = str(caller_user_id or "").strip()
+    if clean_caller_uid and jellyfin_receiver.is_server_user_id(clean_caller_uid):
+        payload["ControllingUserId"] = clean_caller_uid
+    dispatch_fn = jellyfin_receiver.dispatch_command
+    try:
+        params = inspect.signature(dispatch_fn).parameters
+        accepts_source = "command_source" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except Exception:
+        accepts_source = False
+    if accepts_source:
+        result = dispatch_fn(
+            "Play",
+            payload,
+            guard=still_current,
+            command_source="seerr_caller",
+        )
+    else:
+        result = dispatch_fn(
+            "Play",
+            payload,
+            guard=still_current,
+        )
     return dict(result) if isinstance(result, dict) else {"ok": bool(result)}
 
 
@@ -1694,8 +2016,23 @@ def retarget_queue_stream_preferences() -> int:
                 extract_media_source_id_from_url(raw_url),
             ]
         )
+        raw_entry_uid = _first_nonempty_str(
+            [
+                entry.get("jellyfin_controlling_user_id"),
+                entry.get("_jellyfin_metadata_user_id"),
+            ]
+        )
+        entry_user_id = (
+            raw_entry_uid
+            if same_cfg_origin and jellyfin_receiver.is_server_user_id(raw_entry_uid)
+            else ""
+        )
         pref_audio_idx, pref_sub_idx = (
-            _preferred_indices_for_item(item_id, media_source_id=media_source_id)
+            _preferred_indices_for_item(
+                item_id,
+                user_id_override=entry_user_id,
+                media_source_id=media_source_id,
+            )
             if item_id
             else ("", "")
         )
@@ -1719,7 +2056,9 @@ def retarget_queue_stream_preferences() -> int:
             detail_lookup: dict[str, object] = {}
             try:
                 detail_lookup = _get_item_detail_for_source(
-                    item_id, media_source_id=media_source_id
+                    item_id,
+                    media_source_id=media_source_id,
+                    user_id_override=entry_user_id,
                 )
             except Exception:
                 detail_lookup = {}
@@ -1739,6 +2078,7 @@ def retarget_queue_stream_preferences() -> int:
                         audio_stream_index=pref_audio_idx,
                         subtitle_stream_index=pref_sub_idx,
                         settings=settings_snapshot,
+                        user_id_override=entry_user_id,
                     )
                 except Exception:
                     selected_q = {}
@@ -1867,6 +2207,10 @@ def merge_playback_metadata(now: dict, enriched: dict) -> dict:
         out["jellyfin_item_id"] = enriched.get("jellyfin_item_id")
     if enriched.get("jellyfin_media_source_id"):
         out["jellyfin_media_source_id"] = enriched.get("jellyfin_media_source_id")
+    if enriched.get("jellyfin_controlling_user_id"):
+        out["jellyfin_controlling_user_id"] = enriched.get("jellyfin_controlling_user_id")
+    if enriched.get("_jellyfin_metadata_user_id"):
+        out["_jellyfin_metadata_user_id"] = enriched.get("_jellyfin_metadata_user_id")
     return out
 
 
@@ -2335,7 +2679,12 @@ def apply_startup_stream_tracks(
         ).strip()
         if not item_id_for_detail:
             return cur if isinstance(cur, dict) else {}
-        user_id = str((cur or {}).get("_jellyfin_metadata_user_id") or "").strip()
+        user_id = _first_nonempty_str(
+            [
+                (cur or {}).get("jellyfin_controlling_user_id"),
+                (cur or {}).get("_jellyfin_metadata_user_id"),
+            ]
+        )
         media_source_id_for_detail = str(
             (cur or {}).get("jellyfin_media_source_id")
             or extract_media_source_id_from_url(str((cur or {}).get("url") or ""))
@@ -2673,6 +3022,7 @@ def emit_playback_start_hint() -> None:
     """
 
     def _run() -> None:
+        now_snapshot = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
         try:
             payload = progress_snapshot()
         except Exception:
@@ -2680,6 +3030,10 @@ def emit_playback_start_hint() -> None:
         if isinstance(payload, dict) and payload:
             try:
                 jellyfin_receiver.send_playback_start_once(payload)
+            except Exception:
+                pass
+            try:
+                sync_user_watch_start(now_snapshot, payload)
             except Exception:
                 pass
         try:
@@ -2855,6 +3209,16 @@ def _restart_with_stream_params(
         **({"jellyfin_media_source_id": media_source_id} if media_source_id else {}),
         **({"jellyfin_play_session_id": play_session_id} if play_session_id else {}),
         **(
+            {"jellyfin_controlling_user_id": now.get("jellyfin_controlling_user_id")}
+            if now.get("jellyfin_controlling_user_id")
+            else {}
+        ),
+        **(
+            {"_jellyfin_metadata_user_id": now.get("_jellyfin_metadata_user_id")}
+            if now.get("_jellyfin_metadata_user_id")
+            else {}
+        ),
+        **(
             {"jellyfin_audio_stream_index": audio_stream_index}
             if audio_stream_index is not None
             else {}
@@ -2879,6 +3243,10 @@ def _restart_with_stream_params(
     now_out["jellyfin_item_id"] = item_id
     if media_source_id:
         now_out["jellyfin_media_source_id"] = media_source_id
+    if now.get("jellyfin_controlling_user_id"):
+        now_out["jellyfin_controlling_user_id"] = now.get("jellyfin_controlling_user_id")
+    if now.get("_jellyfin_metadata_user_id"):
+        now_out["_jellyfin_metadata_user_id"] = now.get("_jellyfin_metadata_user_id")
     now_out["jellyfin_stream_mode"] = str(selected_stream.get("mode") or "direct")
     now_out["jellyfin_stream_reason"] = str(selected_stream.get("reason") or "")
     now_out = enrich_now_stream_metadata(
@@ -3325,9 +3693,14 @@ def stopped_snapshot(
     return stopped_snapshot_from_now(now, position_sec, duration_sec)
 
 
-def emit_stopped_payload(payload: dict | None) -> None:
+def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> None:
     if not isinstance(payload, dict) or not payload:
         return
+    now_snapshot = (
+        dict(now)
+        if isinstance(now, dict)
+        else (dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None)
+    )
 
     def _run() -> None:
         try:
@@ -3335,9 +3708,14 @@ def emit_stopped_payload(payload: dict | None) -> None:
         except Exception:
             pass
         try:
-            jellyfin_receiver.send_playback_stopped_once(payload)
+            stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
         except Exception:
-            pass
+            stop_res = None
+        if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
+            try:
+                sync_user_watch_stopped(now_snapshot, payload)
+            except Exception:
+                pass
 
     try:
         threading.Thread(target=_run, daemon=True, name="relaytv-jellyfin-stopped-hint").start()
@@ -3346,13 +3724,15 @@ def emit_stopped_payload(payload: dict | None) -> None:
 
 
 def emit_stopped_hint(position_sec: float | None = None, duration_sec: float | None = None) -> None:
+    now_snapshot = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
     try:
-        player.remember_recent_jellyfin_stop(
-            state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-        )
+        player.remember_recent_jellyfin_stop(now_snapshot)
     except Exception:
         pass
-    emit_stopped_payload(stopped_snapshot(position_sec, duration_sec))
+    emit_stopped_payload(
+        stopped_snapshot_from_now(now_snapshot, position_sec, duration_sec),
+        now=now_snapshot,
+    )
 
 
 def play_method(now: dict | None) -> str:
@@ -3592,6 +3972,11 @@ def smart_item_from_url(
                 if effective_user_id
                 else {}
             ),
+            **(
+                {"jellyfin_controlling_user_id": effective_user_id}
+                if effective_user_id and jellyfin_receiver.is_server_user_id(effective_user_id)
+                else {}
+            ),
             **({"jellyfin_media_source_id": media_source_id} if media_source_id else {}),
             **({"jellyfin_play_session_id": play_session_id} if play_session_id else {}),
             **(
@@ -3657,6 +4042,7 @@ def reset_command_state() -> None:
         _JELLYFIN_LAST_UI_ACTION.update(
             {"ts": 0.0, "command": "", "item_id": "", "resume_pos": None}
         )
+    _reset_user_watch_sync_state()
 
 
 def is_duplicate_command(command_id: str) -> bool:
@@ -3786,7 +4172,14 @@ def _playlist_entry_display_fields(
     return out
 
 
-def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None):
+def handle_command(
+    req: CommandReqLike,
+    *,
+    controls: dict,
+    ui: dict,
+    guard=None,
+    command_source: CommandSource = "http_api",
+):
     """Normalized Jellyfin command ingress (v1: Play/Stop/Pause/Resume/Seek/Next).
 
     ``controls`` maps stop/pause/resume/seek/next/previous/set_volume/mute
@@ -3816,14 +4209,19 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
             return True
 
     action = normalize_action(req.action, req.payload)
-    command_user_id = ""
+    raw_command_user_id = ""
     if isinstance(req.payload, dict):
-        command_user_id = _first_nonempty_str(
+        raw_command_user_id = _first_nonempty_str(
             [
                 req.payload.get("ControllingUserId"),
                 req.payload.get("controlling_user_id"),
             ]
         )
+    command_user_id = _authorize_command_user_id(
+        raw_command_user_id,
+        command_source=command_source,
+        server_status=st,
+    )
     jellyfin_receiver.mark_command(action)
     jellyfin_receiver.mark_heartbeat()
     command_id = extract_command_id(req)
@@ -4116,6 +4514,16 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                                 ),
                                 **({"jellyfin_item_id": item_id} if item_id else {}),
                                 **(
+                                    {"jellyfin_controlling_user_id": command_user_id}
+                                    if command_user_id
+                                    else {}
+                                ),
+                                **(
+                                    {"_jellyfin_metadata_user_id": command_user_id}
+                                    if command_user_id
+                                    else {}
+                                ),
+                                **(
                                     {"jellyfin_media_source_id": source_media_source_id}
                                     if source_media_source_id
                                     else {}
@@ -4197,6 +4605,16 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                             "provider": "jellyfin",
                             "jellyfin_item_id": iid,
                             **(
+                                {"jellyfin_controlling_user_id": command_user_id}
+                                if command_user_id
+                                else {}
+                            ),
+                            **(
+                                {"_jellyfin_metadata_user_id": command_user_id}
+                                if command_user_id
+                                else {}
+                            ),
+                            **(
                                 {"jellyfin_media_source_id": q_media_source_id}
                                 if q_media_source_id
                                 else {}
@@ -4272,6 +4690,7 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                         "queue_length": qlen,
                     }
             stopped_payload = None
+            replaced_now = None
             if play_mode == "playnow":
                 cur = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
                 if isinstance(cur, dict) and bool(player.is_playing()):
@@ -4296,6 +4715,7 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                             pos = None
                             dur = None
                         stopped_payload = stopped_snapshot_from_now(cur_copy, pos, dur)
+                        replaced_now = cur_copy
             clear_queue_for_play = play_mode == "playnow"
             if not still_owned():
                 logger.info("jellyfin_command_discarded action=play reason=session_retired")
@@ -4320,6 +4740,9 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
             play_target = play_item_payload if isinstance(play_item_payload, dict) else source_url
             if isinstance(play_target, dict):
                 play_target["jellyfin_item_id"] = item_id
+                if command_user_id:
+                    play_target["jellyfin_controlling_user_id"] = command_user_id
+                    play_target["_jellyfin_metadata_user_id"] = command_user_id
                 if media_source_id:
                     play_target["jellyfin_media_source_id"] = media_source_id
                 play_target["jellyfin_stream_mode"] = str(selected_stream.get("mode") or "direct")
@@ -4343,6 +4766,9 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                     now = merge_playback_metadata(now, play_item_payload)
                 if item_id:
                     now["jellyfin_item_id"] = item_id
+                    if command_user_id:
+                        now["jellyfin_controlling_user_id"] = command_user_id
+                        now["_jellyfin_metadata_user_id"] = command_user_id
                     if media_source_id:
                         now["jellyfin_media_source_id"] = media_source_id
                     now["jellyfin_stream_mode"] = str(selected_stream.get("mode") or "direct")
@@ -4511,6 +4937,16 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                                 "provider": "jellyfin",
                                 "jellyfin_item_id": iid,
                                 **(
+                                    {"jellyfin_controlling_user_id": command_user_id}
+                                    if command_user_id
+                                    else {}
+                                ),
+                                **(
+                                    {"_jellyfin_metadata_user_id": command_user_id}
+                                    if command_user_id
+                                    else {}
+                                ),
+                                **(
                                     {"jellyfin_media_source_id": q_media_source_id}
                                     if q_media_source_id
                                     else {}
@@ -4555,7 +4991,7 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
                     cancelled_remaining = True
                     queued = []
             if isinstance(stopped_payload, dict) and stopped_payload:
-                emit_stopped_payload(stopped_payload)
+                emit_stopped_payload(stopped_payload, now=replaced_now)
             emit_playback_start_hint()
             ui["jellyfin_event"](
                 "play", refresh_active_tab=True, refresh_status=True, reason=play_mode or "play"
@@ -4678,3 +5114,5 @@ def handle_command(req: CommandReqLike, *, controls: dict, ui: dict, guard=None)
 
 
 jellyfin_receiver.register_progress_provider(progress_snapshot)
+jellyfin_receiver.register_attribution_status_provider(active_cast_user_attributed)
+jellyfin_receiver.register_user_progress_hook(_on_receiver_progress_payload)

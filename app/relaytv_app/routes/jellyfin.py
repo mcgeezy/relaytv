@@ -142,13 +142,19 @@ def _reset_jellyfin_command_state() -> None:
     reset()
 
 
-def _jellyfin_integration_command_impl(req: JellyfinCommandReq, *, guard=None) -> dict[str, object]:
+def _jellyfin_integration_command_impl(
+    req: JellyfinCommandReq, *, guard=None, command_source: str = "http_api"
+) -> dict[str, object]:
     from . import _jellyfin_integration_command_impl as command
 
-    return command(req, guard=guard)
+    if command_source == "http_api":
+        return command(req, guard=guard)
+    return command(req, guard=guard, command_source=command_source)
 
 
-def _jellyfin_socket_command(action: str, payload: dict, *, guard=None) -> dict[str, object]:
+def _jellyfin_socket_command(
+    action: str, payload: dict, *, guard=None, command_source: str = "http_api"
+) -> dict[str, object]:
     """Execute a command that arrived over the Jellyfin control socket.
 
     Registered into the receiver so the socket reaches the same ingress the
@@ -165,6 +171,7 @@ def _jellyfin_socket_command(action: str, payload: dict, *, guard=None) -> dict[
             payload=payload_copy,
         ),
         guard=guard,
+        command_source=command_source,
     )
 
 
@@ -313,6 +320,11 @@ def jellyfin_integration_stopped():
     if not isinstance(payload, dict):
         return JSONResponse({"ok": False, "reason": "no_payload"}, status_code=202)
     out = jellyfin_receiver.send_playback_stopped_once(payload)
+    if not (isinstance(out, dict) and out.get("suppressed_duplicate_stopped")):
+        try:
+            jellyfin_service.sync_user_watch_stopped(state.NOW_PLAYING, payload)
+        except Exception:
+            pass
     if not bool(out.get("ok")):
         return JSONResponse(out, status_code=202)
     return {"ok": True, "payload": payload, "result": out}

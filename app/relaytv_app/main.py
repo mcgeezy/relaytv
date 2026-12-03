@@ -24,7 +24,11 @@ from .player import (
 )
 from .x11_overlay import start_overlay as start_x11_overlay, stop_overlay as stop_x11_overlay
 from . import api_auth
-from .config import normalize_seerr_request_mode, runtime_config
+from .config import (
+    normalize_jellyfin_cast_watch_attribution,
+    normalize_seerr_request_mode,
+    runtime_config,
+)
 from .i18n import normalize_clock_format, normalize_locale_setting
 from .routes import router, start_realtime_runtime, stop_realtime_runtime
 from .state import get_settings, load_state_from_disk
@@ -187,6 +191,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
         runtime_config.set_value(
             "RELAYTV_JELLYFIN_PLAYBACK_MODE",
             str(s.get("jellyfin_playback_mode") or "auto").strip().lower(),
+        )
+        runtime_config.set_value(
+            "RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION",
+            normalize_jellyfin_cast_watch_attribution(s.get("jellyfin_cast_watch_attribution")),
         )
         runtime_config.set_value(
             "RELAYTV_IPTV_ENABLED", "1" if bool(s.get("iptv_enabled")) else "0"

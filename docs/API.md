@@ -878,6 +878,9 @@ native Qt control surface.
     - `jellyfin_audio_lang`
     - `jellyfin_sub_lang`
     - `jellyfin_playback_mode`
+    - `jellyfin_cast_watch_attribution` (`initiating_user | off`; defaults to
+      `initiating_user`; controls whether shared API-key casts mirror watch
+      state to `/Users/{userId}/PlayingItems/{itemId}`)
     - `jellyfin_server_type` (`jellyfin | emby`; normally set by server-type
       detection, not by hand)
     - `plex_enabled`
@@ -1056,11 +1059,18 @@ optional `RELAYTV_API_TOKEN` guard. Browse routes are read-only.
 Integration status and operator helpers:
 
 - `GET /integrations/jellyfin/status`
+  - includes secret-safe cast watch-state attribution diagnostics:
+    `cast_watch_attribution_mode` (`initiating_user | off`),
+    `active_cast_user_attributed` (`bool`), and `last_user_watch_sync_ok`
+    (`bool | null`), without exposing raw user IDs or usernames
 - `POST /integrations/jellyfin/catalog/cache_clear`
 - `POST /integrations/jellyfin/connect`
 - `POST /integrations/jellyfin/disconnect`
 - `POST /integrations/jellyfin/register`
 - `POST /integrations/jellyfin/command`
+  - HTTP ingress ignores arbitrary `ControllingUserId` overrides unless they
+    match the already-configured local `catalog_user_id` (`preferred` or
+    `authenticated`)
 - `POST /integrations/jellyfin/heartbeat`
 - `GET /integrations/jellyfin/progress_snapshot`
 - `POST /integrations/jellyfin/stopped`
