@@ -1,18 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Plex personal-library browser and playback actions.
 
+var _t = (typeof _t === 'function') ? _t : function(key, vars, fallback){
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.t === 'function') {
+      const out = api.t(key, vars || undefined);
+      if (typeof out === 'string' && out && out !== key) return out;
+    }
+  } catch (_e) {}
+  return (typeof fallback === 'string') ? fallback : String(key);
+};
+
+var _langLabel = (typeof _langLabel === 'function') ? _langLabel : function(code){
+  const raw = String(code == null ? '' : code).trim();
+  if (!raw) return '';
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.formatLanguageName === 'function') {
+      const out = api.formatLanguageName(raw);
+      if (typeof out === 'string' && out) return out;
+    }
+  } catch (_e) {}
+  return raw.toUpperCase();
+};
+
 let __plexVisible = false;
 let __plexReady = false;
+let __plexLastStatus = null;
 let __plexView = 'home';
 let __plexQuery = '';
 let __plexLibrary = null;
+let __plexHomeRows = [];
+let __plexLibrariesList = [];
 let __plexItems = [];
+let __plexTotalCount = 0;
+let __plexDetailItem = null;
 let __plexNextStart = null;
 let __plexRequestController = null;
 let __plexRequestSerial = 0;
 let __plexSearchTimer = 0;
 let __plexLastFocus = null;
 let __plexDetailFocus = null;
+let __plexLocaleBound = false;
 const __PLEX_TIMEOUT_MS = 12000;
 const __PLEX_PAGE_SIZE = 60;
 
@@ -20,7 +50,7 @@ function _plexBrowseErrorMessage(body, status){
   const detail = body && body.detail;
   if (detail && typeof detail === 'object' && detail.message) return String(detail.message);
   if (typeof detail === 'string') return detail;
-  return `Request failed (HTTP ${status})`;
+  return _t('browse.plex.request_failed_http', {status}, `Request failed (HTTP ${status})`);
 }
 
 async function _plexFetchJson(url, controller){
@@ -44,6 +74,7 @@ function _plexSetStatus(text, error){
 
 function updatePlexStatus(status){
   const value = status && typeof status === 'object' ? status : {};
+  __plexLastStatus = value;
   __plexReady = !!(value.enabled && value.linked && value.server_selected);
   const launch = document.getElementById('plexOpenBtn');
   if (launch) {
@@ -56,9 +87,12 @@ function updatePlexStatus(status){
     connection.classList.toggle('up', __plexReady);
     connection.classList.toggle('down', !!value.enabled && !__plexReady);
     const server = value.server || {};
+    const serverName = String(server.name || 'Plex Media Server');
     connection.textContent = __plexReady
-      ? `Connected · ${String(server.name || 'Plex Media Server')}`
-      : (value.enabled ? 'Setup required in Settings' : 'Disabled');
+      ? _t('browse.plex.connected_server', {server: serverName}, `Connected · ${serverName}`)
+      : (value.enabled
+        ? _t('browse.plex.setup_required', null, 'Setup required in Settings')
+        : _t('common.disabled', null, 'Disabled'));
   }
   if (!__plexReady && __plexVisible) closePlexShell({fromNav:true, force:true});
   return value;
@@ -83,7 +117,9 @@ function _plexFormatDuration(durationMs){
   if (!minutes) return '';
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  return hours ? `${hours}h ${rest}m` : `${rest}m`;
+  return hours
+    ? _t('browse.plex.duration_hours_minutes', {hours, minutes: rest}, `${hours}h ${rest}m`)
+    : _t('browse.plex.duration_minutes', {minutes: rest}, `${rest}m`);
 }
 
 function _plexPoster(item){
@@ -146,18 +182,21 @@ function _plexMoveCardFocus(source, key){
 }
 
 function _plexCard(item){
+  const untitled = _t('browse.plex.untitled', null, 'Untitled');
+  const itemTitle = String(item.title || untitled);
+  const openTarget = String(item.title || _t('browse.plex.plex_item', null, 'Plex item'));
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'plexCard';
   button.dataset.itemId = String(item.id || '');
-  button.dataset.itemTitle = String(item.title || 'Untitled');
-  button.setAttribute('aria-label', `Open ${String(item.title || 'Plex item')}`);
+  button.dataset.itemTitle = itemTitle;
+  button.setAttribute('aria-label', _t('browse.plex.open_item_aria', {title: openTarget}, `Open ${openTarget}`));
   button.appendChild(_plexPoster(item));
   const body = document.createElement('span');
   body.className = 'plexCardBody';
   const title = document.createElement('span');
   title.className = 'plexCardTitle';
-  title.textContent = String(item.title || 'Untitled');
+  title.textContent = itemTitle;
   const meta = document.createElement('span');
   meta.className = 'plexCardMeta';
   meta.textContent = [item.subtitle || '', item.year || '', _plexFormatDuration(item.duration_ms)].filter(Boolean).join(' · ');
@@ -165,7 +204,7 @@ function _plexCard(item){
   if (item.watched) {
     const watched = document.createElement('span');
     watched.className = 'plexWatched';
-    watched.textContent = 'Watched';
+    watched.textContent = _t('browse.plex.watched', null, 'Watched');
     body.appendChild(watched);
   }
   button.appendChild(body);
@@ -197,8 +236,19 @@ function _plexGrid(items){
 function _plexEmpty(text){
   const node = document.createElement('div');
   node.className = 'plexBrowseStatus';
-  node.textContent = String(text || 'Nothing to show.');
+  node.textContent = String(text || _t('browse.plex.nothing_to_show', null, 'Nothing to show.'));
   return node;
+}
+
+function _plexLocalizeRowTitle(rawTitle){
+  const title = String(rawTitle || '').trim();
+  const lower = title.toLowerCase();
+  if (lower === 'continue watching') return _t('browse.plex.row_continue_watching', null, 'Continue Watching');
+  if (lower === 'on deck') return _t('browse.plex.row_on_deck', null, 'On Deck');
+  if (lower === 'recently added') return _t('browse.plex.row_recently_added', null, 'Recently Added');
+  if (lower === 'recently added movies') return _t('browse.plex.row_recently_added_movies', null, 'Recently Added Movies');
+  if (lower === 'recently added tv') return _t('browse.plex.row_recently_added_tv', null, 'Recently Added TV');
+  return title || 'Plex';
 }
 
 function _plexRenderRows(rows){
@@ -207,14 +257,14 @@ function _plexRenderRows(rows){
   content.replaceChildren();
   const values = Array.isArray(rows) ? rows : [];
   if (!values.length) {
-    content.appendChild(_plexEmpty('Nothing from this Plex server yet.'));
+    content.appendChild(_plexEmpty(_t('browse.plex.nothing_from_server', null, 'Nothing from this Plex server yet.')));
     return;
   }
   values.forEach(row => {
     const section = document.createElement('section');
     section.className = 'plexRow';
     const heading = document.createElement('h2');
-    heading.textContent = String(row.title || 'Plex');
+    heading.textContent = _plexLocalizeRowTitle(row.title);
     section.append(heading, _plexGrid(row.items));
     content.appendChild(section);
   });
@@ -234,7 +284,7 @@ function _plexRenderLibraries(libraries){
   content.replaceChildren();
   const values = Array.isArray(libraries) ? libraries : [];
   if (!values.length) {
-    content.appendChild(_plexEmpty('No movie or TV libraries are available.'));
+    content.appendChild(_plexEmpty(_t('browse.plex.no_libraries_available', null, 'No movie or TV libraries are available.')));
     return;
   }
   const grid = document.createElement('div');
@@ -248,9 +298,11 @@ function _plexRenderLibraries(libraries){
     icon.textContent = library.type === 'show' ? '▣' : '▰';
     const copy = document.createElement('span');
     const title = document.createElement('strong');
-    title.textContent = String(library.title || 'Plex Library');
+    title.textContent = String(library.title || _t('browse.plex.plex_library', null, 'Plex Library'));
     const type = document.createElement('small');
-    type.textContent = library.type === 'show' ? 'TV shows' : 'Movies';
+    type.textContent = library.type === 'show'
+      ? _t('browse.plex.type_tv_shows', null, 'TV shows')
+      : _t('browse.plex.type_movies', null, 'Movies');
     copy.append(title, type);
     button.append(icon, copy);
     button.onclick = () => _plexOpenLibrary(library);
@@ -296,15 +348,17 @@ async function loadPlexHome(){
   _plexSetMoreVisible(false);
   _plexSetActiveTab('home');
   const request = _plexBeginRequest();
-  _plexSetStatus('Loading Plex home…', false);
+  _plexSetStatus(_t('browse.plex.loading_home', null, 'Loading Plex home…'), false);
   try {
     const payload = await _plexFetchJson('/plex/home?limit=20', request.controller);
     if (!_plexRequestCurrent(request)) return;
-    _plexRenderRows(payload.rows);
+    __plexHomeRows = Array.isArray(payload.rows) ? payload.rows : [];
+    _plexRenderRows(__plexHomeRows);
     _plexSetStatus('', false);
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    _plexSetStatus(error && error.message ? error.message : 'Plex is unavailable.', true);
+    __plexHomeRows = [];
+    _plexSetStatus(error && error.message ? error.message : _t('browse.plex.unavailable', null, 'Plex is unavailable.'), true);
     _plexRenderRows([]);
   } finally {
     _plexFinishRequest(request);
@@ -320,15 +374,17 @@ async function loadPlexLibraries(){
   _plexSetMoreVisible(false);
   _plexSetActiveTab('libraries');
   const request = _plexBeginRequest();
-  _plexSetStatus('Loading libraries…', false);
+  _plexSetStatus(_t('browse.plex.loading_libraries', null, 'Loading libraries…'), false);
   try {
     const payload = await _plexFetchJson('/plex/libraries', request.controller);
     if (!_plexRequestCurrent(request)) return;
-    _plexRenderLibraries(payload.libraries);
+    __plexLibrariesList = Array.isArray(payload.libraries) ? payload.libraries : [];
+    _plexRenderLibraries(__plexLibrariesList);
     _plexSetStatus('', false);
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    _plexSetStatus(error && error.message ? error.message : 'Libraries are unavailable.', true);
+    __plexLibrariesList = [];
+    _plexSetStatus(error && error.message ? error.message : _t('browse.plex.libraries_unavailable', null, 'Libraries are unavailable.'), true);
     _plexRenderLibraries([]);
   } finally {
     _plexFinishRequest(request);
@@ -345,6 +401,11 @@ async function _plexOpenLibrary(library){
   await loadPlexLibraryPage(false);
 }
 
+function _plexLibraryProgressText(libraryTitle, loaded, total){
+  const libName = String(libraryTitle || _t('browse.plex.library_fallback', null, 'Library'));
+  return _t('browse.plex.library_loaded_of_total', {library: libName, loaded, total}, `${libName} · ${loaded} of ${total}`);
+}
+
 async function loadPlexLibraryPage(append){
   if (!__plexLibrary) return;
   const start = append ? Number(__plexNextStart) : 0;
@@ -353,7 +414,13 @@ async function loadPlexLibraryPage(append){
   const more = document.getElementById('plexMoreBtn');
   if (!append) _plexSetMoreVisible(false);
   if (more) more.disabled = true;
-  _plexSetStatus(append ? 'Loading more…' : `Loading ${String(__plexLibrary.title || 'library')}…`, false);
+  const libTitle = String(__plexLibrary.title || _t('browse.plex.library_lower', null, 'library'));
+  _plexSetStatus(
+    append
+      ? _t('browse.plex.loading_more', null, 'Loading more…')
+      : _t('browse.plex.loading_named', {title: libTitle}, `Loading ${libTitle}…`),
+    false,
+  );
   try {
     const params = new URLSearchParams({start:String(start), limit:String(__PLEX_PAGE_SIZE), sort:'title'});
     const path = `/plex/libraries/${encodeURIComponent(String(__plexLibrary.id || ''))}/items?${params.toString()}`;
@@ -362,14 +429,15 @@ async function loadPlexLibraryPage(append){
     const pageItems = Array.isArray(payload.items) ? payload.items : [];
     __plexItems = append ? __plexItems.concat(pageItems) : pageItems;
     __plexNextStart = Number.isInteger(payload.next_start) ? payload.next_start : null;
-    _plexRenderItems(__plexItems, 'This library is empty.');
+    _plexRenderItems(__plexItems, _t('browse.plex.library_empty', null, 'This library is empty.'));
     _plexSetMoreVisible(__plexNextStart !== null);
     const total = Math.max(__plexItems.length, Number(payload.count || 0));
-    _plexSetStatus(`${String(__plexLibrary.title || 'Library')} · ${__plexItems.length} of ${total}`, false);
+    __plexTotalCount = total;
+    _plexSetStatus(_plexLibraryProgressText(__plexLibrary.title, __plexItems.length, total), false);
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    _plexSetStatus(error && error.message ? error.message : 'Library items are unavailable.', true);
-    if (!append) _plexRenderItems([], 'This library could not be loaded.');
+    _plexSetStatus(error && error.message ? error.message : _t('browse.plex.library_items_unavailable', null, 'Library items are unavailable.'), true);
+    if (!append) _plexRenderItems([], _t('browse.plex.library_load_failed', null, 'This library could not be loaded.'));
   } finally {
     _plexFinishRequest(request);
     if (more) more.disabled = false;
@@ -390,17 +458,19 @@ async function searchPlex(query){
   _plexSetMoreVisible(false);
   _plexSetActiveTab('');
   const request = _plexBeginRequest();
-  _plexSetStatus(`Searching for “${__plexQuery}”…`, false);
+  _plexSetStatus(_t('browse.plex.searching_for', {query: __plexQuery}, `Searching for “${__plexQuery}”…`), false);
   try {
     const payload = await _plexFetchJson(`/plex/search?q=${encodeURIComponent(__plexQuery)}&limit=60`, request.controller);
     if (!_plexRequestCurrent(request) || __plexView !== 'search') return;
     __plexItems = Array.isArray(payload.items) ? payload.items : [];
-    _plexRenderItems(__plexItems, 'No matching movies or episodes.');
-    _plexSetStatus(`${Number(payload.count || __plexItems.length)} result${Number(payload.count || __plexItems.length) === 1 ? '' : 's'}`, false);
+    _plexRenderItems(__plexItems, _t('browse.plex.no_matching_items', null, 'No matching movies or episodes.'));
+    const count = Number(payload.count ?? __plexItems.length);
+    __plexTotalCount = count;
+    _plexSetStatus(_t('browse.plex.result_count', {count}, `${count} result${count === 1 ? '' : 's'}`), false);
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    _plexSetStatus(error && error.message ? error.message : 'Search failed.', true);
-    _plexRenderItems([], 'Search could not be completed.');
+    _plexSetStatus(error && error.message ? error.message : _t('browse.plex.search_failed', null, 'Search failed.'), true);
+    _plexRenderItems([], _t('browse.plex.search_could_not_complete', null, 'Search could not be completed.'));
   } finally {
     _plexFinishRequest(request);
   }
@@ -408,6 +478,7 @@ async function searchPlex(query){
 
 function _plexCloseDetailNow(options){
   const restoreFocus = !(options && options.restoreFocus === false);
+  __plexDetailItem = null;
   const detail = document.getElementById('plexDetail');
   const backdrop = document.getElementById('plexDetailBackdrop');
   if (detail) {
@@ -436,6 +507,8 @@ function closePlexDetail(options){
 }
 
 function _plexRenderDetail(item){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const detail = document.getElementById('plexDetail');
   if (!detail) return;
   detail.replaceChildren();
@@ -448,12 +521,12 @@ function _plexRenderDetail(item){
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'plexDetailClose';
-  close.setAttribute('aria-label', 'Close details');
+  close.setAttribute('aria-label', tt('browse.plex.close_details', null, 'Close details'));
   close.textContent = '✕';
   close.onclick = () => closePlexDetail();
   const title = document.createElement('h2');
   title.id = 'plexDetailTitle';
-  title.textContent = String(item.title || 'Plex item');
+  title.textContent = String(item.title || tt('browse.plex.plex_item', null, 'Plex item'));
   const meta = document.createElement('div');
   meta.className = 'plexDetailMeta';
   meta.textContent = [item.subtitle || '', item.year || '', item.content_rating || '', _plexFormatDuration(item.duration_ms)].filter(Boolean).join(' · ');
@@ -469,7 +542,7 @@ function _plexRenderDetail(item){
   }
   const summary = document.createElement('p');
   summary.className = 'plexDetailSummary';
-  summary.textContent = String(item.summary || 'No summary is available.');
+  summary.textContent = String(item.summary || tt('browse.plex.no_summary', null, 'No summary is available.'));
   body.appendChild(summary);
   const genres = Array.isArray(item.genres) ? item.genres : [];
   if (genres.length) {
@@ -487,10 +560,12 @@ function _plexRenderDetail(item){
     const children = document.createElement('section');
     children.className = 'plexChildren';
     const heading = document.createElement('h3');
-    heading.textContent = item.type === 'show' ? 'Seasons' : 'Episodes';
+    heading.textContent = item.type === 'show'
+      ? tt('browse.plex.seasons', null, 'Seasons')
+      : tt('browse.plex.episodes', null, 'Episodes');
     const content = document.createElement('div');
     content.className = 'plexGrid';
-    content.textContent = 'Loading…';
+    content.textContent = tt('common.loading', null, 'Loading…');
     children.append(heading, content);
     body.appendChild(children);
     _plexLoadChildren(String(item.id || ''), content);
@@ -503,13 +578,13 @@ function _plexRenderDetail(item){
       const versionLabel = document.createElement('label');
       versionLabel.className = 'plexVersion';
       const versionTitle = document.createElement('span');
-      versionTitle.textContent = 'Version';
+      versionTitle.textContent = tt('browse.plex.version', null, 'Version');
       versionSelect = document.createElement('select');
-      versionSelect.setAttribute('aria-label', 'Plex media version');
+      versionSelect.setAttribute('aria-label', tt('browse.plex.version_aria', null, 'Plex media version'));
       versions.forEach(version => {
         const option = document.createElement('option');
         option.value = String(version.id);
-        option.textContent = String(version.label || 'Media version');
+        option.textContent = String(version.label || tt('browse.plex.media_version', null, 'Media version'));
         versionSelect.appendChild(option);
       });
       versionLabel.append(versionTitle, versionSelect);
@@ -519,6 +594,29 @@ function _plexRenderDetail(item){
       audio: Array.isArray(version && version.audio_tracks) ? version.audio_tracks.filter(track => track && track.id) : [],
       subtitle: Array.isArray(version && version.subtitle_tracks) ? version.subtitle_tracks.filter(track => track && track.id) : [],
     });
+    const formatTrackLabel = track => {
+      const rawLabel = String((track && track.label) || '').trim();
+      const langCode = String((track && (track.language_code || track.language)) || '').trim();
+      if (!langCode) {
+        return rawLabel || tt('browse.plex.media_track', null, 'Media track');
+      }
+      const localizedLang = ll(langCode);
+      if (!rawLabel) {
+        const codec = track && track.codec ? String(track.codec).toUpperCase() : '';
+        return [localizedLang, codec].filter(Boolean).join(' · ') || tt('browse.plex.media_track', null, 'Media track');
+      }
+      try {
+        const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+        if (api && typeof api.formatLanguageName === 'function') {
+          const enLang = api.formatLanguageName(langCode, 'en');
+          if (enLang && localizedLang && localizedLang !== enLang && rawLabel.startsWith(enLang)) {
+            return localizedLang + rawLabel.slice(enLang.length);
+          }
+        }
+      } catch (_e) {}
+      if (rawLabel.toLowerCase() === langCode.toLowerCase()) return localizedLang || rawLabel;
+      return rawLabel;
+    };
     const selectedVersion = () => versions.find(version => String(version.id) === String(versionSelect ? versionSelect.value : '')) || versions[0] || null;
     const trackSelector = (title, ariaLabel, emptyLabel) => {
       const label = document.createElement('label');
@@ -537,8 +635,16 @@ function _plexRenderDetail(item){
     };
     const hasAudioChoices = versions.some(version => versionTracks(version).audio.length > 1);
     const hasSubtitleChoices = versions.some(version => versionTracks(version).subtitle.length > 0);
-    const audioSelect = hasAudioChoices ? trackSelector('Audio', 'Plex audio track', 'Plex default') : null;
-    const subtitleSelect = hasSubtitleChoices ? trackSelector('Subtitles', 'Plex subtitle track', 'Off') : null;
+    const audioSelect = hasAudioChoices ? trackSelector(
+      tt('remote.audio', null, 'Audio'),
+      tt('browse.plex.audio_track_aria', null, 'Plex audio track'),
+      tt('browse.plex.plex_default', null, 'Plex default'),
+    ) : null;
+    const subtitleSelect = hasSubtitleChoices ? trackSelector(
+      tt('remote.subtitles', null, 'Subtitles'),
+      tt('browse.plex.subtitle_track_aria', null, 'Plex subtitle track'),
+      tt('common.off', null, 'Off'),
+    ) : null;
     const refreshTrackSelectors = () => {
       const tracks = versionTracks(selectedVersion());
       [[audioSelect, tracks.audio], [subtitleSelect, tracks.subtitle]].forEach(([select, values]) => {
@@ -548,7 +654,7 @@ function _plexRenderDetail(item){
         values.forEach(track => {
           const option = document.createElement('option');
           option.value = String(track.id);
-          option.textContent = String(track.label || 'Media track');
+          option.textContent = formatTrackLabel(track);
           select.appendChild(option);
         });
         select.value = '';
@@ -556,9 +662,9 @@ function _plexRenderDetail(item){
     };
     refreshTrackSelectors();
     if (versionSelect) versionSelect.onchange = refreshTrackSelectors;
-    const choices = [['Play now', 'play_now']];
-    if (Number(item.view_offset_ms || 0) > 0) choices.push(['Resume', 'resume']);
-    choices.push(['Play next', 'play_next'], ['Add to queue', 'play_last']);
+    const choices = [[tt('queue.play_now', null, 'Play now'), 'play_now']];
+    if (Number(item.view_offset_ms || 0) > 0) choices.push([tt('remote.resume', null, 'Resume'), 'resume']);
+    choices.push([tt('remote.play_next', null, 'Play next'), 'play_next'], [tt('queue.add_url', null, 'Add to queue'), 'play_last']);
     choices.forEach(([label, command], index) => {
       const button = document.createElement('button');
       button.type = 'button';
@@ -588,7 +694,11 @@ async function _plexRunAction(item, command, source, versionId, audioId, subtitl
   const result = actions && actions.querySelector('.plexActionResult');
   const buttons = actions ? Array.from(actions.querySelectorAll('button')) : [];
   buttons.forEach(button => { button.disabled = true; });
-  if (result) result.textContent = command === 'play_last' || command === 'play_next' ? 'Adding…' : 'Starting…';
+  if (result) {
+    result.textContent = command === 'play_last' || command === 'play_next'
+      ? _t('browse.plex.adding', null, 'Adding…')
+      : _t('browse.plex.starting', null, 'Starting…');
+  }
   try {
     const response = await fetch('/plex/items/action', {
       method:'POST',
@@ -605,12 +715,16 @@ async function _plexRunAction(item, command, source, versionId, audioId, subtitl
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_plexBrowseErrorMessage(body, response.status));
     if (command === 'play_next' || command === 'play_last') {
-      if (result) result.textContent = command === 'play_next' ? 'Added next.' : 'Added to queue.';
+      if (result) {
+        result.textContent = command === 'play_next'
+          ? _t('browse.plex.added_next', null, 'Added next.')
+          : _t('browse.plex.added_to_queue', null, 'Added to queue.');
+      }
     } else {
       closePlexShell({force: true});
     }
   } catch (error) {
-    if (result) result.textContent = error && error.message ? error.message : 'Plex action failed.';
+    if (result) result.textContent = error && error.message ? error.message : _t('browse.plex.action_failed', null, 'Plex action failed.');
   } finally {
     buttons.forEach(button => { button.disabled = false; });
   }
@@ -623,11 +737,11 @@ async function _plexLoadChildren(itemId, host){
     if (!window.relaytvPlex.isDetailOpen()) return;
     host.replaceChildren();
     const items = Array.isArray(payload.items) ? payload.items : [];
-    if (!items.length) host.appendChild(_plexEmpty('Nothing is listed here.'));
+    if (!items.length) host.appendChild(_plexEmpty(_t('browse.plex.nothing_listed_here', null, 'Nothing is listed here.')));
     else items.forEach(item => host.appendChild(_plexCard(item)));
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    host.replaceChildren(_plexEmpty(error && error.message ? error.message : 'Could not load this list.'));
+    host.replaceChildren(_plexEmpty(error && error.message ? error.message : _t('browse.plex.could_not_load_list', null, 'Could not load this list.')));
   }
 }
 
@@ -639,7 +753,9 @@ async function openPlexDetail(itemId, fallbackTitle, source){
   __plexDetailFocus = source && typeof source.focus === 'function' ? source : document.activeElement;
   detail.classList.remove('hidden');
   detail.setAttribute('aria-hidden', 'false');
-  detail.textContent = `Loading ${String(fallbackTitle || 'details')}…`;
+  detail.textContent = fallbackTitle
+    ? _t('browse.plex.loading_named', {title: String(fallbackTitle)}, `Loading ${String(fallbackTitle)}…`)
+    : _t('browse.plex.loading_details', null, 'Loading details…');
   backdrop.classList.remove('hidden');
   backdrop.setAttribute('aria-hidden', 'false');
   if (!wasOpen) _uiPushLayer();
@@ -647,11 +763,12 @@ async function openPlexDetail(itemId, fallbackTitle, source){
     const controller = new AbortController();
     const payload = await _plexFetchJson(`/plex/items/${encodeURIComponent(itemId)}`, controller);
     if (!__plexVisible || !window.relaytvPlex.isDetailOpen()) return;
-    _plexRenderDetail(payload.item || {});
+    __plexDetailItem = payload.item || {};
+    _plexRenderDetail(__plexDetailItem);
     detail.querySelector('.plexDetailClose')?.focus();
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    detail.textContent = error && error.message ? error.message : 'Details are unavailable.';
+    detail.textContent = error && error.message ? error.message : _t('browse.plex.details_unavailable', null, 'Details are unavailable.');
   }
 }
 
@@ -714,6 +831,26 @@ function closePlexShell(options){
   __plexLastFocus = null;
 }
 
+function _plexRerenderOnLocaleChange(){
+  if (__plexLastStatus) updatePlexStatus(__plexLastStatus);
+  if (!__plexVisible) return;
+  if (__plexView === 'home') {
+    _plexRenderRows(__plexHomeRows);
+  } else if (__plexView === 'libraries') {
+    _plexRenderLibraries(__plexLibrariesList);
+  } else if (__plexView === 'library' && __plexLibrary) {
+    _plexRenderItems(__plexItems, _t('browse.plex.library_empty', null, 'This library is empty.'));
+    _plexSetStatus(_plexLibraryProgressText(__plexLibrary.title, __plexItems.length, __plexTotalCount), false);
+  } else if (__plexView === 'search') {
+    _plexRenderItems(__plexItems, _t('browse.plex.no_matching_items', null, 'No matching movies or episodes.'));
+    const count = __plexTotalCount;
+    _plexSetStatus(_t('browse.plex.result_count', {count}, `${count} result${count === 1 ? '' : 's'}`), false);
+  }
+  if (window.relaytvPlex.isDetailOpen() && __plexDetailItem) {
+    _plexRenderDetail(__plexDetailItem);
+  }
+}
+
 function bindPlexUi(){
   document.getElementById('plexOpenBtn')?.addEventListener('click', openPlexShell);
   document.getElementById('plexBackBtn')?.addEventListener('click', () => closePlexShell({force: true}));
@@ -741,6 +878,14 @@ function bindPlexUi(){
     else closePlexShell();
     event.preventDefault();
   });
+  if (!__plexLocaleBound) {
+    __plexLocaleBound = true;
+    try {
+      if (typeof window !== 'undefined' && window && window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
+        window.RelayTVI18n.onChange(_plexRerenderOnLocaleChange);
+      }
+    } catch (_e) {}
+  }
   refreshPlexStatus();
 }
 

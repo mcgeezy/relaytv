@@ -2,11 +2,68 @@
 (function(){
   'use strict';
 
+  function _t(key, vars, fallback){
+    try {
+      const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+      if (api && typeof api.t === 'function') {
+        const out = api.t(key, vars || undefined);
+        if (typeof out === 'string' && out && out !== key) return out;
+      }
+    } catch (_e) {}
+    return (typeof fallback === 'string') ? fallback : String(key);
+  }
+
+  function _langLabel(code){
+    const raw = String(code == null ? '' : code).trim();
+    if (!raw) return '';
+    try {
+      const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+      if (api && typeof api.formatLanguageName === 'function') {
+        const out = api.formatLanguageName(raw);
+        if (typeof out === 'string' && out) return out;
+      }
+    } catch (_e) {}
+    return raw;
+  }
+
+  function mkEl(tag){
+    if (typeof document !== 'undefined' && document && typeof document.createElement === 'function') {
+      return document.createElement(tag);
+    }
+    return {
+      tagName: String(tag || 'div').toUpperCase(),
+      className: '',
+      value: '',
+      disabled: false,
+      textContent: '',
+      dataset: {},
+      style: {},
+      children: [],
+      classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+      setAttribute(){},
+      appendChild(c){ if (c) this.children.push(c); return c; },
+      append(...cs){ cs.forEach((c) => this.appendChild(c)); },
+    };
+  }
+
+  function setChildren(host, nodes){
+    if (!host) return;
+    if (typeof host.replaceChildren === 'function') {
+      host.replaceChildren(...nodes);
+      return;
+    }
+    if (Array.isArray(host.children)) host.children.length = 0;
+    nodes.forEach((n) => { if (typeof host.appendChild === 'function') host.appendChild(n); });
+  }
+
   const state = {
     visible: false,
     enabled: false,
+    lastChannelCount: 0,
     tab: 'channels',
     sources: [],
+    directoryItems: null,
+    groups: [],
     lastFocus: null,
     lastPlayed: null,
     openMenu: null,
@@ -17,13 +74,12 @@
     // Two channel browsers over the same catalog: the curated "My channels"
     // home (chan, favorites floated into their own section) and the
     // full-catalog explorer (disc).
-    chan: { channels: [], favorites: [], offset: 0, hasMore: false, busy: false, pendingReload: false, searchTimer: 0 },
-    disc: { channels: [], offset: 0, hasMore: false, busy: false, pendingReload: false, searchTimer: 0 },
+    chan: { channels: [], favorites: [], total: 0, offset: 0, hasMore: false, busy: false, pendingReload: false, searchTimer: 0 },
+    disc: { channels: [], total: 0, offset: 0, hasMore: false, busy: false, pendingReload: false, searchTimer: 0 },
   };
   const GRID = { chan: 'iptvChannelGrid', disc: 'iptvDiscoverGrid' };
   const MORE = { chan: 'iptvMoreBtn', disc: 'iptvDiscoverMoreBtn' };
   const $ = (id) => document.getElementById(id);
-  const esc = (value) => String(value == null ? '' : value).replace(/[&<>'"]/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
 
   async function api(path, opts){
     const final = Object.assign({cache:'no-store'}, opts || {});
@@ -34,7 +90,7 @@
     const res = await fetch(path, final);
     let body = {};
     try { body = await res.json(); } catch (_e) {}
-    if (!res.ok) throw new Error(body.detail || `Request failed (${res.status})`);
+    if (!res.ok) throw new Error(body.detail || _t('browse.iptv.request_failed', {status: res.status}, `Request failed (${res.status})`));
     return body;
   }
 
@@ -59,15 +115,26 @@
     if (state.visible) markPlaying();
   }
 
+  function syncLaunchTitle(){
+    const button = $('iptvOpenBtn');
+    if (!button) return;
+    const count = Number(state.lastChannelCount || 0);
+    button.title = count
+      ? _t('browse.iptv.watch_live_tv_count', {count}, `Watch live TV · ${count} channel${count === 1 ? '' : 's'}`)
+      : _t('header.watch_live_tv', null, 'Watch live TV');
+  }
+
   window.iptvUpdateLaunch = function(status){
     state.enabled = !!(status && status.iptv_enabled);
+    if (status && Object.prototype.hasOwnProperty.call(status, 'iptv_channel_count')) {
+      state.lastChannelCount = Number(status.iptv_channel_count || 0);
+    }
     syncNowPlaying(status);
     const button = $('iptvOpenBtn');
     if (button) {
       button.classList.toggle('show', state.enabled);
       button.disabled = !state.enabled;
-      const count = Number(status && status.iptv_channel_count || 0);
-      button.title = count ? `Watch live TV · ${count} channels` : 'Watch live TV';
+      syncLaunchTitle();
     }
     if (!state.enabled && state.visible) closeShell({fromNav:true, force:true});
   };
@@ -88,7 +155,7 @@
     state.lastFocus = document.activeElement;
     showShell(true);
     if (wasHidden && typeof _uiPushLayer === 'function') _uiPushLayer();
-    setStatus('Loading…');
+    setStatus(_t('common.loading', null, 'Loading…'));
     $('iptvBackBtn')?.focus();
     try {
       await loadSources();
@@ -123,7 +190,8 @@
     const result = await api('/iptv/sources');
     state.sources = Array.isArray(result.items) ? result.items : [];
     renderSources();
-    setStatus(`${state.sources.length} source${state.sources.length === 1 ? '' : 's'}`);
+    const n = state.sources.length;
+    setStatus(_t('browse.iptv.source_count', {count: n}, `${n} source${n === 1 ? '' : 's'}`));
   }
 
   // ---- Channel browsers (chan + disc) ----------------------------------
@@ -151,16 +219,18 @@
     ctx.busy = true;
     ctx.pendingReload = false;
     if (reset) { ctx.offset = 0; ctx.channels = []; }
-    setStatus('Loading channels…');
+    setStatus(_t('browse.iptv.loading_channels', null, 'Loading channels…'));
     try {
       const result = await api(`/iptv/channels?${discQuery(!!reset).toString()}`);
       const incoming = Array.isArray(result.items) ? result.items : [];
       ctx.channels = reset ? incoming : ctx.channels.concat(incoming);
       ctx.offset = ctx.channels.length;
       ctx.hasMore = !!result.has_more;
-      updateGroups(result.groups || []);
+      ctx.total = Number(result.total || 0);
+      state.groups = Array.isArray(result.groups) ? result.groups : [];
+      updateGroups(state.groups);
       renderDisc();
-      setStatus(`${result.total || 0} channel${Number(result.total || 0) === 1 ? '' : 's'}`);
+      setStatus(_t('browse.iptv.channel_count', {count: ctx.total}, `${ctx.total} channel${ctx.total === 1 ? '' : 's'}`));
     } catch (error) {
       renderEmpty('disc', error.message);
       setStatus(error.message, true);
@@ -184,7 +254,7 @@
     ctx.busy = true;
     ctx.pendingReload = false;
     if (reset) { ctx.offset = 0; ctx.channels = []; }
-    setStatus('Loading channels…');
+    setStatus(_t('browse.iptv.loading_channels', null, 'Loading channels…'));
     try {
       const q = $('iptvSearch')?.value.trim() || '';
       // visibility=all so added channels that go unavailable or whose source
@@ -207,8 +277,9 @@
       const incoming = rawItems.filter((row) => !favIds.has(`${row.source_id}/${row.channel_id}`));
       ctx.channels = reset ? incoming : ctx.channels.concat(incoming);
       ctx.hasMore = !!mainRes.has_more;
+      ctx.total = Number(mainRes.total || 0);
       renderChan();
-      setStatus(`${mainRes.total || 0} channel${Number(mainRes.total || 0) === 1 ? '' : 's'}`);
+      setStatus(_t('browse.iptv.channel_count', {count: ctx.total}, `${ctx.total} channel${ctx.total === 1 ? '' : 's'}`));
     } catch (error) {
       renderEmpty('chan', error.message);
       setStatus(error.message, true);
@@ -225,32 +296,63 @@
     const select = $('iptvDiscoverGroup');
     if (!select) return;
     const selected = select.value;
-    select.innerHTML = '<option value="">All groups</option>' + groups.map((group) => `<option value="${esc(group)}">${esc(group)}</option>`).join('');
-    if (groups.includes(selected)) select.value = selected;
+    const allOpt = mkEl('option');
+    allOpt.value = '';
+    allOpt.textContent = _t('browse.iptv.all_groups', null, 'All groups');
+    const nodes = [allOpt];
+    groups.forEach((group) => {
+      const opt = mkEl('option');
+      opt.value = String(group);
+      opt.textContent = String(group);
+      nodes.push(opt);
+    });
+    setChildren(select, nodes);
+    select.value = groups.includes(selected) ? selected : '';
+  }
+
+  function buildEmptyNode(titleText, hintText){
+    const wrap = mkEl('div');
+    wrap.className = 'iptvEmpty';
+    if (titleText) {
+      const strong = mkEl('strong');
+      strong.textContent = String(titleText);
+      wrap.appendChild(strong);
+    }
+    if (hintText) {
+      const span = mkEl('span');
+      span.textContent = String(hintText);
+      wrap.appendChild(span);
+    }
+    return wrap;
   }
 
   function renderEmpty(which, message){
     const grid = $(GRID[which]);
     if (grid) {
       const searching = !!$(which === 'chan' ? 'iptvSearch' : 'iptvDiscoverSearch')?.value.trim();
-      let title = 'No channels';
-      let hint = message || 'No channels match your search.';
+      let title = _t('browse.iptv.empty_no_channels', null, 'No channels');
+      let hint = message || _t('browse.iptv.empty_no_match', null, 'No channels match your search.');
       if (!message && !searching) {
-        if (!state.sources.length) { title = 'No channels yet'; hint = 'Add a playlist or pick a free provider from Sources.'; }
-        else if (which === 'chan') { title = 'No channels yet'; hint = 'Add channels from Discover to build your list.'; }
+        if (!state.sources.length) {
+          title = _t('browse.iptv.empty_no_channels_yet', null, 'No channels yet');
+          hint = _t('browse.iptv.empty_add_playlist_hint', null, 'Add a playlist or pick a free provider from Sources.');
+        } else if (which === 'chan') {
+          title = _t('browse.iptv.empty_no_channels_yet', null, 'No channels yet');
+          hint = _t('browse.iptv.empty_add_from_discover_hint', null, 'Add channels from Discover to build your list.');
+        }
       }
-      grid.innerHTML = `<div class="iptvEmpty"><strong>${esc(title)}</strong><span>${esc(hint)}</span></div>`;
+      setChildren(grid, [buildEmptyNode(title, hint)]);
     }
     $(MORE[which])?.classList.add('hidden');
   }
 
   function availabilityLabel(channel){
-    if (!channel.active || channel.availability === 'unavailable') return {cls:'bad', text:'Unavailable'};
+    if (!channel.active || channel.availability === 'unavailable') return {cls:'bad', text:_t('common.unavailable', null, 'Unavailable')};
     switch (channel.availability) {
-      case 'available': return {cls:'ok', text:'Available'};
-      case 'suspect': return {cls:'warn', text:'Suspect'};
-      case 'geo_blocked': return {cls:'warn', text:'Geo-blocked'};
-      case 'checking': return {cls:'warn', text:'Checking'};
+      case 'available': return {cls:'ok', text:_t('browse.iptv.avail_available', null, 'Available')};
+      case 'suspect': return {cls:'warn', text:_t('browse.iptv.avail_suspect', null, 'Suspect')};
+      case 'geo_blocked': return {cls:'warn', text:_t('browse.iptv.avail_geo_blocked', null, 'Geo-blocked')};
+      case 'checking': return {cls:'warn', text:_t('browse.iptv.avail_checking', null, 'Checking')};
       default: return null;
     }
   }
@@ -259,45 +361,165 @@
     return !!(state.lastPlayed && state.lastPlayed.source_id === channel.source_id && state.lastPlayed.channel_id === channel.channel_id);
   }
 
-  function channelTile(channel, index, total, opts){
+  function buildNowTag(){
+    const tag = mkEl('span');
+    tag.className = 'iptvNowTag';
+    tag.textContent = _t('browse.iptv.on_now', null, 'On now');
+    return tag;
+  }
+
+  function buildMenuBtn(action, glyph, label, disabled){
+    const btn = mkEl('button');
+    btn.type = 'button';
+    btn.dataset.action = action;
+    btn.setAttribute('data-action', action);
+    btn.setAttribute('role', 'menuitem');
+    if (disabled) btn.disabled = true;
+    const icon = mkEl('span');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = glyph;
+    btn.appendChild(icon);
+    const txt = mkEl('span');
+    txt.textContent = label;
+    btn.appendChild(txt);
+    return btn;
+  }
+
+  function channelTileNode(channel, index, total, opts){
     const context = opts && opts.context;
     const manual = !!(opts && opts.manual);
     const unavailable = !channel.active || channel.availability === 'unavailable';
     const playing = isPlaying(channel);
-    const logo = channel.logo_url ? `<img src="${esc(channel.logo_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : '▦';
-    const meta = `${esc(channel.group_title || 'Ungrouped')}${channel.source_name ? ' · ' + esc(channel.source_name) : ''}`;
+    const chName = String(channel.name || '');
+
+    const article = mkEl('article');
+    article.className = `iptvChannel${unavailable ? ' isUnavailable' : ''}${playing ? ' isPlaying' : ''}`;
+    article.dataset.source = String(channel.source_id || '');
+    article.dataset.channel = String(channel.channel_id || '');
+    article.setAttribute('data-source', String(channel.source_id || ''));
+    article.setAttribute('data-channel', String(channel.channel_id || ''));
+
+    const playBtn = mkEl('button');
+    playBtn.type = 'button';
+    playBtn.className = 'iptvChannelPlay';
+    playBtn.dataset.action = 'play_now';
+    playBtn.setAttribute('data-action', 'play_now');
+    playBtn.title = _t('browse.iptv.play_named', {name: chName}, `Play ${chName}`);
+
+    const logoWrap = mkEl('span');
+    logoWrap.className = 'iptvChannelLogo';
+    if (channel.logo_url) {
+      const img = mkEl('img');
+      img.src = String(channel.logo_url);
+      img.alt = '';
+      img.loading = 'lazy';
+      img.referrerPolicy = 'no-referrer';
+      img.setAttribute('referrerpolicy', 'no-referrer');
+      logoWrap.appendChild(img);
+    } else {
+      const mark = mkEl('span');
+      mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = '▦';
+      logoWrap.appendChild(mark);
+    }
+    const playGlyph = mkEl('span');
+    playGlyph.className = 'iptvPlayGlyph';
+    playGlyph.setAttribute('aria-hidden', 'true');
+    playGlyph.textContent = '▶';
+    logoWrap.appendChild(playGlyph);
+
+    const body = mkEl('span');
+    body.className = 'iptvChannelBody';
+    const titleEl = mkEl('span');
+    titleEl.className = 'iptvChannelTitle';
+    titleEl.textContent = chName;
+    const metaEl = mkEl('span');
+    metaEl.className = 'iptvChannelMeta';
+    const groupText = String(channel.group_title || _t('browse.iptv.ungrouped', null, 'Ungrouped'));
+    metaEl.textContent = channel.source_name ? `${groupText} · ${channel.source_name}` : groupText;
+    body.appendChild(titleEl);
+    body.appendChild(metaEl);
+
     const avail = availabilityLabel(channel);
-    const status = playing
-      ? '<span class="iptvNowTag">On now</span>'
-      : (avail ? `<span class="iptvAvail"><span class="iptvDot ${avail.cls}"></span>${esc(avail.text)}</span>` : '');
+    if (playing) {
+      body.appendChild(buildNowTag());
+    } else if (avail) {
+      const availEl = mkEl('span');
+      availEl.className = 'iptvAvail';
+      const dot = mkEl('span');
+      dot.className = `iptvDot ${avail.cls}`;
+      availEl.appendChild(dot);
+      const availTxt = mkEl('span');
+      availTxt.textContent = avail.text;
+      availEl.appendChild(availTxt);
+      body.appendChild(availEl);
+    }
+
+    playBtn.appendChild(logoWrap);
+    playBtn.appendChild(body);
+    article.appendChild(playBtn);
+
+    const cornerCol = mkEl('div');
+    cornerCol.className = 'iptvCornerCol';
     // Discover adds channels with a + toggle; My Channels pins with a star.
-    const corner = context === 'discover'
-      ? `<button type="button" class="iptvAdd${channel.added ? ' isAdded' : ''}" data-action="added" aria-pressed="${channel.added ? 'true' : 'false'}" aria-label="${channel.added ? 'Remove ' + esc(channel.name) + ' from My Channels' : 'Add ' + esc(channel.name) + ' to My Channels'}">${channel.added ? '✓' : '＋'}</button>`
-      : `<button type="button" class="iptvFav${channel.favorite ? ' isFavorite' : ''}" data-action="favorite" aria-pressed="${channel.favorite ? 'true' : 'false'}" aria-label="${channel.favorite ? 'Unpin ' + esc(channel.name) : 'Pin ' + esc(channel.name) + ' to top'}">${channel.favorite ? '★' : '☆'}</button>`;
-    const removeRow = context === 'channels'
-      ? '<button type="button" data-action="added" role="menuitem"><span aria-hidden="true">－</span>Remove from My Channels</button>'
-      : '';
-    const moveRows = manual
-      ? `<div class="iptvMenuSep"></div><button type="button" data-action="up" role="menuitem"${index === 0 ? ' disabled' : ''}><span aria-hidden="true">↑</span>Move up</button><button type="button" data-action="down" role="menuitem"${index === total - 1 ? ' disabled' : ''}><span aria-hidden="true">↓</span>Move down</button>`
-      : '';
-    return `<article class="iptvChannel${unavailable ? ' isUnavailable' : ''}${playing ? ' isPlaying' : ''}" data-source="${esc(channel.source_id)}" data-channel="${esc(channel.channel_id)}">
-      <button type="button" class="iptvChannelPlay" data-action="play_now" title="Play ${esc(channel.name)}">
-        <span class="iptvChannelLogo">${logo}<span class="iptvPlayGlyph" aria-hidden="true">▶</span></span>
-        <span class="iptvChannelBody"><span class="iptvChannelTitle">${esc(channel.name)}</span><span class="iptvChannelMeta">${meta}</span>${status}</span>
-      </button>
-      <div class="iptvCornerCol">
-        ${corner}
-        <button type="button" class="iptvKebab" data-action="menu" aria-haspopup="menu" aria-expanded="false" aria-label="More actions for ${esc(channel.name)}">⋯</button>
-      </div>
-      <div class="iptvMenu hidden" role="menu">
-        <button type="button" data-action="play_next" role="menuitem"><span aria-hidden="true">⏭</span>Play next</button>
-        <button type="button" data-action="play_last" role="menuitem"><span aria-hidden="true">＋</span>Add to queue</button>
-        <div class="iptvMenuSep"></div>
-        <button type="button" data-action="check" role="menuitem"><span aria-hidden="true">↻</span>Check availability</button>
-        ${removeRow}
-        ${moveRows}
-      </div>
-    </article>`;
+    if (context === 'discover') {
+      const addBtn = mkEl('button');
+      addBtn.type = 'button';
+      addBtn.className = `iptvAdd${channel.added ? ' isAdded' : ''}`;
+      addBtn.dataset.action = 'added';
+      addBtn.setAttribute('data-action', 'added');
+      addBtn.setAttribute('aria-pressed', channel.added ? 'true' : 'false');
+      addBtn.setAttribute('aria-label', channel.added
+        ? _t('browse.iptv.remove_named_from_my_channels', {name: chName}, `Remove ${chName} from My Channels`)
+        : _t('browse.iptv.add_named_to_my_channels', {name: chName}, `Add ${chName} to My Channels`));
+      addBtn.textContent = channel.added ? '✓' : '＋';
+      cornerCol.appendChild(addBtn);
+    } else {
+      const favBtn = mkEl('button');
+      favBtn.type = 'button';
+      favBtn.className = `iptvFav${channel.favorite ? ' isFavorite' : ''}`;
+      favBtn.dataset.action = 'favorite';
+      favBtn.setAttribute('data-action', 'favorite');
+      favBtn.setAttribute('aria-pressed', channel.favorite ? 'true' : 'false');
+      favBtn.setAttribute('aria-label', channel.favorite
+        ? _t('browse.iptv.unpin_named', {name: chName}, `Unpin ${chName}`)
+        : _t('browse.iptv.pin_named_to_top', {name: chName}, `Pin ${chName} to top`));
+      favBtn.textContent = channel.favorite ? '★' : '☆';
+      cornerCol.appendChild(favBtn);
+    }
+    const kebab = mkEl('button');
+    kebab.type = 'button';
+    kebab.className = 'iptvKebab';
+    kebab.dataset.action = 'menu';
+    kebab.setAttribute('data-action', 'menu');
+    kebab.setAttribute('aria-haspopup', 'menu');
+    kebab.setAttribute('aria-expanded', 'false');
+    kebab.setAttribute('aria-label', _t('browse.iptv.more_actions_for_named', {name: chName}, `More actions for ${chName}`));
+    kebab.textContent = '⋯';
+    cornerCol.appendChild(kebab);
+    article.appendChild(cornerCol);
+
+    const menu = mkEl('div');
+    menu.className = 'iptvMenu hidden';
+    menu.setAttribute('role', 'menu');
+    menu.appendChild(buildMenuBtn('play_next', '⏭', _t('remote.play_next', null, 'Play next'), false));
+    menu.appendChild(buildMenuBtn('play_last', '＋', _t('queue.add_url', null, 'Add to queue'), false));
+    const sep1 = mkEl('div');
+    sep1.className = 'iptvMenuSep';
+    menu.appendChild(sep1);
+    menu.appendChild(buildMenuBtn('check', '↻', _t('browse.iptv.check_availability', null, 'Check availability'), false));
+    if (context === 'channels') {
+      menu.appendChild(buildMenuBtn('added', '－', _t('browse.iptv.remove_from_my_channels', null, 'Remove from My Channels'), false));
+    }
+    if (manual) {
+      const sep2 = mkEl('div');
+      sep2.className = 'iptvMenuSep';
+      menu.appendChild(sep2);
+      menu.appendChild(buildMenuBtn('up', '↑', _t('browse.iptv.move_up', null, 'Move up'), index === 0));
+      menu.appendChild(buildMenuBtn('down', '↓', _t('browse.iptv.move_down', null, 'Move down'), index === total - 1));
+    }
+    article.appendChild(menu);
+    return article;
   }
 
   function renderChan(){
@@ -307,16 +529,38 @@
     const favs = state.chan.favorites;
     const main = state.chan.channels;
     if (!favs.length && !main.length) { renderEmpty('chan'); return; }
-    let html = '';
+    const sections = [];
     if (favs.length) {
-      html += '<div class="iptvGroupLabel" data-iptv-section="favorites"><span aria-hidden="true">★</span> Favorites</div>';
-      html += `<div class="iptvChannelGrid">${favs.map((channel, index) => channelTile(channel, index, favs.length, {context:'channels', manual:false})).join('')}</div>`;
+      const favLabel = mkEl('div');
+      favLabel.className = 'iptvGroupLabel';
+      favLabel.dataset.iptvSection = 'favorites';
+      favLabel.setAttribute('data-iptv-section', 'favorites');
+      const star = mkEl('span');
+      star.setAttribute('aria-hidden', 'true');
+      star.textContent = '★ ';
+      const favTxt = mkEl('span');
+      favTxt.textContent = _t('browse.iptv.favorites', null, 'Favorites');
+      favLabel.appendChild(star);
+      favLabel.appendChild(favTxt);
+      sections.push(favLabel);
+      const favGrid = mkEl('div');
+      favGrid.className = 'iptvChannelGrid';
+      favs.forEach((channel, index) => favGrid.appendChild(channelTileNode(channel, index, favs.length, {context:'channels', manual:false})));
+      sections.push(favGrid);
     }
     if (main.length) {
-      if (favs.length) html += '<div class="iptvGroupLabel">Channels</div>';
-      html += `<div class="iptvChannelGrid">${main.map((channel, index) => channelTile(channel, index, main.length, {context:'channels', manual:true})).join('')}</div>`;
+      if (favs.length) {
+        const chLabel = mkEl('div');
+        chLabel.className = 'iptvGroupLabel';
+        chLabel.textContent = _t('browse.iptv.channels_group', null, 'Channels');
+        sections.push(chLabel);
+      }
+      const mainGrid = mkEl('div');
+      mainGrid.className = 'iptvChannelGrid';
+      main.forEach((channel, index) => mainGrid.appendChild(channelTileNode(channel, index, main.length, {context:'channels', manual:true})));
+      sections.push(mainGrid);
     }
-    grid.innerHTML = html;
+    setChildren(grid, sections);
     $('iptvMoreBtn')?.classList.toggle('hidden', !state.chan.hasMore);
   }
 
@@ -326,7 +570,8 @@
     const grid = $('iptvDiscoverGrid');
     if (!grid) return;
     if (!ctx.channels.length) { renderEmpty('disc'); return; }
-    grid.innerHTML = ctx.channels.map((channel, index) => channelTile(channel, index, ctx.channels.length, {context:'discover', manual:false})).join('');
+    const tiles = ctx.channels.map((channel, index) => channelTileNode(channel, index, ctx.channels.length, {context:'discover', manual:false}));
+    setChildren(grid, tiles);
     $('iptvDiscoverMoreBtn')?.classList.toggle('hidden', !ctx.hasMore);
   }
 
@@ -358,12 +603,14 @@
     const pool = which === 'chan' ? ctx.channels.concat(ctx.favorites) : ctx.channels;
     const channel = pool.find((row) => row.source_id === sourceId && row.channel_id === channelId);
     if (!channel) return;
-    setStatus('Working…');
+    setStatus(_t('browse.iptv.working', null, 'Working…'));
     try {
       if (['play_now','play_next','play_last'].includes(action)) {
         await api(`/iptv/channels/${encodeURIComponent(channelId)}/action`, {method:'POST', body:{source_id:sourceId, command:action}});
         if (action === 'play_now') { state.lastPlayed = {source_id:sourceId, channel_id:channelId}; markPlaying(); }
-        setStatus(action === 'play_now' ? `Playing ${channel.name}` : `Queued ${channel.name}`);
+        setStatus(action === 'play_now'
+          ? _t('browse.iptv.playing_named', {name: channel.name}, `Playing ${channel.name}`)
+          : _t('browse.iptv.queued_named', {name: channel.name}, `Queued ${channel.name}`));
         return;
       }
       if (action === 'favorite') {
@@ -372,7 +619,9 @@
         await api(`/iptv/channels/${encodeURIComponent(channelId)}`, {method:'PATCH', body:{source_id:sourceId, favorite:next}});
         channel.favorite = next;
         await loadGrid('chan', true);
-        setStatus(next ? `Pinned ${channel.name}` : `Unpinned ${channel.name}`);
+        setStatus(next
+          ? _t('browse.iptv.pinned_named', {name: channel.name}, `Pinned ${channel.name}`)
+          : _t('browse.iptv.unpinned_named', {name: channel.name}, `Unpinned ${channel.name}`));
         return;
       }
       if (action === 'added') {
@@ -381,8 +630,12 @@
         channel.added = next;
         // Removing from My channels drops it from that list; adding from
         // Discover updates the tile in place (keeps the reader's scroll spot).
-        if (which === 'chan') { await loadGrid('chan', true); setStatus(`Removed ${channel.name} from My Channels`); }
-        else { updateAddTile(card, channel, next); }
+        if (which === 'chan') {
+          await loadGrid('chan', true);
+          setStatus(_t('browse.iptv.removed_named_from_my_channels', {name: channel.name}, `Removed ${channel.name} from My Channels`));
+        } else {
+          updateAddTile(card, channel, next);
+        }
         return;
       }
       if (action === 'check') {
@@ -409,7 +662,9 @@
     if (add) {
       add.classList.toggle('isAdded', next);
       add.setAttribute('aria-pressed', next ? 'true' : 'false');
-      add.setAttribute('aria-label', next ? `Remove ${channel.name} from My Channels` : `Add ${channel.name} to My Channels`);
+      add.setAttribute('aria-label', next
+        ? _t('browse.iptv.remove_named_from_my_channels', {name: channel.name}, `Remove ${channel.name} from My Channels`)
+        : _t('browse.iptv.add_named_to_my_channels', {name: channel.name}, `Add ${channel.name} to My Channels`));
       add.textContent = next ? '✓' : '＋';
     }
     if (next && card) {
@@ -417,7 +672,9 @@
       card.scrollIntoView({block:'nearest', behavior:'smooth'});
       setTimeout(() => card.classList.remove('justAdded'), 900);
     }
-    setStatus(next ? `Added ${channel.name} to My Channels` : `Removed ${channel.name} from My Channels`);
+    setStatus(next
+      ? _t('browse.iptv.added_named_to_my_channels', {name: channel.name}, `Added ${channel.name} to My Channels`)
+      : _t('browse.iptv.removed_named_from_my_channels', {name: channel.name}, `Removed ${channel.name} from My Channels`));
   }
 
   // Reflect the freshly-played channel across whichever grids are mounted
@@ -434,7 +691,7 @@
         const existing = body.querySelector('.iptvNowTag');
         if (playing && !existing) {
           body.querySelector('.iptvAvail')?.remove();
-          body.insertAdjacentHTML('beforeend', '<span class="iptvNowTag">On now</span>');
+          body.appendChild(buildNowTag());
         } else if (!playing && existing) {
           existing.remove();
         }
@@ -449,8 +706,68 @@
     const add = $('iptvAddCard');
     if (add && !add.dataset.touched) add.open = !state.sources.length;
     if (!host) return;
-    if (!state.sources.length) { host.innerHTML = '<div class="iptvEmpty"><strong>No playlists yet</strong><span>Add a custom M3U above, or pick a free provider from the directory below.</span></div>'; return; }
-    host.innerHTML = state.sources.map((source) => `<article class="iptvSourceCard" data-source="${esc(source.id)}"><h3>${esc(source.name)}</h3><div class="iptvSourceMeta">${esc(source.kind === 'upload' ? 'Pasted playlist' : (source.location_host || 'Configured URL'))} · ${Number(source.channel_count || 0)} channels<br>${source.last_error ? `Last error: ${esc(source.last_error)}` : (source.last_success_at ? 'Last refresh succeeded' : 'Not refreshed yet')}</div><div class="iptvSourceActions"><button data-source-action="refresh">Refresh</button><button data-source-action="toggle">${source.enabled ? 'Disable' : 'Enable'}</button><button class="danger" data-source-action="delete">Remove</button></div></article>`).join('');
+    if (!state.sources.length) {
+      setChildren(host, [buildEmptyNode(
+        _t('browse.iptv.no_playlists_yet', null, 'No playlists yet'),
+        _t('browse.iptv.no_playlists_hint', null, 'Add a custom M3U above, or pick a free provider from the directory below.'),
+      )]);
+      return;
+    }
+    const cards = state.sources.map((source) => {
+      const card = mkEl('article');
+      card.className = 'iptvSourceCard';
+      card.dataset.source = String(source.id || '');
+      card.setAttribute('data-source', String(source.id || ''));
+      const h3 = mkEl('h3');
+      h3.textContent = String(source.name || '');
+      card.appendChild(h3);
+
+      const meta = mkEl('div');
+      meta.className = 'iptvSourceMeta';
+      const locLabel = source.kind === 'upload'
+        ? _t('browse.iptv.pasted_playlist', null, 'Pasted playlist')
+        : String(source.location_host || _t('browse.iptv.configured_url', null, 'Configured URL'));
+      const chCount = Number(source.channel_count || 0);
+      const countLabel = _t('browse.iptv.channel_count', {count: chCount}, `${chCount} channel${chCount === 1 ? '' : 's'}`);
+      const line1 = mkEl('span');
+      line1.textContent = `${locLabel} · ${countLabel}`;
+      const br = mkEl('br');
+      const line2 = mkEl('span');
+      line2.textContent = source.last_error
+        ? _t('browse.iptv.last_error', {error: source.last_error}, `Last error: ${source.last_error}`)
+        : (source.last_success_at
+          ? _t('browse.iptv.last_refresh_succeeded', null, 'Last refresh succeeded')
+          : _t('browse.iptv.not_refreshed_yet', null, 'Not refreshed yet'));
+      meta.appendChild(line1);
+      meta.appendChild(br);
+      meta.appendChild(line2);
+      card.appendChild(meta);
+
+      const actions = mkEl('div');
+      actions.className = 'iptvSourceActions';
+      const refreshBtn = mkEl('button');
+      refreshBtn.type = 'button';
+      refreshBtn.dataset.sourceAction = 'refresh';
+      refreshBtn.setAttribute('data-source-action', 'refresh');
+      refreshBtn.textContent = _t('common.refresh', null, 'Refresh');
+      const toggleBtn = mkEl('button');
+      toggleBtn.type = 'button';
+      toggleBtn.dataset.sourceAction = 'toggle';
+      toggleBtn.setAttribute('data-source-action', 'toggle');
+      toggleBtn.textContent = source.enabled ? _t('browse.iptv.disable', null, 'Disable') : _t('browse.iptv.enable', null, 'Enable');
+      const delBtn = mkEl('button');
+      delBtn.type = 'button';
+      delBtn.className = 'danger';
+      delBtn.dataset.sourceAction = 'delete';
+      delBtn.setAttribute('data-source-action', 'delete');
+      delBtn.textContent = _t('common.remove', null, 'Remove');
+      actions.appendChild(refreshBtn);
+      actions.appendChild(toggleBtn);
+      actions.appendChild(delBtn);
+      card.appendChild(actions);
+      return card;
+    });
+    setChildren(host, cards);
   }
 
   async function sourceAction(card, action){
@@ -459,12 +776,12 @@
     if (!source) return;
     try {
       if (action === 'delete') {
-        if (!window.confirm(`Remove ${source.name} and its catalog?`)) return;
+        if (!window.confirm(_t('browse.iptv.confirm_remove_source', {name: source.name}, `Remove ${source.name} and its catalog?`))) return;
         await api(`/iptv/sources/${encodeURIComponent(sourceId)}`, {method:'DELETE'});
       } else if (action === 'toggle') {
         await api(`/iptv/sources/${encodeURIComponent(sourceId)}`, {method:'PATCH', body:{enabled:!source.enabled}});
       } else {
-        setStatus(`Refreshing ${source.name}…`);
+        setStatus(_t('browse.iptv.refreshing_named', {name: source.name}, `Refreshing ${source.name}…`));
         await api(`/iptv/sources/${encodeURIComponent(sourceId)}/refresh`, {method:'POST'});
       }
       await loadSources();
@@ -477,32 +794,86 @@
     const location = $('iptvSourceUrl')?.value.trim() || '';
     const content = $('iptvSourceContent')?.value.trim() || '';
     const msg = $('iptvSourceMsg');
-    if (!name || (!location && !content)) { if (msg) msg.textContent = 'Name and URL or pasted M3U are required.'; return; }
+    if (!name || (!location && !content)) {
+      if (msg) msg.textContent = _t('browse.iptv.source_required', null, 'Name and URL or pasted M3U are required.');
+      return;
+    }
     try {
-      if (msg) msg.textContent = 'Adding…';
+      if (msg) msg.textContent = _t('browse.iptv.adding', null, 'Adding…');
       const res = await api('/iptv/sources', {method:'POST', body:{name, location, content, refresh_now:true}});
       if ($('iptvSourceName')) $('iptvSourceName').value = '';
       if ($('iptvSourceUrl')) $('iptvSourceUrl').value = '';
       if ($('iptvSourceContent')) $('iptvSourceContent').value = '';
-      if (msg) msg.textContent = res && res.refresh_error ? `Source added, but refresh failed: ${res.refresh_error}` : 'Source added.';
+      if (msg) {
+        msg.textContent = res && res.refresh_error
+          ? _t('browse.iptv.source_added_refresh_failed', {error: res.refresh_error}, `Source added, but refresh failed: ${res.refresh_error}`)
+          : _t('browse.iptv.source_added', null, 'Source added.');
+      }
       await loadSources();
       loadDirectory();
     } catch (error) { if (msg) msg.textContent = error.message; }
   }
 
+  function renderDirectoryItems(items){
+    const host = $('iptvDirectoryGrid');
+    if (!host) return;
+    if (!items.length) {
+      setChildren(host, [buildEmptyNode(
+        _t('browse.iptv.no_providers_found', null, 'No providers found'),
+        _t('browse.iptv.no_providers_hint', null, 'No providers match that search.'),
+      )]);
+      return;
+    }
+    const have = new Set(state.sources.map((source) => String(source.name || '').toLowerCase()));
+    const cards = items.map((item) => {
+      const added = have.has(String(item.name || '').toLowerCase());
+      const card = mkEl('article');
+      card.className = `iptvDirectoryCard${added ? ' isAdded' : ''}`;
+      card.dataset.preset = String(item.id || '');
+      card.setAttribute('data-preset', String(item.id || ''));
+      const h3 = mkEl('h3');
+      h3.textContent = String(item.name || '');
+      const p = mkEl('p');
+      const desc = mkEl('span');
+      desc.textContent = String(item.description || '');
+      const br = mkEl('br');
+      const sub = mkEl('span');
+      const langDisplay = item.language && /^[a-z]{2,3}(?:-[A-Za-z0-9]+)*$/i.test(String(item.language))
+        ? _langLabel(item.language)
+        : String(item.language || '');
+      sub.textContent = [item.country || '', langDisplay, item.category || ''].filter(Boolean).join(' · ');
+      p.appendChild(desc);
+      p.appendChild(br);
+      p.appendChild(sub);
+      const btn = mkEl('button');
+      btn.type = 'button';
+      btn.className = added ? 'iptvGhostBtn' : 'good';
+      btn.dataset.directoryAdd = '';
+      btn.setAttribute('data-directory-add', '');
+      if (added) btn.disabled = true;
+      btn.textContent = added
+        ? _t('browse.iptv.directory_added', null, '✓ Added')
+        : _t('browse.iptv.add_source', null, 'Add source');
+      card.appendChild(h3);
+      card.appendChild(p);
+      card.appendChild(btn);
+      return card;
+    });
+    setChildren(host, cards);
+  }
+
   async function loadDirectory(){
     const q = $('iptvDirectorySearch')?.value.trim() || '';
     const host = $('iptvDirectoryGrid');
-    if (host) host.innerHTML = '<div class="iptvEmpty"><span>Loading providers…</span></div>';
+    if (host) setChildren(host, [buildEmptyNode('', _t('browse.iptv.loading_providers', null, 'Loading providers…'))]);
     try {
       const result = await api(`/iptv/directory?q=${encodeURIComponent(q)}`);
       const items = Array.isArray(result.items) ? result.items : [];
-      const have = new Set(state.sources.map((source) => String(source.name || '').toLowerCase()));
-      if (host) host.innerHTML = items.length ? items.map((item) => {
-        const added = have.has(String(item.name || '').toLowerCase());
-        return `<article class="iptvDirectoryCard${added ? ' isAdded' : ''}" data-preset="${esc(item.id)}"><h3>${esc(item.name)}</h3><p>${esc(item.description)}<br>${esc(item.country || '')}${item.language ? ` · ${esc(item.language)}` : ''} · ${esc(item.category || '')}</p><button class="${added ? 'iptvGhostBtn' : 'good'}" data-directory-add${added ? ' disabled' : ''}>${added ? '✓ Added' : 'Add source'}</button></article>`;
-      }).join('') : '<div class="iptvEmpty"><strong>No providers found</strong><span>No providers match that search.</span></div>';
-    } catch (error) { if (host) host.innerHTML = `<div class="iptvEmpty"><span>${esc(error.message)}</span></div>`; }
+      state.directoryItems = items;
+      renderDirectoryItems(items);
+    } catch (error) {
+      if (host) setChildren(host, [buildEmptyNode('', error.message)]);
+    }
   }
 
   async function addDirectory(card){
@@ -510,12 +881,16 @@
     const button = card?.querySelector('[data-directory-add]');
     if (!preset || !button) return;
     button.disabled = true;
-    button.textContent = 'Adding…';
+    button.textContent = _t('browse.iptv.adding', null, 'Adding…');
     try {
       await api(`/iptv/directory/${encodeURIComponent(preset)}/add`, {method:'POST'});
-      button.textContent = '✓ Added';
+      button.textContent = _t('browse.iptv.directory_added', null, '✓ Added');
       await loadSources();
-    } catch (error) { button.disabled = false; button.textContent = 'Retry'; setStatus(error.message, true); }
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = _t('common.retry', null, 'Retry');
+      setStatus(error.message, true);
+    }
   }
 
   // ---- Navigation ------------------------------------------------------
@@ -540,7 +915,7 @@
   async function refreshDiscover(){
     const enabled = state.sources.filter((source) => source.enabled);
     if (enabled.length) {
-      setStatus('Refreshing sources…');
+      setStatus(_t('browse.iptv.refreshing_sources', null, 'Refreshing sources…'));
       await Promise.all(enabled.map((source) => api(`/iptv/sources/${encodeURIComponent(source.id)}/refresh`, {method:'POST'}).catch(() => {})));
       await loadSources();
     }
@@ -551,23 +926,47 @@
     const enabled = !!$('setIptvEnabled')?.checked;
     const msg = $('setIptvApplyResult');
     try {
-      if (msg) msg.textContent = 'Applying…';
+      if (msg) msg.textContent = _t('browse.iptv.applying', null, 'Applying…');
       await api('/settings', {method:'POST', body:{iptv_enabled:enabled, apply_now:true}});
       state.enabled = enabled;
       window.iptvUpdateLaunch({iptv_enabled:enabled});
       const badge = $('setIptvStatus');
-      if (badge) { badge.textContent = enabled ? 'Enabled' : 'Disabled'; badge.className = `sectionStatus ${enabled ? 'up' : 'unknown'}`; }
-      if (msg) msg.textContent = enabled ? 'IPTV enabled.' : 'IPTV disabled.';
+      if (badge) {
+        badge.textContent = enabled ? _t('common.enabled', null, 'Enabled') : _t('common.disabled', null, 'Disabled');
+        badge.className = `sectionStatus ${enabled ? 'up' : 'unknown'}`;
+      }
+      if (msg) msg.textContent = enabled ? _t('browse.iptv.iptv_enabled_msg', null, 'IPTV enabled.') : _t('browse.iptv.iptv_disabled_msg', null, 'IPTV disabled.');
     } catch (error) { if (msg) msg.textContent = error.message; }
   }
 
   async function removeUnavailable(){
-    if (!window.confirm('Permanently remove inactive and unavailable channels from all sources?')) return;
+    if (!window.confirm(_t('browse.iptv.confirm_remove_unavailable', null, 'Permanently remove inactive and unavailable channels from all sources?'))) return;
     try {
       const result = await api('/iptv/channels/remove-unavailable', {method:'POST', body:{source_id:''}});
-      setStatus(`Removed ${Number(result.removed || 0)} unavailable channel${Number(result.removed || 0) === 1 ? '' : 's'}.`);
+      const n = Number(result.removed || 0);
+      setStatus(_t('browse.iptv.removed_unavailable_count', {count: n}, `Removed ${n} unavailable channel${n === 1 ? '' : 's'}.`));
       await loadSources();
     } catch (error) { setStatus(error.message, true); }
+  }
+
+  function rerenderOnLocaleChange(){
+    syncLaunchTitle();
+    if (!state.visible) return;
+    if (state.tab === 'channels') {
+      renderChan();
+      const n = state.chan.total;
+      setStatus(_t('browse.iptv.channel_count', {count: n}, `${n} channel${n === 1 ? '' : 's'}`));
+    } else if (state.tab === 'discover') {
+      updateGroups(state.groups);
+      renderDisc();
+      const n = state.disc.total;
+      setStatus(_t('browse.iptv.channel_count', {count: n}, `${n} channel${n === 1 ? '' : 's'}`));
+    } else {
+      renderSources();
+      if (Array.isArray(state.directoryItems)) renderDirectoryItems(state.directoryItems);
+      const n = state.sources.length;
+      setStatus(_t('browse.iptv.source_count', {count: n}, `${n} source${n === 1 ? '' : 's'}`));
+    }
   }
 
   function bindGrid(which){
@@ -603,6 +1002,11 @@
     $('iptvDirectoryGrid')?.addEventListener('click', (event) => { const button = event.target.closest('[data-directory-add]'); if (button) addDirectory(button.closest('.iptvDirectoryCard')); });
     document.addEventListener('click', (event) => { if (state.openMenu && !event.target.closest('.iptvMenu') && !event.target.closest('[data-action="menu"]')) closeMenu(); });
     document.addEventListener('keydown', (event) => { if (state.visible && event.key === 'Escape') { event.preventDefault(); if (state.openMenu) closeMenu(); else if (state.nav.length) goBack(); else closeShell(); } });
+    try {
+      if (typeof window !== 'undefined' && window && window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
+        window.RelayTVI18n.onChange(rerenderOnLocaleChange);
+      }
+    } catch (_e) {}
     api('/settings').then((settings) => { const enabled = !!settings.iptv_enabled; if ($('setIptvEnabled')) $('setIptvEnabled').checked = enabled; window.iptvUpdateLaunch({iptv_enabled:enabled}); }).catch(() => {});
   }
 

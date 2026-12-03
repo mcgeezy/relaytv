@@ -515,3 +515,55 @@ def test_update_settings_route_syncs_runtime_env_and_live_settings(monkeypatch) 
     assert cec_stops == [True]
     assert cleanup_calls
     assert idle_syncs == [True]
+
+
+def test_settings_locale_and_clock_format_defaults_updates_and_normalization(monkeypatch) -> None:
+    from relaytv_app import state
+
+    monkeypatch.delenv("RELAYTV_LOCALE", raising=False)
+    monkeypatch.delenv("RELAYTV_CLOCK_FORMAT", raising=False)
+    monkeypatch.delenv("RELAYTV_I18N_PSEUDO", raising=False)
+
+    defaults = state._default_settings()
+    assert defaults["locale"] == "auto"
+    assert defaults["clock_format"] == "auto"
+
+    monkeypatch.setattr(state, "_atomic_write_json", lambda path, payload: True)
+    assert state.update_settings({"locale": " pt_br ", "clock_format": " 24H "})["locale"] == "pt-BR"
+    assert state.get_settings()["clock_format"] == "24h"
+    assert state.update_settings({"locale": "../bad!!", "clock_format": "bogus"})["locale"] == "auto"
+    assert state.get_settings()["clock_format"] == "auto"
+    assert state.update_settings({"locale": "x-pseudo"})["locale"] == "auto"
+
+    current: dict[str, object] = {"locale": "auto", "clock_format": "auto"}
+
+    def update(patch):
+        current.update(patch)
+        return dict(current)
+
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(current))
+    monkeypatch.setattr(routes.state, "update_settings", update)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    client = TestClient(create_app(testing=True))
+
+    initial = client.get("/settings")
+    assert initial.status_code == 200
+    assert initial.json()["locale"] == "auto"
+    assert initial.json()["clock_format"] == "auto"
+
+    updated = client.post("/settings", json={"locale": "es_419", "clock_format": "24h"})
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["settings"]["locale"] == "es-419"
+    assert body["settings"]["clock_format"] == "24h"
+    assert "locale" in body["live_applied"]
+    assert "clock_format" in body["live_applied"]
+    assert runtime_config.snapshot().raw("RELAYTV_LOCALE") == "es-419"
+    assert runtime_config.snapshot().raw("RELAYTV_CLOCK_FORMAT") == "24h"
+
+    normalized = client.post("/settings", json={"locale": "not a locale!", "clock_format": "99h"})
+    assert normalized.status_code == 200
+    assert normalized.json()["settings"]["locale"] == "auto"
+    assert normalized.json()["settings"]["clock_format"] == "auto"
+    assert runtime_config.snapshot().raw("RELAYTV_LOCALE") == "auto"
+    assert runtime_config.snapshot().raw("RELAYTV_CLOCK_FORMAT") == "auto"

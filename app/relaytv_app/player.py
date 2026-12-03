@@ -5263,6 +5263,22 @@ def _attempt_playlist_next_handoff(
     return None
 
 
+def _player_tv_t(key: str, *, count: int | float | None = None, **variables: object) -> str:
+    """Resolve a TV notification string against the configured TV locale."""
+    from . import i18n
+
+    settings_payload = None
+    try:
+        current = state.get_settings() if hasattr(state, "get_settings") else None
+        if isinstance(current, dict):
+            raw_loc = current.get("locale")
+            if raw_loc is not None and str(raw_loc).strip().lower() not in ("", "auto"):
+                settings_payload = current
+    except Exception:
+        settings_payload = None
+    return i18n.tv_t(key, settings_payload=settings_payload, count=count, **variables)
+
+
 def _notify_warn_toast(text: str) -> None:
     """Deliver a warn toast from a daemon thread.
 
@@ -5291,7 +5307,11 @@ def _notify_bot_check_skip(item: object) -> None:
     label = ""
     if isinstance(item, dict):
         label = str(item.get("title") or item.get("url") or "").strip()
-    text = f"Skipped (YouTube bot check): {label}" if label else "Video skipped: YouTube bot check"
+    text = (
+        _player_tv_t("tv.toast.skipped_bot_check_titled", title=label)
+        if label
+        else _player_tv_t("tv.toast.skipped_bot_check")
+    )
     _notify_bot_check_toast(text)
 
 
@@ -5302,7 +5322,11 @@ def _notify_unplayable_skip(item: object) -> None:
         label = str(item.get("title") or item.get("url") or "").strip()
     else:
         label = str(item or "").strip()
-    text = f"Skipped (unplayable): {label}" if label else "Video skipped: unplayable"
+    text = (
+        _player_tv_t("tv.toast.skipped_unplayable_titled", title=label)
+        if label
+        else _player_tv_t("tv.toast.skipped_unplayable")
+    )
     _notify_warn_toast(text)
 
 
@@ -5313,8 +5337,12 @@ def _notify_upcoming_skip(item: object, reason: str = "") -> None:
         label = str(item.get("title") or item.get("url") or "").strip()
     else:
         label = str(item or "").strip()
-    prefix = f"Skipped ({reason})" if reason else "Skipped (upcoming)"
-    text = f"{prefix}: {label}" if label else prefix
+    effective_reason = reason or _player_tv_t("tv.toast.reason_upcoming")
+    text = (
+        _player_tv_t("tv.toast.skipped_upcoming_titled", reason=effective_reason, title=label)
+        if label
+        else _player_tv_t("tv.toast.skipped_upcoming", reason=effective_reason)
+    )
     _notify_warn_toast(text)
 
 
@@ -5324,21 +5352,24 @@ def _notify_post_live_processing(item: object) -> None:
         title = str(item.get("title") or item.get("url") or "").strip()
     else:
         title = str(item or "").strip()
-    text = "YouTube is processing this live stream. Replay is not currently available."
-    if title:
-        text = f"{text}\n\n{title}"
+    text = (
+        _player_tv_t("tv.toast.post_live_processing_titled", title=title)
+        if title
+        else _player_tv_t("tv.toast.post_live_processing")
+    )
     _notify_warn_toast(text)
 
 
 def _notify_post_live_relay(item: object) -> None:
     """Set expectations for relayed replays: plays from the start, no seeking."""
+    text = _player_tv_t("tv.toast.post_live_relay_playing")
 
     def _run() -> None:
         try:
             from .routes import _push_overlay_toast
 
             _push_overlay_toast(
-                text="Replay is still processing — playing from the start. Seeking is unavailable.",
+                text=text,
                 duration=6.0,
                 level="info",
                 icon="play",
@@ -5388,7 +5419,7 @@ def _notify_post_live_seek_ready() -> None:
         from .routes import _push_overlay_toast
 
         _push_overlay_toast(
-            text="Replay download complete — seeking is now available.",
+            text=_player_tv_t("tv.toast.post_live_seek_ready"),
             duration=5.0,
             level="info",
             icon="play",
@@ -5677,7 +5708,11 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
         if str(getattr(state, "SESSION_STATE", "") or "").strip().lower() == "paused":
             return
         logger.warning("playback_start_timeout after_sec=%s title=%s", int(timeout), label[:120])
-        _notify_warn_toast(f"Can't start stream: {label}" if label else "Can't start stream")
+        _notify_warn_toast(
+            _player_tv_t("tv.toast.cant_start_stream_titled", title=label)
+            if label
+            else _player_tv_t("tv.toast.cant_start_stream")
+        )
         try:
             mpv_command(["stop"])
         except Exception:
@@ -9464,12 +9499,22 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                     return None
                 if isinstance(resolve_exc, YouTubeUpcomingError):
                     label = str(item.get("title") or inp)
-                    reason = getattr(resolve_exc, "reason", "") or "upcoming"
-                    _notify_warn_toast(f"Settings not applied ({reason}): {label}")
+                    reason = getattr(resolve_exc, "reason", "") or _player_tv_t(
+                        "tv.toast.reason_upcoming"
+                    )
+                    _notify_warn_toast(
+                        _player_tv_t(
+                            "tv.toast.settings_not_applied_reason",
+                            reason=reason,
+                            title=label,
+                        )
+                    )
                     return None
                 if isinstance(resolve_exc, YouTubeBotCheckError):
                     label = str(item.get("title") or inp)
-                    _notify_bot_check_toast(f"Settings not applied (YouTube bot check): {label}")
+                    _notify_bot_check_toast(
+                        _player_tv_t("tv.toast.settings_not_applied_bot_check", title=label)
+                    )
                 logger.warning("restart_current_resolve_failed error=%s", resolve_exc)
                 return None
             if str(getattr(result, "live_status", "") or "").strip().lower() == "post_live":

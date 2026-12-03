@@ -103,6 +103,18 @@ Settings apply checks:
   delivery
 - when both dashboard and idle notifications are disabled, RelayTV should stop
   idle visual surfaces and return to the desktop/session background
+- when `locale` (`RELAYTV_LOCALE`) or `clock_format` (`RELAYTV_CLOCK_FORMAT`:
+  `auto`, `12h`, or `24h`) changes in `/settings`, the idle clock, date,
+  forecast weekday labels, weather summary, and `ltr`/`rtl` layout direction
+  update live without restarting `mpv` or the container
+
+TV fonts and missing-glyph (`□□□`) checks:
+
+- Base images bundle `fonts-noto-core` and `fonts-noto-color-emoji` plus
+  `/etc/fonts/conf.d/99-relaytv-data-fonts.conf` scanning `/data/fonts`.
+- For CJK or custom fonts on published images, place `.ttf`/`.otf`/`.ttc` files
+  in `/data/fonts` (`./data/fonts` on the host) and restart the container (or
+  build custom images with `RELAYTV_INSTALL_CJK_FONTS=1`).
 
 Pi refresh sequence (published-image install):
 

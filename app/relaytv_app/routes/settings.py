@@ -6,7 +6,16 @@ import tempfile
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .. import devices, player, public_media, state, upload_store, url_boundary, ytdlp_update
+from .. import (
+    devices,
+    i18n,
+    player,
+    public_media,
+    state,
+    upload_store,
+    url_boundary,
+    ytdlp_update,
+)
 from ..config import (
     SEERR_REQUEST_MODES,
     normalize_seerr_request_mode,
@@ -23,6 +32,8 @@ logger = get_logger("routes.settings")
 
 class SettingsReq(BaseModel):
     device_name: str | None = None
+    locale: str | None = None
+    clock_format: str | None = None
     video_mode: str | None = None
     drm_connector: str | None = None
     drm_mode: str | None = None
@@ -111,6 +122,8 @@ def _settings_for_client(raw: dict | None) -> dict:
     )
     out["seerr_request_mode"] = request_mode
     out["seerr_shared_requests_enabled"] = request_mode == "shared_admin"
+    out["locale"] = i18n.normalize_locale_setting(out.get("locale"))
+    out["clock_format"] = i18n.normalize_clock_format(out.get("clock_format"))
     return out
 
 
@@ -559,6 +572,10 @@ def _update_settings(req: SettingsReq):
             status_code=400,
             detail="YouTube Invidious server is required when Invidious mode is enabled",
         )
+    if "locale" in requested_keys:
+        patch["locale"] = i18n.normalize_locale_setting(patch.get("locale"))
+    if "clock_format" in requested_keys:
+        patch["clock_format"] = i18n.normalize_clock_format(patch.get("clock_format"))
 
     updated = state.update_settings(patch) if hasattr(state, "update_settings") else patch
     previous_seerr_identity = (
@@ -637,6 +654,14 @@ def _update_settings(req: SettingsReq):
         runtime_config.set_value("RELAYTV_DEVICE_NAME", clean_name)
         runtime_config.set_value("RELAYTV_JELLYFIN_DEVICE_NAME", clean_name)
         runtime_config.set_value("RELAYTV_JELLYFIN_CLIENT_NAME", clean_name)
+    if "locale" in requested_keys and updated.get("locale") is not None:
+        runtime_config.set_value(
+            "RELAYTV_LOCALE", i18n.normalize_locale_setting(updated.get("locale"))
+        )
+    if "clock_format" in requested_keys and updated.get("clock_format") is not None:
+        runtime_config.set_value(
+            "RELAYTV_CLOCK_FORMAT", i18n.normalize_clock_format(updated.get("clock_format"))
+        )
     if "drm_connector" in requested_keys and updated.get("drm_connector") is not None:
         runtime_config.set_value("RELAYTV_DRM_CONNECTOR", str(updated.get("drm_connector") or ""))
     if "sub_lang" in requested_keys and updated.get("sub_lang") is not None:
@@ -767,6 +792,10 @@ def _update_settings(req: SettingsReq):
     live_apply_failed: list[str] = []
     if "iptv_enabled" in requested_keys:
         live_applied.append("iptv_enabled")
+    if "locale" in requested_keys:
+        live_applied.append("locale")
+    if "clock_format" in requested_keys:
+        live_applied.append("clock_format")
     live_applied.extend(
         key
         for key in sorted(

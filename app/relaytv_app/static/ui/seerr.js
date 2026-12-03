@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Native, read-only Seerr browser. Request mutations arrive in milestone M4.
+// Native Seerr browser and request actions.
+
+var _t = (typeof _t === 'function') ? _t : function(key, vars, fallback){
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.t === 'function') {
+      const out = api.t(key, vars || undefined);
+      if (typeof out === 'string' && out && out !== key) return out;
+    }
+  } catch (_e) {}
+  return (typeof fallback === 'string') ? fallback : String(key);
+};
 
 let __seerrVisible = false;
 let __seerrEnabled = false;
 let __seerrConfigured = false;
 let __seerrRequestMode = 'disabled';
 let __seerrCallerConnected = false;
+let __seerrLastStatus = null;
 let __seerrSection = 'trending';
 let __seerrQuery = '';
 let __seerrPage = 1;
 let __seerrTotalPages = 1;
+let __seerrTotalResults = 0;
 let __seerrItems = [];
+let __seerrDetailItem = null;
 let __seerrBrowseController = null;
 let __seerrDetailController = null;
 let __seerrRequestSerial = 0;
@@ -21,6 +35,7 @@ let __seerrQuickFlowId = '';
 let __seerrQuickPollTimer = 0;
 let __seerrQuickBusy = false;
 let __seerrQuickSerial = 0;
+let __seerrLocaleBound = false;
 const __SEERR_REQUEST_POLL_MS = 30000;
 const __SEERR_TIMEOUT_MS = 12000;
 
@@ -30,7 +45,7 @@ function _seerrPopulateRequestUsers(select, usersPayload, configuredUserId){
 
   const defaultOption = document.createElement('option');
   defaultOption.value = '';
-  defaultOption.textContent = 'API identity (default)';
+  defaultOption.textContent = _t('settings.api_identity_default', null, 'API identity (default)');
   select.appendChild(defaultOption);
 
   const configuredId = Number(configuredUserId);
@@ -42,7 +57,7 @@ function _seerrPopulateRequestUsers(select, usersPayload, configuredUserId){
     if (!Number.isInteger(id) || id <= 0) return;
     const option = document.createElement('option');
     option.value = String(id);
-    const display = String(user.display_name || user.username || `User ${id}`);
+    const display = String(user.display_name || user.username || _t('browse.seerr.user_fallback', {id}, `User ${id}`));
     const username = String(user.username || '');
     option.textContent = username && username !== display ? `${display} (${username})` : display;
     select.appendChild(option);
@@ -54,7 +69,7 @@ function _seerrPopulateRequestUsers(select, usersPayload, configuredUserId){
   if (selectedId && !selectedIdAvailable) {
     const retainedOption = document.createElement('option');
     retainedOption.value = String(selectedId);
-    retainedOption.textContent = `Configured user #${selectedId} (unavailable)`;
+    retainedOption.textContent = _t('browse.seerr.configured_user_unavailable', {id: selectedId}, `Configured user #${selectedId} (unavailable)`);
     select.appendChild(retainedOption);
   }
   select.value = selectedId ? String(selectedId) : '';
@@ -64,7 +79,7 @@ function _seerrErrorMessage(body, status){
   const detail = body && body.detail;
   if (detail && typeof detail === 'object' && detail.message) return String(detail.message);
   if (typeof detail === 'string') return detail;
-  return `Request failed (HTTP ${status})`;
+  return _t('browse.seerr.request_failed_http', {status}, `Request failed (HTTP ${status})`);
 }
 
 async function _seerrFetchJson(url, controller){
@@ -96,6 +111,7 @@ function _seerrSetLaunchVisible(visible){
 
 function updateSeerrStatus(status){
   const value = status && typeof status === 'object' ? status : {};
+  __seerrLastStatus = value;
   __seerrEnabled = !!value.enabled;
   __seerrConfigured = !!value.configured;
   __seerrRequestMode = ['disabled','shared_admin','caller_session'].includes(value.request_mode) ? value.request_mode : 'disabled';
@@ -113,9 +129,13 @@ function updateSeerrStatus(status){
     connection.classList.toggle('down', showAccount && __seerrEnabled && !ready);
     if (showAccount) {
       const identity = value.caller_identity || {};
-      const name = String(identity.display_name || identity.username || 'Caller');
-      connection.textContent = __seerrCallerConnected ? `${name} · Sign out` : 'Connect account';
-      connection.title = __seerrCallerConnected ? 'Sign out of this browser’s Seerr session' : 'Connect this browser to Seerr';
+      const name = String(identity.display_name || identity.username || _t('browse.seerr.caller_fallback', null, 'Caller'));
+      connection.textContent = __seerrCallerConnected
+        ? _t('browse.seerr.user_sign_out', {name}, `${name} · Sign out`)
+        : _t('browse.seerr.connect_account', null, 'Connect account');
+      connection.title = __seerrCallerConnected
+        ? _t('browse.seerr.sign_out_session_title', null, 'Sign out of this browser’s Seerr session')
+        : _t('browse.seerr.connect_browser_title', null, 'Connect this browser to Seerr');
     } else {
       connection.textContent = '';
       connection.title = '';
@@ -143,13 +163,32 @@ function _seerrCancelPendingSearch(){
   __seerrSearchTimer = 0;
 }
 
+function _seerrStatusPillText(raw, isCard){
+  const norm = String(raw || '').trim().toLowerCase();
+  if (!norm || norm === 'unknown') {
+    return isCard ? _t('browse.seerr.not_requested', null, 'Not requested') : '';
+  }
+  switch (norm) {
+    case 'pending': return _t('browse.seerr.pill_pending', null, 'pending');
+    case 'processing': return _t('browse.seerr.pill_processing', null, 'processing');
+    case 'partially_available': return _t('browse.seerr.pill_partially_available', null, 'partially available');
+    case 'available': return _t('browse.seerr.pill_available', null, 'available');
+    case 'failed': return _t('browse.seerr.pill_failed', null, 'failed');
+    case 'declined': return _t('browse.seerr.pill_declined', null, 'declined');
+    case 'approved': return _t('browse.seerr.pill_approved', null, 'approved');
+    case 'completed': return _t('browse.seerr.pill_completed', null, 'completed');
+    default: return norm.replaceAll('_', ' ');
+  }
+}
+
 function _seerrCard(item){
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'seerrCard';
   const mediaType = String(item.media_type || 'media');
   const mediaId = Number(item.media_id || 0);
-  button.setAttribute('aria-label', `Open ${String(item.title || `${mediaType} ${mediaId}`)}`);
+  const rawLabel = String(item.title || `${mediaType} ${mediaId}`);
+  button.setAttribute('aria-label', _t('browse.seerr.open_item_aria', {title: rawLabel}, `Open ${rawLabel}`));
   if (item.poster_url) {
     const image = document.createElement('img');
     image.className = 'seerrPoster';
@@ -173,15 +212,19 @@ function _seerrCard(item){
   body.className = 'seerrCardBody';
   const title = document.createElement('span');
   title.className = 'seerrCardTitle';
-  title.textContent = String(item.title || `${mediaType === 'tv' ? 'Series' : 'Movie'} #${mediaId}`);
+  title.textContent = String(item.title || (mediaType === 'tv'
+    ? _t('browse.seerr.series_numbered', {id: mediaId}, `Series #${mediaId}`)
+    : _t('browse.seerr.movie_numbered', {id: mediaId}, `Movie #${mediaId}`)));
   const meta = document.createElement('span');
   meta.className = 'seerrCardMeta';
-  meta.textContent = [item.year || '', mediaType === 'tv' ? 'Series' : 'Movie', item.rating ? `★ ${item.rating}` : ''].filter(Boolean).join(' · ');
+  const typeLabel = mediaType === 'tv'
+    ? _t('browse.seerr.type_series', null, 'Series')
+    : _t('browse.seerr.type_movie', null, 'Movie');
+  meta.textContent = [item.year || '', typeLabel, item.rating ? `★ ${item.rating}` : ''].filter(Boolean).join(' · ');
   const state = document.createElement('span');
   state.className = 'seerrState';
   // Upstream's "unknown" means nobody asked for it; say so in human terms.
-  const rawStatus = String(item.status || item.media_status || 'unknown').replaceAll('_', ' ');
-  state.textContent = rawStatus === 'unknown' ? 'Not requested' : rawStatus;
+  state.textContent = _seerrStatusPillText(item.status || item.media_status || 'unknown', true);
   body.append(title, meta, state);
   button.appendChild(body);
   if (mediaId > 0 && (mediaType === 'movie' || mediaType === 'tv')) {
@@ -200,7 +243,9 @@ function _seerrRender(emptyText){
   if (!__seerrItems.length) {
     const empty = document.createElement('div');
     empty.className = 'seerrEmpty';
-    empty.textContent = emptyText || (__seerrQuery ? 'No matching movies or series.' : 'Nothing to show yet.');
+    empty.textContent = emptyText || (__seerrQuery
+      ? _t('browse.seerr.empty_no_matches', null, 'No matching movies or series.')
+      : _t('browse.seerr.empty_nothing_yet', null, 'Nothing to show yet.'));
     grid.appendChild(empty);
   } else {
     __seerrItems.forEach(item => grid.appendChild(_seerrCard(item)));
@@ -217,6 +262,16 @@ function _seerrBrowseUrl(page){
   return `/seerr/discover?section=${encodeURIComponent(__seerrSection)}&page=${page}`;
 }
 
+function _seerrBrowseCountText(total){
+  if (__seerrQuery) {
+    return _t('browse.seerr.result_count', {count: total}, `${total} result${total === 1 ? '' : 's'}`);
+  }
+  if (__seerrSection === 'requests') {
+    return _t('browse.seerr.request_count', {count: total}, `${total} request${total === 1 ? '' : 's'}`);
+  }
+  return '';
+}
+
 async function loadSeerrBrowse(options){
   const append = !!(options && options.append);
   const page = append ? __seerrPage + 1 : 1;
@@ -224,7 +279,7 @@ async function loadSeerrBrowse(options){
   const controller = new AbortController();
   __seerrBrowseController = controller;
   const serial = ++__seerrRequestSerial;
-  _seerrSetStatus(append ? 'Loading more…' : 'Loading…', false);
+  _seerrSetStatus(append ? _t('browse.seerr.loading_more', null, 'Loading more…') : _t('common.loading', null, 'Loading…'), false);
   const more = document.getElementById('seerrMoreBtn');
   if (more) more.disabled = true;
   try {
@@ -237,19 +292,19 @@ async function loadSeerrBrowse(options){
     _seerrRender();
     // The raw upstream total ("10000 results") is noise for browsed sections;
     // counts only mean something for searches and the requests list.
-    const total = Number(payload.total_results || __seerrItems.length);
-    const statusText = __seerrQuery
-      ? `${total} result${total === 1 ? '' : 's'}`
-      : (__seerrSection === 'requests' ? `${total} request${total === 1 ? '' : 's'}` : '');
-    _seerrSetStatus(statusText, false);
+    const total = Number(payload.total_results ?? __seerrItems.length);
+    __seerrTotalResults = total;
+    _seerrSetStatus(_seerrBrowseCountText(total), false);
   } catch (error) {
     if (error && error.name === 'AbortError') return;
     if (serial !== __seerrRequestSerial) return;
     if (!append) {
       __seerrItems = [];
-      _seerrRender(__seerrQuery ? 'Search could not be completed.' : 'Seerr could not be loaded.');
+      _seerrRender(__seerrQuery
+        ? _t('browse.seerr.search_failed_empty', null, 'Search could not be completed.')
+        : _t('browse.seerr.load_failed_empty', null, 'Seerr could not be loaded.'));
     }
-    _seerrSetStatus(error && error.message ? error.message : 'Seerr is unavailable.', true);
+    _seerrSetStatus(error && error.message ? error.message : _t('browse.seerr.unavailable', null, 'Seerr is unavailable.'), true);
   } finally {
     if (__seerrBrowseController === controller) __seerrBrowseController = null;
     if (more) more.disabled = false;
@@ -275,6 +330,7 @@ function _seerrSelectSection(section){
 function _seerrCloseDetailNow(){
   if (__seerrDetailController) __seerrDetailController.abort();
   __seerrDetailController = null;
+  __seerrDetailItem = null;
   const detail = document.getElementById('seerrDetail');
   const backdrop = document.getElementById('seerrDetailBackdrop');
   if (detail) { detail.classList.add('hidden'); detail.setAttribute('aria-hidden', 'true'); detail.replaceChildren(); }
@@ -291,6 +347,7 @@ function closeSeerrDetail(options){
 }
 
 function _seerrRenderDetail(item){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const detail = document.getElementById('seerrDetail');
   if (!detail) return;
   detail.replaceChildren();
@@ -301,23 +358,48 @@ function _seerrRenderDetail(item){
   const copy = document.createElement('div');
   copy.className = 'seerrDetailCopy';
   const close = document.createElement('button');
-  close.type = 'button'; close.className = 'seerrDetailClose'; close.setAttribute('aria-label', 'Close details'); close.textContent = '✕'; close.onclick = () => closeSeerrDetail();
+  close.type = 'button';
+  close.className = 'seerrDetailClose';
+  close.setAttribute('aria-label', tt('browse.seerr.close_details', null, 'Close details'));
+  close.textContent = '✕';
+  close.onclick = () => closeSeerrDetail();
   const title = document.createElement('h2');
-  title.id = 'seerrDetailTitle'; title.textContent = String(item.title || 'Untitled');
+  title.id = 'seerrDetailTitle';
+  title.textContent = String(item.title || tt('browse.seerr.untitled', null, 'Untitled'));
   const meta = document.createElement('div');
   meta.className = 'seerrDetailMeta';
-  meta.textContent = [item.year || '', item.runtime_minutes ? `${item.runtime_minutes} min` : '', item.rating ? `★ ${item.rating}` : '', String(item.media_status || '').replaceAll('_',' ')].filter(Boolean).join(' · ');
+  const statusLabel = typeof _seerrStatusPillText === 'function'
+    ? _seerrStatusPillText(item.media_status || '', false)
+    : String(item.media_status || '').replaceAll('_', ' ');
+  meta.textContent = [
+    item.year || '',
+    item.runtime_minutes ? tt('browse.seerr.runtime_minutes', {minutes: item.runtime_minutes}, `${item.runtime_minutes} min`) : '',
+    item.rating ? `★ ${item.rating}` : '',
+    statusLabel,
+  ].filter(Boolean).join(' · ');
   copy.append(close, title, meta); hero.appendChild(copy);
   const body = document.createElement('div'); body.className = 'seerrDetailBody';
   if (item.tagline) { const tagline = document.createElement('p'); tagline.textContent = String(item.tagline); body.appendChild(tagline); }
-  const overview = document.createElement('p'); overview.className = 'seerrDetailOverview'; overview.textContent = String(item.overview || 'No overview available.'); body.appendChild(overview);
+  const overview = document.createElement('p');
+  overview.className = 'seerrDetailOverview';
+  overview.textContent = String(item.overview || tt('browse.seerr.no_overview', null, 'No overview available.'));
+  body.appendChild(overview);
   const genres = document.createElement('div'); genres.className = 'seerrGenres';
   (Array.isArray(item.genres) ? item.genres : []).forEach(genre => { const pill = document.createElement('span'); pill.className = 'seerrPill'; pill.textContent = String(genre.name || ''); genres.appendChild(pill); });
   body.appendChild(genres);
   if (Array.isArray(item.seasons) && item.seasons.length) {
-    const heading = document.createElement('h3'); heading.textContent = 'Seasons'; body.appendChild(heading);
+    const heading = document.createElement('h3');
+    heading.textContent = tt('browse.seerr.seasons', null, 'Seasons');
+    body.appendChild(heading);
     const seasons = document.createElement('div'); seasons.className = 'seerrSeasons';
-    item.seasons.filter(season => Number(season.season_number) > 0).forEach(season => { const pill = document.createElement('span'); pill.className = 'seerrPill'; pill.textContent = `${String(season.name || `Season ${season.season_number}`)} · ${Number(season.episode_count || 0)} episodes`; seasons.appendChild(pill); });
+    item.seasons.filter(season => Number(season.season_number) > 0).forEach(season => {
+      const pill = document.createElement('span');
+      pill.className = 'seerrPill';
+      const sName = String(season.name || tt('browse.seerr.season_number', {number: season.season_number}, `Season ${season.season_number}`));
+      const epCount = Number(season.episode_count || 0);
+      pill.textContent = tt('browse.seerr.season_with_episodes', {season: sName, count: epCount}, `${sName} · ${epCount} episode${epCount === 1 ? '' : 's'}`);
+      seasons.appendChild(pill);
+    });
     body.appendChild(seasons);
   }
   body.appendChild(_seerrRequestControls(item));
@@ -328,20 +410,16 @@ function _seerrExistingMovieRequestState(item){
   if (!item || item.media_type !== 'movie') return '';
   const requestStatus = String(item.request && item.request.status || '').trim().toLowerCase();
   if (requestStatus === 'declined' || requestStatus === 'failed') return '';
-  const requestLabels = {
-    pending: 'Request pending in Seerr',
-    approved: 'Request approved in Seerr',
-    completed: 'Request completed in Seerr',
-  };
-  if (requestStatus) return requestLabels[requestStatus] || 'Request already exists in Seerr';
+  if (requestStatus === 'pending') return _t('browse.seerr.request_pending', null, 'Request pending in Seerr');
+  if (requestStatus === 'approved') return _t('browse.seerr.request_approved', null, 'Request approved in Seerr');
+  if (requestStatus === 'completed') return _t('browse.seerr.request_completed', null, 'Request completed in Seerr');
+  if (requestStatus) return _t('browse.seerr.request_exists', null, 'Request already exists in Seerr');
   const mediaStatus = String(item.media_status || '').trim().toLowerCase();
-  const mediaLabels = {
-    pending: 'Request pending in Seerr',
-    processing: 'Request processing in Seerr',
-    partially_available: 'Partially available in Seerr',
-    available: 'Available in Seerr',
-  };
-  return mediaLabels[mediaStatus] || '';
+  if (mediaStatus === 'pending') return _t('browse.seerr.request_pending', null, 'Request pending in Seerr');
+  if (mediaStatus === 'processing') return _t('browse.seerr.request_processing', null, 'Request processing in Seerr');
+  if (mediaStatus === 'partially_available') return _t('browse.seerr.partially_available', null, 'Partially available in Seerr');
+  if (mediaStatus === 'available') return _t('browse.seerr.available_in_seerr', null, 'Available in Seerr');
+  return '';
 }
 
 function _seerrRequestControls(item){
@@ -350,22 +428,22 @@ function _seerrRequestControls(item){
   const status = document.createElement('div'); status.className = 'seerrRequestResult'; status.setAttribute('role','status');
   if (item.playback_available) {
     const playback = document.createElement('div'); playback.className = 'seerrRequestButtons';
-    const play = document.createElement('button'); play.type = 'button'; play.className = 'seerrRequestBtn seerrPlaybackBtn'; play.textContent = 'Play'; play.onclick = () => _seerrSubmitPlayback(item, 'play_now', play, status);
-    const queue = document.createElement('button'); queue.type = 'button'; queue.className = 'seerrRequestBtn secondary'; queue.textContent = 'Add to queue'; queue.onclick = () => _seerrSubmitPlayback(item, 'play_last', queue, status);
+    const play = document.createElement('button'); play.type = 'button'; play.className = 'seerrRequestBtn seerrPlaybackBtn'; play.textContent = _t('remote.play', null, 'Play'); play.onclick = () => _seerrSubmitPlayback(item, 'play_now', play, status);
+    const queue = document.createElement('button'); queue.type = 'button'; queue.className = 'seerrRequestBtn secondary'; queue.textContent = _t('queue.add_url', null, 'Add to queue'); queue.onclick = () => _seerrSubmitPlayback(item, 'play_last', queue, status);
     playback.append(play, queue); controls.appendChild(playback);
   }
   if (__seerrRequestMode === 'disabled') {
-    const disabled = document.createElement('span'); disabled.className = 'seerrDisabledAction'; disabled.textContent = 'Requests are disabled by the operator'; controls.append(disabled, status); return controls;
+    const disabled = document.createElement('span'); disabled.className = 'seerrDisabledAction'; disabled.textContent = _t('browse.seerr.requests_disabled_operator', null, 'Requests are disabled by the operator'); controls.append(disabled, status); return controls;
   }
   if (__seerrRequestMode === 'caller_session' && !__seerrCallerConnected) {
-    const connect = document.createElement('button'); connect.type = 'button'; connect.className = 'seerrRequestBtn'; connect.textContent = 'Connect Seerr account'; connect.onclick = () => window.relaytvSeerr.startQuickConnect(); controls.append(connect, status); return controls;
+    const connect = document.createElement('button'); connect.type = 'button'; connect.className = 'seerrRequestBtn'; connect.textContent = _t('browse.seerr.connect_seerr_account', null, 'Connect Seerr account'); connect.onclick = () => window.relaytvSeerr.startQuickConnect(); controls.append(connect, status); return controls;
   }
   if (item.media_type === 'movie') {
     const existingRequest = _seerrExistingMovieRequestState(item);
     if (existingRequest) {
       const existing = document.createElement('span'); existing.className = 'seerrExistingRequest'; existing.textContent = existingRequest; controls.append(existing, status); return controls;
     }
-    const button = document.createElement('button'); button.type = 'button'; button.className = 'seerrRequestBtn'; button.textContent = 'Request movie'; button.onclick = () => _seerrSubmitRequest(item, null, button, status); controls.append(button, status); return controls;
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'seerrRequestBtn'; button.textContent = _t('browse.seerr.request_movie', null, 'Request movie'); button.onclick = () => _seerrSubmitRequest(item, null, button, status); controls.append(button, status); return controls;
   }
   const seasons = (Array.isArray(item.seasons) ? item.seasons : []).filter(season => Number(season.season_number) >= 0);
   if (seasons.length) {
@@ -373,47 +451,60 @@ function _seerrRequestControls(item){
     seasons.forEach(season => {
       const label = document.createElement('label'); label.className = 'seerrSeasonChoice';
       const input = document.createElement('input'); input.type = 'checkbox'; input.value = String(Number(season.season_number));
-      const text = document.createElement('span'); text.textContent = String(season.name || `Season ${season.season_number}`);
+      const text = document.createElement('span'); text.textContent = String(season.name || _t('browse.seerr.season_number', {number: season.season_number}, `Season ${season.season_number}`));
       label.append(input, text); choices.appendChild(label);
     });
     controls.appendChild(choices);
   }
   const actions = document.createElement('div'); actions.className = 'seerrRequestButtons';
-  const selected = document.createElement('button'); selected.type = 'button'; selected.className = 'seerrRequestBtn'; selected.textContent = 'Request selected seasons'; selected.onclick = () => {
+  const selected = document.createElement('button'); selected.type = 'button'; selected.className = 'seerrRequestBtn'; selected.textContent = _t('browse.seerr.request_selected_seasons', null, 'Request selected seasons'); selected.onclick = () => {
     const values = Array.from(controls.querySelectorAll('.seerrSeasonChoice input:checked')).map(input => Number(input.value));
-    if (!values.length) { status.textContent = 'Select at least one season.'; status.classList.add('err'); return; }
+    if (!values.length) { status.textContent = _t('browse.seerr.select_at_least_one_season', null, 'Select at least one season.'); status.classList.add('err'); return; }
     _seerrSubmitRequest(item, values, selected, status);
   };
-  const all = document.createElement('button'); all.type = 'button'; all.className = 'seerrRequestBtn secondary'; all.textContent = 'Request all seasons'; all.onclick = () => _seerrSubmitRequest(item, 'all', all, status);
+  const all = document.createElement('button'); all.type = 'button'; all.className = 'seerrRequestBtn secondary'; all.textContent = _t('browse.seerr.request_all_seasons', null, 'Request all seasons'); all.onclick = () => _seerrSubmitRequest(item, 'all', all, status);
   actions.append(selected, all); controls.append(actions, status); return controls;
 }
 
 async function _seerrSubmitPlayback(item, command, button, status){
-  button.disabled = true; status.classList.remove('err','ok'); status.textContent = command === 'play_now' ? 'Starting playback…' : 'Adding to queue…';
+  button.disabled = true;
+  status.classList.remove('err','ok');
+  status.textContent = command === 'play_now'
+    ? _t('browse.seerr.starting_playback', null, 'Starting playback…')
+    : _t('browse.seerr.adding_to_queue', null, 'Adding to queue…');
   try {
     const response = await fetch('/seerr/playback', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, command})});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     status.classList.add('ok');
-    status.textContent = command === 'play_now' ? 'Playback started on RelayTV.' : (body.queued ? 'Added to the RelayTV queue.' : 'Playback started because the queue was idle.');
+    status.textContent = command === 'play_now'
+      ? _t('browse.seerr.playback_started', null, 'Playback started on RelayTV.')
+      : (body.queued
+        ? _t('browse.seerr.added_to_queue', null, 'Added to the RelayTV queue.')
+        : _t('browse.seerr.playback_started_idle_queue', null, 'Playback started because the queue was idle.'));
   } catch (error) {
-    status.classList.add('err'); status.textContent = error && error.message ? error.message : 'Playback failed.';
+    status.classList.add('err');
+    status.textContent = error && error.message ? error.message : _t('browse.seerr.playback_failed', null, 'Playback failed.');
   } finally {
     button.disabled = false;
   }
 }
 
 async function _seerrSubmitRequest(item, seasons, button, status){
-  button.disabled = true; status.classList.remove('err','ok'); status.textContent = 'Sending request…';
+  button.disabled = true; status.classList.remove('err','ok'); status.textContent = _t('browse.seerr.sending_request', null, 'Sending request…');
   try {
     const response = await fetch('/seerr/requests', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, seasons, is_4k:false})});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     status.classList.add('ok');
-    status.textContent = body.created === false ? 'Nothing new to request.' : 'Request sent to Seerr.';
+    status.textContent = body.created === false
+      ? _t('browse.seerr.nothing_new_to_request', null, 'Nothing new to request.')
+      : _t('browse.seerr.request_sent', null, 'Request sent to Seerr.');
     loadSeerrBrowse({append:false});
   } catch (error) {
-    status.classList.add('err'); status.textContent = error && error.message ? error.message : 'Request failed.'; button.disabled = false;
+    status.classList.add('err');
+    status.textContent = error && error.message ? error.message : _t('browse.seerr.request_failed', null, 'Request failed.');
+    button.disabled = false;
   }
 }
 
@@ -442,7 +533,7 @@ async function startSeerrQuickConnect(){
   const status = document.getElementById('seerrConnectStatus');
   const retry = document.getElementById('seerrConnectRetry');
   if (code) code.textContent = '······';
-  if (status) { status.classList.remove('err','ok'); status.textContent = 'Starting Quick Connect…'; }
+  if (status) { status.classList.remove('err','ok'); status.textContent = _t('browse.seerr.starting_quick_connect', null, 'Starting Quick Connect…'); }
   if (retry) retry.classList.add('hidden');
   _seerrShowConnect(true);
   try {
@@ -451,12 +542,12 @@ async function startSeerrQuickConnect(){
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     if (serial !== __seerrQuickSerial || !__seerrVisible) return;
     __seerrQuickFlowId = String(body.flow_id || '');
-    if (!__seerrQuickFlowId) throw new Error('Seerr did not start Quick Connect.');
+    if (!__seerrQuickFlowId) throw new Error(_t('browse.seerr.quick_connect_not_started', null, 'Seerr did not start Quick Connect.'));
     if (code) code.textContent = String(body.code || '');
-    if (status) status.textContent = 'Waiting for approval in Jellyfin…';
+    if (status) status.textContent = _t('browse.seerr.waiting_for_jellyfin_approval', null, 'Waiting for approval in Jellyfin…');
     __seerrQuickPollTimer = setTimeout(_seerrPollQuickConnect, 1200);
   } catch (error) {
-    if (status) { status.classList.add('err'); status.textContent = error && error.message ? error.message : 'Quick Connect failed.'; }
+    if (status) { status.classList.add('err'); status.textContent = error && error.message ? error.message : _t('browse.seerr.quick_connect_failed', null, 'Quick Connect failed.'); }
     if (retry) retry.classList.remove('hidden');
   }
 }
@@ -477,13 +568,13 @@ async function _seerrPollQuickConnect(){
       __seerrQuickPollTimer = setTimeout(_seerrPollQuickConnect, 2000);
       return;
     }
-    if (status) { status.classList.add('ok'); status.textContent = 'Connected. Loading Seerr…'; }
+    if (status) { status.classList.add('ok'); status.textContent = _t('browse.seerr.connected_loading', null, 'Connected. Loading Seerr…'); }
     __seerrQuickFlowId = '';
     await refreshSeerrStatus();
     setTimeout(() => { _seerrShowConnect(false); _seerrCloseDetailNow(); loadSeerrBrowse({append:false}); }, 450);
   } catch (error) {
     __seerrQuickFlowId = '';
-    if (status) { status.classList.add('err'); status.textContent = error && error.message ? error.message : 'Quick Connect failed.'; }
+    if (status) { status.classList.add('err'); status.textContent = error && error.message ? error.message : _t('browse.seerr.quick_connect_failed', null, 'Quick Connect failed.'); }
     if (retry) retry.classList.remove('hidden');
   } finally {
     __seerrQuickBusy = false;
@@ -493,10 +584,10 @@ async function _seerrPollQuickConnect(){
 async function _seerrAccountAction(){
   if (__seerrRequestMode !== 'caller_session') return;
   if (!__seerrCallerConnected) { startSeerrQuickConnect(); return; }
-  if (!window.confirm('Sign out of Seerr on this browser?')) return;
+  if (!window.confirm(_t('browse.seerr.confirm_sign_out', null, 'Sign out of Seerr on this browser?'))) return;
   try { await fetch('/integrations/seerr/session/logout', {method:'POST'}); } catch (_e) {}
   await refreshSeerrStatus();
-  __seerrItems = []; _seerrRender(); _seerrSetStatus('Connect your Seerr account to browse.', false);
+  __seerrItems = []; _seerrRender(); _seerrSetStatus(_t('browse.seerr.connect_to_browse', null, 'Connect your Seerr account to browse.'), false);
 }
 
 async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
@@ -507,16 +598,19 @@ async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
   if (!detail || !backdrop) return;
   detail.classList.remove('hidden'); detail.setAttribute('aria-hidden', 'false');
   backdrop.classList.remove('hidden'); backdrop.setAttribute('aria-hidden', 'false');
-  detail.textContent = `Loading ${String(fallbackTitle || 'details')}…`;
+  detail.textContent = fallbackTitle
+    ? _t('browse.seerr.loading_named', {title: String(fallbackTitle)}, `Loading ${String(fallbackTitle)}…`)
+    : _t('browse.seerr.loading_details', null, 'Loading details…');
   _uiPushLayer();
   try {
     const item = await _seerrFetchJson(`/seerr/item/${encodeURIComponent(mediaType)}/${Number(mediaId)}`, controller);
     if (__seerrDetailController !== controller || !__seerrVisible) return;
+    __seerrDetailItem = item;
     _seerrRenderDetail(item);
     detail.querySelector('.seerrDetailClose')?.focus();
   } catch (error) {
     if (error && error.name === 'AbortError') return;
-    detail.textContent = error && error.message ? error.message : 'Details unavailable.';
+    detail.textContent = error && error.message ? error.message : _t('browse.seerr.details_unavailable', null, 'Details unavailable.');
   }
 }
 
@@ -558,6 +652,16 @@ function closeSeerrShell(options){
   __seerrLastFocus = null;
 }
 
+function _seerrRerenderOnLocaleChange(){
+  if (__seerrLastStatus) updateSeerrStatus(__seerrLastStatus);
+  if (!__seerrVisible) return;
+  _seerrRender();
+  _seerrSetStatus(_seerrBrowseCountText(__seerrTotalResults), false);
+  if (window.relaytvSeerr.isDetailOpen() && __seerrDetailItem) {
+    _seerrRenderDetail(__seerrDetailItem);
+  }
+}
+
 function bindSeerrUi(){
   document.getElementById('seerrOpenBtn')?.addEventListener('click', openSeerrShell);
   document.getElementById('seerrBackBtn')?.addEventListener('click', () => closeSeerrShell());
@@ -588,6 +692,14 @@ function bindSeerrUi(){
     if (!__seerrVisible || document.visibilityState !== 'visible' || __seerrSection !== 'requests' || __seerrQuery) return;
     loadSeerrBrowse({append:false});
   }, __SEERR_REQUEST_POLL_MS);
+  if (!__seerrLocaleBound) {
+    __seerrLocaleBound = true;
+    try {
+      if (typeof window !== 'undefined' && window && window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
+        window.RelayTVI18n.onChange(_seerrRerenderOnLocaleChange);
+      }
+    } catch (_e) {}
+  }
   refreshSeerrStatus();
 }
 

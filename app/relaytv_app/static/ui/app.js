@@ -1,3 +1,29 @@
+// --- i18n helpers (safe when i18n.js is absent, e.g. in isolated test sandboxes)
+function _t(key, vars, fallback){
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.t === 'function'){
+      const out = api.t(key, vars || undefined);
+      if (typeof out === 'string' && out && out !== key) return out;
+    }
+  } catch(_e) {}
+  return (typeof fallback === 'string') ? fallback : String(key);
+}
+
+// Localized language name for a BCP-47/ISO code; uppercase code when unknown.
+function _langLabel(code){
+  const raw = String(code == null ? '' : code).trim();
+  if (!raw) return '';
+  try {
+    const api = (typeof window !== 'undefined' && window) ? window.RelayTVI18n : null;
+    if (api && typeof api.formatLanguageName === 'function'){
+      const out = api.formatLanguageName(raw);
+      if (typeof out === 'string' && out) return out;
+    }
+  } catch(_e) {}
+  return raw.toUpperCase();
+}
+
 // --- Optional API token support (RELAYTV_API_TOKEN, docs/API.md) -----------
 // When the operator enables the write-endpoint token, browsers must send
 // Authorization: Bearer <token>. The token lives in localStorage and is
@@ -43,7 +69,7 @@
       try { wantsBearer = ((res.headers.get('www-authenticate') || '').toLowerCase().indexOf('bearer') === 0); } catch(_e) {}
       if (wantsBearer){
         promptedThisLoad = true;
-        const entered = window.prompt('This RelayTV server requires an API token for control actions.\nEnter the API token (RELAYTV_API_TOKEN):', '');
+        const entered = window.prompt(_t('errors.api_token_prompt', null, 'This RelayTV server requires an API token for control actions.\nEnter the API token (RELAYTV_API_TOKEN):'), '');
         const v = String(entered || '').trim();
         if (v){
           storeToken(v);
@@ -76,22 +102,54 @@ function _fetchWithTimeout(url, opts, timeoutMs){
 
 // Turn a rejected response into one short line worth showing the user.
 async function _commandErrorDetail(response){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const status = Number(response && response.status) || 0;
-  if (status === 401 || status === 403) return 'Not authorized — check API token';
-  let detail = '';
+  let payload = null;
   try {
-    const payload = await response.json();
-    if (payload && typeof payload === 'object'){
-      detail = String(payload.detail || payload.message || '').trim();
-    }
+    const parsed = await response.json();
+    if (parsed && typeof parsed === 'object') payload = parsed;
   } catch(_e) {}
+  if (payload){
+    const rawCode = payload.error_code
+      || (payload.error && typeof payload.error === 'object' ? payload.error.code : '')
+      || (payload.detail && typeof payload.detail === 'object' ? payload.detail.code : '');
+    const code = String(rawCode || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (code){
+      const key = `errors.${code}`;
+      const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
+        || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
+        || null;
+      if (api && typeof api.t === 'function'){
+        try {
+          const translated = api.t(key);
+          if (typeof translated === 'string' && translated && translated !== key){
+            return translated.replace(/\s+/g, ' ').trim().slice(0, 120);
+          }
+        } catch(_e) {}
+      }
+    }
+  }
+  if (status === 401 || status === 403) return _tt('errors.not_authorized', null, 'Not authorized — check API token');
+  let detail = '';
+  if (payload){
+    if (typeof payload.detail === 'string'){
+      detail = payload.detail;
+    } else if (payload.detail && typeof payload.detail === 'object' && typeof payload.detail.message === 'string'){
+      detail = payload.detail.message;
+    } else if (payload.error && typeof payload.error === 'object' && typeof payload.error.message === 'string'){
+      detail = payload.error.message;
+    } else if (typeof payload.message === 'string'){
+      detail = payload.message;
+    }
+  }
   // Collapse to a single short line: it goes in a one-line badge, and the
   // server's detail is free text we do not control the length of.
   detail = detail.replace(/\s+/g, ' ').trim().slice(0, 120);
-  return detail || `Command failed (HTTP ${status || '?'})`;
+  return detail || _tt('errors.command_failed_http', {status: status || '?'}, `Command failed (HTTP ${status || '?'})`);
 }
 
 async function post(path, body, postOpts) {
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const opts = {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
@@ -119,7 +177,7 @@ async function post(path, body, postOpts) {
   }
 
   if (unreachable || !response){
-    _connSignal(false, {sticky: true, message: 'Command failed — check connection'});
+    _connSignal(false, {sticky: true, message: _tt('errors.command_failed_connection', null, 'Command failed — check connection')});
     refresh().catch(() => null);
     return {ok: false, status: 0, detail: 'unreachable', reached: false};
   }
@@ -228,24 +286,24 @@ async function pasteIntoAddUrl(){
   let clip = '';
   let blockedReason = '';
   if (!window.isSecureContext) {
-    blockedReason = 'Paste unavailable here. Use HTTPS/localhost (secure context) to access clipboard.';
+    blockedReason = _t('link.paste_unavailable_secure', null, 'Paste unavailable here. Use HTTPS/localhost (secure context) to access clipboard.');
   } else if (!navigator.clipboard || !navigator.clipboard.readText) {
-    blockedReason = 'Paste unavailable in this browser/runtime (Clipboard API not exposed).';
+    blockedReason = _t('link.paste_unavailable_browser', null, 'Paste unavailable in this browser/runtime (Clipboard API not exposed).');
   } else {
     try {
       clip = (await navigator.clipboard.readText()) || '';
     } catch (_e) {
-      blockedReason = 'Clipboard access blocked. Allow clipboard permissions and retry.';
+      blockedReason = _t('link.clipboard_blocked', null, 'Clipboard access blocked. Allow clipboard permissions and retry.');
     }
   }
   if (clip) {
     inp.value = normalizeUrl(clip);
     window.RelayTVPlaylistQueue?.update();
-    _setAddHelper('Pasted from clipboard.', 'ok');
+    _setAddHelper(_t('link.pasted', null, 'Pasted from clipboard.'), 'ok');
   } else if (blockedReason) {
     _setAddHelper(blockedReason, 'err');
   } else {
-    _setAddHelper('Clipboard is empty.', '');
+    _setAddHelper(_t('link.clipboard_empty', null, 'Clipboard is empty.'), '');
   }
   inp.focus();
   inp.select();
@@ -257,6 +315,7 @@ async function pasteIntoAddUrl(){
 let addUrlSubmitting = false;
 
 async function submitAddUrl(mode){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (addUrlSubmitting) return;
   const inp = document.getElementById('addUrlInput');
   if (!inp) return;
@@ -267,7 +326,7 @@ async function submitAddUrl(mode){
     return;
   }
   if (!looksLikeUrl(url)) {
-    const invalidMsg = 'Please enter a valid URL (starting with http(s)://, rtsp(s)://, or www.)';
+    const invalidMsg = _tt('link.invalid_url', null, 'Please enter a valid URL (starting with http(s)://, rtsp(s)://, or www.)');
     if (typeof _setAddHelper === 'function') _setAddHelper(invalidMsg, 'err');
     alert(invalidMsg);
     inp.focus();
@@ -282,7 +341,7 @@ async function submitAddUrl(mode){
     // Keep the modal open when the server refused, so the link is still there
     // to retry or correct. Closing it used to look exactly like success.
     if (result && result.ok === false){
-      _setAddHelper(result.detail || 'Could not add that link.', 'err');
+      _setAddHelper(result.detail || _tt('link.add_failed', null, 'Could not add that link.'), 'err');
       return;
     }
     closeAddUrl();
@@ -349,7 +408,7 @@ async function submitNotificationToast(){
   const title = String(titleEl?.value || '').trim();
   const text = String(textEl?.value || '').trim();
   if (!text) {
-    _setNotifyHelper('Enter notification text first.', 'err');
+    _setNotifyHelper(_t('notify.enter_text', null, 'Enter notification text first.'), 'err');
     if (textEl) textEl.focus();
     return;
   }
@@ -361,7 +420,7 @@ async function submitNotificationToast(){
   if (title) payload.title = title;
   try {
     if (sendBtn) sendBtn.disabled = true;
-    _setNotifyHelper('Sending…', '');
+    _setNotifyHelper(_t('notify.sending', null, 'Sending…'), '');
     const file = imageEl && imageEl.files && imageEl.files.length ? imageEl.files[0] : null;
     const imageUrl = file ? await readNotifyImageDataUrl(file) : String(imageUrlEl?.value || '').trim();
     if (imageUrl) {
@@ -384,11 +443,11 @@ async function submitNotificationToast(){
       } catch(_e) {}
       throw new Error(detail || `Notification failed (${r.status})`);
     }
-    _setNotifyHelper('Notification sent.', 'ok');
+    _setNotifyHelper(_t('notify.sent', null, 'Notification sent.'), 'ok');
     if (imageEl) imageEl.value = '';
     if (imageUrlEl) imageUrlEl.value = '';
   } catch (e) {
-    _setNotifyHelper(e && e.message ? e.message : 'Notification failed.', 'err');
+    _setNotifyHelper(e && e.message ? e.message : _t('notify.failed', null, 'Notification failed.'), 'err');
   } finally {
     if (sendBtn) sendBtn.disabled = false;
   }
@@ -550,7 +609,7 @@ function _connSignal(ok, opts){
   if (o.sticky) __connBadgeStickyUntil = Date.now() + 2500;
   if (__connFailStreak >= 2 || o.sticky){
     if (badge){
-      badge.textContent = o.message || 'Reconnecting…';
+      badge.textContent = o.message || _t('header.reconnecting', null, 'Reconnecting…');
       badge.classList.remove('cmdErr');
       badge.classList.remove('hidden');
     }
@@ -568,7 +627,7 @@ function _commandRejected(message){
   __connBadgeStickyUntil = Date.now() + 3500;
   const badge = document.getElementById('connBadge');
   if (!badge) return;
-  badge.textContent = String(message || 'Command rejected');
+  badge.textContent = String(message || _t('errors.command_rejected', null, 'Command rejected'));
   badge.classList.add('cmdErr');
   badge.classList.remove('hidden');
 }
@@ -1022,21 +1081,25 @@ function _isNowPlayingLive(np){
 }
 
 function _labelNowAudioLanguage(np){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const lang = String(
     (np && (np.jellyfin_audio_language || np.audio_language)) || ''
   ).trim();
-  if (!lang) return 'Audio';
-  return `Audio: ${lang.toUpperCase()}`;
+  if (!lang) return _tt('remote.audio', null, 'Audio');
+  return _tt('remote.audio_with_language', {language: _ll(lang)}, `Audio: ${_ll(lang)}`);
 }
 
 function _labelNowSubtitleLanguage(np){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const idx = String((np && np.jellyfin_subtitle_stream_index) || '').trim();
   const lang = String(
     (np && (np.jellyfin_subtitle_language || np.subtitle_language)) || ''
   ).trim();
-  if (idx === '-1' || lang.toLowerCase() === 'off') return 'Subs: Off';
-  if (!lang) return 'Subs';
-  return `Subs: ${lang.toUpperCase()}`;
+  if (idx === '-1' || lang.toLowerCase() === 'off') return _tt('remote.subs_off', null, 'Subs: Off');
+  if (!lang) return _tt('remote.subs', null, 'Subs');
+  return _tt('remote.subs_with_language', {language: _ll(lang)}, `Subs: ${_ll(lang)}`);
 }
 
 function _renderNowLanguageButton(st, np, hasNow){
@@ -1201,7 +1264,7 @@ function _updatePreviewTime(pct){
     if (!dvr || !dvr.seekable || dvr.live_edge == null || dvr.buffer_start == null) return;
     const target = dvr.buffer_start + pct * (dvr.live_edge - dvr.buffer_start);
     const delay = Math.max(0, dvr.live_edge - target);
-    posEl.textContent = (delay < 3 || pct >= 0.98) ? 'LIVE' : ('-' + fmtTime(delay));
+    posEl.textContent = (delay < 3 || pct >= 0.98) ? _t('remote.live_badge', null, 'LIVE') : ('-' + fmtTime(delay));
     return;
   }
   const dur = __lastStatus.duration;
@@ -1324,6 +1387,7 @@ async function qRemove(index, queueId){
 }
 
 async function qPlayNow(index, queueId){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   try {
     const request = {index};
     if (queueId) request.queue_id = String(queueId);
@@ -1332,13 +1396,13 @@ async function qPlayNow(index, queueId){
     try { payload = await res.json(); } catch(_) {}
     if (!res.ok) {
       console.warn('queue/play failed', res.status, payload);
-      _showToast((payload && payload.detail) ? String(payload.detail) : 'Could not play that item', {kind:'warn'});
+      _showToast((payload && payload.detail) ? String(payload.detail) : _tt('errors.queue_play_failed', null, 'Could not play that item'), {kind:'warn'});
     } else {
       _applyQueueSnapshot(payload);
     }
   } catch (e) {
     console.warn('queue/play error', e);
-    _showToast('Could not play that item', {kind:'warn'});
+    _showToast(_tt('errors.queue_play_failed', null, 'Could not play that item'), {kind:'warn'});
   }
   await refresh();
 }
@@ -1379,13 +1443,13 @@ function openQueueMenu(index, item, anchor){
   const menu = document.createElement('div');
   menu.className = 'qPopMenu';
   menu.setAttribute('role', 'menu');
-  menu.setAttribute('aria-label', 'Queue item actions');
+  menu.setAttribute('aria-label', _t('queue.item_actions_menu', null, 'Queue item actions'));
   const queueId = String((item && item.queue_id) || '');
-  menu.appendChild(_queueMenuItem('Play now', 'M8 5.5v13l11-6.5z', () => qPlayNow(index, queueId)));
-  menu.appendChild(_queueMenuItem('Send to device', 'M4 12h13m0 0-4.5-4.5M17 12l-4.5 4.5M20 5v14', () => {
+  menu.appendChild(_queueMenuItem(_t('queue.play_now', null, 'Play now'), 'M8 5.5v13l11-6.5z', () => qPlayNow(index, queueId)));
+  menu.appendChild(_queueMenuItem(_t('queue.send_to_device', null, 'Send to device'), 'M4 12h13m0 0-4.5-4.5M17 12l-4.5 4.5M20 5v14', () => {
     if (window.relaytvPeers) window.relaytvPeers.open({index, queueId, title: (item && (item.title || item.url)) || ''});
   }));
-  menu.appendChild(_queueMenuItem('Remove', 'M5 7h14M10 7V5h4v2m-7 0 1 12h8l1-12', () => qSoftRemove(index, queueId), 'danger'));
+  menu.appendChild(_queueMenuItem(_t('common.remove', null, 'Remove'), 'M5 7h14M10 7V5h4v2m-7 0 1 12h8l1-12', () => qSoftRemove(index, queueId), 'danger'));
 
   document.body.appendChild(backdrop);
   document.body.appendChild(menu);
@@ -1467,8 +1531,9 @@ function _flushPendingRemove(){
 }
 
 function qSoftRemove(index, queueId){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (__removeFlushPromise) {
-    _showToast('Finishing the previous removal…', {duration: 2500});
+    _showToast(_tt('queue.finishing_removal', null, 'Finishing the previous removal…'), {duration: 2500});
     return;
   }
   if (__pendingRemove) {
@@ -1476,7 +1541,7 @@ function qSoftRemove(index, queueId){
     // The selected index came from the pre-removal queue. Do not reuse it
     // after the first request shifts the server-side indexes; the refreshed
     // queue will expose a safe target for the user's next action.
-    _showToast('Previous removal saved — select Remove again', {duration: 3000});
+    _showToast(_tt('queue.previous_removal_saved', null, 'Previous removal saved — select Remove again'), {duration: 3000});
     return;
   }
   const tile = document.querySelector(`.qTile[data-index="${index}"]`);
@@ -1488,8 +1553,8 @@ function qSoftRemove(index, queueId){
     if (pending) _commitPendingRemove(pending);
   }, 6000);
   __pendingRemove = { index, queueId: String(queueId || ''), timer };
-  _showToast('Removed from queue', {
-    actionLabel: 'Undo',
+  _showToast(_tt('queue.removed_undo', null, 'Removed from queue'), {
+    actionLabel: _tt('common.undo', null, 'Undo'),
     duration: 6000,
     onAction: () => {
       if (__pendingRemove) clearTimeout(__pendingRemove.timer);
@@ -1594,7 +1659,7 @@ function renderStatus(st) {
   else __nowLastShownNp = null;
   const fav = hasNow ? faviconUrl(np) : '/pwa/brand/logo.svg';
   picon.innerHTML = fav ? `<img src="${fav}" alt="" />` : '🎞️';
-  document.getElementById('now').textContent = hasNow ? (np.title || 'Now Playing') : 'Ready';
+  document.getElementById('now').textContent = hasNow ? (np.title || _t('remote.now_playing', null, 'Now Playing')) : _t('remote.ready', null, 'Ready');
   document.getElementById('nowSub').textContent = hasNow ? (displaySub(np) || '') : '';
   if (picon) picon.classList.toggle('hidden', !hasNow);
   _renderNowLanguageButton(st, np, hasNow);
@@ -1633,10 +1698,10 @@ function renderStatus(st) {
   }
   const stateTag = document.getElementById('nowStateTag');
   if (stateTag) {
-    let tagText = paused ? 'Paused' : (ended ? 'Ended' : 'Live');
+    let tagText = paused ? _t('remote.paused', null, 'Paused') : (ended ? _t('remote.ended', null, 'Ended') : _t('remote.live', null, 'Live'));
     if (liveNow && !paused && dvr && !dvrAtLive) {
-      tagText = 'DVR -' + fmtTime(dvrDelay);
-      stateTag.title = 'Rewound from live — click to return to live';
+      tagText = _t('remote.dvr_behind', {time: fmtTime(dvrDelay)}, 'DVR -' + fmtTime(dvrDelay));
+      stateTag.title = _t('remote.return_to_live', null, 'Rewound from live — click to return to live');
       stateTag.onclick = async (e) => {
         try { if (e) e.preventDefault(); } catch(_){}
         await post('/playback/live');
@@ -1662,10 +1727,10 @@ function renderStatus(st) {
   if (liveNow) {
     if (dvr && !dvrAtLive) {
       posTxt = '-' + fmtTime(dvrDelay);
-      durTxt = 'Live -' + fmtTime(dvrDelay);
+      durTxt = _t('remote.live_behind', {time: fmtTime(dvrDelay)}, 'Live -' + fmtTime(dvrDelay));
     } else {
-      posTxt = 'LIVE';
-      durTxt = paused ? 'Paused' : 'Streaming';
+      posTxt = _t('remote.live_badge', null, 'LIVE');
+      durTxt = paused ? _t('remote.paused', null, 'Paused') : _t('remote.streaming', null, 'Streaming');
     }
   } else {
     posTxt = fmtTime((ended && st.position == null && resumePos != null) ? resumePos : st.position);
@@ -1679,10 +1744,10 @@ function renderStatus(st) {
   if (progressEl) {
     if (liveNow) {
       const seekable = !!(dvr && dvr.seekable);
-      progressEl.title = seekable ? (dvrAtLive ? 'Live stream (Drag to rewind DVR)' : 'DVR rewound (Drag to seek or tap to return)') : 'Live stream';
+      progressEl.title = seekable ? (dvrAtLive ? _t('remote.progress_live_dvr', null, 'Live stream (Drag to rewind DVR)') : _t('remote.progress_dvr_rewound', null, 'DVR rewound (Drag to seek or tap to return)')) : _t('remote.progress_live', null, 'Live stream');
       progressEl.setAttribute('aria-disabled', seekable ? 'false' : 'true');
     } else {
-      progressEl.title = 'Drag to seek (or tap)';
+      progressEl.title = _t('remote.drag_to_seek_or_tap', null, 'Drag to seek (or tap)');
       progressEl.setAttribute('aria-disabled', 'false');
     }
   }
@@ -1693,14 +1758,14 @@ function renderStatus(st) {
   if (mb){
     mb.classList.toggle('muted', mute);
     const muteLbl = mb.querySelector('.rLabel');
-    if (muteLbl) muteLbl.textContent = mute ? 'Unmute' : 'Mute';
+    if (muteLbl) muteLbl.textContent = mute ? _t('remote.unmute', null, 'Unmute') : _t('remote.mute', null, 'Mute');
   }
   const ppb = document.getElementById('playPauseBtn');
   if (ppb) {
     ppb.classList.toggle('isPlaying', !!st.playing && !st.paused);
     // In the ended state the button resumes the closed session; say so.
     const ppLbl = ppb.querySelector('.rLabel');
-    if (ppLbl) ppLbl.textContent = ended ? 'Resume' : 'Play/Pause';
+    if (ppLbl) ppLbl.textContent = ended ? _t('remote.resume', null, 'Resume') : _t('remote.play_pause', null, 'Play/Pause');
   }
   const qCount = document.getElementById('queueCount');
   if (qCount) qCount.textContent = String(st.queue_length || 0);
@@ -1804,7 +1869,7 @@ function renderStatus(st) {
       <svg class="qGrip" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
         <path d="M8 6h8M8 12h8M8 18h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
       </svg>`;
-    handle.title = 'Drag to reorder';
+    handle.title = _t('queue.drag_to_reorder', null, 'Drag to reorder');
 
     const body = document.createElement('div');
     body.className = 'qBody';
@@ -1826,7 +1891,7 @@ function renderStatus(st) {
     if (item && item.available === false){
       const tag = document.createElement('span');
       tag.className = 'qUnavailTag';
-      tag.textContent = 'unavailable';
+      tag.textContent = _t('queue.unavailable', null, 'unavailable');
       chan.appendChild(tag);
     }
 
@@ -1838,8 +1903,8 @@ function renderStatus(st) {
     const menuBtn = document.createElement('button');
     menuBtn.className = 'qMenuBtn';
     menuBtn.type = 'button';
-    menuBtn.title = 'Item actions';
-    menuBtn.setAttribute('aria-label', 'Item actions');
+    menuBtn.title = _t('queue.item_actions', null, 'Item actions');
+    menuBtn.setAttribute('aria-label', _t('queue.item_actions', null, 'Item actions'));
     menuBtn.setAttribute('aria-haspopup', 'menu');
     menuBtn.textContent = '⋯';
     menuBtn.onclick = () => openQueueMenu(idx, item, menuBtn);
@@ -2296,11 +2361,12 @@ function bindHeaderMenu(){
 }
 
 function _syncAndroidBrandAriaLabel(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (!document.documentElement || !document.documentElement.classList || !document.documentElement.classList.contains('android-app')) return;
   const hdrBrand = document.getElementById('hdrBrand');
   if (!hdrBrand) return;
   const brandName = String(document.getElementById('appBrandName')?.textContent || '').trim();
-  hdrBrand.setAttribute('aria-label', brandName ? `${brandName} — Switch RelayTV server` : 'Switch RelayTV server');
+  hdrBrand.setAttribute('aria-label', brandName ? _tt('header.switch_server_named', {name: brandName}, `${brandName} — Switch RelayTV server`) : _tt('header.switch_server_aria', null, 'Switch RelayTV server'));
 }
 
 function bindAndroidBridge(){
@@ -2381,8 +2447,13 @@ function _fmtTsFull(ts){
 
 function _uploadBadge(item){
   if (!item || String(item.provider || '').trim().toLowerCase() !== 'upload') return '';
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const unavailable = item.available === false;
-  return `<span class="mediaBadge${unavailable ? ' unavailable' : ''}">${unavailable ? 'Removed' : 'Uploaded'}</span>`;
+  const label = unavailable
+    ? _tt('history.badge_removed', null, 'Removed')
+    : _tt('history.badge_uploaded', null, 'Uploaded');
+  const safeLabel = String(label || '').replace(/[&<>'"]/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
+  return `<span class="mediaBadge${unavailable ? ' unavailable' : ''}">${safeLabel}</span>`;
 }
 
 function openHistory(){
@@ -2415,7 +2486,7 @@ async function renderHistory(){
   if (!items.length){
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No history yet.';
+    empty.textContent = _t('history.empty', null, 'No history yet.');
     list.appendChild(empty);
     return;
   }
@@ -2487,18 +2558,18 @@ async function renderHistory(){
     if (it.completed === true){
       const t = document.createElement('span');
       t.className = 'histTag done';
-      t.textContent = 'Completed';
+      t.textContent = _t('history.completed', null, 'Completed');
       tags.appendChild(t);
     } else if (Number.isFinite(resumePos) && resumePos > 0){
       const t = document.createElement('span');
       t.className = 'histTag resume';
-      t.textContent = `Resume ${fmtTime(resumePos)}`;
+      t.textContent = _t('history.resume_at', {time: fmtTime(resumePos)}, `Resume ${fmtTime(resumePos)}`);
       tags.appendChild(t);
     }
     if (!available){
       const t = document.createElement('span');
       t.className = 'histTag gone';
-      t.textContent = 'Upload removed';
+      t.textContent = _t('history.upload_removed', null, 'Upload removed');
       tags.appendChild(t);
     }
 
@@ -2507,7 +2578,7 @@ async function renderHistory(){
 
     const play = document.createElement('button');
     play.className = 'histPlayBtn';
-    play.textContent = 'Play';
+    play.textContent = _t('remote.play', null, 'Play');
     play.disabled = !available;
     play.onclick = async () => {
       if (!available) return;
@@ -2518,7 +2589,7 @@ async function renderHistory(){
 
     const queue = document.createElement('button');
     queue.className = 'histQueueBtn';
-    queue.textContent = 'Queue';
+    queue.textContent = _t('link.queue', null, 'Queue');
     queue.disabled = !available;
     queue.onclick = async () => {
       if (!available) return;
@@ -2556,19 +2627,19 @@ function bindHistoryUi(){
     if (clearBtn.dataset.armed !== '1') {
       clearBtn.dataset.armed = '1';
       clearBtn.dataset.label = clearBtn.textContent;
-      clearBtn.textContent = 'Clear all?';
+      clearBtn.textContent = _t('history.clear_all_confirm', null, 'Clear all?');
       clearBtn.classList.add('armed');
       setTimeout(() => {
         if (clearBtn.dataset.armed === '1') {
           delete clearBtn.dataset.armed;
-          clearBtn.textContent = clearBtn.dataset.label || 'Clear';
+          clearBtn.textContent = clearBtn.dataset.label || _t('common.clear', null, 'Clear');
           clearBtn.classList.remove('armed');
         }
       }, 3500);
       return;
     }
     delete clearBtn.dataset.armed;
-    clearBtn.textContent = clearBtn.dataset.label || 'Clear';
+    clearBtn.textContent = clearBtn.dataset.label || _t('common.clear', null, 'Clear');
     clearBtn.classList.remove('armed');
     await fetch('/history/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body: '{}'});
     await renderHistory();
@@ -2606,9 +2677,9 @@ async function loadAboutInfo(force){
   const now = Date.now();
   if (!force && __aboutInfoLoadedAt && (now - __aboutInfoLoadedAt) < 300000) return;
   __aboutInfoLoadedAt = now;
-  _aboutSetText('aboutVersionValue', 'Loading…');
-  _aboutSetText('aboutRevisionValue', 'Loading…');
-  _aboutSetUpdateState('Checking…', '');
+  _aboutSetText('aboutVersionValue', _t('common.loading', null, 'Loading…'));
+  _aboutSetText('aboutRevisionValue', _t('common.loading', null, 'Loading…'));
+  _aboutSetUpdateState(_t('about.checking', null, 'Checking…'), '');
   try {
     const r = await fetch('/app/info', {cache:'no-store'});
     if (!r.ok) throw new Error('status ' + r.status);
@@ -2627,19 +2698,19 @@ async function loadAboutInfo(force){
     const latestUrl = String(latest.html_url || info.releases_url || '').trim();
     _aboutSetHref('aboutReleaseLink', latestUrl || String(info.releases_url || 'https://github.com/mcgeezy/relaytv/releases'));
     const releaseSub = document.getElementById('aboutReleaseLinkSub');
-    if (releaseSub && latestTag) releaseSub.textContent = `Latest published release: ${latestTag}`;
+    if (releaseSub && latestTag) releaseSub.textContent = _t('about.latest_published', {tag: latestTag}, `Latest published release: ${latestTag}`);
     if (info.update_available === true) {
-      _aboutSetUpdateState(`Update available${latestTag ? `: ${latestTag}` : ''}`, 'warn');
+      _aboutSetUpdateState(latestTag ? _t('about.update_available_tag', {tag: latestTag}, `Update available: ${latestTag}`) : _t('about.update_available', null, 'Update available'), 'warn');
     } else if (info.update_available === false) {
-      _aboutSetUpdateState(`Up to date${latestTag ? ` (${latestTag})` : ''}`, 'ok');
+      _aboutSetUpdateState(latestTag ? _t('about.up_to_date_tag', {tag: latestTag}, `Up to date (${latestTag})`) : _t('about.up_to_date', null, 'Up to date'), 'ok');
     } else {
       const reason = String(info.update_check_error || '').trim();
-      _aboutSetUpdateState(reason === 'disabled' ? 'Update check disabled' : 'Update status unavailable', reason === 'disabled' ? '' : 'err');
+      _aboutSetUpdateState(reason === 'disabled' ? _t('about.update_check_disabled', null, 'Update check disabled') : _t('about.update_status_unavailable', null, 'Update status unavailable'), reason === 'disabled' ? '' : 'err');
     }
   } catch (_e) {
-    _aboutSetText('aboutVersionValue', 'Unavailable');
-    _aboutSetText('aboutRevisionValue', 'Unavailable');
-    _aboutSetUpdateState('Update status unavailable', 'err');
+    _aboutSetText('aboutVersionValue', _t('common.unavailable', null, 'Unavailable'));
+    _aboutSetText('aboutRevisionValue', _t('common.unavailable', null, 'Unavailable'));
+    _aboutSetUpdateState(_t('about.update_status_unavailable', null, 'Update status unavailable'), 'err');
   }
 }
 
@@ -2700,6 +2771,8 @@ async function _fetchNowLanguageOptions(refresh){
 }
 
 function _renderNowLanguageOptions(optionsBody){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const list = document.getElementById('langList');
   const cur = document.getElementById('langCurrent');
   const msg = document.getElementById('langMsg');
@@ -2711,13 +2784,13 @@ function _renderNowLanguageOptions(optionsBody){
   const currentLang = String(optionsBody.current_audio_language || '').trim();
   const currentIdx = optionsBody.current_audio_stream_index;
   const currentIdxText = (currentIdx === 0 || Number.isInteger(currentIdx)) ? String(currentIdx) : '--';
-  cur.textContent = currentLang ? `Current: ${currentLang.toUpperCase()} (#${currentIdxText})` : `Current audio track: #${currentIdxText}`;
+  cur.textContent = currentLang ? _tt('tracks.current_language', {language: _ll(currentLang), index: currentIdxText}, `Current: ${_ll(currentLang)} (#${currentIdxText})`) : _tt('tracks.current_audio_track', {index: currentIdxText}, `Current audio track: #${currentIdxText}`);
 
   const rows = Array.isArray(optionsBody.options) ? optionsBody.options : [];
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No alternate audio streams were reported for this item.';
+    empty.textContent = _tt('tracks.no_audio_streams', null, 'No alternate audio streams were reported for this item.');
     list.appendChild(empty);
     return;
   }
@@ -2731,13 +2804,13 @@ function _renderNowLanguageOptions(optionsBody){
     const lang = String((row && row.language) || '').trim();
     const display = String((row && row.display) || '').trim();
     const suffix = [];
-    if (row && row.is_default) suffix.push('default');
-    if (row && row.is_current) suffix.push('active');
+    if (row && row.is_default) suffix.push(_tt('tracks.default', null, 'default'));
+    if (row && row.is_current) suffix.push(_tt('tracks.active', null, 'active'));
     const idxSpan = document.createElement('span');
     idxSpan.className = 'langOptIdx';
     idxSpan.textContent = `#${idx}`;
     const labelSpan = document.createElement('span');
-    labelSpan.textContent = `${lang ? lang.toUpperCase() : 'Unknown language'}${display ? ` — ${display}` : ''}`;
+    labelSpan.textContent = `${lang ? _ll(lang) : _tt('tracks.unknown_language', null, 'Unknown language')}${display ? ` — ${display}` : ''}`;
     const metaSpan = document.createElement('span');
     metaSpan.className = 'langOptMeta';
     metaSpan.textContent = suffix.join(' · ');
@@ -2748,7 +2821,7 @@ function _renderNowLanguageOptions(optionsBody){
     btn.onclick = async () => {
       const oldText = btn.textContent || '';
       btn.disabled = true;
-      btn.textContent = `Switching to #${idx}…`;
+      btn.textContent = _tt('tracks.switching_to', {index: idx}, `Switching to #${idx}…`);
       try {
         const r = await fetch('/jellyfin/audio/select', {
           method:'POST',
@@ -2763,8 +2836,8 @@ function _renderNowLanguageOptions(optionsBody){
         msg.classList.add('ok');
         const switchedLang = String((b && b.current_audio_language) || '').trim();
         msg.textContent = switchedLang
-          ? `Audio switched to ${switchedLang.toUpperCase()}.`
-          : `Audio switched to track #${idx}.`;
+          ? _tt('tracks.audio_switched_language', {language: _ll(switchedLang)}, `Audio switched to ${_ll(switchedLang)}.`)
+          : _tt('tracks.audio_switched_track', {index: idx}, `Audio switched to track #${idx}.`);
         await refresh();
         const latest = await _fetchNowLanguageOptions(false);
         _renderNowLanguageOptions(latest);
@@ -2773,7 +2846,7 @@ function _renderNowLanguageOptions(optionsBody){
         btn.textContent = oldText;
         msg.classList.remove('ok');
         msg.classList.add('err');
-        msg.textContent = `Switch failed: ${e && e.message ? e.message : e}`;
+        msg.textContent = _tt('tracks.switch_failed', {error: (e && e.message ? e.message : e)}, `Switch failed: ${e && e.message ? e.message : e}`);
       }
     };
     list.appendChild(btn);
@@ -2794,7 +2867,7 @@ async function openNowLanguageModal(){
     msg.classList.remove('ok', 'err');
     msg.textContent = '';
   }
-  cur.textContent = 'Loading audio tracks…';
+  cur.textContent = _t('tracks.loading_audio_tracks', null, 'Loading audio tracks…');
   list.innerHTML = '';
   try {
     const optionsBody = await _fetchNowLanguageOptions(false);
@@ -2802,7 +2875,7 @@ async function openNowLanguageModal(){
   } catch (e) {
     if (msg) {
       msg.classList.add('err');
-      msg.textContent = `Audio tracks unavailable: ${e && e.message ? e.message : e}`;
+      msg.textContent = _t('tracks.audio_unavailable', {error: (e && e.message ? e.message : e)}, `Audio tracks unavailable: ${e && e.message ? e.message : e}`);
     }
   }
 }
@@ -2844,6 +2917,8 @@ async function _fetchNowSubtitleOptions(refresh){
 }
 
 function _renderNowSubtitleOptions(optionsBody){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const _ll = (typeof _langLabel === 'function') ? _langLabel : (c) => String(c == null ? '' : c).trim().toUpperCase();
   const list = document.getElementById('subLangList');
   const cur = document.getElementById('subLangCurrent');
   const msg = document.getElementById('subLangMsg');
@@ -2859,14 +2934,14 @@ function _renderNowSubtitleOptions(optionsBody){
     ? 'Off'
     : ((currentIdx === 0 || Number.isInteger(currentIdx)) ? String(currentIdx) : '--');
   cur.textContent = currentOff
-    ? 'Current: Off'
-    : (currentLang ? `Current: ${currentLang.toUpperCase()} (#${currentIdxText})` : `Current subtitle track: #${currentIdxText}`);
+    ? _tt('tracks.current_off', null, 'Current: Off')
+    : (currentLang ? _tt('tracks.current_language', {language: _ll(currentLang), index: currentIdxText}, `Current: ${_ll(currentLang)} (#${currentIdxText})`) : _tt('tracks.current_subtitle_track', {index: currentIdxText}, `Current subtitle track: #${currentIdxText}`));
 
   const rows = Array.isArray(optionsBody.options) ? optionsBody.options : [];
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No subtitle streams were reported for this item.';
+    empty.textContent = _tt('tracks.no_subtitle_streams', null, 'No subtitle streams were reported for this item.');
     list.appendChild(empty);
     return;
   }
@@ -2881,13 +2956,13 @@ function _renderNowSubtitleOptions(optionsBody){
     const lang = String((row && row.language) || '').trim();
     const display = String((row && row.display) || '').trim();
     const suffix = [];
-    if (row && row.is_default) suffix.push('default');
-    if (row && row.is_current) suffix.push('active');
+    if (row && row.is_default) suffix.push(_tt('tracks.default', null, 'default'));
+    if (row && row.is_current) suffix.push(_tt('tracks.active', null, 'active'));
     const idxSpan = document.createElement('span');
     idxSpan.className = 'langOptIdx';
-    idxSpan.textContent = isOff ? 'OFF' : `#${idx}`;
+    idxSpan.textContent = isOff ? _tt('tracks.off_badge', null, 'OFF') : `#${idx}`;
     const labelSpan = document.createElement('span');
-    labelSpan.textContent = `${isOff ? 'Off' : (lang ? lang.toUpperCase() : 'Unknown language')}${display && !isOff ? ` — ${display}` : ''}`;
+    labelSpan.textContent = `${isOff ? _tt('common.off', null, 'Off') : (lang ? _ll(lang) : _tt('tracks.unknown_language', null, 'Unknown language'))}${display && !isOff ? ` — ${display}` : ''}`;
     const metaSpan = document.createElement('span');
     metaSpan.className = 'langOptMeta';
     metaSpan.textContent = suffix.join(' · ');
@@ -2898,7 +2973,7 @@ function _renderNowSubtitleOptions(optionsBody){
     btn.onclick = async () => {
       const oldText = btn.textContent || '';
       btn.disabled = true;
-      btn.textContent = isOff ? 'Turning subtitles off…' : `Switching to #${idx}…`;
+      btn.textContent = isOff ? _tt('tracks.turning_subtitles_off', null, 'Turning subtitles off…') : _tt('tracks.switching_to', {index: idx}, `Switching to #${idx}…`);
       try {
         const r = await fetch('/jellyfin/subtitle/select', {
           method:'POST',
@@ -2914,8 +2989,8 @@ function _renderNowSubtitleOptions(optionsBody){
         const switchedOff = !!(b && b.current_subtitle_off);
         const switchedLang = String((b && b.current_subtitle_language) || '').trim();
         msg.textContent = switchedOff
-          ? 'Subtitles turned off.'
-          : (switchedLang ? `Subtitles switched to ${switchedLang.toUpperCase()}.` : `Subtitles switched to track #${idx}.`);
+          ? _tt('tracks.subtitles_turned_off', null, 'Subtitles turned off.')
+          : (switchedLang ? _tt('tracks.subtitles_switched_language', {language: _ll(switchedLang)}, `Subtitles switched to ${_ll(switchedLang)}.`) : _tt('tracks.subtitles_switched_track', {index: idx}, `Subtitles switched to track #${idx}.`));
         await refresh();
         const latest = await _fetchNowSubtitleOptions(false);
         _renderNowSubtitleOptions(latest);
@@ -2924,7 +2999,7 @@ function _renderNowSubtitleOptions(optionsBody){
         btn.textContent = oldText;
         msg.classList.remove('ok');
         msg.classList.add('err');
-        msg.textContent = `Subtitle switch failed: ${e && e.message ? e.message : e}`;
+        msg.textContent = _tt('tracks.subtitle_switch_failed', {error: (e && e.message ? e.message : e)}, `Subtitle switch failed: ${e && e.message ? e.message : e}`);
       }
     };
     list.appendChild(btn);
@@ -2945,7 +3020,7 @@ async function openNowSubtitleModal(){
     msg.classList.remove('ok', 'err');
     msg.textContent = '';
   }
-  cur.textContent = 'Loading subtitle tracks…';
+  cur.textContent = _t('tracks.loading_subtitle_tracks', null, 'Loading subtitle tracks…');
   list.innerHTML = '';
   try {
     const optionsBody = await _fetchNowSubtitleOptions(false);
@@ -2953,7 +3028,7 @@ async function openNowSubtitleModal(){
   } catch (e) {
     if (msg) {
       msg.classList.add('err');
-      msg.textContent = `Subtitle tracks unavailable: ${e && e.message ? e.message : e}`;
+      msg.textContent = _t('tracks.subtitle_unavailable', {error: (e && e.message ? e.message : e)}, `Subtitle tracks unavailable: ${e && e.message ? e.message : e}`);
     }
   }
 }
@@ -3008,21 +3083,25 @@ const IDLE_PANEL_CATALOG = window.RELAYTV_IDLE_PANEL_CATALOG || {};
 function renderIdlePanelSettings(cfg){
   const host = document.getElementById('setIdlePanels');
   if (!host) return;
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>'"]/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
   host.innerHTML = '';
   Object.entries(IDLE_PANEL_CATALOG).forEach(([key, meta]) => {
     const panel = (cfg && cfg[key]) || {};
     const enabled = !!panel.enabled;
     const layout = panel.layout || (meta.layouts && meta.layouts[0]) || 'default';
+    const titleText = key === 'weather' ? _tt('settings.weather', null, meta.title || 'Weather') : String(meta.title || key);
+    const descText = key === 'weather' ? _tt('settings.idle_panel_weather_desc', null, meta.desc || '') : String(meta.desc || '');
 
     const row = document.createElement('div');
     row.className = 'fieldRow';
     row.innerHTML = `
       <div class="toggleRow">
         <div class="toggleCopy">
-          <div class="toggleTitle">${meta.title}</div>
-          <div class="toggleHint">${meta.desc || ''}</div>
+          <div class="toggleTitle">${esc(titleText)}</div>
+          <div class="toggleHint">${esc(descText)}</div>
         </div>
-        <label class="toggleSwitch" title="${meta.title}">
+        <label class="toggleSwitch" title="${esc(titleText)}">
           <input type="checkbox" data-idle-enable="${key}" ${enabled ? 'checked' : ''}/>
           <span class="toggleTrack" aria-hidden="true"></span>
         </label>
@@ -3030,7 +3109,7 @@ function renderIdlePanelSettings(cfg){
 
     const lbl = document.createElement('label');
     lbl.className = 'fieldLbl';
-    lbl.textContent = 'Card layout';
+    lbl.textContent = _tt('settings.idle_card_layout', null, 'Card layout');
     row.appendChild(lbl);
 
     const sel = document.createElement('select');
@@ -3039,7 +3118,11 @@ function renderIdlePanelSettings(cfg){
     (meta.layouts || ['default']).forEach((opt) => {
       const o = document.createElement('option');
       o.value = opt;
-      o.textContent = opt;
+      o.textContent = opt === 'split'
+        ? _tt('settings.idle_layout_split', null, 'split')
+        : opt === 'minimal'
+          ? _tt('settings.idle_layout_minimal', null, 'minimal')
+          : opt;
       sel.appendChild(o);
     });
     sel.value = layout;
@@ -3107,6 +3190,7 @@ function defaultJellyfinServerUrl(){
 }
 
 function syncSeerrRequestModeUi(){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const mode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
   const hint = document.getElementById('setSeerrRequestModeHint');
   const keyState = document.getElementById('setSeerrApiKeyState');
@@ -3115,37 +3199,43 @@ function syncSeerrRequestModeUi(){
   if (keyState) {
     const configured = keyState.getAttribute('data-configured') === '1';
     keyState.textContent = mode === 'caller_session'
-      ? `API key is not used in caller-specific mode${configured ? '; the stored key is retained.' : '.'}`
-      : (configured ? 'API key is stored.' : 'No API key stored.');
+      ? (configured
+        ? tt('settings.seerr_key_unused_caller_retained', null, 'API key is not used in caller-specific mode; the stored key is retained.')
+        : tt('settings.seerr_key_unused_caller', null, 'API key is not used in caller-specific mode.'))
+      : (configured
+        ? tt('settings.api_key_stored', null, 'API key is stored.')
+        : tt('settings.no_api_key_stored', null, 'No API key stored.'));
   }
   if (!hint) return;
   if (mode === 'shared_admin') {
-    hint.textContent = "Uses Seerr's administrator API identity and may auto-approve regardless of the attributed user's normal policy.";
+    hint.textContent = tt('settings.seerr_mode_shared_admin_hint', null, "Uses Seerr's administrator API identity and may auto-approve regardless of the attributed user's normal policy.");
   } else if (mode === 'caller_session') {
-    hint.textContent = 'Each browser must connect through Jellyfin Quick Connect; Seerr applies that caller’s permissions, quotas, and approval policy.';
+    hint.textContent = tt('settings.seerr_mode_caller_hint', null, 'Each browser must connect through Jellyfin Quick Connect; Seerr applies that caller’s permissions, quotas, and approval policy.');
   } else {
-    hint.textContent = 'Browsing remains available, but RelayTV will not create Seerr requests.';
+    hint.textContent = tt('settings.seerr_mode_disabled_hint', null, 'Browsing remains available, but RelayTV will not create Seerr requests.');
   }
 }
 
 function syncJellyfinAuthModeUi(){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const shared = !!document.getElementById('setJfSharedCastEnabled')?.checked;
   const hint = document.getElementById('setJfAuthModeHint');
   if (hint) {
     hint.textContent = shared
-      ? 'Requires a server API key. Client login remains active for browsing. Leave login empty for a cast-only setup.'
-      : 'Casting uses the client login’s session and server permissions. Any stored API key is retained but inactive.';
+      ? tt('settings.jf_auth_shared_hint', null, 'Requires a server API key. Client login remains active for browsing. Leave login empty for a cast-only setup.')
+      : tt('settings.jf_auth_login_hint', null, 'Casting uses the client login’s session and server permissions. Any stored API key is retained but inactive.');
   }
 }
 
 function jellyfinCredentialsError({enabled, server, shared, apiKey, clearApiKey, apiKeyConfigured, user, password, clearPassword, passwordConfigured}){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   if (!enabled) return '';
-  if (!server) return 'Server URL is required.';
+  if (!server) return tt('settings.server_url_required', null, 'Server URL is required.');
   const hasApiKey = !clearApiKey && (!!apiKey || apiKeyConfigured);
   const hasPassword = !clearPassword && (!!password || passwordConfigured);
-  if (shared && !hasApiKey) return 'A server API key is required for the shared cast target.';
+  if (shared && !hasApiKey) return tt('settings.jf_shared_key_required', null, 'A server API key is required for the shared cast target.');
   if ((!shared || user || hasPassword) && !(user && hasPassword)) {
-    return 'A username and password are required for client login. For casting only, clear the username and stored password, and enable the shared cast target.';
+    return tt('settings.jf_login_credentials_required', null, 'A username and password are required for client login. For casting only, clear the username and stored password, and enable the shared cast target.');
   }
   return '';
 }
@@ -3153,13 +3243,16 @@ function jellyfinCredentialsError({enabled, server, shared, apiKey, clearApiKey,
 let __plexLinkFlowId = '';
 
 function _plexErrorMessage(body, status){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const detail = body && body.detail;
   if (detail && typeof detail === 'object' && detail.message) return String(detail.message);
   if (typeof detail === 'string' && detail) return detail;
-  return `Plex request failed (HTTP ${status || 'error'}).`;
+  const st = status || 'error';
+  return tt('browse.plex.settings_request_failed', {status: st}, `Plex request failed (HTTP ${st}).`);
 }
 
 function _renderPlexSettings(cur, plexStatus, plexServers){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const status = plexStatus && typeof plexStatus === 'object' ? plexStatus : {};
   const linked = !!status.linked;
   const selected = status.server && typeof status.server === 'object' ? status.server : null;
@@ -3177,7 +3270,15 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
   const badge = document.getElementById('setPlexStatus');
   if (badge) {
     const reachable = !!(status.last_server_test && status.last_server_test.reachable);
-    badge.textContent = !enabled ? 'Disabled' : linked ? (selected ? (reachable ? 'Connected' : 'Configured') : 'Choose Server') : 'Link Account';
+    badge.textContent = !enabled
+      ? tt('common.disabled', null, 'Disabled')
+      : linked
+        ? (selected
+          ? (reachable
+            ? tt('header.connected', null, 'Connected')
+            : tt('browse.plex.status_configured', null, 'Configured'))
+          : tt('browse.plex.status_choose_server', null, 'Choose Server'))
+        : tt('browse.plex.status_link_account', null, 'Link Account');
     badge.classList.remove('up', 'down', 'warn', 'unknown');
     badge.classList.add(!enabled ? 'unknown' : (linked && selected ? (reachable ? 'up' : 'warn') : 'warn'));
   }
@@ -3185,13 +3286,15 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
   const accountStatus = document.getElementById('setPlexAccountStatus');
   if (accountStatus) {
     const account = status.account || {};
-    const label = account.friendly_name || account.username || 'linked account';
+    const label = account.friendly_name || account.username || tt('browse.plex.linked_account_fallback', null, 'linked account');
     const unresolved = !!status.server_token_unresolved;
     accountStatus.textContent = linked
       ? (unresolved
-        ? `Linked as ${label}, but this server's credential could not be resolved. Browsing works; playback will fail. Reselect the server, or unlink and link again.`
-        : `Linked as ${label}.`)
-      : (__plexLinkFlowId ? 'Waiting for Plex authorization.' : 'No account linked.');
+        ? tt('browse.plex.linked_token_unresolved', {account: label}, `Linked as ${label}, but this server's credential could not be resolved. Browsing works; playback will fail. Reselect the server, or unlink and link again.`)
+        : tt('browse.plex.linked_as', {account: label}, `Linked as ${label}.`))
+      : (__plexLinkFlowId
+        ? tt('browse.plex.waiting_authorization', null, 'Waiting for Plex authorization.')
+        : tt('settings.no_account_linked', null, 'No account linked.'));
     accountStatus.classList.toggle('err', linked && unresolved);
   }
   const linkBtn = document.getElementById('setPlexLinkBtn');
@@ -3210,13 +3313,22 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
     serverSelect.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = linked ? (servers.length ? 'Choose a Plex server' : 'No direct server connection found') : 'Link an account to load servers';
+    placeholder.textContent = linked
+      ? (servers.length
+        ? tt('browse.plex.choose_plex_server', null, 'Choose a Plex server')
+        : tt('browse.plex.no_direct_server_found', null, 'No direct server connection found'))
+      : tt('settings.link_an_account_to_load', null, 'Link an account to load servers');
     serverSelect.appendChild(placeholder);
+    const localTag = tt('browse.plex.server_local', null, 'local');
+    const ownedTag = tt('browse.plex.server_owned', null, 'owned');
     for (const server of servers) {
       const option = document.createElement('option');
       option.value = String(server.machine_id || '');
       const local = Array.isArray(server.connections) && server.connections.some(connection => connection && connection.local);
-      option.textContent = `${server.name || 'Plex Media Server'}${local ? ' · local' : ''}${server.owned ? ' · owned' : ''}`;
+      const tags = [server.name || 'Plex Media Server'];
+      if (local) tags.push(localTag);
+      if (server.owned) tags.push(ownedTag);
+      option.textContent = tags.join(' · ');
       serverSelect.appendChild(option);
     }
     const selectedMachineId = String((selected && selected.machine_id) || cur.plex_server_machine_id || '');
@@ -3227,11 +3339,16 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
   if (testBtn) testBtn.disabled = !selected;
   const diag = document.getElementById('setPlexDiag');
   if (diag) {
-    const transport = selected ? [selected.local ? 'local' : 'remote', selected.secure ? 'secure' : 'HTTP'].join(', ') : '';
+    const transport = selected ? [
+      selected.local ? tt('browse.plex.server_local', null, 'local') : tt('browse.plex.server_remote', null, 'remote'),
+      selected.secure ? tt('browse.plex.server_secure', null, 'secure') : 'HTTP',
+    ].join(', ') : '';
     const test = status.last_server_test || {};
     diag.textContent = selected
       ? `${selected.name || 'Plex Media Server'} · ${transport}${test.version ? ` · PMS ${test.version}` : ''}`
-      : (linked ? 'Choose a library server to finish setup.' : 'Link a Plex account to discover its servers.');
+      : (linked
+        ? tt('browse.plex.choose_server_finish_setup', null, 'Choose a library server to finish setup.')
+        : tt('browse.plex.link_account_discover_servers', null, 'Link a Plex account to discover its servers.'));
   }
   if (window.relaytvPlex) window.relaytvPlex.updateStatus({...status, enabled});
 }
@@ -3298,6 +3415,7 @@ function _syncBrowseServerFormFields(){
 }
 
 function _openBrowseServerForm(server){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const form = document.getElementById('setBrowseServerForm');
   if (!form) return;
   const s = server && typeof server === 'object' ? server : null;
@@ -3311,7 +3429,12 @@ function _openBrowseServerForm(server){
   const keyEl = document.getElementById('setBrowseFormApiKey');
   const uidEl = document.getElementById('setBrowseFormUserId');
   const tokEl = document.getElementById('setBrowseFormToken');
-  if (titleEl) titleEl.textContent = s ? `Edit ${s.name || 'server'}` : 'Add media server';
+  if (titleEl) {
+    const sName = s && s.name ? s.name : tt('browse.jellyfin.server_fallback', null, 'server');
+    titleEl.textContent = s
+      ? tt('browse.jellyfin.edit_server_named', {name: sName}, `Edit ${sName}`)
+      : tt('settings.add_media_server', null, 'Add media server');
+  }
   if (idEl) idEl.value = s ? String(s.id || '') : '';
   if (typeEl) typeEl.value = s ? String(s.type || 'jellyfin') : 'jellyfin';
   if (nameEl) nameEl.value = s ? String(s.name || '') : '';
@@ -3341,6 +3464,7 @@ async function _refreshBrowseServersSettings(){
 }
 
 function _renderBrowseServersSettings(data){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const servers = data && Array.isArray(data.servers) ? data.servers : [];
   __browseServersCache = servers;
   const connectedCount = servers.filter(s => s && s.enabled && s.connected).length;
@@ -3348,8 +3472,10 @@ function _renderBrowseServersSettings(data){
   const badge = document.getElementById('setBrowseStatus');
   if (badge) {
     badge.textContent = connectedCount > 0
-      ? `${connectedCount} connected`
-      : (enabledCount > 0 ? `${enabledCount} configured` : 'None');
+      ? tt('browse.jellyfin.servers_connected_count', {count: connectedCount}, `${connectedCount} connected`)
+      : (enabledCount > 0
+        ? tt('browse.jellyfin.servers_configured_count', {count: enabledCount}, `${enabledCount} configured`)
+        : tt('browse.jellyfin.servers_none', null, 'None'));
     badge.classList.remove('up', 'down', 'warn', 'unknown');
     badge.classList.add(connectedCount > 0 ? 'up' : (enabledCount > 0 ? 'warn' : 'unknown'));
   }
@@ -3359,7 +3485,7 @@ function _renderBrowseServersSettings(data){
   if (!servers.length) {
     const empty = document.createElement('div');
     empty.className = 'hint';
-    empty.textContent = 'No media servers configured yet. Enable a primary server below or click "+ Add server".';
+    empty.textContent = tt('browse.jellyfin.no_servers_configured', null, 'No media servers configured yet. Enable a primary server below or click "+ Add server".');
     host.appendChild(empty);
     return;
   }
@@ -3372,14 +3498,16 @@ function _renderBrowseServersSettings(data){
     top.className = 'browseServerTop';
     const name = document.createElement('strong');
     name.className = 'browseServerName';
-    name.textContent = String(server.name || server.id || 'Server');
+    name.textContent = String(server.name || server.id || tt('browse.jellyfin.server_capitalized', null, 'Server'));
     const typeBadge = document.createElement('span');
     typeBadge.className = 'browseServerBadge type';
     typeBadge.textContent = String(server.type || 'jellyfin').toUpperCase();
     const stateBadge = document.createElement('span');
     const isUp = !!(server.enabled && server.connected);
     stateBadge.className = `browseServerBadge ${!server.enabled ? 'muted' : (isUp ? 'up' : 'down')}`;
-    stateBadge.textContent = !server.enabled ? 'Disabled' : (isUp ? 'Connected' : 'Unavailable');
+    stateBadge.textContent = !server.enabled
+      ? tt('common.disabled', null, 'Disabled')
+      : (isUp ? tt('header.connected', null, 'Connected') : tt('common.unavailable', null, 'Unavailable'));
     top.appendChild(name);
     top.appendChild(typeBadge);
     top.appendChild(stateBadge);
@@ -3387,9 +3515,9 @@ function _renderBrowseServersSettings(data){
     meta.className = 'browseServerMeta hint';
     const metaParts = [];
     if (server.server_url) metaParts.push(String(server.server_url));
-    if (server.username) metaParts.push(`user: ${server.username}`);
-    if (server.last_error && !isUp) metaParts.push(`error: ${server.last_error}`);
-    meta.textContent = metaParts.join(' · ') || 'Configured via primary integration';
+    if (server.username) metaParts.push(tt('browse.jellyfin.server_meta_user', {username: server.username}, `user: ${server.username}`));
+    if (server.last_error && !isUp) metaParts.push(tt('browse.jellyfin.server_meta_error', {error: server.last_error}, `error: ${server.last_error}`));
+    meta.textContent = metaParts.join(' · ') || tt('browse.jellyfin.configured_via_primary', null, 'Configured via primary integration');
     info.appendChild(top);
     info.appendChild(meta);
     row.appendChild(info);
@@ -3399,12 +3527,13 @@ function _renderBrowseServersSettings(data){
     const probeBtn = document.createElement('button');
     probeBtn.type = 'button';
     probeBtn.className = 'btn sm';
-    probeBtn.textContent = 'Probe';
+    probeBtn.textContent = tt('browse.jellyfin.probe_btn', null, 'Probe');
     probeBtn.disabled = !server.enabled;
     probeBtn.onclick = async () => {
       if (!server.enabled) return;
       probeBtn.disabled = true;
-      _setBrowseActionMsg(`Probing ${server.name || 'server'}…`, '');
+      const sName = server.name || tt('browse.jellyfin.server_fallback', null, 'server');
+      _setBrowseActionMsg(tt('browse.jellyfin.probing_named', {name: sName}, `Probing ${sName}…`), '');
       try {
         const r = await fetch('/browse/servers/probe', {
           method: 'POST',
@@ -3416,15 +3545,18 @@ function _renderBrowseServersSettings(data){
         await _refreshBrowseServersSettings();
         const res = j.result || {};
         if (res.enabled === false) {
-          _setBrowseActionMsg(`${server.name}: disabled`, '');
+          _setBrowseActionMsg(tt('browse.jellyfin.probe_result_disabled', {name: server.name}, `${server.name}: disabled`), '');
         } else {
+          const fallbackUnreach = tt('browse.jellyfin.unreachable', null, 'unreachable');
           _setBrowseActionMsg(
-            res.connected ? `${server.name}: reachable` : `${server.name}: ${res.last_error || 'unreachable'}`,
+            res.connected
+              ? tt('browse.jellyfin.probe_result_reachable', {name: server.name}, `${server.name}: reachable`)
+              : tt('browse.jellyfin.probe_result_error', {name: server.name, error: res.last_error || fallbackUnreach}, `${server.name}: ${res.last_error || fallbackUnreach}`),
             res.connected ? 'ok' : 'err'
           );
         }
       } catch (err) {
-        _setBrowseActionMsg(err && err.message ? err.message : 'Probe failed.', 'err');
+        _setBrowseActionMsg(err && err.message ? err.message : tt('browse.jellyfin.probe_failed', null, 'Probe failed.'), 'err');
       } finally {
         probeBtn.disabled = !server.enabled;
       }
@@ -3435,7 +3567,7 @@ function _renderBrowseServersSettings(data){
       const cfgBtn = document.createElement('button');
       cfgBtn.type = 'button';
       cfgBtn.className = 'btn sm';
-      cfgBtn.textContent = 'Configure';
+      cfgBtn.textContent = tt('browse.jellyfin.configure_btn', null, 'Configure');
       cfgBtn.onclick = () => {
         _focusSettingsGroup(server.id === 'plex_primary' ? 'setPlexGroup' : 'setJfGroup');
       };
@@ -3444,12 +3576,14 @@ function _renderBrowseServersSettings(data){
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn sm';
-      editBtn.textContent = 'Edit';
+      editBtn.textContent = tt('browse.jellyfin.edit_btn', null, 'Edit');
       editBtn.onclick = () => _openBrowseServerForm(server);
       const toggleBtn = document.createElement('button');
       toggleBtn.type = 'button';
       toggleBtn.className = 'btn sm';
-      toggleBtn.textContent = server.enabled ? 'Disable' : 'Enable';
+      toggleBtn.textContent = server.enabled
+        ? tt('browse.jellyfin.disable_btn', null, 'Disable')
+        : tt('browse.jellyfin.enable_btn', null, 'Enable');
       toggleBtn.onclick = async () => {
         toggleBtn.disabled = true;
         try {
@@ -3474,13 +3608,13 @@ function _renderBrowseServersSettings(data){
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn sm danger';
-      delBtn.textContent = 'Remove';
+      delBtn.textContent = tt('common.remove', null, 'Remove');
       delBtn.onclick = async () => {
         delBtn.disabled = true;
         try {
           await fetch(`/browse/servers/${encodeURIComponent(server.id)}`, {method: 'DELETE'});
           await _refreshBrowseServersSettings();
-          _setBrowseActionMsg(`Removed ${server.name}.`, 'ok');
+          _setBrowseActionMsg(tt('browse.jellyfin.removed_server_named', {name: server.name}, `Removed ${server.name}.`), 'ok');
         } finally {
           delBtn.disabled = false;
         }
@@ -3540,6 +3674,7 @@ function _populateAudioDeviceSelect(audioDev, dev, curAudioDevice){
 var __settingsLoadSeq = 0;
 
 async function loadSettingsUi(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const seq = ++__settingsLoadSeq;
   const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes] = await Promise.all([
     fetch('/devices').catch(() => null),
@@ -3615,10 +3750,11 @@ async function loadSettingsUi(){
   const seerrDiag = document.getElementById('setSeerrDiag');
 
   if (deviceName) deviceName.value = (cur.device_name || 'RelayTV');
+  if (typeof _populateLocaleSelects === 'function') _populateLocaleSelects(cur);
   if (iptvEnabled) iptvEnabled.checked = !!cur.iptv_enabled;
   const iptvBadge = document.getElementById('setIptvStatus');
   if (iptvBadge) {
-    iptvBadge.textContent = cur.iptv_enabled ? 'Enabled' : 'Disabled';
+    iptvBadge.textContent = cur.iptv_enabled ? _tt('common.enabled', null, 'Enabled') : _tt('common.disabled', null, 'Disabled');
     iptvBadge.classList.remove('up', 'down', 'warn', 'unknown');
     iptvBadge.classList.add(cur.iptv_enabled ? 'up' : 'unknown');
   }
@@ -3628,7 +3764,7 @@ async function loadSettingsUi(){
   if (ytCookiesFile) ytCookiesFile.value = '';
   if (ytCookiesState) {
     ytCookiesState.classList.remove('ok', 'err');
-    ytCookiesState.textContent = cur.youtube_cookies_configured ? 'cookies.txt is configured.' : 'No cookies.txt uploaded.';
+    ytCookiesState.textContent = cur.youtube_cookies_configured ? _tt('settings.yt_cookies_configured', null, 'cookies.txt is configured.') : _tt('settings.yt_cookies_missing', null, 'No cookies.txt uploaded.');
   }
   applyJfBranding(
     (jfStatus && jfStatus.server_type) || cur.jellyfin_server_type,
@@ -3642,7 +3778,9 @@ async function loadSettingsUi(){
   if (jfClearApiKey) jfClearApiKey.checked = false;
   if (jfApiKeyState) {
     const hasApiKey = !!cur.jellyfin_api_key_configured;
-    jfApiKeyState.textContent = hasApiKey ? 'Server API key is stored.' : 'No server API key stored.';
+    jfApiKeyState.textContent = hasApiKey
+      ? _tt('settings.server_api_key_stored', null, 'Server API key is stored.')
+      : _tt('settings.no_server_api_key_stored', null, 'No server API key stored.');
     jfApiKeyState.setAttribute('data-configured', hasApiKey ? '1' : '0');
   }
   if (jfUsername) jfUsername.value = (cur.jellyfin_username || '');
@@ -3651,7 +3789,7 @@ async function loadSettingsUi(){
     const rejected = (jfStatus && jfStatus.catalog_user_id_rejected ? jfStatus.catalog_user_id_rejected : '').toString().trim();
     jfUserIdState.classList.toggle('err', !!rejected);
     jfUserIdState.textContent = rejected
-      ? `“${rejected}” is not a server user ID, so it is being ignored. Use the ID from the server’s user page, or clear this field to use the signed-in account.`
+      ? _tt('settings.jf_user_id_rejected', {id: rejected}, `“${rejected}” is not a server user ID, so it is being ignored. Use the ID from the server’s user page, or clear this field to use the signed-in account.`)
       : '';
   }
   if (jfAudioLang) jfAudioLang.value = (cur.jellyfin_audio_lang || '');
@@ -3661,25 +3799,31 @@ async function loadSettingsUi(){
   if (jfClearPw) jfClearPw.checked = false;
   if (jfPwState) {
     const hasPw = !!cur.jellyfin_password_configured;
-    jfPwState.textContent = hasPw ? 'Password is stored.' : 'No password stored.';
+    jfPwState.textContent = hasPw
+      ? _tt('settings.password_stored', null, 'Password is stored.')
+      : _tt('settings.no_password_stored', null, 'No password stored.');
     jfPwState.setAttribute('data-configured', hasPw ? '1' : '0');
   }
   const jfClientStatus = document.getElementById('setJfClientStatus');
   const jfCastStatus = document.getElementById('setJfCastStatus');
   if (jfClientStatus) {
-    jfClientStatus.textContent = !cur.jellyfin_enabled ? 'Client login: integration disabled.'
-      : !jfStatus ? 'Client login: status unavailable.'
-      : jfStatus.authenticated ? `Client login: connected as ${jfStatus.auth_user || cur.jellyfin_username || 'configured user'}.`
-      : jfStatus.last_auth_ok === false ? 'Client login: failed. Check the username and password.'
-      : jfStatus.auth_user_partial ? 'Client login: incomplete. Fill in both the username and the password — browsing stays off until then.'
-      : cur.jellyfin_username ? 'Client login: waiting for sign-in.'
-      : 'Client login: not configured. Sign in above to use your personal library.';
+    const jfUserLabel = (jfStatus && jfStatus.auth_user) || cur.jellyfin_username || _tt('settings.configured_user', null, 'configured user');
+    jfClientStatus.textContent = !cur.jellyfin_enabled ? _tt('settings.jf_client_disabled', null, 'Client login: integration disabled.')
+      : !jfStatus ? _tt('settings.jf_client_unavailable', null, 'Client login: status unavailable.')
+      : jfStatus.authenticated ? _tt('settings.jf_client_connected_as', {user: jfUserLabel}, `Client login: connected as ${jfUserLabel}.`)
+      : jfStatus.last_auth_ok === false ? _tt('settings.jf_client_failed', null, 'Client login: failed. Check the username and password.')
+      : jfStatus.auth_user_partial ? _tt('settings.jf_client_incomplete', null, 'Client login: incomplete. Fill in both the username and the password — browsing stays off until then.')
+      : cur.jellyfin_username ? _tt('settings.jf_client_waiting', null, 'Client login: waiting for sign-in.')
+      : _tt('settings.jf_client_not_configured', null, 'Client login: not configured. Sign in above to use your personal library.');
   }
   if (jfCastStatus) {
-    jfCastStatus.textContent = !cur.jellyfin_enabled ? 'Cast target: integration disabled.'
-      : !jfStatus ? 'Cast target: status unavailable.'
-      : jfStatus.cast_target_ready ? `Cast target: ready (${jfStatus.cast_target_scope === 'shared' ? 'shared API key' : 'client login session'}).`
-      : 'Cast target: not ready.';
+    jfCastStatus.textContent = !cur.jellyfin_enabled ? _tt('settings.jf_cast_disabled', null, 'Cast target: integration disabled.')
+      : !jfStatus ? _tt('settings.jf_cast_unavailable', null, 'Cast target: status unavailable.')
+      : jfStatus.cast_target_ready
+        ? (jfStatus.cast_target_scope === 'shared'
+          ? _tt('settings.jf_cast_ready_shared', null, 'Cast target: ready (shared API key).')
+          : _tt('settings.jf_cast_ready_login', null, 'Cast target: ready (client login session).'))
+        : _tt('settings.jf_cast_not_ready', null, 'Cast target: not ready.');
   }
   const jfBadge = document.getElementById('setJfStatus');
   if (jfBadge) {
@@ -3689,7 +3833,13 @@ async function loadSettingsUi(){
     const castReady = !!(enabled && jfStatus && jfStatus.cast_target_ready);
     const up = !!(enabled && jfStatus && (castReady || jfStatus.connected || jfStatus.authenticated));
     const castScope = String((jfStatus && jfStatus.cast_target_scope) || 'unavailable');
-    jfBadge.textContent = enabled ? (castReady ? (castScope === 'shared' ? 'Shared Cast' : 'Cast Ready') : (up ? 'Connected' : 'Down')) : 'Disabled';
+    jfBadge.textContent = enabled
+      ? (castReady
+        ? (castScope === 'shared'
+          ? _tt('settings.jf_status_shared_cast', null, 'Shared Cast')
+          : _tt('settings.jf_status_cast_ready', null, 'Cast Ready'))
+        : (up ? _tt('header.connected', null, 'Connected') : _tt('settings.status_down', null, 'Down')))
+      : _tt('common.disabled', null, 'Disabled');
     jfBadge.classList.remove('up', 'down', 'warn', 'unknown');
     jfBadge.classList.add(enabled ? (up ? 'up' : 'down') : 'unknown');
   }
@@ -3739,7 +3889,9 @@ async function loadSettingsUi(){
   if (seerrClearApiKey) seerrClearApiKey.checked = false;
   if (seerrApiKeyState) {
     const configured = !!cur.seerr_api_key_configured;
-    seerrApiKeyState.textContent = configured ? 'API key is stored.' : 'No API key stored.';
+    seerrApiKeyState.textContent = configured
+      ? _tt('settings.api_key_stored', null, 'API key is stored.')
+      : _tt('settings.no_api_key_stored', null, 'No API key stored.');
     seerrApiKeyState.setAttribute('data-configured', configured ? '1' : '0');
   }
   if (seerrRequestMode) seerrRequestMode.value = String(cur.seerr_request_mode || (cur.seerr_shared_requests_enabled ? 'shared_admin' : 'disabled'));
@@ -3749,17 +3901,21 @@ async function loadSettingsUi(){
   if (seerrBadge) {
     const enabled = seerrStatus ? !!seerrStatus.enabled : !!cur.seerr_enabled;
     const reachable = !!(enabled && seerrStatus && seerrStatus.reachable);
-    seerrBadge.textContent = enabled ? (reachable ? 'Connected' : 'Down') : 'Disabled';
+    seerrBadge.textContent = enabled
+      ? (reachable ? _tt('header.connected', null, 'Connected') : _tt('settings.status_down', null, 'Down'))
+      : _tt('common.disabled', null, 'Disabled');
     seerrBadge.classList.remove('up', 'down', 'warn', 'unknown');
     seerrBadge.classList.add(enabled ? (reachable ? 'up' : 'down') : 'unknown');
   }
   if (seerrDiag) {
-    if (!seerrStatus) seerrDiag.textContent = 'Status unavailable.';
+    if (!seerrStatus) seerrDiag.textContent = _tt('settings.status_unavailable', null, 'Status unavailable.');
     else seerrDiag.textContent = [
       seerrStatus.application_title || 'Seerr',
       seerrStatus.version ? `v${seerrStatus.version}` : '',
       seerrStatus.media_server_type || '',
-      seerrStatus.auth_mode === 'shared_api_key' ? 'server API key' : 'not authenticated',
+      seerrStatus.auth_mode === 'shared_api_key'
+        ? _tt('settings.seerr_diag_server_api_key', null, 'server API key')
+        : _tt('settings.seerr_diag_not_authenticated', null, 'not authenticated'),
     ].filter(Boolean).join(' · ');
   }
   if (window.relaytvSeerr) window.relaytvSeerr.updateStatus(seerrStatus || {enabled:!!cur.seerr_enabled, configured:!!cur.seerr_api_key_configured});
@@ -3805,20 +3961,20 @@ async function loadSettingsUi(){
     if (cecStatus) {
       cecStatus.classList.remove('up', 'down', 'warn', 'unknown');
       cecStatus.classList.add(cecAvailable ? 'up' : (cecKnown ? 'down' : 'unknown'));
-      cecStatus.textContent = cecAvailable ? 'Available' : (cecKnown ? 'Unavailable' : 'Unknown');
+      cecStatus.textContent = cecAvailable ? _tt('settings.cec_available', null, 'Available') : (cecKnown ? _tt('common.unavailable', null, 'Unavailable') : _tt('common.unknown', null, 'Unknown'));
     }
     if (cecAvailabilityHint) {
       const devices = Array.isArray(availability.devices) ? availability.devices : [];
       const adapters = Array.isArray(availability.adapters_reported) ? availability.adapters_reported : [];
       if (cecAvailable) {
-        cecAvailabilityHint.textContent = devices.length ? `Adapter visible: ${devices.join(', ')}` : 'CEC adapter is visible to RelayTV.';
+        cecAvailabilityHint.textContent = devices.length ? _tt('settings.cec_adapter_visible', {devices: devices.join(', ')}, `Adapter visible: ${devices.join(', ')}`) : _tt('settings.cec_adapter_visible_generic', null, 'CEC adapter is visible to RelayTV.');
       } else if (cecKnown) {
-        const reason = availability.last_error ? ` Last error: ${availability.last_error}` : '';
+        const reason = availability.last_error ? ' ' + _tt('settings.cec_last_error', {error: availability.last_error}, `Last error: ${availability.last_error}`) : '';
         cecAvailabilityHint.textContent = devices.length || adapters.length
-          ? `CEC adapter is detected but not usable by the running container.${reason}`
-          : `No CEC adapter is visible to the running container. Enable CEC passthrough during install and recreate the container.${reason}`;
+          ? _tt('settings.cec_detected_unusable', null, 'CEC adapter is detected but not usable by the running container.') + reason
+          : _tt('settings.cec_none_visible', null, 'No CEC adapter is visible to the running container. Enable CEC passthrough during install and recreate the container.') + reason;
       } else {
-        cecAvailabilityHint.textContent = 'CEC status is unavailable.';
+        cecAvailabilityHint.textContent = _tt('settings.cec_status_unavailable', null, 'CEC status is unavailable.');
       }
     }
   }
@@ -3855,6 +4011,7 @@ async function loadSettingsUi(){
 }
 
 function bindSettingsUi(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const btn = document.getElementById('settingsBtn');
   const closeBtn = document.getElementById('settingsCloseBtn');
   const cancelBtn = document.getElementById('settingsCancelBtn');
@@ -3869,6 +4026,7 @@ function bindSettingsUi(){
     const markSettingsDirty = (e) => {
       const t = e && e.target;
       if (t === bd) return;
+      if (t && t.id === 'setUiLocale') return;
       const tag = String((t && t.tagName) || '').toUpperCase();
       if (!tag || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(t && t.isContentEditable)) {
         __settingsDirty = true;
@@ -3942,7 +4100,7 @@ function bindSettingsUi(){
   if (browseFormCancelBtn) browseFormCancelBtn.onclick = _closeBrowseServerForm;
   if (browseProbeBtn) browseProbeBtn.onclick = async () => {
     browseProbeBtn.disabled = true;
-    _setBrowseActionMsg('Probing servers…', '');
+    _setBrowseActionMsg(_tt('browse.jellyfin.probing_servers', null, 'Probing servers…'), '');
     try {
       const r = await fetch('/browse/servers/probe', {
         method: 'POST',
@@ -3954,9 +4112,12 @@ function bindSettingsUi(){
       await _refreshBrowseServersSettings();
       const results = Array.isArray(j.results) ? j.results : [];
       const upCount = results.filter(x => x && x.connected).length;
-      _setBrowseActionMsg(`Probed ${results.length} server(s) · ${upCount} reachable.`, upCount > 0 ? 'ok' : 'err');
+      _setBrowseActionMsg(
+        _tt('browse.jellyfin.probed_servers_summary', {count: results.length, reachable: upCount}, `Probed ${results.length} server${results.length === 1 ? '' : 's'} · ${upCount} reachable.`),
+        upCount > 0 ? 'ok' : 'err',
+      );
     } catch (err) {
-      _setBrowseActionMsg(err && err.message ? err.message : 'Probe failed.', 'err');
+      _setBrowseActionMsg(err && err.message ? err.message : _tt('browse.jellyfin.probe_failed', null, 'Probe failed.'), 'err');
     } finally {
       browseProbeBtn.disabled = false;
     }
@@ -3972,7 +4133,7 @@ function bindSettingsUi(){
     const uidVal = String(document.getElementById('setBrowseFormUserId')?.value || '').trim();
     const tokVal = String(document.getElementById('setBrowseFormToken')?.value || '').trim();
     if (!urlVal) {
-      _setBrowseActionMsg('Server URL is required.', 'err');
+      _setBrowseActionMsg(_tt('settings.server_url_required', null, 'Server URL is required.'), 'err');
       return;
     }
     const body = {
@@ -3999,9 +4160,10 @@ function bindSettingsUi(){
       _closeBrowseServerForm();
       await _refreshBrowseServersSettings();
       const srv = j.server || {};
-      _setBrowseActionMsg(`Saved ${srv.name || 'server'}.`, 'ok');
+      const srvName = srv.name || _tt('browse.jellyfin.server_fallback', null, 'server');
+      _setBrowseActionMsg(_tt('browse.jellyfin.saved_server_named', {name: srvName}, `Saved ${srvName}.`), 'ok');
     } catch (err) {
-      _setBrowseActionMsg(err && err.message ? err.message : 'Failed to save server.', 'err');
+      _setBrowseActionMsg(err && err.message ? err.message : _tt('browse.jellyfin.save_server_failed', null, 'Failed to save server.'), 'err');
     } finally {
       browseFormSaveBtn.disabled = false;
     }
@@ -4017,7 +4179,7 @@ function bindSettingsUi(){
   if (weatherFindBtn) weatherFindBtn.onclick = async () => {
     const city = weatherCityInput?.value || '';
     if (!city.trim()) {
-      setWeatherLocationMeta('Enter a city to search.');
+      setWeatherLocationMeta(_tt('settings.weather_enter_city', null, 'Enter a city to search.'));
       return;
     }
     setWeatherLocationMeta('Looking up city…');
@@ -4142,7 +4304,7 @@ function bindSettingsUi(){
       if (!r.ok) {
         if (jfApplyMsg) {
           jfApplyMsg.classList.add('err');
-          jfApplyMsg.textContent = 'Apply failed.';
+          jfApplyMsg.textContent = _tt('settings.apply_failed', null, 'Apply failed.');
         }
         return;
       }
@@ -4156,14 +4318,14 @@ function bindSettingsUi(){
       } else {
         if (jfApplyMsg) {
           jfApplyMsg.classList.add('ok');
-          jfApplyMsg.textContent = 'Jellyfin settings applied.';
+          jfApplyMsg.textContent = _tt('settings.jellyfin_applied', null, 'Jellyfin settings applied.');
         }
       }
       await loadSettingsUi();
     } catch (_e) {
       if (jfApplyMsg) {
         jfApplyMsg.classList.add('err');
-        jfApplyMsg.textContent = 'Apply failed.';
+        jfApplyMsg.textContent = _tt('settings.apply_failed', null, 'Apply failed.');
       }
     } finally {
       if (jfApplyBtn) jfApplyBtn.disabled = false;
@@ -4201,7 +4363,7 @@ function bindSettingsUi(){
     const maxBitrate = Number(document.getElementById('setPlexMaxBitrate')?.value || '0');
     if (plexApplyBtn) plexApplyBtn.disabled = true;
     if (plexTestBtn) plexTestBtn.disabled = true;
-    setPlexMessage('Applying Plex settings…');
+    setPlexMessage(_tt('browse.plex.applying_settings', null, 'Applying Plex settings…'));
     try {
       await selectPlexServerIfChanged(machineId);
       const settingsResponse = await fetch('/settings', {
@@ -4217,14 +4379,19 @@ function bindSettingsUi(){
       const settingsBody = await settingsResponse.json().catch(() => ({}));
       if (!settingsResponse.ok) throw new Error(_plexErrorMessage(settingsBody, settingsResponse.status));
       if (settingsBody.apply_performed && settingsBody.apply_succeeded === false) {
-        setPlexMessage('Plex settings saved, but current playback could not be restarted.', 'err');
+        setPlexMessage(_tt('browse.plex.settings_saved_restart_failed', null, 'Plex settings saved, but current playback could not be restarted.'), 'err');
         return false;
       }
       await loadSettingsUi();
-      setPlexMessage(enabled ? 'Plex settings applied.' : 'Plex disabled.', 'ok');
+      setPlexMessage(
+        enabled
+          ? _tt('browse.plex.settings_applied', null, 'Plex settings applied.')
+          : _tt('browse.plex.settings_disabled', null, 'Plex disabled.'),
+        'ok',
+      );
       return true;
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Plex apply failed.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.apply_failed', null, 'Plex apply failed.'), 'err');
       return false;
     } finally {
       if (plexApplyBtn) plexApplyBtn.disabled = false;
@@ -4236,14 +4403,16 @@ function bindSettingsUi(){
 
   if (plexLinkBtn) plexLinkBtn.onclick = async () => {
     plexLinkBtn.disabled = true;
-    setPlexMessage('Starting secure Plex link…');
+    setPlexMessage(_tt('browse.plex.starting_link', null, 'Starting secure Plex link…'));
     try {
       const response = await fetch('/integrations/plex/auth/start', {method:'POST'});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       __plexLinkFlowId = String(body.flow_id || '');
       const linkUrl = String(body.link_url || '').trim();
-      if (!__plexLinkFlowId || !/^https?:\/\//i.test(linkUrl)) throw new Error('Plex returned an incomplete link response.');
+      if (!__plexLinkFlowId || !/^https?:\/\//i.test(linkUrl)) {
+        throw new Error(_tt('browse.plex.incomplete_link_response', null, 'Plex returned an incomplete link response.'));
+      }
       if (plexLinkUrl) {
         plexLinkUrl.href = linkUrl;
         plexLinkUrl.classList.remove('hidden');
@@ -4251,10 +4420,10 @@ function bindSettingsUi(){
       if (plexPollBtn) plexPollBtn.classList.remove('hidden');
       if (plexCancelBtn) plexCancelBtn.classList.remove('hidden');
       plexLinkBtn.classList.add('hidden');
-      if (plexAccountStatus) plexAccountStatus.textContent = 'Open Plex, approve RelayTV, then choose Check link.';
-      setPlexMessage('Plex link is ready.', 'ok');
+      if (plexAccountStatus) plexAccountStatus.textContent = _tt('settings.plex_approve_hint', null, 'Open Plex, approve RelayTV, then choose Check link.');
+      setPlexMessage(_tt('browse.plex.link_ready', null, 'Plex link is ready.'), 'ok');
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not start Plex linking.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_start_failed', null, 'Could not start Plex linking.'), 'err');
     } finally {
       plexLinkBtn.disabled = false;
     }
@@ -4263,7 +4432,7 @@ function bindSettingsUi(){
   if (plexPollBtn) plexPollBtn.onclick = async () => {
     if (!__plexLinkFlowId) return;
     plexPollBtn.disabled = true;
-    setPlexMessage('Checking Plex authorization…');
+    setPlexMessage(_tt('browse.plex.checking_authorization', null, 'Checking Plex authorization…'));
     try {
       const response = await fetch('/integrations/plex/auth/poll', {
         method:'POST',
@@ -4273,15 +4442,15 @@ function bindSettingsUi(){
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       if (!body.linked) {
-        setPlexMessage('Still waiting for approval on Plex.', '');
+        setPlexMessage(_tt('browse.plex.still_waiting_approval', null, 'Still waiting for approval on Plex.'), '');
         return;
       }
       __plexLinkFlowId = '';
       if (plexLinkUrl) plexLinkUrl.href = '#';
       await loadSettingsUi();
-      setPlexMessage('Plex account linked. Choose a library server.', 'ok');
+      setPlexMessage(_tt('browse.plex.account_linked_choose_server', null, 'Plex account linked. Choose a library server.'), 'ok');
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not finish Plex linking.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_finish_failed', null, 'Could not finish Plex linking.'), 'err');
     } finally {
       plexPollBtn.disabled = false;
     }
@@ -4301,9 +4470,9 @@ function bindSettingsUi(){
       __plexLinkFlowId = '';
       if (plexLinkUrl) plexLinkUrl.href = '#';
       await loadSettingsUi();
-      setPlexMessage('Plex link cancelled.');
+      setPlexMessage(_tt('browse.plex.link_cancelled', null, 'Plex link cancelled.'));
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not cancel Plex linking.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_cancel_failed', null, 'Could not cancel Plex linking.'), 'err');
     } finally {
       plexCancelBtn.disabled = false;
     }
@@ -4311,7 +4480,7 @@ function bindSettingsUi(){
 
   if (plexUnlinkBtn) plexUnlinkBtn.onclick = async () => {
     plexUnlinkBtn.disabled = true;
-    setPlexMessage('Removing the linked Plex account…');
+    setPlexMessage(_tt('browse.plex.unlinking_account', null, 'Removing the linked Plex account…'));
     try {
       const response = await fetch('/integrations/plex/disconnect', {method:'POST'});
       const body = await response.json().catch(() => ({}));
@@ -4319,9 +4488,9 @@ function bindSettingsUi(){
       __plexLinkFlowId = '';
       if (plexLinkUrl) plexLinkUrl.href = '#';
       await loadSettingsUi();
-      setPlexMessage('Plex account unlinked.', 'ok');
+      setPlexMessage(_tt('browse.plex.account_unlinked', null, 'Plex account unlinked.'), 'ok');
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Could not unlink Plex.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.unlink_failed', null, 'Could not unlink Plex.'), 'err');
     } finally {
       plexUnlinkBtn.disabled = false;
     }
@@ -4329,15 +4498,20 @@ function bindSettingsUi(){
 
   if (plexTestBtn) plexTestBtn.onclick = async () => {
     plexTestBtn.disabled = true;
-    setPlexMessage('Testing the selected Plex server…');
+    setPlexMessage(_tt('browse.plex.testing_server', null, 'Testing the selected Plex server…'));
     try {
       const response = await fetch('/integrations/plex/test', {method:'POST'});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       await loadSettingsUi();
-      setPlexMessage(`Connected${body.version ? ` to PMS ${body.version}` : ''}.`, 'ok');
+      setPlexMessage(
+        body.version
+          ? _tt('browse.plex.connected_pms_version', {version: body.version}, `Connected to PMS ${body.version}.`)
+          : _tt('browse.plex.connected_dot', null, 'Connected.'),
+        'ok',
+      );
     } catch (error) {
-      setPlexMessage(error && error.message ? error.message : 'Plex server test failed.', 'err');
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.server_test_failed', null, 'Plex server test failed.'), 'err');
     } finally {
       plexTestBtn.disabled = false;
     }
@@ -4352,8 +4526,8 @@ function bindSettingsUi(){
     const keyConfigured = document.getElementById('setSeerrApiKeyState')?.getAttribute('data-configured') === '1';
     const requestMode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
     const requestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
-    if (enabled && !serverUrl) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = 'Seerr server URL is required.'; } return false; }
-    if (enabled && requestMode !== 'caller_session' && !apiKey && (!keyConfigured || clearKey)) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = 'Seerr API key is required for shared browsing.'; } return false; }
+    if (enabled && !serverUrl) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = _tt('settings.seerr_url_required', null, 'Seerr server URL is required.'); } return false; }
+    if (enabled && requestMode !== 'caller_session' && !apiKey && (!keyConfigured || clearKey)) { if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = _tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.'); } return false; }
     const payload = {
       seerr_enabled: enabled,
       seerr_server_url: serverUrl,
@@ -4369,20 +4543,25 @@ function bindSettingsUi(){
       const response = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
-      let message = enabled ? 'Seerr settings applied.' : 'Seerr disabled.';
+      let message = enabled
+        ? _tt('browse.seerr.settings_applied', null, 'Seerr settings applied.')
+        : _tt('browse.seerr.settings_disabled', null, 'Seerr disabled.');
       if (testAfterApply && enabled) {
         const testResponse = await fetch('/integrations/seerr/test', {method:'POST'});
         const testBody = await testResponse.json().catch(() => ({}));
         if (!testResponse.ok) throw new Error(_seerrErrorMessage(testBody, testResponse.status));
         const identity = testBody.identity || {};
-        message = `Connected${identity.display_name || identity.username ? ` as ${identity.display_name || identity.username}` : ''}.`;
+        const who = identity.display_name || identity.username;
+        message = who
+          ? _tt('browse.seerr.connected_as', {user: who}, `Connected as ${who}.`)
+          : _tt('browse.seerr.connected_dot', null, 'Connected.');
       }
       await loadSettingsUi();
       if (seerrApplyMsg) { seerrApplyMsg.classList.add('ok'); seerrApplyMsg.textContent = message; }
       if (window.relaytvSeerr) window.relaytvSeerr.refreshStatus();
       return true;
     } catch (error) {
-      if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = error && error.message ? error.message : 'Seerr apply failed.'; }
+      if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = error && error.message ? error.message : _tt('browse.seerr.apply_failed', null, 'Seerr apply failed.'); }
       return false;
     } finally {
       if (seerrApplyBtn) seerrApplyBtn.disabled = false;
@@ -4404,19 +4583,19 @@ function bindSettingsUi(){
       if (!r.ok) {
         if (jfCacheClearMsg) {
           jfCacheClearMsg.classList.add('err');
-          jfCacheClearMsg.textContent = 'Cache clear failed.';
+          jfCacheClearMsg.textContent = _tt('settings.cache_clear_failed', null, 'Cache clear failed.');
         }
         return;
       }
       if (jfCacheClearMsg) {
         jfCacheClearMsg.classList.add('ok');
-        jfCacheClearMsg.textContent = 'Catalog cache cleared.';
+        jfCacheClearMsg.textContent = _tt('settings.catalog_cache_cleared', null, 'Catalog cache cleared.');
       }
       await loadSettingsUi();
     } catch (_e) {
       if (jfCacheClearMsg) {
         jfCacheClearMsg.classList.add('err');
-        jfCacheClearMsg.textContent = 'Cache clear failed.';
+        jfCacheClearMsg.textContent = _tt('settings.cache_clear_failed', null, 'Cache clear failed.');
       }
     } finally {
       if (jfCacheClearBtn) jfCacheClearBtn.disabled = false;
@@ -4478,7 +4657,7 @@ function bindSettingsUi(){
       }
     }
     if (ytUseInvidious && !ytInvidiousBase) {
-      alert('Invidious server URL is required when YouTube Invidious mode is enabled.');
+      alert(_tt('settings.invidious_required', null, 'Invidious server URL is required when YouTube Invidious mode is enabled.'));
       return;
     }
     const jfError = jellyfinCredentialsError({
@@ -4487,11 +4666,12 @@ function bindSettingsUi(){
       user: jfUser, password: jfPass, clearPassword: jfClearPw, passwordConfigured: jfPwConfigured,
     });
     if (jfError) { alert(jfError); return; }
-    if (seerrEnabled && !seerrServerUrl) { alert('Seerr server URL is required.'); return; }
-    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) { alert('Seerr API key is required for shared browsing.'); return; }
+    if (seerrEnabled && !seerrServerUrl) { alert(_tt('settings.seerr_url_required', null, 'Seerr server URL is required.')); return; }
+    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) { alert(_tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.')); return; }
 
     const payload = {
       device_name: deviceName || 'RelayTV',
+      ...((typeof _readDeviceLocaleSettings === 'function') ? _readDeviceLocaleSettings() : {}),
       audio_device: audioDev,
       quality_mode: (qual ? 'manual' : 'auto_profile'),
       quality_cap: (qual && qual !== 'worst') ? qual : '',
@@ -4550,7 +4730,7 @@ function bindSettingsUi(){
     try {
       await selectPlexServerIfChanged(plexMachineId);
     } catch (error) {
-      alert(error && error.message ? error.message : 'Failed to select Plex server');
+      alert(error && error.message ? error.message : _tt('settings.plex_select_failed', null, 'Failed to select Plex server'));
       return;
     }
     const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
@@ -4625,6 +4805,7 @@ function _setPreferredBrowseProvider(provider){
 }
 
 function syncBrowseLaunchButtons(){
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const jfBtn = document.getElementById('jellyfinOpenBtn');
   const plexBtn = document.getElementById('plexOpenBtn');
   const jfReady = (typeof __jfLaunchVisible !== 'undefined' && !!__jfLaunchVisible) || !!(jfBtn && jfBtn.classList.contains('show'));
@@ -4634,8 +4815,11 @@ function syncBrowseLaunchButtons(){
     jfBtn.classList.toggle('show', anyReady);
     jfBtn.classList.remove('browseAltHidden');
     jfBtn.disabled = !anyReady;
-    jfBtn.title = 'Browse media libraries';
-    jfBtn.setAttribute('aria-label', 'Browse media libraries');
+    const browseLabel = _tt('header.browse_libraries_aria', null, 'Browse media libraries');
+    jfBtn.title = browseLabel;
+    jfBtn.setAttribute('aria-label', browseLabel);
+    jfBtn.setAttribute('data-i18n-title', 'header.browse_libraries_aria');
+    jfBtn.setAttribute('data-i18n-aria-label', 'header.browse_libraries_aria');
   }
   if (plexBtn) {
     plexBtn.classList.add('browseAltHidden');
@@ -4721,9 +4905,149 @@ function bindAddUrlUi(){
   });
 }
 
+// --- Language & clock settings --------------------------------------------
+// Remote language is browser-local (localStorage + relaytv_lang cookie via
+// RelayTVI18n.setUiLocale); TV language and clock format persist to /settings.
+function _i18nApi(){
+  try { return (typeof window !== 'undefined' && window && window.RelayTVI18n) ? window.RelayTVI18n : null; }
+  catch(_e) { return null; }
+}
+
+function _fillLocaleSelect(sel, supported, value){
+  if (!sel || typeof sel.appendChild !== 'function') return;
+  // Keep the server-rendered (data-i18n) Auto option; rebuild only the locale entries.
+  const existing = Array.from(sel.children || []);
+  existing.forEach((o) => { if (o && o.value !== 'auto') sel.removeChild(o); });
+  if (!existing.some((o) => o && o.value === 'auto')) {
+    const o = document.createElement('option');
+    o.value = 'auto';
+    o.textContent = _t('common.auto', null, 'Auto');
+    sel.appendChild(o);
+  }
+  (supported || []).forEach((entry) => {
+    const code = String((entry && entry.code) || '').trim();
+    if (!code || code === 'auto') return;
+    const o = document.createElement('option');
+    o.value = code;
+    o.textContent = String((entry && entry.native_name) || code);
+    sel.appendChild(o);
+  });
+  sel.value = value || 'auto';
+  if (sel.value !== (value || 'auto')) sel.value = 'auto';
+}
+
+function _populateLocaleSelects(cur){
+  const api = _i18nApi();
+  let supported = [];
+  try { supported = (api && typeof api.getSupportedLocales === 'function') ? api.getSupportedLocales() : []; } catch(_e) {}
+  if (!Array.isArray(supported) || !supported.length) supported = [{code:'en', native_name:'English'}];
+  const remote = document.getElementById('setUiLocale');
+  const device = document.getElementById('setDeviceLocale');
+  const clock = document.getElementById('setClockFormat');
+  let pref = 'auto';
+  try { pref = (api && typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto'; } catch(_e) {}
+  _fillLocaleSelect(remote, supported, pref || 'auto');
+  const cfg = (cur && typeof cur === 'object') ? cur : {};
+  _fillLocaleSelect(device, supported, String(cfg.locale || 'auto') || 'auto');
+  if (clock) clock.value = ['12h', '24h'].includes(String(cfg.clock_format || '')) ? String(cfg.clock_format) : 'auto';
+}
+
+function _readDeviceLocaleSettings(){
+  const out = {};
+  const device = document.getElementById('setDeviceLocale');
+  const clock = document.getElementById('setClockFormat');
+  if (device) out.locale = String(device.value || 'auto') || 'auto';
+  if (clock) out.clock_format = String(clock.value || 'auto') || 'auto';
+  return out;
+}
+
+// Re-render text that JS owns (status, queue, open modals) after a locale switch.
+function _rerenderLocalizedUi(){
+  const api = _i18nApi();
+  try { if (api && typeof api.applyTranslations === 'function') api.applyTranslations(document); } catch(_e) {}
+  try { syncBrowseLaunchButtons(); } catch(_e) {}
+  try { _syncAndroidBrandAriaLabel(); } catch(_e) {}
+  try {
+    const badge = document.getElementById('connBadge');
+    if (badge && !badge.classList.contains('hidden') && !badge.classList.contains('cmdErr')) {
+      badge.textContent = _t('header.reconnecting', null, 'Reconnecting…');
+    }
+  } catch(_e) {}
+  try { refresh().catch(() => null); } catch(_e) {}
+  const open = (id) => { const el = document.getElementById(id); return !!(el && !el.classList.contains('hidden')); };
+  try { if (open('histBackdrop')) renderHistory().catch(() => null); } catch(_e) {}
+  try { if (open('aboutBackdrop')) loadAboutInfo(true).catch(() => null); } catch(_e) {}
+  try { if (open('settingsBackdrop') && !__settingsDirty) loadSettingsUi().catch(() => null); } catch(_e) {}
+}
+
+async function _applyRemoteLocaleChoice(value){
+  const api = _i18nApi();
+  if (!api || typeof api.setUiLocale !== 'function') return null;
+  const choice = String(value || 'auto') || 'auto';
+  let deviceLocale;
+  try { deviceLocale = (document.getElementById('setDeviceLocale') || {}).value; } catch(_e) {}
+  const result = await api.setUiLocale(choice, {deviceLocale: (deviceLocale && deviceLocale !== 'auto') ? deviceLocale : undefined});
+  if (!result || !result.stale) _rerenderLocalizedUi();
+  return result;
+}
+
+function _bindLocaleUi(){
+  const remote = document.getElementById('setUiLocale');
+  if (remote && !remote.__relaytvLocaleBound) {
+    remote.__relaytvLocaleBound = true;
+    remote.addEventListener('change', () => {
+      _applyRemoteLocaleChoice(remote.value).catch((e) => console.warn('remote locale change failed', e));
+    });
+  }
+}
+
+async function _bootI18n(){
+  const api = _i18nApi();
+  if (!api) return;
+  try {
+    // Explicit ?lang=<tag> query overrides win over saved browser preference.
+    let explicitQueryLang = '';
+    try {
+      const search = (typeof window !== 'undefined' && window && window.location && window.location.search) || '';
+      if (search && typeof URLSearchParams === 'function') {
+        const params = new URLSearchParams(search);
+        if (params.has('lang')) {
+          const rawQueryLang = params.get('lang');
+          if (rawQueryLang) {
+            const norm = (typeof api.normalizeLocale === 'function')
+              ? api.normalizeLocale(rawQueryLang, {allowAuto: true, defaultValue: ''})
+              : String(rawQueryLang).trim();
+            if (norm) explicitQueryLang = norm;
+          }
+        }
+      }
+    } catch(_e) {}
+    if (explicitQueryLang === 'auto') {
+      if (typeof api.setUiLocale === 'function') {
+        await api.setUiLocale('auto', {persist: false});
+      }
+    } else if (!explicitQueryLang) {
+      // The browser preference (localStorage) wins over what the server guessed
+      // when the cookie was missing; re-resolve once if they disagree.
+      const pref = (typeof api.getUiLocalePreference === 'function') ? api.getUiLocalePreference() : 'auto';
+      if (pref && pref !== 'auto' && typeof api.setUiLocale === 'function') {
+        const expected = (typeof api.resolveSupportedLocale === 'function')
+          ? api.resolveSupportedLocale(pref)
+          : pref;
+        const matched = String(expected || '').toLowerCase();
+        const active = String(api.getUiLocale() || '').toLowerCase();
+        if (matched && matched !== active) await api.setUiLocale(pref, {});
+      }
+    }
+  } catch(e) { console.warn('i18n boot failed', e); }
+  try { api.applyTranslations(document); } catch(_e) {}
+}
+
 // Bind UI handlers only after the full DOM is parsed. The Settings modal markup
 // is defined after this script block in the HTML template.
 window.addEventListener('DOMContentLoaded', () => {
+  _bootI18n().then(() => { try { _rerenderLocalizedUi(); } catch(_e) {} }).catch(() => {});
+  _bindLocaleUi();
   initScrubber();
   initRemoteVolumeSlider();
   primeRemoteVolumeSlider().catch(() => {});

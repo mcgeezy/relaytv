@@ -3,10 +3,12 @@ import asyncio
 import html
 import mimetypes
 import os
+import re
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
+from .. import i18n
 from ..thumb_cache import THUMB_DIR, ensure_cached_sync
 
 
@@ -393,6 +395,7 @@ def ui_static_asset(asset_name: str):
     if safe_name != asset_name or safe_name not in {
         "app.css",
         "app.js",
+        "i18n.js",
         "realtime_transport.js",
         "playlist_queue.js",
         "jellyfin.css",
@@ -414,6 +417,61 @@ def ui_static_asset(asset_name: str):
             path, media_type=media_type, headers={"Cache-Control": "public, max-age=3600"}
         )
     return Response(status_code=404)
+
+
+_LOCALE_ASSET_RE = re.compile(r"^[A-Za-z0-9_-]+\.json$")
+_LOCALE_CACHE_HEADERS = {
+    "Cache-Control": "public, max-age=3600",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+@router.get("/static/locales/{asset_name}")
+def locale_static_asset(asset_name: str):
+    safe_name = os.path.basename(asset_name)
+    if (
+        safe_name != asset_name
+        or ".." in asset_name
+        or "/" in asset_name
+        or "\\" in asset_name
+        or not _LOCALE_ASSET_RE.fullmatch(safe_name)
+    ):
+        return Response(status_code=400)
+
+    if safe_name == "manifest.json":
+        path = _resolve_static_asset("locales", "manifest.json")
+        if path and os.path.isfile(path):
+            return FileResponse(
+                path,
+                media_type="application/json; charset=utf-8",
+                headers=_LOCALE_CACHE_HEADERS,
+            )
+        return Response(status_code=404)
+
+    stem = safe_name[:-5]
+    code = i18n.normalize_locale(stem, allow_auto=False)
+    if not code:
+        return Response(status_code=400)
+
+    if code == i18n.PSEUDO_LOCALE:
+        if not i18n.pseudo_locale_enabled():
+            return Response(status_code=404)
+        return JSONResponse(
+            i18n.load_catalog(code, allow_pseudo=True),
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
+    if code not in i18n.supported_locale_codes():
+        return Response(status_code=404)
+
+    path = _resolve_static_asset("locales", f"{code}.json")
+    if not path or not os.path.isfile(path):
+        return Response(status_code=404)
+
+    return JSONResponse(
+        i18n.load_catalog(code),
+        headers=_LOCALE_CACHE_HEADERS,
+    )
 
 
 @router.get("/manifest.json")

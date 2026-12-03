@@ -8,6 +8,18 @@
   let submitting = false;
   let checking = false;
 
+  // Safe translator: falls back to English when i18n.js is not loaded.
+  function tr(key, fallback){
+    try {
+      const api = global.RelayTVI18n;
+      if (api && typeof api.t === 'function'){
+        const out = api.t(key);
+        if (typeof out === 'string' && out && out !== key) return out;
+      }
+    } catch (_e) {}
+    return fallback;
+  }
+
   function element(id){ return document.getElementById(id); }
   function visible(id, show){
     const node = element(id);
@@ -47,9 +59,9 @@
     visible('playlistLinkHint', !!info);
     if (hint && info){
       hint.textContent = info.dynamic
-        ? 'YouTube mixes change continuously. Use a saved playlist to add all videos.'
-        : (info.hasVideo ? 'Queue or Play uses this video. Add entire playlist includes every available video from the beginning.'
-          : 'Add every available video in playlist order. Current playback continues.');
+        ? tr('link.playlist_mix_hint', 'YouTube mixes change continuously. Use a saved playlist to add all videos.')
+        : (info.hasVideo ? tr('link.playlist_video_hint', 'Queue or Play uses this video. Add entire playlist includes every available video from the beginning.')
+          : tr('link.playlist_only_hint', 'Add every available video in playlist order. Current playback continues.'));
     }
   }
 
@@ -65,7 +77,7 @@
   function render(job){
     visible('playlistImportPanel', true);
     const status = element('playlistImportStatus');
-    if (status) status.textContent = job.detail || 'Reading playlist…';
+    if (status) status.textContent = job.detail || tr('link.playlist_reading', 'Reading playlist…');
     const running = ['loading', 'adding'].includes(job.status);
     visible('playlistImportCancel', job.status === 'loading');
     visible('playlistImportCheck', job.status === 'unknown');
@@ -83,7 +95,7 @@
     let data = {};
     try { data = await response.json(); } catch (_e) {}
     if (!response.ok){
-      const error = new Error(data.detail || 'Could not check playlist import.');
+      const error = new Error(data.detail || tr('link.playlist_check_failed', 'Could not check playlist import.'));
       error.status = response.status;
       throw error;
     }
@@ -99,8 +111,8 @@
       if (saved === current) render(job);
     } catch (error){
       if (saved === current) render({status:'unknown', detail: error.status === 404
-        ? 'Import status expired or the server restarted. Check the queue before dismissing and adding again.'
-        : 'Connection interrupted. Check import status before adding again.'});
+        ? tr('link.playlist_status_expired', 'Import status expired or the server restarted. Check the queue before dismissing and adding again.')
+        : tr('link.playlist_connection_interrupted', 'Connection interrupted. Check import status before adding again.')});
     } finally { checking = false; }
   }
 
@@ -116,7 +128,7 @@
     submitting = true;
     // Save before sending: a connection can disappear after the server accepts.
     store({url: info.url, request_id: requestId()});
-    render({status:'loading', detail:'Reading playlist… You can close this dialog while it loads.'});
+    render({status:'loading', detail:tr('link.playlist_reading_background', 'Reading playlist… You can close this dialog while it loads.')});
     try {
       const job = await request('/queue/playlists', {
         method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(saved),
@@ -126,7 +138,7 @@
       const rejected = error.status >= 400 && error.status < 500;
       render({status:rejected ? 'failed' : 'unknown', detail: rejected
         ? error.message
-        : 'Connection interrupted. Check import status before adding again.'});
+        : tr('link.playlist_connection_interrupted', 'Connection interrupted. Check import status before adding again.')});
     } finally {
       submitting = false;
       update();

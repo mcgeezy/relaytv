@@ -13,6 +13,10 @@ from .config import (
     normalize_seerr_request_mode as _normalize_seerr_request_mode,
     seerr_settings_from_env,
 )
+from .i18n import (
+    normalize_clock_format as _normalize_clock_format,
+    normalize_locale_setting as _normalize_locale,
+)
 from .resolver import provider_from_url
 from .debug import get_logger
 
@@ -1423,6 +1427,8 @@ def _default_settings() -> dict:
     jellyfin_api_key = (os.getenv("RELAYTV_JELLYFIN_API_KEY") or "").strip()
     return {
         "device_name": device_name,
+        "locale": _normalize_locale(os.getenv("RELAYTV_LOCALE")),
+        "clock_format": _normalize_clock_format(os.getenv("RELAYTV_CLOCK_FORMAT")),
         "video_mode": (os.getenv("RELAYTV_VIDEO_MODE", "auto") or "auto").strip().lower(),
         "drm_connector": (os.getenv("RELAYTV_DRM_CONNECTOR") or "").strip(),
         # Empty means "auto-detect" at playback time.
@@ -1502,6 +1508,8 @@ def load_settings() -> None:
                 if bool(defaults.get("seerr_shared_requests_enabled"))
                 else "disabled"
             )
+    defaults["locale"] = _normalize_locale(defaults.get("locale"))
+    defaults["clock_format"] = _normalize_clock_format(defaults.get("clock_format"))
     defaults["ytdlp_format"] = _normalize_ytdlp_format(defaults.get("ytdlp_format"))
     defaults["quality_mode"] = _normalize_quality_mode(defaults.get("quality_mode"))
     defaults["quality_cap"] = _normalize_quality_cap(defaults.get("quality_cap"))
@@ -1566,6 +1574,8 @@ def update_settings(patch: dict) -> dict:
     """Update settings with patch dict, persist, return updated."""
     allowed = {
         "device_name",
+        "locale",
+        "clock_format",
         "video_mode",
         "drm_connector",
         "audio_device",
@@ -1619,6 +1629,10 @@ def update_settings(patch: dict) -> dict:
         if len(name) > 80:
             name = name[:80].strip() or "RelayTV"
         clean["device_name"] = name
+    if "locale" in clean:
+        clean["locale"] = _normalize_locale(clean.get("locale"))
+    if "clock_format" in clean:
+        clean["clock_format"] = _normalize_clock_format(clean.get("clock_format"))
     if "ytdlp_format" in clean:
         clean["ytdlp_format"] = _normalize_ytdlp_format(clean.get("ytdlp_format"))
     if "quality_mode" in clean:

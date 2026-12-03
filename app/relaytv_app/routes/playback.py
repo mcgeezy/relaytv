@@ -309,23 +309,34 @@ def _safe_toast_label(*candidates: object) -> str:
     return ""
 
 
+def _tv_toast_t(key: str, **variables: object) -> str:
+    from .. import i18n
+    from . import _tv_locale_settings
+
+    return i18n.tv_t(key, settings_payload=_tv_locale_settings(), **variables)
+
+
 def _toast_playback_failure(exc: Exception, label: str) -> None:
     """Deliver a warn toast to the TV overlay when a direct play request fails."""
     text = None
     if isinstance(exc, player.YouTubeUpcomingError):
-        reason = getattr(exc, "reason", "") or "upcoming"
-        text = f"Can't play ({reason}): {label}" if label else f"Can't play ({reason})"
+        reason = getattr(exc, "reason", "") or _tv_toast_t("tv.toast.reason_upcoming")
+        text = (
+            _tv_toast_t("tv.toast.cant_play_reason_titled", reason=reason, title=label)
+            if label
+            else _tv_toast_t("tv.toast.cant_play_reason", reason=reason)
+        )
     elif isinstance(exc, player.YouTubeBotCheckError):
         text = (
-            f"Can't play (YouTube bot check): {label}"
+            _tv_toast_t("tv.toast.cant_play_bot_check_titled", title=label)
             if label
-            else "Can't play (YouTube bot check)"
+            else _tv_toast_t("tv.toast.cant_play_bot_check")
         )
     elif isinstance(exc, player.YouTubePostLiveProcessingError):
         text = (
-            f"Can't play (processing replay): {label}"
+            _tv_toast_t("tv.toast.cant_play_processing_replay_titled", title=label)
             if label
-            else "Can't play (processing replay)"
+            else _tv_toast_t("tv.toast.cant_play_processing_replay")
         )
     if text:
         try:
@@ -472,7 +483,10 @@ def _play_now_item(
     try:
         title = now.get("title") if isinstance(now, dict) else None
         _push_overlay_toast(
-            text=f"Playing now: {_safe_toast_label(title, title_hint, request_url)}",
+            text=_tv_toast_t(
+                "tv.toast.playing_now",
+                title=_safe_toast_label(title, title_hint, request_url),
+            ),
             duration=_playback_notification_display_sec(),
             level="success",
             icon="play",
@@ -588,7 +602,10 @@ def play_temporary(req: PlayTemporaryReq):
     try:
         title = now.get("title") if isinstance(now, dict) else None
         _push_overlay_toast(
-            text=f"Temporary playback: {_safe_toast_label(title, req.url)}",
+            text=_tv_toast_t(
+                "tv.toast.temporary_playback",
+                title=_safe_toast_label(title, req.url),
+            ),
             duration=_playback_notification_display_sec(),
             level="warn",
             icon="play",

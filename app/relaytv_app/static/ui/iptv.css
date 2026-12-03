@@ -44,13 +44,13 @@ body.iptvNoScroll{overflow:hidden}
 .iptvIdentity small{color:var(--muted2);font-size:10px;text-transform:uppercase;letter-spacing:.14em}
 .iptvIdentity strong{font-size:20px;letter-spacing:.01em}
 .iptvMark{display:grid;place-items:center;width:40px;height:40px;border-radius:13px;background:linear-gradient(150deg,#38bdf8,#2563eb);color:#fff;font-size:22px;box-shadow:0 12px 30px rgba(37,99,235,.34)}
-.iptvStatus{justify-self:end;color:var(--muted2);font-size:12px;font-weight:700;text-align:right}
+.iptvStatus{justify-self:end;color:var(--muted2);font-size:12px;font-weight:700;text-align:end}
 .iptvStatus.bad{color:var(--danger)}
 
 /* Tabs — glass rail, sentence case, blue active fill. */
-.iptvTabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:6px;border:1px solid var(--stroke);border-radius:15px;
+.iptvTabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;min-width:0;padding:6px;border:1px solid var(--stroke);border-radius:15px;
   background:var(--card2);backdrop-filter:blur(16px) saturate(130%);-webkit-backdrop-filter:blur(16px) saturate(130%)}
-.iptvTabs button{min-height:42px;border-radius:11px;font-size:13px;font-weight:800;letter-spacing:.01em;color:var(--muted);background:transparent;border:1px solid transparent}
+.iptvTabs button{min-width:0;min-height:42px;border-radius:11px;font-size:13px;font-weight:800;letter-spacing:.01em;color:var(--muted);background:transparent;border:1px solid transparent}
 .iptvTabs button:hover{color:var(--text);background:var(--card)}
 .iptvTabs button.active{color:#fff;background:var(--iptvAccent);border-color:rgba(56,189,248,.85);box-shadow:0 10px 24px rgba(37,99,235,.30)}
 
@@ -73,10 +73,10 @@ body.iptvNoScroll{overflow:hidden}
 
 /* Modern search field — glass pill with an accent focus glow. */
 .iptvSearchRow{position:relative;flex:1 1 260px;min-width:0}
-.iptvSearchRow::before{content:"⌕";position:absolute;left:16px;top:50%;transform:translateY(-50%);color:var(--muted2);font-size:18px;pointer-events:none;transition:color .15s ease}
+.iptvSearchRow::before{content:"⌕";position:absolute;inset-inline-start:16px;top:50%;transform:translateY(-50%);color:var(--muted2);font-size:18px;pointer-events:none;transition:color .15s ease}
 .iptvSearchRow:focus-within::before{color:var(--accent)}
 .iptvSearchRow .input,.iptvSectionHead .input{height:46px;border-radius:14px;background:var(--card2);border:1px solid var(--stroke);transition:border-color .15s ease,box-shadow .15s ease,background .15s ease}
-.iptvSearchRow .input{width:100%;padding-left:44px}
+.iptvSearchRow .input{width:100%;padding-inline-start:44px}
 .iptvSearchRow .input:focus,.iptvSectionHead .input:focus{outline:none;border-color:var(--accent);background:var(--card);box-shadow:0 0 0 3px rgba(56,189,248,.18)}
 
 .iptvGhostBtn{flex:0 0 auto;min-height:46px;padding:7px 16px;border-radius:14px;font-size:12px;font-weight:800;border:1px solid var(--stroke);background:var(--card2)}
@@ -111,7 +111,7 @@ body.iptvNoScroll{overflow:hidden}
 @keyframes iptvAdded{0%{box-shadow:0 0 0 0 rgba(56,189,248,.55)}28%{box-shadow:0 0 0 3px rgba(56,189,248,.45),0 16px 36px rgba(37,99,235,.30)}100%{box-shadow:0 0 0 0 rgba(56,189,248,0)}}
 
 /* Big play target = logo + text, one button so nothing nests. */
-.iptvChannelPlay{flex:1 1 auto;min-width:0;display:grid;grid-template-columns:56px minmax(0,1fr);gap:12px;padding:13px 6px 12px 13px;border:0;border-radius:16px 0 0 16px;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;text-align:left;cursor:pointer;color:var(--text)}
+.iptvChannelPlay{flex:1 1 auto;min-width:0;display:grid;grid-template-columns:56px minmax(0,1fr);gap:12px;padding-block:13px 12px;padding-inline:13px 6px;border:0;border-start-start-radius:16px;border-end-start-radius:16px;border-start-end-radius:0;border-end-end-radius:0;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;text-align:start;cursor:pointer;color:var(--text)}
 .iptvChannelPlay:hover{background:var(--iptvAccentSoft)}
 .iptvChannelPlay:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .iptvChannelLogo{position:relative;width:56px;height:56px;border-radius:13px;display:grid;place-items:center;overflow:hidden;font-size:22px;color:var(--muted2);
@@ -130,7 +130,7 @@ body.iptvNoScroll{overflow:hidden}
 @keyframes iptvPulse{0%{box-shadow:0 0 0 0 rgba(56,189,248,.6)}70%{box-shadow:0 0 0 7px rgba(56,189,248,0)}100%{box-shadow:0 0 0 0 rgba(56,189,248,0)}}
 
 /* Corner controls — in a right-hand column, siblings of the play button. */
-.iptvCornerCol{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:0 10px 0 2px}
+.iptvCornerCol{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding-block:0;padding-inline:2px 10px}
 .iptvFav,.iptvKebab,.iptvAdd{width:32px;height:32px;display:grid;place-items:center;border-radius:10px;border:1px solid var(--iptvCardStroke);
   background:linear-gradient(180deg,var(--iptvChipTop),var(--iptvChipBot));box-shadow:inset 0 1px 0 var(--iptvCardHi);font-size:15px;line-height:1;transition:border-color .12s ease,background .12s ease,color .12s ease}
 .iptvFav{color:var(--muted2)}
@@ -143,9 +143,9 @@ body.iptvNoScroll{overflow:hidden}
 .iptvKebab:hover,.iptvKebab.open{border-color:var(--accent);color:var(--text)}
 
 /* Overflow menu popover */
-.iptvMenu{position:absolute;top:46px;right:10px;z-index:5;min-width:172px;display:grid;gap:2px;padding:6px;border:1px solid var(--stroke);border-radius:13px;background:rgba(11,18,32,.97);box-shadow:var(--shadow);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%)}
+.iptvMenu{position:absolute;top:46px;inset-inline-end:10px;z-index:5;min-width:172px;display:grid;gap:2px;padding:6px;border:1px solid var(--stroke);border-radius:13px;background:rgba(11,18,32,.97);box-shadow:var(--shadow);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%)}
 @media(prefers-color-scheme:light){.iptvMenu{background:rgba(255,255,255,.98)}}
-.iptvMenu button{display:flex;justify-content:flex-start;align-items:center;gap:9px;width:100%;min-height:34px;padding:6px 10px;border:0;border-radius:9px;background:transparent;text-align:left;font-size:12px;font-weight:700;color:var(--text)}
+.iptvMenu button{display:flex;justify-content:flex-start;align-items:center;gap:9px;width:100%;min-height:34px;padding:6px 10px;border:0;border-radius:9px;background:transparent;text-align:start;font-size:12px;font-weight:700;color:var(--text)}
 .iptvMenu button:hover{background:var(--iptvAccentSoft)}
 .iptvMenu button:disabled{opacity:.4}
 .iptvMenu button.danger:hover{background:rgba(239,68,68,.16);color:#fecaca}
@@ -165,7 +165,7 @@ body.iptvNoScroll{overflow:hidden}
 .iptvAddCard>summary::after{content:"⌄";color:var(--muted2);font-weight:900;transition:transform .15s ease}
 .iptvAddCard[open]>summary::after{transform:rotate(180deg)}
 .iptvAddTitle{font-size:16px;font-weight:800}
-.iptvAddHint{margin-left:auto;color:var(--muted2);font-size:12px;font-weight:700}
+.iptvAddHint{margin-inline-start:auto;color:var(--muted2);font-size:12px;font-weight:700}
 .iptvAddBody{padding:0 16px 16px}
 .iptvFormGrid{display:grid;grid-template-columns:1fr 2fr;gap:8px}
 .iptvAddBody details{margin-top:10px}
@@ -189,7 +189,7 @@ body.iptvNoScroll{overflow:hidden}
 /* Roomier tiles on desktop for a calmer, more proportionate grid. */
 @media(min-width:1000px){
   .iptvChannelGrid{gap:14px}
-  .iptvChannelPlay{grid-template-columns:60px minmax(0,1fr);padding:15px 8px 15px 15px}
+  .iptvChannelPlay{grid-template-columns:60px minmax(0,1fr);padding-block:15px;padding-inline:15px 8px}
   .iptvChannelLogo{width:60px;height:60px}
   .iptvChannelTitle{font-size:15px}
 }
@@ -198,7 +198,7 @@ body.iptvNoScroll{overflow:hidden}
   .iptvPageHead select.input{max-width:none;flex:1 1 150px}
 }
 @media(max-width:620px){
-  .iptvShell{padding-left:8px;padding-right:8px}
+  .iptvShell{padding-inline:8px}
   .iptvShellHead{grid-template-columns:auto 1fr}
   .iptvIdentity{justify-self:end}
   .iptvStatus{grid-column:1/-1;justify-self:center;text-align:center}
@@ -209,3 +209,4 @@ body.iptvNoScroll{overflow:hidden}
   .iptvSectionHead{align-items:stretch}
   .iptvSectionHead .input{flex-basis:100%}
 }
+html[dir="rtl"] .iptvBackLink span[aria-hidden]{display:inline-block;transform:scaleX(-1)}

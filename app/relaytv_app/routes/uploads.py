@@ -159,8 +159,14 @@ def _uploaded_media_meta(
 
 def _progressive_fallback_toast() -> None:
     try:
+        from .. import i18n
+        from . import _tv_locale_settings
+
         _push_overlay_toast(
-            text="Upload still in progress. Waiting for full file for reliable playback.",
+            text=i18n.tv_t(
+                "tv.toast.upload_waiting_full_file",
+                settings_payload=_tv_locale_settings(),
+            ),
             duration=_playback_notification_display_sec(),
             level="warn",
             icon="clock",

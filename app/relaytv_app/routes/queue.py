@@ -201,13 +201,48 @@ def enqueue(req: EnqueueReq):
     }
 
 
+def _tv_toast_t(key: str, *, count: int | float | None = None, **variables: object) -> str:
+    from .. import i18n
+    from . import _tv_locale_settings
+
+    return i18n.tv_t(key, settings_payload=_tv_locale_settings(), count=count, **variables)
+
+
+def _format_playlist_import_toast(job: dict) -> str:
+    status = str(job.get("status") or "")
+    if status == "completed":
+        added = int(job.get("added") or 0)
+        skipped = int(job.get("skipped") or 0)
+        outcome = str(job.get("outcome") or "")
+        if outcome == "playing":
+            base = _tv_toast_t("tv.toast.playlist_playing_queued", count=added)
+        elif outcome == "playback_failed":
+            base = _tv_toast_t("tv.toast.playlist_imported_playback_failed", count=added)
+        elif outcome == "superseded":
+            base = _tv_toast_t("tv.toast.playlist_imported_superseded", count=added)
+        else:
+            base = _tv_toast_t("tv.toast.playlist_imported", count=added)
+        if skipped > 0:
+            return _tv_toast_t("tv.toast.playlist_skipped_suffix", count=skipped, message=base)
+        return base
+
+    detail = str(job.get("detail") or "").strip()
+    if not detail or detail == "Playlist import failed; check the queue before trying again":
+        return _tv_toast_t("tv.toast.playlist_import_failed")
+    return detail
+
+
 def _playlist_import_completed(job: dict, snapshot: list[dict]) -> None:
     if job["status"] == "completed":
         _ui_event_push_queue(
             "add", queue=snapshot, queue_length=job["queue_length"], source="youtube_playlist"
         )
     failed = job["status"] == "failed" or job.get("outcome") == "playback_failed"
-    _push_overlay_toast(text=job["detail"], level="warn" if failed else "info", icon="share")
+    _push_overlay_toast(
+        text=_format_playlist_import_toast(job),
+        level="warn" if failed else "info",
+        icon="share",
+    )
 
 
 def maybe_queue_playlist(req, *, action: str):
@@ -336,10 +371,13 @@ def _peer_import_item(entry: QueueImportItem, sender: QueueImportSender | None) 
 
 
 def _push_peer_import_toast(sender_name: str, count: int) -> None:
-    label = str(sender_name or "").strip() or "Another RelayTV device"
-    noun = "item" if count == 1 else "items"
+    label = str(sender_name or "").strip() or _tv_toast_t("tv.toast.peer_unknown_device")
     try:
-        _push_overlay_toast(text=f"{label} sent {count} {noun}", level="info", icon="share")
+        _push_overlay_toast(
+            text=_tv_toast_t("tv.toast.peer_sent", count=int(count), device=label),
+            level="info",
+            icon="share",
+        )
     except Exception:
         pass
 
@@ -486,9 +524,16 @@ def queue_handoff(req: QueueHandoffReq):
     if req.items:
         imported = _apply_peer_import(list(req.items), mode="append", sender=sender, announce=False)
     if playing:
-        label = str((sender.name if sender else "") or "").strip() or "Another RelayTV device"
+        label = (
+            str((sender.name if sender else "") or "").strip()
+            or _tv_toast_t("tv.toast.peer_unknown_device")
+        )
         try:
-            _push_overlay_toast(text=f"Continuing from {label}", level="info", icon="share")
+            _push_overlay_toast(
+                text=_tv_toast_t("tv.toast.peer_continuing", device=label),
+                level="info",
+                icon="share",
+            )
         except Exception:
             pass
     with state.QUEUE_LOCK:
