@@ -17,7 +17,9 @@ from .. import (
     ytdlp_update,
 )
 from ..config import (
+    JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES,
     SEERR_REQUEST_MODES,
+    normalize_jellyfin_cast_watch_attribution,
     normalize_seerr_request_mode,
     runtime_config,
 )
@@ -69,6 +71,7 @@ class SettingsReq(BaseModel):
     jellyfin_audio_lang: str | None = None
     jellyfin_sub_lang: str | None = None
     jellyfin_playback_mode: str | None = None
+    jellyfin_cast_watch_attribution: str | None = None
     jellyfin_server_type: str | None = None
     plex_enabled: bool | None = None
     plex_server_machine_id: str | None = None
@@ -124,6 +127,9 @@ def _settings_for_client(raw: dict | None) -> dict:
     out["seerr_shared_requests_enabled"] = request_mode == "shared_admin"
     out["locale"] = i18n.normalize_locale_setting(out.get("locale"))
     out["clock_format"] = i18n.normalize_clock_format(out.get("clock_format"))
+    out["jellyfin_cast_watch_attribution"] = normalize_jellyfin_cast_watch_attribution(
+        out.get("jellyfin_cast_watch_attribution")
+    )
     return out
 
 
@@ -495,6 +501,13 @@ def _update_settings(req: SettingsReq):
         if auth_mode not in {"shared_api_key", "user_login"}:
             raise HTTPException(status_code=400, detail="Invalid Jellyfin authentication mode")
         patch["jellyfin_auth_mode"] = auth_mode
+    if "jellyfin_cast_watch_attribution" in requested_keys:
+        attr_mode = str(patch.get("jellyfin_cast_watch_attribution") or "").strip().lower()
+        if attr_mode not in JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES:
+            raise HTTPException(
+                status_code=400, detail="Invalid Jellyfin cast watch attribution mode"
+            )
+        patch["jellyfin_cast_watch_attribution"] = attr_mode
     if "youtube_cookies_path" in requested_keys:
         candidate_cookie_path = str(patch.get("youtube_cookies_path") or "").strip()
         if not is_allowed_youtube_cookies_path(candidate_cookie_path):
@@ -771,6 +784,16 @@ def _update_settings(req: SettingsReq):
             "RELAYTV_JELLYFIN_PLAYBACK_MODE",
             str(updated.get("jellyfin_playback_mode") or "auto").strip().lower(),
         )
+    if (
+        "jellyfin_cast_watch_attribution" in requested_keys
+        and updated.get("jellyfin_cast_watch_attribution") is not None
+    ):
+        runtime_config.set_value(
+            "RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION",
+            normalize_jellyfin_cast_watch_attribution(
+                updated.get("jellyfin_cast_watch_attribution")
+            ),
+        )
     if "jellyfin_server_type" in requested_keys and updated.get("jellyfin_server_type") is not None:
         runtime_config.set_value(
             "RELAYTV_JELLYFIN_SERVER_TYPE",
@@ -796,6 +819,8 @@ def _update_settings(req: SettingsReq):
         live_applied.append("locale")
     if "clock_format" in requested_keys:
         live_applied.append("clock_format")
+    if "jellyfin_cast_watch_attribution" in requested_keys:
+        live_applied.append("jellyfin_cast_watch_attribution")
     live_applied.extend(
         key
         for key in sorted(

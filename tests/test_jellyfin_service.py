@@ -603,6 +603,10 @@ def test_handle_command_playlist_enriches_queue_metadata(monkeypatch) -> None:
     monkeypatch.setattr(playback_service, "suppress_auto_next", lambda sec, **kw: None)
     monkeypatch.setattr(playback_service, "play_now", lambda item, **kw: dict(item))
     monkeypatch.setattr(playback_service, "update_now_playing", lambda now: None)
+    gavin_uid = "0123456789abcdef0123456789abcdef"
+    monkeypatch.setattr(
+        jellyfin_receiver, "verify_server_user_active", lambda uid: uid == gavin_uid
+    )
 
     out = jellyfin_service.handle_command(
         FakeCommandReq(
@@ -610,20 +614,22 @@ def test_handle_command_playlist_enriches_queue_metadata(monkeypatch) -> None:
             payload={
                 "ItemIds": ["ep-1", "ep-2", "ep-3"],
                 "PlayCommand": "PlayNow",
-                "ControllingUserId": "gavin-user-id",
+                "ControllingUserId": gavin_uid,
             },
         ),
         controls={},
         ui=_noop_ui(),
+        command_source="server_ws",
     )
 
     assert out["ok"] is True and out["action"] == "play"
     assert metadata_calls == [
-        ("ep-2", "gavin-user-id"),
-        ("ep-3", "gavin-user-id"),
+        ("ep-2", gavin_uid),
+        ("ep-3", gavin_uid),
     ]
-    assert smart_item_users == ["gavin-user-id"]
+    assert smart_item_users == [gavin_uid]
     assert [q["jellyfin_item_id"] for q in state.QUEUE] == ["ep-2", "ep-3"]
+    assert [q["jellyfin_controlling_user_id"] for q in state.QUEUE] == [gavin_uid, gavin_uid]
     assert [q["title"] for q in state.QUEUE] == ["Episode ep-2", "Episode ep-3"]
     assert state.QUEUE[0]["channel"] == "Series · S01"
     assert state.QUEUE[0]["thumbnail"] == "http://jf.local/Items/ep-2/Images/Primary"

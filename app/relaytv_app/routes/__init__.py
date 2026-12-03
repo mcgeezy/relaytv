@@ -3658,7 +3658,9 @@ _jellyfin_should_suppress_duplicate_play = jellyfin_service.should_suppress_dupl
 _jellyfin_should_suppress_duplicate_ui_action = jellyfin_service.should_suppress_duplicate_ui_action
 
 
-def _jellyfin_integration_command_impl(req: JellyfinCommandReq, *, guard=None):
+def _jellyfin_integration_command_impl(
+    req: JellyfinCommandReq, *, guard=None, command_source: str = "http_api"
+):
     """Normalized Jellyfin command ingress; product logic in jellyfin_service.
 
     This wrapper owns the route-side seams: playback control dispatch and
@@ -3668,6 +3670,7 @@ def _jellyfin_integration_command_impl(req: JellyfinCommandReq, *, guard=None):
     return jellyfin_service.handle_command(
         req,
         guard=guard,
+        command_source=command_source,
         controls={
             "stop": lambda: stop(),
             "pause": lambda: pause(),

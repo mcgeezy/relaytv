@@ -679,6 +679,7 @@ def preserve_current_to_queue_front(
         preserved["jellyfin_media_source_id"] = now.get("jellyfin_media_source_id")
     for jf_str_key in (
         "jellyfin_play_session_id",
+        "jellyfin_controlling_user_id",
         "jellyfin_stream_mode",
         "jellyfin_stream_reason",
         "browse_server_id",

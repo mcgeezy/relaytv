@@ -17,6 +17,7 @@ _PRIVATE_ITEM_KEYS = {
     "cookies",
     "headers",
     "http_headers",
+    "jellyfin_controlling_user_id",
     "plex_token",
     "resolved_audio",
     "resolved_source_url",

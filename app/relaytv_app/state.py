@@ -9,6 +9,7 @@ import tempfile
 import uuid
 from .config import (
     env_bool as _env_bool,
+    normalize_jellyfin_cast_watch_attribution as _normalize_jellyfin_cast_watch_attribution,
     normalize_optional_positive_int as _normalize_optional_positive_int,
     normalize_seerr_request_mode as _normalize_seerr_request_mode,
     seerr_settings_from_env,
@@ -539,6 +540,18 @@ def _sanitize_thumb_ref(th: object) -> str | None:
     return f"/thumbs/{th}" if _is_safe_thumb_filename(th) else None
 
 
+_JELLYFIN_USER_ID_RE = re.compile(
+    r"\A(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z",
+    re.IGNORECASE,
+)
+
+
+def _normalize_jellyfin_controlling_user_id(value: object) -> str:
+    """Allow only server GUID user IDs to be persisted — never tokens or usernames."""
+    raw = str(value or "").strip()
+    return raw if _JELLYFIN_USER_ID_RE.match(raw) else ""
+
+
 def _persistable_queue_item(item: dict) -> dict | None:
     """Normalize a queue entry for disk persistence."""
     if not isinstance(item, dict):
@@ -611,6 +624,12 @@ def _persistable_queue_item(item: dict) -> dict | None:
         val = item.get(key)
         if val is not None and str(val).strip() != "":
             out[key] = str(val).strip()
+
+    jf_controlling_uid = _normalize_jellyfin_controlling_user_id(
+        item.get("jellyfin_controlling_user_id")
+    )
+    if jf_controlling_uid:
+        out["jellyfin_controlling_user_id"] = jf_controlling_uid
 
     for key in ("season_number", "episode_number", "year"):
         val = item.get(key)
@@ -1015,6 +1034,15 @@ def _session_payload() -> dict:
         # Do not duplicate credential-bearing IPTV stream URLs into session
         # JSON. The opaque catalog reference is resolved again on resume.
         persisted_now = _persistable_history_item(NOW_PLAYING)
+    elif isinstance(NOW_PLAYING, dict) and "jellyfin_controlling_user_id" in NOW_PLAYING:
+        persisted_now = dict(NOW_PLAYING)
+        clean_uid = _normalize_jellyfin_controlling_user_id(
+            persisted_now.get("jellyfin_controlling_user_id")
+        )
+        if clean_uid:
+            persisted_now["jellyfin_controlling_user_id"] = clean_uid
+        else:
+            persisted_now.pop("jellyfin_controlling_user_id", None)
     return {
         "session_state": SESSION_STATE,
         "pause_reason": SESSION_PAUSE_REASON,
@@ -1207,6 +1235,15 @@ def _load_persisted_session() -> None:
         if isinstance(np, dict):
             from .thumb_cache import sync_local_thumbnail
 
+            np = dict(np)
+            if "jellyfin_controlling_user_id" in np:
+                clean_uid = _normalize_jellyfin_controlling_user_id(
+                    np.get("jellyfin_controlling_user_id")
+                )
+                if clean_uid:
+                    np["jellyfin_controlling_user_id"] = clean_uid
+                else:
+                    np.pop("jellyfin_controlling_user_id", None)
             sync_local_thumbnail(np)
             NOW_PLAYING = np
         else:
@@ -1639,6 +1676,9 @@ def _default_settings() -> dict:
         "jellyfin_playback_mode": _normalize_jellyfin_playback_mode(
             os.getenv("RELAYTV_JELLYFIN_PLAYBACK_MODE") or "auto"
         ),
+        "jellyfin_cast_watch_attribution": _normalize_jellyfin_cast_watch_attribution(
+            os.getenv("RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION")
+        ),
         "jellyfin_server_type": _normalize_jellyfin_server_type(
             os.getenv("RELAYTV_JELLYFIN_SERVER_TYPE") or "jellyfin"
         ),
@@ -1678,6 +1718,9 @@ def load_settings() -> None:
     defaults["uploads"] = _normalize_upload_settings(defaults.get("uploads"))
     defaults["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
         defaults.get("jellyfin_playback_mode")
+    )
+    defaults["jellyfin_cast_watch_attribution"] = _normalize_jellyfin_cast_watch_attribution(
+        defaults.get("jellyfin_cast_watch_attribution")
     )
     defaults["jellyfin_auth_mode"] = _normalize_jellyfin_auth_mode(
         defaults.get("jellyfin_auth_mode"),
@@ -1760,6 +1803,7 @@ def update_settings(patch: dict) -> dict:
         "jellyfin_audio_lang",
         "jellyfin_sub_lang",
         "jellyfin_playback_mode",
+        "jellyfin_cast_watch_attribution",
         "jellyfin_server_type",
         "iptv_enabled",
         "plex_enabled",
@@ -1875,6 +1919,10 @@ def update_settings(patch: dict) -> dict:
     if "jellyfin_playback_mode" in clean:
         clean["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
             clean.get("jellyfin_playback_mode")
+        )
+    if "jellyfin_cast_watch_attribution" in clean:
+        clean["jellyfin_cast_watch_attribution"] = _normalize_jellyfin_cast_watch_attribution(
+            clean.get("jellyfin_cast_watch_attribution")
         )
     if "jellyfin_server_type" in clean:
         clean["jellyfin_server_type"] = _normalize_jellyfin_server_type(
