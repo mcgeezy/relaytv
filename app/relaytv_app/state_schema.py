@@ -482,6 +482,17 @@ def quarantine_corrupt_file(
         return None
 
     ts_ms = int(time.time() * 1000)
+    directory = os.path.dirname(path) or "."
+    prefix = f"{os.path.basename(path)}.corrupt-"
+    try:
+        for existing in os.listdir(directory):
+            if existing.startswith(prefix) and not existing.endswith(".tmp"):
+                try:
+                    ts_ms = max(ts_ms, int(existing[len(prefix) :]) + 1)
+                except ValueError:
+                    pass
+    except OSError:
+        pass
     quarantine_path = f"{path}.corrupt-{ts_ms}"
     while os.path.exists(quarantine_path):
         ts_ms += 1

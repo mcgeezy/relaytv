@@ -17,6 +17,7 @@ from .i18n import (
     normalize_clock_format as _normalize_clock_format,
     normalize_locale_setting as _normalize_locale,
 )
+from .media_identity import build_iptv_sentinel_url, build_plex_sentinel_url
 from .resolver import provider_from_url
 from .debug import get_logger
 from .state_schema import (
@@ -557,9 +558,9 @@ def _persistable_queue_item(item: dict) -> dict | None:
     if str(provider).strip().lower() == "iptv" and iptv_source_id and iptv_channel_id:
         # IPTV stream URLs can contain path or query credentials. Persist only
         # opaque catalog references; player.play_item resolves them at use time.
-        persisted_url = f"https://iptv.invalid/{iptv_source_id}/{iptv_channel_id}"
+        persisted_url = build_iptv_sentinel_url(iptv_source_id, iptv_channel_id)
     if str(provider).strip().lower() == "plex" and str(item.get("plex_item_id") or "").strip():
-        persisted_url = "https://plex.invalid/item"
+        persisted_url = build_plex_sentinel_url()
     out: dict[str, object] = {
         "url": persisted_url,
         "title": (
