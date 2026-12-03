@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Versioned persisted state envelopes, migration table, and recovery guards.
 
-Standardized ``schema_version = 1`` envelopes for RelayTV's primary JSON state:
+Rollback-safe ``schema_version = 1`` envelopes for RelayTV's primary JSON state:
 
-- ``queue.json``:    ``{"schema_version": 1, "items": [...], "saved_at": ...}``
-- ``history.json``:  ``{"schema_version": 1, "items": [...], "saved_at": ...}``
-- ``session.json``:  ``{"schema_version": 1, "session": {...}}``
-- ``settings.json``: ``{"schema_version": 1, "settings": {...}}``
+- ``queue.json``:    ``{"schema_version": 1, "queue": [...], "saved_at": ...}``
+- ``history.json``:  ``{"schema_version": 1, "history": [...], "saved_at": ...}``
+- ``session.json``:  ``{"schema_version": 1, ...session fields...}``
+- ``settings.json``: ``{"schema_version": 1, ...settings fields...}``
 - upload ``meta.json`` & ``session.json``: top-level ``"schema_version": 1``
 """
 
@@ -87,7 +87,7 @@ def wrap_queue_envelope(
 ) -> dict[str, Any]:
     return {
         "schema_version": QUEUE_SCHEMA_VERSION,
-        "items": list(items),
+        "queue": list(items),
         "saved_at": int(time.time() if saved_at is None else saved_at),
     }
 
@@ -99,23 +99,25 @@ def wrap_history_envelope(
 ) -> dict[str, Any]:
     return {
         "schema_version": HISTORY_SCHEMA_VERSION,
-        "items": list(items),
+        "history": list(items),
         "saved_at": int(time.time() if saved_at is None else saved_at),
     }
 
 
 def wrap_session_envelope(session: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "schema_version": SESSION_SCHEMA_VERSION,
-        "session": dict(session),
-    }
+    out: dict[str, Any] = {"schema_version": SESSION_SCHEMA_VERSION}
+    for k, v in dict(session).items():
+        if k != "schema_version":
+            out[k] = v
+    return out
 
 
 def wrap_settings_envelope(settings: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "schema_version": SETTINGS_SCHEMA_VERSION,
-        "settings": dict(settings),
-    }
+    out: dict[str, Any] = {"schema_version": SETTINGS_SCHEMA_VERSION}
+    for k, v in dict(settings).items():
+        if k != "schema_version":
+            out[k] = v
+    return out
 
 
 def wrap_upload_meta_envelope(meta: dict[str, Any]) -> dict[str, Any]:
@@ -163,7 +165,7 @@ def migrate_queue_v0_to_v1(raw: Any) -> dict[str, Any]:
 
     envelope: dict[str, Any] = {
         "schema_version": QUEUE_SCHEMA_VERSION,
-        "items": items,
+        "queue": items,
     }
     if saved_at is not None:
         envelope["saved_at"] = saved_at
@@ -176,14 +178,14 @@ def migrate_history_v0_to_v1(raw: Any) -> dict[str, Any]:
     if isinstance(raw, list):
         items = list(raw)
     elif isinstance(raw, dict):
-        if "items" in raw:
-            if not isinstance(raw["items"], list):
-                raise StateSchemaError("v0 history 'items' must be a list")
-            items = list(raw["items"])
-        elif "history" in raw:
+        if "history" in raw:
             if not isinstance(raw["history"], list):
                 raise StateSchemaError("v0 history 'history' must be a list")
             items = list(raw["history"])
+        elif "items" in raw:
+            if not isinstance(raw["items"], list):
+                raise StateSchemaError("v0 history 'items' must be a list")
+            items = list(raw["items"])
         elif not raw:
             items = []
         else:
@@ -198,7 +200,7 @@ def migrate_history_v0_to_v1(raw: Any) -> dict[str, Any]:
 
     envelope: dict[str, Any] = {
         "schema_version": HISTORY_SCHEMA_VERSION,
-        "items": items,
+        "history": items,
     }
     if saved_at is not None:
         envelope["saved_at"] = saved_at
@@ -206,7 +208,7 @@ def migrate_history_v0_to_v1(raw: Any) -> dict[str, Any]:
 
 
 def migrate_session_v0_to_v1(raw: Any) -> dict[str, Any]:
-    """Upgrade legacy v0 bare-dict session payloads to v1."""
+    """Upgrade legacy v0 bare-dict session payloads to rollback-safe flat v1."""
     if not isinstance(raw, dict):
         raise StateSchemaError(f"v0 session root must be dict, got {type(raw).__name__}")
     if (
@@ -216,18 +218,15 @@ def migrate_session_v0_to_v1(raw: Any) -> dict[str, Any]:
         session_body = dict(raw["session"])
     else:
         session_body = {k: v for k, v in raw.items() if k != "schema_version"}
-    return {
-        "schema_version": SESSION_SCHEMA_VERSION,
-        "session": session_body,
-    }
+    return wrap_session_envelope(session_body)
 
 
 def migrate_settings_v0_to_v1(raw: Any) -> dict[str, Any]:
-    """Upgrade legacy v0 bare-dict settings payloads to v1.
+    """Upgrade legacy v0 bare-dict settings payloads to rollback-safe flat v1.
 
-    Centralizes disk-load legacy compatibility translations:
-    - ``seerr_shared_requests_enabled`` -> ``seerr_request_mode`` when absent
-    - implicit ``jellyfin_auth_mode`` inference when absent on disk
+    Translates ``seerr_shared_requests_enabled`` -> ``seerr_request_mode`` when
+    absent. Leaves absent ``jellyfin_auth_mode`` unset so ``state.load_settings()``
+    infers it *after* merging environment defaults (matching v0.13.2 precedence).
     """
     if not isinstance(raw, dict):
         raise StateSchemaError(f"v0 settings root must be dict, got {type(raw).__name__}")
@@ -235,21 +234,6 @@ def migrate_settings_v0_to_v1(raw: Any) -> dict[str, Any]:
         settings_body = dict(raw["settings"])
     else:
         settings_body = {k: v for k, v in raw.items() if k != "schema_version"}
-
-    if "jellyfin_auth_mode" not in settings_body or settings_body.get("jellyfin_auth_mode") is None:
-        api_key = str(settings_body.get("jellyfin_api_key") or "").strip()
-        if api_key:
-            settings_body["jellyfin_auth_mode"] = "shared_api_key"
-        elif any(
-            key in settings_body
-            for key in (
-                "jellyfin_api_key",
-                "jellyfin_username",
-                "jellyfin_password",
-                "jellyfin_user_id",
-            )
-        ):
-            settings_body["jellyfin_auth_mode"] = "user_login"
 
     if (
         "seerr_request_mode" not in settings_body or settings_body.get("seerr_request_mode") is None
@@ -260,10 +244,7 @@ def migrate_settings_v0_to_v1(raw: Any) -> dict[str, Any]:
             else "disabled"
         )
 
-    return {
-        "schema_version": SETTINGS_SCHEMA_VERSION,
-        "settings": settings_body,
-    }
+    return wrap_settings_envelope(settings_body)
 
 
 def migrate_upload_meta_v0_to_v1(raw: Any) -> dict[str, Any]:
@@ -294,30 +275,39 @@ MIGRATION_TABLE: dict[str, dict[int, MigrationFn]] = {
 
 def _extract_payload(store: str, doc: dict[str, Any], *, forward_version: bool) -> Any:
     if store in ("queue", "history"):
+        primary_key = "queue" if store == "queue" else "history"
+        primary = doc.get(primary_key)
+        if isinstance(primary, list):
+            return primary
         items = doc.get("items")
         if isinstance(items, list):
             return items
         if forward_version:
-            fallback_key = "queue" if store == "queue" else "history"
-            fallback = doc.get(fallback_key)
-            return fallback if isinstance(fallback, list) else []
-        raise StateSchemaError(f"v1 {store} envelope missing 'items' list")
+            return []
+        raise StateSchemaError(f"v1 {store} envelope missing '{primary_key}' or 'items' list")
 
     if store == "session":
         body = doc.get("session")
-        if isinstance(body, dict):
-            return body
-        if forward_version:
-            return {k: v for k, v in doc.items() if k != "schema_version"}
-        raise StateSchemaError("v1 session envelope missing 'session' dict")
+        if isinstance(body, dict) and not any(key in doc for key in _SESSION_TOP_LEVEL_KEYS):
+            return dict(body)
+        if (
+            "session" in doc
+            and not isinstance(body, dict)
+            and not any(key in doc for key in _SESSION_TOP_LEVEL_KEYS)
+            and not forward_version
+        ):
+            raise StateSchemaError("v1 session envelope has non-dict 'session'")
+        return {k: v for k, v in doc.items() if k != "schema_version"}
 
     if store == "settings":
-        body = doc.get("settings")
-        if isinstance(body, dict):
-            return body
-        if forward_version:
-            return {k: v for k, v in doc.items() if k != "schema_version"}
-        raise StateSchemaError("v1 settings envelope missing 'settings' dict")
+        non_version_keys = [k for k in doc if k != "schema_version"]
+        if non_version_keys == ["settings"]:
+            body = doc.get("settings")
+            if isinstance(body, dict):
+                return dict(body)
+            if not forward_version:
+                raise StateSchemaError("v1 settings envelope has non-dict 'settings'")
+        return {k: v for k, v in doc.items() if k != "schema_version"}
 
     if store in ("upload_meta", "upload_session"):
         return {k: v for k, v in doc.items() if k != "schema_version"}

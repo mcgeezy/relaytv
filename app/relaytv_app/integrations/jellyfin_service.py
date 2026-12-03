@@ -47,6 +47,9 @@ _VALID_COMMAND_SOURCES = frozenset({"server_ws", "seerr_caller", "http_api"})
 
 USER_WATCH_PROGRESS_MIN_INTERVAL_SEC = 30.0
 _USER_WATCH_SYNC_LOCK = threading.Lock()
+_USER_WATCH_STOP_SEQ = 0
+_STOPPED_USER_WATCH_TARGETS: dict[tuple[str, str, str], int] = {}
+_STOPPED_USER_WATCH_MAX_ENTRIES = 64
 _USER_WATCH_SYNC_STATE: dict[str, object] = {
     "user_id": "",
     "item_id": "",
@@ -54,6 +57,7 @@ _USER_WATCH_SYNC_STATE: dict[str, object] = {
     "last_progress_mono": 0.0,
     "last_is_paused": None,
     "last_pos_ticks": None,
+    "wrote_nonzero_position": False,
 }
 
 
@@ -109,8 +113,8 @@ def _authorize_command_user_id(
 ) -> str:
     """Authorize ``ControllingUserId`` strictly by internal command provenance.
 
-    - ``server_ws``: accept only valid server user IDs verified active on the server.
-    - ``seerr_caller``: accept verified Quick Connect caller server user IDs.
+    - ``server_ws`` & ``seerr_caller``: accept only valid server user IDs
+      verified active on the server via ``verify_server_user_active``.
     - ``http_api``: reject/ignore arbitrary overrides unless matching the already-
       configured local ``catalog_user_id`` (``preferred`` or ``authenticated``).
     """
@@ -126,14 +130,13 @@ def _authorize_command_user_id(
             source,
         )
         return ""
-    if source == "server_ws":
+    if source in ("server_ws", "seerr_caller"):
         if not jellyfin_receiver.verify_server_user_active(uid):
             logger.warning(
-                "jellyfin_cast_user_rejected source=server_ws reason=user_inactive_or_unverified"
+                "jellyfin_cast_user_rejected source=%s reason=user_inactive_or_unverified",
+                source,
             )
             return ""
-        return uid
-    if source == "seerr_caller":
         return uid
     st = server_status if isinstance(server_status, dict) else {}
     uid_norm = uid.replace("-", "").lower()
@@ -151,8 +154,21 @@ def _authorize_command_user_id(
     return ""
 
 
+def _user_watch_target_key(
+    user_id: str, item_id: str, play_session_id: str = ""
+) -> tuple[str, str, str]:
+    return (
+        str(user_id or "").strip().replace("-", "").lower(),
+        canonical_item_id(item_id),
+        str(play_session_id or "").strip(),
+    )
+
+
 def _reset_user_watch_sync_state() -> None:
+    global _USER_WATCH_STOP_SEQ
     with _USER_WATCH_SYNC_LOCK:
+        _USER_WATCH_STOP_SEQ = 0
+        _STOPPED_USER_WATCH_TARGETS.clear()
         _USER_WATCH_SYNC_STATE.update(
             {
                 "user_id": "",
@@ -161,14 +177,65 @@ def _reset_user_watch_sync_state() -> None:
                 "last_progress_mono": 0.0,
                 "last_is_paused": None,
                 "last_pos_ticks": None,
+                "wrote_nonzero_position": False,
             }
         )
+
+
+def _capture_user_progress_context() -> dict[str, object] | None:
+    """Capture ``NOW_PLAYING`` and stop sequence *before* ``/Sessions/Playing/Progress`` blocks."""
+    now = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+    if not isinstance(now, dict):
+        return None
+    with _USER_WATCH_SYNC_LOCK:
+        stop_seq = _USER_WATCH_STOP_SEQ
+    return {"now": now, "stop_seq": stop_seq}
+
+
+def _is_stale_user_watch_progress_locked(
+    uid: str,
+    item_id: str,
+    play_session_id: str,
+    *,
+    captured_stop_seq: int | None,
+) -> bool:
+    """Verify the item is still actively playing and has not been stopped or replaced."""
+    target_key = _user_watch_target_key(uid, item_id, play_session_id)
+    stopped_seq = _STOPPED_USER_WATCH_TARGETS.get(target_key)
+    if stopped_seq is not None and (captured_stop_seq is None or stopped_seq > captured_stop_seq):
+        return True
+    current_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if not isinstance(current_now, dict) or bool(current_now.get("jellyfin_stopped_emitted")):
+        return True
+    if str(getattr(state, "SESSION_STATE", "") or "").strip().lower() in ("idle", "closed"):
+        return True
+    try:
+        if not bool(player.is_playing()):
+            return True
+    except Exception:
+        return True
+    current_item_id = str(current_now.get("jellyfin_item_id") or "").strip()
+    if not current_item_id or canonical_item_id(current_item_id) != canonical_item_id(item_id):
+        return True
+    if play_session_id:
+        current_psid = _first_nonempty_str(
+            [
+                current_now.get("jellyfin_play_session_id"),
+                _extract_play_session_id_from_url(str(current_now.get("url") or "")),
+            ]
+        )
+        if current_psid and current_psid != play_session_id:
+            return True
+    current_uid = str(current_now.get("jellyfin_controlling_user_id") or "").strip()
+    if current_uid.replace("-", "").lower() != uid.replace("-", "").lower():
+        return True
+    return False
 
 
 def sync_user_watch_start(
     now: dict | None, payload: dict | None
 ) -> dict[str, object] | None:
-    """Mirror playback start to ``POST /Users/{uid}/PlayingItems/{iid}`` when attributed."""
+    """Initialize per-user watch-state throttle window without duplicate ``/PlayingItems`` calls."""
     uid = _watch_attribution_user_id(now)
     if not uid or not isinstance(now, dict):
         return None
@@ -180,12 +247,6 @@ def sync_user_watch_start(
     )
     if not item_id:
         return None
-    media_source_id = _first_nonempty_str(
-        [
-            (payload or {}).get("MediaSourceId") if isinstance(payload, dict) else "",
-            now.get("jellyfin_media_source_id"),
-        ]
-    )
     play_session_id = _first_nonempty_str(
         [
             (payload or {}).get("PlaySessionId") if isinstance(payload, dict) else "",
@@ -194,17 +255,8 @@ def sync_user_watch_start(
     )
     is_paused = bool((payload or {}).get("IsPaused")) if isinstance(payload, dict) else False
     pos_ticks = (payload or {}).get("PositionTicks") if isinstance(payload, dict) else None
-    result = jellyfin_receiver.send_user_playing_start_once(
-        uid,
-        item_id,
-        media_source_id=media_source_id,
-        play_session_id=play_session_id,
-        audio_stream_index=now.get("jellyfin_audio_stream_index"),
-        subtitle_stream_index=now.get("jellyfin_subtitle_stream_index"),
-        play_method=play_method(now),
-        can_seek=True,
-    )
     with _USER_WATCH_SYNC_LOCK:
+        _STOPPED_USER_WATCH_TARGETS.pop(_user_watch_target_key(uid, item_id, play_session_id), None)
         _USER_WATCH_SYNC_STATE.update(
             {
                 "user_id": uid,
@@ -213,33 +265,56 @@ def sync_user_watch_start(
                 "last_progress_mono": time.monotonic(),
                 "last_is_paused": is_paused,
                 "last_pos_ticks": int(pos_ticks) if pos_ticks is not None else None,
+                "wrote_nonzero_position": False,
             }
         )
-    return result
+    return {"ok": True, "initialized": True}
 
 
 def sync_user_watch_progress(
-    now: dict | None, payload: dict | None, *, force: bool = False
+    now: dict | None,
+    payload: dict | None,
+    *,
+    force: bool = False,
+    check_current: bool = False,
+    captured_stop_seq: int | None = None,
 ) -> dict[str, object] | None:
-    """Mirror throttled playback progress to ``POST /Users/{uid}/PlayingItems/{iid}/Progress``."""
+    """Sync throttled per-user resume position via ``UserData`` (pause, seek, or >=30s)."""
     uid = _watch_attribution_user_id(now)
     if not uid or not isinstance(now, dict) or not isinstance(payload, dict):
         return None
+    if bool(now.get("jellyfin_stopped_emitted")):
+        return {"ok": True, "stale": True}
     item_id = _first_nonempty_str([payload.get("ItemId"), now.get("jellyfin_item_id")])
     if not item_id:
         return None
-    media_source_id = _first_nonempty_str(
-        [payload.get("MediaSourceId"), now.get("jellyfin_media_source_id")]
-    )
+    now_item_id = str(now.get("jellyfin_item_id") or "").strip()
+    if now_item_id and canonical_item_id(now_item_id) != canonical_item_id(item_id):
+        return {"ok": True, "stale": True}
     play_session_id = _first_nonempty_str(
         [payload.get("PlaySessionId"), now.get("jellyfin_play_session_id")]
     )
     is_paused = bool(payload.get("IsPaused"))
     raw_ticks = payload.get("PositionTicks")
     pos_ticks = max(0, int(raw_ticks)) if raw_ticks is not None else None
+    if pos_ticks is None or pos_ticks <= 0:
+        return {"ok": True, "skipped": True}
     now_mono = time.monotonic()
 
     with _USER_WATCH_SYNC_LOCK:
+        if check_current and _is_stale_user_watch_progress_locked(
+            uid,
+            item_id,
+            play_session_id,
+            captured_stop_seq=captured_stop_seq,
+        ):
+            return {"ok": True, "stale": True}
+        if not check_current and captured_stop_seq is not None:
+            stopped_seq = _STOPPED_USER_WATCH_TARGETS.get(
+                _user_watch_target_key(uid, item_id, play_session_id)
+            )
+            if stopped_seq is not None and stopped_seq > captured_stop_seq:
+                return {"ok": True, "stale": True}
         same_target = (
             _USER_WATCH_SYNC_STATE.get("user_id") == uid
             and _USER_WATCH_SYNC_STATE.get("item_id") == item_id
@@ -250,7 +325,7 @@ def sync_user_watch_progress(
         last_paused = _USER_WATCH_SYNC_STATE.get("last_is_paused")
         last_ticks = _USER_WATCH_SYNC_STATE.get("last_pos_ticks")
         seek_jumped = False
-        if same_target and pos_ticks is not None and last_ticks is not None:
+        if same_target and last_ticks is not None:
             expected_delta_sec = 0.0 if is_paused else max(0.0, elapsed)
             actual_delta_sec = (pos_ticks - int(last_ticks)) / 10_000_000.0
             if abs(actual_delta_sec - expected_delta_sec) >= 15.0:
@@ -272,33 +347,28 @@ def sync_user_watch_progress(
                 "last_progress_mono": now_mono,
                 "last_is_paused": is_paused,
                 "last_pos_ticks": pos_ticks,
+                "wrote_nonzero_position": True,
             }
         )
 
-    return jellyfin_receiver.send_user_playing_progress_once(
+    return jellyfin_receiver.send_user_item_userdata_once(
         uid,
         item_id,
         position_ticks=pos_ticks,
-        is_paused=is_paused,
-        media_source_id=media_source_id,
-        play_session_id=play_session_id,
-        play_method=str(payload.get("PlayMethod") or play_method(now)),
     )
 
 
 def sync_user_watch_stopped(
     now: dict | None, payload: dict | None
 ) -> dict[str, object] | None:
-    """Mirror playback stop to ``DELETE /Users/{uid}/PlayingItems/{iid}`` (and PlayedItems on completion)."""
+    """Sync per-user watch state on stop via ``UserData`` (resume) or ``PlayedItems`` (completion)."""
+    global _USER_WATCH_STOP_SEQ
     uid = _watch_attribution_user_id(now)
     if not uid or not isinstance(now, dict) or not isinstance(payload, dict):
         return None
     item_id = _first_nonempty_str([payload.get("ItemId"), now.get("jellyfin_item_id")])
     if not item_id:
         return None
-    media_source_id = _first_nonempty_str(
-        [payload.get("MediaSourceId"), now.get("jellyfin_media_source_id")]
-    )
     play_session_id = _first_nonempty_str(
         [payload.get("PlaySessionId"), now.get("jellyfin_play_session_id")]
     )
@@ -306,14 +376,38 @@ def sync_user_watch_stopped(
     pos_ticks = max(0, int(raw_ticks)) if raw_ticks is not None else None
     raw_run = payload.get("RunTimeTicks")
     run_ticks = int(raw_run) if raw_run is not None else None
-    mark_played = bool(
-        pos_ticks is not None and run_ticks is not None and run_ticks > 0 and pos_ticks >= run_ticks
-    )
+    mark_played = False
+    if pos_ticks is not None and run_ticks is not None and run_ticks > 0:
+        if snap_position_ticks(pos_ticks, run_ticks) >= run_ticks:
+            mark_played = True
+    if not mark_played and payload.get("PlayedPercentage") is not None:
+        try:
+            if float(payload.get("PlayedPercentage")) >= (complete_ratio() * 100.0):
+                mark_played = True
+        except (TypeError, ValueError):
+            pass
+
+    target_key = _user_watch_target_key(uid, item_id, play_session_id)
     with _USER_WATCH_SYNC_LOCK:
-        if (
+        _USER_WATCH_STOP_SEQ += 1
+        _STOPPED_USER_WATCH_TARGETS[target_key] = _USER_WATCH_STOP_SEQ
+        if len(_STOPPED_USER_WATCH_TARGETS) > _STOPPED_USER_WATCH_MAX_ENTRIES:
+            oldest_key = min(_STOPPED_USER_WATCH_TARGETS, key=_STOPPED_USER_WATCH_TARGETS.get)
+            _STOPPED_USER_WATCH_TARGETS.pop(oldest_key, None)
+        state_matches = (
             _USER_WATCH_SYNC_STATE.get("user_id") == uid
-            and _USER_WATCH_SYNC_STATE.get("item_id") == item_id
-        ):
+            and canonical_item_id(str(_USER_WATCH_SYNC_STATE.get("item_id") or ""))
+            == canonical_item_id(item_id)
+            and (
+                not play_session_id
+                or not _USER_WATCH_SYNC_STATE.get("play_session_id")
+                or _USER_WATCH_SYNC_STATE.get("play_session_id") == play_session_id
+            )
+        )
+        had_nonzero_progress = bool(
+            state_matches and _USER_WATCH_SYNC_STATE.get("wrote_nonzero_position")
+        )
+        if state_matches:
             _USER_WATCH_SYNC_STATE.update(
                 {
                     "user_id": "",
@@ -322,21 +416,49 @@ def sync_user_watch_stopped(
                     "last_progress_mono": 0.0,
                     "last_is_paused": None,
                     "last_pos_ticks": None,
+                    "wrote_nonzero_position": False,
                 }
             )
-    return jellyfin_receiver.send_user_playing_stopped_once(
-        uid,
-        item_id,
-        position_ticks=pos_ticks,
-        media_source_id=media_source_id,
-        play_session_id=play_session_id,
-        mark_played=mark_played,
+
+    if mark_played:
+        played_res = jellyfin_receiver.send_user_played_item_once(uid, item_id)
+        if played_res.get("ok") and (
+            had_nonzero_progress or (pos_ticks is not None and pos_ticks > 0)
+        ):
+            jellyfin_receiver.send_user_item_userdata_once(
+                uid,
+                item_id,
+                position_ticks=0,
+                played=True,
+            )
+        return played_res
+
+    if pos_ticks is not None and pos_ticks > 0:
+        res = jellyfin_receiver.send_user_item_userdata_once(
+            uid,
+            item_id,
+            position_ticks=pos_ticks,
+        )
+        return {**res, "marked_played": False}
+    return {"ok": True, "marked_played": False, "skipped": True}
+
+
+def _on_receiver_progress_payload(
+    payload: dict, progress_context: dict | None = None
+) -> None:
+    if isinstance(progress_context, dict) and "now" in progress_context:
+        captured_now = progress_context.get("now")
+        raw_seq = progress_context.get("stop_seq")
+        captured_stop_seq = int(raw_seq) if isinstance(raw_seq, int) else None
+    else:
+        captured_now = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+        captured_stop_seq = None
+    sync_user_watch_progress(
+        captured_now if isinstance(captured_now, dict) else None,
+        payload,
+        check_current=True,
+        captured_stop_seq=captured_stop_seq,
     )
-
-
-def _on_receiver_progress_payload(payload: dict) -> None:
-    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    sync_user_watch_progress(now, payload)
 
 
 class CommandReqLike(Protocol):
@@ -4209,6 +4331,11 @@ def handle_command(
             return True
 
     action = normalize_action(req.action, req.payload)
+    jellyfin_receiver.mark_command(action)
+    jellyfin_receiver.mark_heartbeat()
+    command_id = extract_command_id(req)
+    if is_duplicate_command(command_id):
+        return {"ok": True, "action": action or "unknown", "suppressed_duplicate_command": True}
     raw_command_user_id = ""
     if isinstance(req.payload, dict):
         raw_command_user_id = _first_nonempty_str(
@@ -4222,11 +4349,6 @@ def handle_command(
         command_source=command_source,
         server_status=st,
     )
-    jellyfin_receiver.mark_command(action)
-    jellyfin_receiver.mark_heartbeat()
-    command_id = extract_command_id(req)
-    if is_duplicate_command(command_id):
-        return {"ok": True, "action": action or "unknown", "suppressed_duplicate_command": True}
 
     try:
         if action == "play":
@@ -5115,4 +5237,7 @@ def handle_command(
 
 jellyfin_receiver.register_progress_provider(progress_snapshot)
 jellyfin_receiver.register_attribution_status_provider(active_cast_user_attributed)
-jellyfin_receiver.register_user_progress_hook(_on_receiver_progress_payload)
+jellyfin_receiver.register_user_progress_hook(
+    _on_receiver_progress_payload,
+    context_provider=_capture_user_progress_context,
+)

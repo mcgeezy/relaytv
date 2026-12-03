@@ -99,7 +99,8 @@ def test_concurrent_settings_updates_leave_the_latest_on_disk(state_dir, monkeyp
 
     def _ordered_write(_path, payload):
         assert payload["schema_version"] == 1
-        value = float(payload["settings"]["volume"])
+        assert "settings" not in payload
+        value = float(payload["volume"])
         if value == 10.0:
             entered.set()
             release_older.wait(5.0)
@@ -136,7 +137,7 @@ def test_stale_queue_payload_cannot_replace_current_queue(state_dir) -> None:
 
     payload = _read(os.path.join(str(state_dir), state.QUEUE_STATE_FILE))
     assert payload["schema_version"] == 1
-    assert payload["items"] == [state._persistable_queue_item(newer)]
+    assert payload["queue"] == [state._persistable_queue_item(newer)]
 
 
 # --- composite session mutation ----------------------------------------------

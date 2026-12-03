@@ -38,7 +38,6 @@ from .state_schema import (
     quarantine_corrupt_file,
     wrap_history_envelope,
     wrap_queue_envelope,
-    wrap_session_envelope,
     wrap_settings_envelope,
 )
 
@@ -280,6 +279,10 @@ def _load_store_envelope(store: str, path: str):
     return decoded
 
 
+_FORWARD_BACKUP_CHECKED_LOCK = threading.Lock()
+_FORWARD_BACKUP_CHECKED_PATHS: set[str] = set()
+
+
 def _atomic_write_json(path: str, obj) -> bool:
     """Best-effort atomic write (same filesystem). Returns True on success.
 
@@ -291,21 +294,27 @@ def _atomic_write_json(path: str, obj) -> bool:
     tmp = None
     try:
         _ensure_state_dir()
+        checked_abs_path: str | None = None
         if (
             isinstance(obj, dict)
             and isinstance(obj.get("schema_version"), int)
             and not isinstance(obj.get("schema_version"), bool)
         ):
-            target_version = int(obj["schema_version"])
-            backed_up = backup_forward_version_file(path, supported_version=target_version)
-            if backed_up is not None:
-                existing_version, backup_path = backed_up
-                _record_forward_version_warning(
-                    path,
-                    schema_version=existing_version,
-                    supported_version=target_version,
-                    backup_path=backup_path,
-                )
+            abs_path = os.path.abspath(path)
+            with _FORWARD_BACKUP_CHECKED_LOCK:
+                need_backup_check = abs_path not in _FORWARD_BACKUP_CHECKED_PATHS
+            if need_backup_check:
+                target_version = int(obj["schema_version"])
+                backed_up = backup_forward_version_file(path, supported_version=target_version)
+                if backed_up is not None:
+                    existing_version, backup_path = backed_up
+                    _record_forward_version_warning(
+                        path,
+                        schema_version=existing_version,
+                        supported_version=target_version,
+                        backup_path=backup_path,
+                    )
+                checked_abs_path = abs_path
         # Use a per-write unique temp file so concurrent writers don't stomp one
         # another and race on a shared "*.tmp" path.
         fd, tmp = tempfile.mkstemp(
@@ -316,6 +325,9 @@ def _atomic_write_json(path: str, obj) -> bool:
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         tmp = None
+        if checked_abs_path is not None:
+            with _FORWARD_BACKUP_CHECKED_LOCK:
+                _FORWARD_BACKUP_CHECKED_PATHS.add(checked_abs_path)
         return True
     except Exception as e:
         logger.warning("state_write_failed path=%s error=%s", path, e)
@@ -414,6 +426,8 @@ def reset_persistence_health_for_tests() -> None:
     with _HEALTH_LOCK:
         _WRITE_FAILURES.clear()
         _HEALTH_WARNINGS.clear()
+    with _FORWARD_BACKUP_CHECKED_LOCK:
+        _FORWARD_BACKUP_CHECKED_PATHS.clear()
 
 
 class _Publisher:
@@ -986,7 +1000,7 @@ def _persist_queue_payload(payload: dict, version: int | None = None) -> bool:
         payload
         if isinstance(payload, dict)
         and payload.get("schema_version") == QUEUE_SCHEMA_VERSION
-        and isinstance(payload.get("items"), list)
+        and isinstance(payload.get("queue"), list)
         else migrate_queue_v0_to_v1(payload if isinstance(payload, (dict, list)) else [])
     )
     if "saved_at" not in envelope:
@@ -1001,7 +1015,7 @@ def _persist_history_payload(payload: dict, version: int | None = None) -> bool:
         payload
         if isinstance(payload, dict)
         and payload.get("schema_version") == HISTORY_SCHEMA_VERSION
-        and isinstance(payload.get("items"), list)
+        and isinstance(payload.get("history"), list)
         else migrate_history_v0_to_v1(payload if isinstance(payload, (dict, list)) else [])
     )
     if "saved_at" not in envelope:
@@ -1016,8 +1030,8 @@ def _persist_session_payload(payload: dict, version: int | None = None) -> bool:
         payload
         if isinstance(payload, dict)
         and payload.get("schema_version") == SESSION_SCHEMA_VERSION
-        and isinstance(payload.get("session"), dict)
-        else wrap_session_envelope(payload if isinstance(payload, dict) else {})
+        and not (isinstance(payload.get("session"), dict) and "session_state" not in payload)
+        else migrate_session_v0_to_v1(payload if isinstance(payload, dict) else {})
     )
     return _SESSION_PUBLISHER.publish(
         _SESSION_PUBLISHER.reserve() if version is None else version, envelope
@@ -1698,6 +1712,14 @@ def load_settings() -> None:
     decoded = _load_store_envelope("settings", path)
     if decoded is not None and isinstance(decoded.payload, dict):
         defaults.update({k: v for k, v in decoded.payload.items() if v is not None})
+        if (
+            "jellyfin_auth_mode" not in decoded.payload
+            or decoded.payload.get("jellyfin_auth_mode") is None
+        ):
+            defaults["jellyfin_auth_mode"] = _normalize_jellyfin_auth_mode(
+                None,
+                api_key_configured=bool(str(defaults.get("jellyfin_api_key") or "").strip()),
+            )
     defaults["locale"] = _normalize_locale(defaults.get("locale"))
     defaults["clock_format"] = _normalize_clock_format(defaults.get("clock_format"))
     defaults["ytdlp_format"] = _normalize_ytdlp_format(defaults.get("ytdlp_format"))

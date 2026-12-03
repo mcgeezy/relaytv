@@ -47,7 +47,9 @@ def isolated_uploads_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     root = tmp_path / "uploads"
     root.mkdir()
     monkeypatch.setattr(upload_store, "_UPLOADS_ROOT", str(root), raising=False)
-    return root
+    upload_store.reset_forward_backup_cache_for_tests()
+    yield root
+    upload_store.reset_forward_backup_cache_for_tests()
 
 
 def _read_json(path: Path) -> object:
@@ -142,12 +144,12 @@ def test_queue_v0_round_trips_to_v1_preserving_sentinels_ids_and_resolved_cache(
     on_disk = _read_json(qpath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert "queue" not in on_disk
-    assert isinstance(on_disk["items"], list)
-    assert [it["_relaytv_queue_id"] for it in on_disk["items"]] == [qid_iptv, qid_plex, qid_yt]
-    assert on_disk["items"][0]["url"] == "https://iptv.invalid/src-1/chan-9"
-    assert on_disk["items"][1]["url"] == "https://plex.invalid/item"
-    assert on_disk["items"][2]["_resolved_stream"] == "https://rr1.googlevideo.com/videoplayback?id=1"
+    assert "items" not in on_disk
+    assert isinstance(on_disk["queue"], list)
+    assert [it["_relaytv_queue_id"] for it in on_disk["queue"]] == [qid_iptv, qid_plex, qid_yt]
+    assert on_disk["queue"][0]["url"] == "https://iptv.invalid/src-1/chan-9"
+    assert on_disk["queue"][1]["url"] == "https://plex.invalid/item"
+    assert on_disk["queue"][2]["_resolved_stream"] == "https://rr1.googlevideo.com/videoplayback?id=1"
     assert stat.S_IMODE(qpath.stat().st_mode) == 0o600
 
 
@@ -194,10 +196,10 @@ def test_history_v0_round_trips_to_v1_envelope(
     on_disk = _read_json(hpath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert "history" not in on_disk
-    assert len(on_disk["items"]) == 2
-    assert on_disk["items"][0]["history_id"] == "hist-1"
-    assert on_disk["items"][1]["plex_item_id"] == "opaque-plex-2"
+    assert "items" not in on_disk
+    assert len(on_disk["history"]) == 2
+    assert on_disk["history"][0]["history_id"] == "hist-1"
+    assert on_disk["history"][1]["plex_item_id"] == "opaque-plex-2"
     assert stat.S_IMODE(hpath.stat().st_mode) == 0o600
 
 
@@ -237,10 +239,10 @@ def test_session_v0_bare_dict_round_trips_to_v1_envelope(isolated_state_dir: Pat
     on_disk = _read_json(spath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert isinstance(on_disk["session"], dict)
-    assert on_disk["session"]["session_state"] == "closed"
-    assert on_disk["session"]["session_position"] == 412.5
-    assert on_disk["session"]["now_playing"]["title"] == "Movie Night"
+    assert "session" not in on_disk
+    assert on_disk["session_state"] == "closed"
+    assert on_disk["session_position"] == 412.5
+    assert on_disk["now_playing"]["title"] == "Movie Night"
     assert stat.S_IMODE(spath.stat().st_mode) == 0o600
 
 
@@ -276,11 +278,11 @@ def test_settings_v0_migrates_legacy_seerr_and_jellyfin_auth_mode_and_writes_v1(
     on_disk = _read_json(spath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert isinstance(on_disk["settings"], dict)
-    assert on_disk["settings"]["device_name"] == "Den TV"
-    assert on_disk["settings"]["volume"] == 77.0
-    assert on_disk["settings"]["seerr_request_mode"] == "shared_admin"
-    assert on_disk["settings"]["jellyfin_auth_mode"] == "shared_api_key"
+    assert "settings" not in on_disk
+    assert on_disk["device_name"] == "Den TV"
+    assert on_disk["volume"] == 77.0
+    assert on_disk["seerr_request_mode"] == "shared_admin"
+    assert on_disk["jellyfin_auth_mode"] == "shared_api_key"
     assert stat.S_IMODE(spath.stat().st_mode) == 0o600
 
 
@@ -444,7 +446,8 @@ def test_corrupt_settings_quarantines_0600_copy_and_survives_subsequent_update(
     on_disk = _read_json(spath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert on_disk["settings"]["device_name"] == "Recovered TV"
+    assert "settings" not in on_disk
+    assert on_disk["device_name"] == "Recovered TV"
     assert quarantines[0].exists()
     assert quarantines[0].read_bytes() == corrupt_bytes
 
@@ -473,8 +476,8 @@ def test_corrupt_queue_quarantines_0600_copy_and_survives_queue_mutation(
     on_disk = _read_json(qpath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert len(on_disk["items"]) == 1
-    assert on_disk["items"][0]["url"] == "https://example.com/fresh.mp4"
+    assert len(on_disk["queue"]) == 1
+    assert on_disk["queue"][0]["url"] == "https://example.com/fresh.mp4"
     assert quarantines[0].exists()
     assert quarantines[0].read_bytes() == corrupt_bytes
 
@@ -564,7 +567,8 @@ def test_forward_version_settings_preserves_fields_and_writes_one_time_v99_backu
     on_disk = _read_json(spath)
     assert isinstance(on_disk, dict)
     assert on_disk["schema_version"] == 1
-    assert on_disk["settings"]["volume"] == 72.0
+    assert "settings" not in on_disk
+    assert on_disk["volume"] == 72.0
 
     health_after = state.persistence_health()
     assert health_after["warnings"]["settings.json"]["backup_file"] == "settings.json.v99.bak"
@@ -612,3 +616,149 @@ def test_forward_version_queue_preserves_items_and_writes_v99_backup_before_over
     assert os.path.basename(str(backup)) == state.persistence_health()["warnings"]["queue.json"][
         "backup_file"
     ]
+
+
+# --- H2 / L1 / L2 remediation regression tests -------------------------------
+
+
+def test_v1_envelopes_are_rollback_safe_and_redact_secrets_under_v0_13_2(
+    isolated_state_dir: Path,
+) -> None:
+    """Rolling back to v0.13.2 must preserve settings/queue/history/session and never leak secrets."""
+    from relaytv_app.routes.settings import _settings_for_client
+
+    state.load_settings()
+    state.update_settings(
+        {
+            "device_name": "Living Room TV",
+            "volume": 64,
+            "jellyfin_password": "jf-super-secret-password",
+            "jellyfin_api_key": "jf-super-secret-api-key",
+            "seerr_api_key": "seerr-super-secret-api-key",
+        }
+    )
+    state.QUEUE.append({"url": "https://example.com/q1.mp4", "title": "Queued 1"})
+    assert state.persist_queue() is True
+    state.history_add({"url": "https://example.com/h1.mp4", "title": "Watched 1", "ts": 1700000001})
+    state.update_session(
+        session_state="paused",
+        pause_reason="user",
+        session_position=123.5,
+        now_playing={"url": "https://example.com/np.mp4", "title": "Now Playing"},
+    )
+
+    # Simulate v0.13.2 load_settings(): flat defaults.update(raw) + top-level _settings_for_client().
+    raw_settings = _read_json(isolated_state_dir / "settings.json")
+    assert isinstance(raw_settings, dict)
+    assert raw_settings["schema_version"] == 1
+    assert "settings" not in raw_settings
+
+    v0132_loaded = state._default_settings()
+    v0132_loaded.update({k: v for k, v in raw_settings.items() if v is not None})
+    assert v0132_loaded["device_name"] == "Living Room TV"
+    assert v0132_loaded["volume"] == 64.0
+
+    # v0.13.2 _settings_for_client only blanks top-level secret keys.
+    client_view = _settings_for_client(v0132_loaded)
+    assert client_view["jellyfin_password"] == ""
+    assert client_view["jellyfin_api_key"] == ""
+    assert client_view["seerr_api_key"] == ""
+    assert client_view["jellyfin_password_configured"] is True
+    assert client_view["jellyfin_api_key_configured"] is True
+    assert client_view["seerr_api_key_configured"] is True
+    serialized_client = json.dumps(client_view)
+    assert "jf-super-secret-password" not in serialized_client
+    assert "jf-super-secret-api-key" not in serialized_client
+    assert "seerr-super-secret-api-key" not in serialized_client
+
+    # Simulate v0.13.2 queue.json / history.json / session.json readers.
+    raw_queue = _read_json(isolated_state_dir / "queue.json")
+    assert isinstance(raw_queue, dict)
+    assert isinstance(raw_queue.get("queue"), list)
+    assert raw_queue["queue"][0]["url"] == "https://example.com/q1.mp4"
+
+    raw_history = _read_json(isolated_state_dir / "history.json")
+    assert isinstance(raw_history, dict)
+    assert isinstance(raw_history.get("history"), list)
+    assert raw_history["history"][0]["url"] == "https://example.com/h1.mp4"
+
+    raw_session = _read_json(isolated_state_dir / "session.json")
+    assert isinstance(raw_session, dict)
+    assert raw_session.get("session_state") == "paused"
+    assert raw_session.get("session_position") == 123.5
+    assert raw_session.get("now_playing", {}).get("title") == "Now Playing"
+
+
+def test_decode_state_envelope_accepts_both_flat_and_legacy_nested_v1_shapes() -> None:
+    nested_settings = state_schema.decode_state_envelope(
+        "settings", {"schema_version": 1, "settings": {"device_name": "Nested TV"}}
+    )
+    assert nested_settings.payload == {"device_name": "Nested TV"}
+
+    nested_session = state_schema.decode_state_envelope(
+        "session", {"schema_version": 1, "session": {"session_state": "closed"}}
+    )
+    assert nested_session.payload == {"session_state": "closed"}
+
+    legacy_items_queue = state_schema.decode_state_envelope(
+        "queue", {"schema_version": 1, "items": [{"url": "https://example.com/1.mp4"}]}
+    )
+    assert legacy_items_queue.payload == [{"url": "https://example.com/1.mp4"}]
+
+    legacy_items_history = state_schema.decode_state_envelope(
+        "history", {"schema_version": 1, "items": [{"url": "https://example.com/2.mp4"}]}
+    )
+    assert legacy_items_history.payload == [{"url": "https://example.com/2.mp4"}]
+
+
+def test_env_jellyfin_api_key_wins_auth_mode_over_v0_disk_with_only_username(
+    isolated_state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L1: RELAYTV_JELLYFIN_API_KEY env + legacy v0 settings with only jellyfin_username -> shared_api_key."""
+    monkeypatch.setenv("RELAYTV_JELLYFIN_API_KEY", "env-shared-api-key")
+    spath = isolated_state_dir / "settings.json"
+    spath.write_text(json.dumps({"jellyfin_username": "alice"}), encoding="utf-8")
+
+    state.load_settings()
+
+    loaded = state.get_settings()
+    assert loaded["jellyfin_username"] == "alice"
+    assert loaded["jellyfin_api_key"] == "env-shared-api-key"
+    assert loaded["jellyfin_auth_mode"] == "shared_api_key"
+
+
+def test_forward_backup_check_runs_at_most_once_per_path_across_repeated_writes(
+    isolated_state_dir: Path,
+    isolated_uploads_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L2: Frequent session/upload writes do not re-read and re-parse JSON on every tick."""
+    state_backup_calls: list[str] = []
+    real_state_backup = state.backup_forward_version_file
+
+    def _counting_state_backup(path: str, *, supported_version: int):
+        state_backup_calls.append(path)
+        return real_state_backup(path, supported_version=supported_version)
+
+    monkeypatch.setattr(state, "backup_forward_version_file", _counting_state_backup)
+
+    for tick in range(5):
+        state.update_session(session_position=float(tick * 5))
+
+    assert len(state_backup_calls) == 1
+
+    upload_backup_calls: list[str] = []
+    real_upload_backup = upload_store.backup_forward_version_file
+
+    def _counting_upload_backup(path: str, *, supported_version: int):
+        upload_backup_calls.append(path)
+        return real_upload_backup(path, supported_version=supported_version)
+
+    monkeypatch.setattr(upload_store, "backup_forward_version_file", _counting_upload_backup)
+
+    upload_id = upload_store.new_upload_id()
+    for chunk in range(5):
+        upload_store.write_session(upload_id, {"id": upload_id, "bytes_received": chunk * 1024})
+
+    assert len(upload_backup_calls) == 1

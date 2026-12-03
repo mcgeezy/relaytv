@@ -280,6 +280,7 @@ _THREAD: threading.Thread | None = None
 _PROGRESS_PROVIDER = None
 _ATTRIBUTION_STATUS_PROVIDER = None
 _USER_PROGRESS_HOOK = None
+_USER_PROGRESS_CONTEXT_PROVIDER = None
 _COMMAND_SINK = None
 _REGISTER_RETRY_FAILURES = 0
 _NEXT_REGISTER_RETRY_TS = 0.0
@@ -3468,10 +3469,11 @@ def register_attribution_status_provider(fn) -> None:
     _ATTRIBUTION_STATUS_PROVIDER = fn
 
 
-def register_user_progress_hook(fn) -> None:
-    """Register a post-progress hook used by jellyfin_service for throttled user watch sync."""
-    global _USER_PROGRESS_HOOK
+def register_user_progress_hook(fn, *, context_provider=None) -> None:
+    """Register a post-progress hook (and optional pre-POST context capture) for user watch sync."""
+    global _USER_PROGRESS_HOOK, _USER_PROGRESS_CONTEXT_PROVIDER
     _USER_PROGRESS_HOOK = fn
+    _USER_PROGRESS_CONTEXT_PROVIDER = context_provider
 
 
 def register_command_sink(fn) -> None:
@@ -3616,6 +3618,7 @@ def _post_json_for(
     payload: dict,
     *,
     timeout: float = 3.0,
+    invalidate_on_401: bool = True,
 ) -> str:
     """POST JSON using only values captured with ``context.generation``."""
     url = _context_url(context, path)
@@ -3629,6 +3632,7 @@ def _post_json_for(
         timeout=timeout,
         generation=context.generation,
         token_used=context.control_token,
+        invalidate_on_401=invalidate_on_401,
     ):
         pass
     return url
@@ -3644,29 +3648,6 @@ def _post_no_body_for(
     """POST an empty body using only values from one request context."""
     url = _context_url(context, path)
     req = _urlrequest.Request(url, data=b"", method="POST")
-    for key, value in _context_headers(context).items():
-        req.add_header(key, value)
-    with _open_http(
-        req,
-        timeout=timeout,
-        generation=context.generation,
-        token_used=context.control_token,
-        invalidate_on_401=invalidate_on_401,
-    ):
-        pass
-    return url
-
-
-def _delete_for(
-    context: _RequestContext,
-    path: str,
-    *,
-    timeout: float = 3.0,
-    invalidate_on_401: bool = False,
-) -> str:
-    """DELETE using only values from one request context."""
-    url = _context_url(context, path)
-    req = _urlrequest.Request(url, method="DELETE")
     for key, value in _context_headers(context).items():
         req.add_header(key, value)
     with _open_http(
@@ -4354,6 +4335,13 @@ def send_progress_once() -> dict[str, object]:
         return {"ok": False, "reason": "disabled"}
     if _PROGRESS_PROVIDER is None:
         return {"ok": False, "reason": "no_provider"}
+    context_provider = _USER_PROGRESS_CONTEXT_PROVIDER
+    progress_context = None
+    if callable(context_provider):
+        try:
+            progress_context = context_provider()
+        except Exception:
+            progress_context = None
     payload = _PROGRESS_PROVIDER()
     res = send_progress_payload_once(
         payload if isinstance(payload, dict) else None,
@@ -4362,7 +4350,12 @@ def send_progress_once() -> dict[str, object]:
     hook = _USER_PROGRESS_HOOK
     if isinstance(payload, dict) and payload and callable(hook):
         try:
-            hook(payload)
+            hook(payload, progress_context)
+        except TypeError:
+            try:
+                hook(payload)
+            except Exception:
+                pass
         except Exception:
             pass
     return res
@@ -4379,142 +4372,17 @@ def _publish_user_watch_sync(
     return _publish(generation, _apply)
 
 
-def _user_playing_query(params: dict[str, object]) -> str:
-    encoded = [
-        (k, str(v))
-        for k, v in params.items()
-        if v is not None and str(v).strip() != ""
-    ]
-    return f"?{_urlparse.urlencode(encoded)}" if encoded else ""
-
-
-def send_user_playing_start_once(
+def send_user_item_userdata_once(
     user_id: str,
     item_id: str,
     *,
-    media_source_id: str = "",
-    play_session_id: str = "",
-    audio_stream_index: str | int | None = None,
-    subtitle_stream_index: str | int | None = None,
-    play_method: str = "",
-    can_seek: bool = True,
+    position_ticks: int,
+    played: bool | None = None,
 ) -> dict[str, object]:
-    """Report playback start for an attributed user via ``POST /Users/{uid}/PlayingItems/{iid}``."""
-    uid = str(user_id or "").strip()
-    iid = str(item_id or "").strip()
-    if not is_server_user_id(uid) or not iid:
-        return {"ok": False, "reason": "invalid_target"}
-    context = _request_context()
-    if not context.enabled or not context.running:
-        return {"ok": False, "reason": "disabled"}
-    if not context.server_url:
-        return {"ok": False, "reason": "no_server_url"}
-    if not context.control_token:
-        return {"ok": False, "reason": "no_credentials"}
-    generation = context.generation
-    params: dict[str, object] = {
-        "canSeek": "true" if can_seek else "false",
-    }
-    if str(media_source_id or "").strip():
-        params["mediaSourceId"] = str(media_source_id).strip()
-    if str(play_session_id or "").strip():
-        params["playSessionId"] = str(play_session_id).strip()
-    if audio_stream_index is not None and str(audio_stream_index).strip() != "":
-        params["audioStreamIndex"] = str(audio_stream_index).strip()
-    if subtitle_stream_index is not None and str(subtitle_stream_index).strip() != "":
-        params["subtitleStreamIndex"] = str(subtitle_stream_index).strip()
-    if str(play_method or "").strip():
-        params["playMethod"] = str(play_method).strip()
-    path = (
-        f"/Users/{_urlparse.quote(uid, safe='')}/PlayingItems/"
-        f"{_urlparse.quote(iid, safe='')}{_user_playing_query(params)}"
-    )
-    try:
-        _post_no_body_for(
-            context,
-            path,
-            timeout=float(os.getenv("RELAYTV_JELLYFIN_PROGRESS_TIMEOUT_SEC", "3")),
-            invalidate_on_401=False,
-        )
-    except Exception as e:
-        err = _format_http_error(e)
-        if not _publish_user_watch_sync(generation, ok=False, error=err):
-            return {"ok": False, "reason": "config_changed"}
-        return {"ok": False, "reason": "post_failed", "error": err}
-    if not _publish_user_watch_sync(generation, ok=True):
-        return {"ok": False, "reason": "config_changed"}
-    return {"ok": True}
+    """Update per-user item watch data via ``POST /UserItems/{iid}/UserData?userId={uid}``.
 
-
-def send_user_playing_progress_once(
-    user_id: str,
-    item_id: str,
-    *,
-    position_ticks: int | None = None,
-    is_paused: bool = False,
-    media_source_id: str = "",
-    play_session_id: str = "",
-    play_method: str = "",
-) -> dict[str, object]:
-    """Report playback progress for an attributed user via ``POST /Users/{uid}/PlayingItems/{iid}/Progress``."""
-    uid = str(user_id or "").strip()
-    iid = str(item_id or "").strip()
-    if not is_server_user_id(uid) or not iid:
-        return {"ok": False, "reason": "invalid_target"}
-    context = _request_context()
-    if not context.enabled or not context.running:
-        return {"ok": False, "reason": "disabled"}
-    if not context.server_url:
-        return {"ok": False, "reason": "no_server_url"}
-    if not context.control_token:
-        return {"ok": False, "reason": "no_credentials"}
-    generation = context.generation
-    params: dict[str, object] = {
-        "isPaused": "true" if is_paused else "false",
-    }
-    if position_ticks is not None:
-        params["positionTicks"] = max(0, int(position_ticks))
-    if str(media_source_id or "").strip():
-        params["mediaSourceId"] = str(media_source_id).strip()
-    if str(play_session_id or "").strip():
-        params["playSessionId"] = str(play_session_id).strip()
-    if str(play_method or "").strip():
-        params["playMethod"] = str(play_method).strip()
-    path = (
-        f"/Users/{_urlparse.quote(uid, safe='')}/PlayingItems/"
-        f"{_urlparse.quote(iid, safe='')}/Progress{_user_playing_query(params)}"
-    )
-    try:
-        _post_no_body_for(
-            context,
-            path,
-            timeout=float(os.getenv("RELAYTV_JELLYFIN_PROGRESS_TIMEOUT_SEC", "3")),
-            invalidate_on_401=False,
-        )
-    except Exception as e:
-        err = _format_http_error(e)
-        if not _publish_user_watch_sync(generation, ok=False, error=err):
-            return {"ok": False, "reason": "config_changed"}
-        return {"ok": False, "reason": "post_failed", "error": err}
-    if not _publish_user_watch_sync(generation, ok=True):
-        return {"ok": False, "reason": "config_changed"}
-    return {"ok": True}
-
-
-def send_user_playing_stopped_once(
-    user_id: str,
-    item_id: str,
-    *,
-    position_ticks: int | None = None,
-    media_source_id: str = "",
-    play_session_id: str = "",
-    mark_played: bool = False,
-) -> dict[str, object]:
-    """Report playback stopped for an attributed user via ``DELETE /Users/{uid}/PlayingItems/{iid}``.
-
-    When ``mark_played`` is True (completion snap reached full runtime), also
-    posts ``POST /Users/{uid}/PlayedItems/{iid}`` so watched state is recorded
-    consistently across Jellyfin and Emby threshold configurations.
+    Falls back cleanly to ``POST /Users/{uid}/Items/{iid}/UserData`` on HTTP
+    404 or 405 for Jellyfin <10.9 and Emby servers.
     """
     uid = str(user_id or "").strip()
     iid = str(item_id or "").strip()
@@ -4528,28 +4396,33 @@ def send_user_playing_stopped_once(
     if not context.control_token:
         return {"ok": False, "reason": "no_credentials"}
     generation = context.generation
-    params: dict[str, object] = {}
-    if position_ticks is not None:
-        params["positionTicks"] = max(0, int(position_ticks))
-    if str(media_source_id or "").strip():
-        params["mediaSourceId"] = str(media_source_id).strip()
-    if str(play_session_id or "").strip():
-        params["playSessionId"] = str(play_session_id).strip()
-    timeout = float(os.getenv("RELAYTV_JELLYFIN_STOPPED_TIMEOUT_SEC", "3"))
-    delete_path = (
-        f"/Users/{_urlparse.quote(uid, safe='')}/PlayingItems/"
-        f"{_urlparse.quote(iid, safe='')}{_user_playing_query(params)}"
+    body: dict[str, object] = {"PlaybackPositionTicks": max(0, int(position_ticks))}
+    if played is not None:
+        body["Played"] = bool(played)
+    timeout = float(os.getenv("RELAYTV_JELLYFIN_PROGRESS_TIMEOUT_SEC", "3"))
+    primary_path = (
+        f"/UserItems/{_urlparse.quote(iid, safe='')}/UserData"
+        f"?{_urlparse.urlencode([('userId', uid)])}"
+    )
+    fallback_path = (
+        f"/Users/{_urlparse.quote(uid, safe='')}/Items/{_urlparse.quote(iid, safe='')}/UserData"
     )
     try:
-        _delete_for(context, delete_path, timeout=timeout, invalidate_on_401=False)
-        if mark_played:
-            played_path = (
-                f"/Users/{_urlparse.quote(uid, safe='')}/PlayedItems/"
-                f"{_urlparse.quote(iid, safe='')}"
-            )
-            _post_no_body_for(
+        try:
+            _post_json_for(
                 context,
-                played_path,
+                primary_path,
+                body,
+                timeout=timeout,
+                invalidate_on_401=False,
+            )
+        except _urlerror.HTTPError as exc:
+            if exc.code not in (404, 405):
+                raise
+            _post_json_for(
+                context,
+                fallback_path,
+                body,
                 timeout=timeout,
                 invalidate_on_401=False,
             )
@@ -4557,10 +4430,46 @@ def send_user_playing_stopped_once(
         err = _format_http_error(e)
         if not _publish_user_watch_sync(generation, ok=False, error=err):
             return {"ok": False, "reason": "config_changed"}
-        return {"ok": False, "reason": "delete_failed", "error": err}
+        return {"ok": False, "reason": "post_failed", "error": err}
     if not _publish_user_watch_sync(generation, ok=True):
         return {"ok": False, "reason": "config_changed"}
-    return {"ok": True, "marked_played": bool(mark_played)}
+    return {"ok": True}
+
+
+def send_user_played_item_once(user_id: str, item_id: str) -> dict[str, object]:
+    """Mark an item played for an attributed user via ``POST /Users/{uid}/PlayedItems/{iid}``."""
+    uid = str(user_id or "").strip()
+    iid = str(item_id or "").strip()
+    if not is_server_user_id(uid) or not iid:
+        return {"ok": False, "reason": "invalid_target"}
+    context = _request_context()
+    if not context.enabled or not context.running:
+        return {"ok": False, "reason": "disabled"}
+    if not context.server_url:
+        return {"ok": False, "reason": "no_server_url"}
+    if not context.control_token:
+        return {"ok": False, "reason": "no_credentials"}
+    generation = context.generation
+    timeout = float(os.getenv("RELAYTV_JELLYFIN_STOPPED_TIMEOUT_SEC", "3"))
+    played_path = (
+        f"/Users/{_urlparse.quote(uid, safe='')}/PlayedItems/"
+        f"{_urlparse.quote(iid, safe='')}"
+    )
+    try:
+        _post_no_body_for(
+            context,
+            played_path,
+            timeout=timeout,
+            invalidate_on_401=False,
+        )
+    except Exception as e:
+        err = _format_http_error(e)
+        if not _publish_user_watch_sync(generation, ok=False, error=err):
+            return {"ok": False, "reason": "config_changed"}
+        return {"ok": False, "reason": "post_failed", "error": err}
+    if not _publish_user_watch_sync(generation, ok=True):
+        return {"ok": False, "reason": "config_changed"}
+    return {"ok": True, "marked_played": True}
 
 
 def send_playback_stopped_once(payload: dict | None = None) -> dict[str, object]:

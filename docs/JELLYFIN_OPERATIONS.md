@@ -229,7 +229,8 @@ the initiating Jellyfin user:
     invalidated on server/config generation changes; fails closed to unscoped
     playback if rejected or unreachable).
   - Authenticated Seerr Quick Connect caller sessions (`seerr_caller`): passes
-    the caller's verified Jellyfin `user_id` into playback dispatch.
+    the caller's Jellyfin `user_id` into playback dispatch and verifies the
+    user is active via `GET /Users/{userId}` just like `server_ws`.
   - Direct HTTP calls to `POST /integrations/jellyfin/command` (`http_api`):
     ignore arbitrary `ControllingUserId` values unless they match the
     already-configured local `catalog_user_id` (`preferred` or
@@ -246,16 +247,21 @@ the initiating Jellyfin user:
   `/Sessions/Playing`, `/Sessions/Playing/Progress`, and
   `/Sessions/Playing/Stopped` so the Jellyfin dashboard and casting remote stay
   in sync, shared API-key sessions (`jellyfin_auth_mode == "shared_api_key"`)
-  with `jellyfin_cast_watch_attribution="initiating_user"` (default) also mirror
-  start (`POST /Users/{userId}/PlayingItems/{itemId}`), throttled progress
-  checkpoints (`POST /Users/{userId}/PlayingItems/{itemId}/Progress`, at most
-  every 30s or on pause/seek changes), and stop
-  (`DELETE /Users/{userId}/PlayingItems/{itemId}`, plus
-  `POST /Users/{userId}/PlayedItems/{itemId}` when completion snapping reaches
-  full runtime) for the initiating user. Set
-  `jellyfin_cast_watch_attribution="off"` (or
-  `RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION=off`) to disable user-scoped sync
-  while keeping `/Sessions/Playing*` intact.
+  with `jellyfin_cast_watch_attribution="initiating_user"` (default) also sync
+  per-user watch state for the verified initiating user:
+  - Resume position via `POST /UserItems/{itemId}/UserData?userId={userId}`
+    (falling back to `POST /Users/{userId}/Items/{itemId}/UserData` on HTTP
+    404/405 for Jellyfin <10.9 or Emby) with `{"PlaybackPositionTicks": ...}`
+    on pause state changes, seek jumps, throttled `>=30s` intervals, and
+    non-completed stops with `PositionTicks > 0`.
+  - Watched completion via `POST /Users/{userId}/PlayedItems/{itemId}` (plus
+    clearing `PlaybackPositionTicks: 0` with `Played: true`) when completion
+    snapping reaches full runtime or `PlayedPercentage` meets the completion
+    threshold.
+  Set `jellyfin_cast_watch_attribution="off"` (or
+  `RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION=off`; unrecognized env values fail
+  closed to `off`) to disable per-user watch-state sync while keeping
+  `/Sessions/Playing*` intact.
 - The on-device catalog continues to use the configured client login or
   preferred user; remote casts do not change the local browse profile.
 
@@ -314,8 +320,8 @@ Optional playback compatibility policy:
   - `direct`: always prefer Jellyfin direct stream URL.
   - `transcode`: always request Jellyfin transcoding stream URL.
 - `RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION=initiating_user|off` (default `initiating_user`)
-  - `initiating_user`: on shared API-key cast targets, mirror playback start, throttled progress, and stop/played state to `/Users/{userId}/PlayingItems/{itemId}` for the verified initiating user.
-  - `off`: suppress `/Users/{userId}/PlayingItems` sync while keeping `/Sessions/Playing*` active.
+  - `initiating_user`: on shared API-key cast targets, sync per-user resume position via `POST /UserItems/{itemId}/UserData?userId={userId}` (with `POST /Users/{userId}/Items/{itemId}/UserData` fallback on 404/405) and completion via `POST /Users/{userId}/PlayedItems/{itemId}` for the verified initiating user.
+  - `off`: suppress per-user `UserData`/`PlayedItems` sync while keeping `/Sessions/Playing*` active. Unrecognized non-empty env values fail closed to `off`.
 
 ## Emby Servers
 
@@ -431,7 +437,7 @@ Episode adjacency resilience:
 - `cast_target_ready`
 - `cast_watch_attribution_mode` (`initiating_user` or `off`)
 - `active_cast_user_attributed` (`bool`; whether current playback is attributed to an initiating user, without exposing raw user IDs or usernames)
-- `last_user_watch_sync_ok` (`bool | null`; outcome of the last `/Users/{userId}/PlayingItems` sync)
+- `last_user_watch_sync_ok` (`bool | null`; outcome of the last per-user `UserData`/`PlayedItems` watch-state sync)
 - `catalog_auth_source` (`user_session`, `api_key`, or `none`)
 - `catalog_ready`
 - `last_register_ts`, `last_register_ok`, `last_register_error`
