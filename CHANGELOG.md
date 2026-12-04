@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.14.0](https://github.com/mcgeezy/relaytv/compare/v0.13.2...v0.14.0) (2026-12-04)
+
+
+### Features
+
+* add multi-language and locale support for UI and TV surfaces ([#188](https://github.com/mcgeezy/relaytv/issues/188)) ([2132fed](https://github.com/mcgeezy/relaytv/commit/2132fed979ce43292604e3600827d502cd91f161))
+* complete architecture follow-ups and shared Jellyfin cast attribution ([#190](https://github.com/mcgeezy/relaytv/issues/190)) ([465f863](https://github.com/mcgeezy/relaytv/commit/465f863eae8d5a0d3d06def623c4e2178ff0c5e2))
+* complete Track 2 media, catalog, Hebrew RTL, and CJK localization ([#191](https://github.com/mcgeezy/relaytv/issues/191)) ([4de87a7](https://github.com/mcgeezy/relaytv/commit/4de87a76e63e38d1fbdd565528d6ca71b2ecd50e))
+
+
+### Bug Fixes
+
+* cap opentelemetry-api below 1.46 for FastAPI compatibility ([#192](https://github.com/mcgeezy/relaytv/issues/192)) ([2318d05](https://github.com/mcgeezy/relaytv/commit/2318d05447fa38db526e70c37228e137a831b872))
+
 ## [0.13.2](https://github.com/mcgeezy/relaytv/compare/v0.13.1...v0.13.2) (2026-11-27)
 
 
