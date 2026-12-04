@@ -405,11 +405,21 @@ def playback_action(
             "This Seerr item is not validated on RelayTV's active media server",
             status_code=409,
         )
+    caller_user_id = ""
+    if _request_mode(config) == "caller_session":
+        caller_session = seerr_sessions.resolve(session_id)
+        if caller_session is not None:
+            caller_user_id = str(getattr(caller_session, "jellyfin_user_id", "") or "").strip()
+    dispatch_kwargs: dict[str, object] = {
+        "command": selected,
+        "guard": lambda: _operation_current(config, session_id),
+    }
+    if caller_user_id:
+        dispatch_kwargs["caller_user_id"] = caller_user_id
     try:
         result = jellyfin_service.dispatch_external_item(
             validated,
-            command=selected,
-            guard=lambda: _operation_current(config, session_id),
+            **dispatch_kwargs,
         )
     except Exception:
         logger.warning(

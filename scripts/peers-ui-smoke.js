@@ -318,7 +318,12 @@ async function runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir) {
     await seedSenderQueue(page);
     await page.waitForFunction(() => document.querySelectorAll('#queue .qTile').length >= 1);
     const itemTitle = ((await page.locator('#queue .qTitleText').first().textContent()) || '').trim();
-    await page.locator('#queue .qSendItemBtn').first().click();
+    // Per-item send lives in the tile's ⋯ menu; pointer layouts reveal the
+    // button on hover.
+    const firstTile = page.locator('#queue .qTile').first();
+    await firstTile.hover();
+    await firstTile.locator('.qMenuBtn').click();
+    await page.locator('.qPopMenu [role="menuitem"], .qPopMenu button').filter({ hasText: /send to device/i }).first().click();
     await page.locator('#peersBackdrop:not(.hidden)').waitFor();
     await page.waitForFunction(
       () => (document.querySelector('#peersSubtitle')?.textContent || '').trim() === '1 item',

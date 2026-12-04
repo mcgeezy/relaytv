@@ -268,7 +268,9 @@ def _command_worker(session: _Session) -> None:
                 return _CURRENT is _session and not _session.stop.is_set()
 
         try:
-            jellyfin_receiver.dispatch_command(action, payload, guard=_owned)
+            jellyfin_receiver.dispatch_command(
+                action, payload, guard=_owned, command_source="server_ws"
+            )
         except Exception as e:
             _mark_error(e, session=session)
             logger.warning(

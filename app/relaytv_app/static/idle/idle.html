@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="__HTML_LANG__" dir="__HTML_DIR__">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>RelayTV Idle</title>
+  <style>
+__IDLE_CSS__
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <img class="heroLogo" src="/pwa/brand/banner.png" alt="RelayTV banner"/>
+    </div>
+    <section class="stage">
+      <div class="heroRail">
+        <section class="timePanel">
+          <div class="timeMain">
+            <div id="clock" class="time" dir="ltr">--:--</div>
+            <div id="date" class="date">---</div>
+            <div id="urls" class="urls" dir="ltr"></div>
+          </div>
+          <div class="timeDivider"></div>
+          <div id="weatherHeroPanel" class="weatherHeroPanel"></div>
+          <div id="forecastStrip" class="forecastStrip"></div>
+        </section>
+      </div>
+    </section>
+    <div class="footer">
+      <div id="idleDeviceName" class="deviceName">RelayTV</div>
+      <div class="statusWrap">
+        <div id="now" class="footerStatus" data-i18n="tv.idle.status_idle">__IDLE_STATUS_TEXT__</div>
+        <div id="idleFooterMeta" class="footerMeta" data-i18n="tv.idle.dashboard_subtitle">__IDLE_SUBTITLE_TEXT__</div>
+      </div>
+    </div>
+  </div>
+  <div id="idleQrWrap" class="idleQrWrap hidden" aria-hidden="true">
+    <img id="idleQrImg" class="idleQrImg" src="" alt="__IDLE_QR_ALT__" data-i18n-aria-label="tv.idle.scan_qr_alt"/>
+    <div id="idleQrLabel" class="idleQrLabel" dir="ltr"></div>
+  </div>
+  <script>
+__IDLE_JS__
+  </script>
+</body>
+</html>

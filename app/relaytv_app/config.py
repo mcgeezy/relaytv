@@ -24,11 +24,17 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Mapping
 
+from .debug import get_logger
+
+logger = get_logger("config")
+
 _TRUE_SPELLINGS = ("1", "true", "yes", "on")
 _FALSE_SPELLINGS = ("0", "false", "no", "off")
 _TRUE_SPELLINGS_EXTENDED = (*_TRUE_SPELLINGS, "enable", "enabled")
 _FALSE_SPELLINGS_EXTENDED = (*_FALSE_SPELLINGS, "disable", "disabled")
+_CAST_WATCH_ATTRIBUTION_OFF_SPELLINGS = frozenset({*_FALSE_SPELLINGS_EXTENDED, "none"})
 SEERR_REQUEST_MODES = frozenset({"disabled", "shared_admin", "caller_session"})
+JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES = frozenset({"initiating_user", "off"})
 RTSP_TRANSPORTS = frozenset({"tcp", "udp", "udp_multicast", "http"})
 
 
@@ -136,6 +142,30 @@ def seerr_settings_from_env() -> dict[str, object]:
     }
 
 
+def normalize_jellyfin_cast_watch_attribution(value: object) -> str:
+    """Normalize shared Jellyfin cast watch-state attribution policy.
+
+    Unset/empty defaults to ``"initiating_user"``. Explicit off spellings
+    (``"off"``, ``"0"``, ``"false"``, ``"no"``, ``"none"``, ``"disable"``,
+    ``"disabled"``) normalize to ``"off"``. Unrecognized non-empty values fail
+    closed to ``"off"`` and log a warning.
+    """
+    if value is None:
+        return "initiating_user"
+    mode = str(value).strip().lower()
+    if not mode:
+        return "initiating_user"
+    if mode in JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES:
+        return mode
+    if mode in _CAST_WATCH_ATTRIBUTION_OFF_SPELLINGS:
+        return "off"
+    logger.warning(
+        "jellyfin_cast_watch_attribution_unrecognized value=%r defaulting=off",
+        mode[:64],
+    )
+    return "off"
+
+
 def normalize_rtsp_transport(value: object, *, default: str = "tcp") -> str:
     """Normalize the operator RTSP transport override.
 
@@ -188,6 +218,7 @@ SETTINGS_BUS_VARS = frozenset(
         "RELAYTV_JELLYFIN_API_KEY",
         "RELAYTV_JELLYFIN_AUDIO_LANG",
         "RELAYTV_JELLYFIN_AUTH_ENABLED",
+        "RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION",
         "RELAYTV_JELLYFIN_CLIENT_NAME",
         "RELAYTV_JELLYFIN_DEVICE_NAME",
         "RELAYTV_JELLYFIN_ENABLED",

@@ -11,6 +11,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      PLAYWRIGHT_VERSION: '1.65.2'
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -22,8 +24,8 @@ jobs:
           node-version: '24'
       - run: pip install -e '.[dev]'
       - run: ruff check app tests
-      - name: Check UI JavaScript syntax
-        run: for f in app/relaytv_app/static/ui/*.js; do node --check "$f"; done
+      - name: Check UI and TV surface JavaScript syntax
+        run: for f in app/relaytv_app/static/ui/*.js app/relaytv_app/static/idle/*.js app/relaytv_app/static/overlay/*.js; do node --check "$f"; done
       - name: Check generated X11 overlay JavaScript
         run: >-
           PYTHONPATH=app python3 -c
@@ -33,6 +35,22 @@ jobs:
           | node --check -
       - run: node --test tests/js/*.test.js
       - run: pytest -q
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Playwright
+        run: |
+          npm install --no-save --no-package-lock "playwright@${PLAYWRIGHT_VERSION}"
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - name: Browser smoke (hermetic local server)
+        run: bash scripts/run-ui-smoke-suite.sh
 
   docker-image:
     needs: test

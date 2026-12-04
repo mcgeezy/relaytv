@@ -9,6 +9,7 @@ import tempfile
 import uuid
 from .config import (
     env_bool as _env_bool,
+    normalize_jellyfin_cast_watch_attribution as _normalize_jellyfin_cast_watch_attribution,
     normalize_optional_positive_int as _normalize_optional_positive_int,
     normalize_seerr_request_mode as _normalize_seerr_request_mode,
     seerr_settings_from_env,
@@ -17,8 +18,28 @@ from .i18n import (
     normalize_clock_format as _normalize_clock_format,
     normalize_locale_setting as _normalize_locale,
 )
+from .media_identity import build_iptv_sentinel_url, build_plex_sentinel_url
 from .resolver import provider_from_url
 from .debug import get_logger
+from .state_schema import (
+    CURRENT_SCHEMA_VERSIONS as CURRENT_SCHEMA_VERSIONS,
+    HISTORY_SCHEMA_VERSION,
+    MIGRATION_TABLE as MIGRATION_TABLE,
+    QUEUE_SCHEMA_VERSION,
+    SESSION_SCHEMA_VERSION,
+    SETTINGS_SCHEMA_VERSION as SETTINGS_SCHEMA_VERSION,
+    StateSchemaError,
+    backup_forward_version_file,
+    decode_state_envelope,
+    migrate_history_v0_to_v1 as migrate_history_v0_to_v1,
+    migrate_queue_v0_to_v1 as migrate_queue_v0_to_v1,
+    migrate_session_v0_to_v1 as migrate_session_v0_to_v1,
+    migrate_settings_v0_to_v1 as migrate_settings_v0_to_v1,
+    quarantine_corrupt_file,
+    wrap_history_envelope,
+    wrap_queue_envelope,
+    wrap_settings_envelope,
+)
 
 
 logger = get_logger("state")
@@ -200,12 +221,66 @@ def _state_path(name: str) -> str:
     return os.path.join(STATE_DIR, name)
 
 
+_MISSING_STATE = object()
+
+
 def _load_json(path: str, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
         return default
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        quarantine_path = quarantine_corrupt_file(path, reason="invalid_json")
+        if quarantine_path is not None:
+            _record_corrupt_warning(
+                path,
+                quarantine_path=quarantine_path,
+                reason="invalid_json",
+            )
+        else:
+            logger.warning("state_read_invalid_json path=%s error=%s", path, exc)
+        return default
+    except Exception as exc:
+        logger.warning("state_read_failed path=%s error=%s", path, exc)
+        return default
+
+
+def _load_store_envelope(store: str, path: str):
+    """Read, validate, and migrate a versioned state file (or quarantine if malformed)."""
+    raw = _load_json(path, _MISSING_STATE)
+    if raw is _MISSING_STATE:
+        return None
+    try:
+        decoded = decode_state_envelope(store, raw)
+    except StateSchemaError as exc:
+        quarantine_path = quarantine_corrupt_file(path, reason="invalid_structure")
+        if quarantine_path is not None:
+            _record_corrupt_warning(
+                path,
+                quarantine_path=quarantine_path,
+                reason="invalid_structure",
+            )
+        logger.warning("state_invalid_schema store=%s path=%s error=%s", store, path, exc)
+        return None
+    if decoded.forward_version:
+        logger.warning(
+            "state_forward_schema_version store=%s path=%s schema_version=%d supported=%d",
+            store,
+            path,
+            decoded.source_version,
+            decoded.target_version,
+        )
+        _record_forward_version_warning(
+            path,
+            schema_version=decoded.source_version,
+            supported_version=decoded.target_version,
+        )
+    return decoded
+
+
+_FORWARD_BACKUP_CHECKED_LOCK = threading.Lock()
+_FORWARD_BACKUP_CHECKED_PATHS: set[str] = set()
 
 
 def _atomic_write_json(path: str, obj) -> bool:
@@ -219,6 +294,27 @@ def _atomic_write_json(path: str, obj) -> bool:
     tmp = None
     try:
         _ensure_state_dir()
+        checked_abs_path: str | None = None
+        if (
+            isinstance(obj, dict)
+            and isinstance(obj.get("schema_version"), int)
+            and not isinstance(obj.get("schema_version"), bool)
+        ):
+            abs_path = os.path.abspath(path)
+            with _FORWARD_BACKUP_CHECKED_LOCK:
+                need_backup_check = abs_path not in _FORWARD_BACKUP_CHECKED_PATHS
+            if need_backup_check:
+                target_version = int(obj["schema_version"])
+                backed_up = backup_forward_version_file(path, supported_version=target_version)
+                if backed_up is not None:
+                    existing_version, backup_path = backed_up
+                    _record_forward_version_warning(
+                        path,
+                        schema_version=existing_version,
+                        supported_version=target_version,
+                        backup_path=backup_path,
+                    )
+                checked_abs_path = abs_path
         # Use a per-write unique temp file so concurrent writers don't stomp one
         # another and race on a shared "*.tmp" path.
         fd, tmp = tempfile.mkstemp(
@@ -229,6 +325,9 @@ def _atomic_write_json(path: str, obj) -> bool:
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         tmp = None
+        if checked_abs_path is not None:
+            with _FORWARD_BACKUP_CHECKED_LOCK:
+                _FORWARD_BACKUP_CHECKED_PATHS.add(checked_abs_path)
         return True
     except Exception as e:
         logger.warning("state_write_failed path=%s error=%s", path, e)
@@ -246,6 +345,7 @@ def _atomic_write_json(path: str, obj) -> bool:
 
 _HEALTH_LOCK = threading.Lock()
 _WRITE_FAILURES: dict[str, dict[str, object]] = {}
+_HEALTH_WARNINGS: dict[str, dict[str, object]] = {}
 
 
 def _record_write_failure(path: str, error: BaseException) -> None:
@@ -265,6 +365,48 @@ def _record_write_success(path: str) -> None:
         _WRITE_FAILURES.pop(name, None)
 
 
+def _record_corrupt_warning(path: str, *, quarantine_path: str, reason: str) -> None:
+    name = os.path.basename(str(path or "")) or "unknown"
+    quarantine_name = os.path.basename(str(quarantine_path or ""))
+    with _HEALTH_LOCK:
+        prev = _HEALTH_WARNINGS.get(name) or {}
+        count = int(prev.get("count") or 0) + 1 if prev.get("kind") == "corrupt_quarantined" else 1
+        _HEALTH_WARNINGS[name] = {
+            "kind": "corrupt_quarantined",
+            "reason": str(reason or "invalid_json"),
+            "quarantine_file": quarantine_name,
+            "count": count,
+            "last_unix": time.time(),
+        }
+
+
+def _record_forward_version_warning(
+    path: str,
+    *,
+    schema_version: int,
+    supported_version: int,
+    backup_path: str = "",
+) -> None:
+    name = os.path.basename(str(path or "")) or "unknown"
+    backup_name = os.path.basename(str(backup_path or "")) if backup_path else ""
+    with _HEALTH_LOCK:
+        prev = _HEALTH_WARNINGS.get(name) or {}
+        if prev.get("kind") == "forward_schema_version":
+            count = int(prev.get("count") or 0) + 1
+            if not backup_name:
+                backup_name = str(prev.get("backup_file") or "")
+        else:
+            count = 1
+        _HEALTH_WARNINGS[name] = {
+            "kind": "forward_schema_version",
+            "schema_version": int(schema_version),
+            "supported_version": int(supported_version),
+            "backup_file": backup_name,
+            "count": count,
+            "last_unix": time.time(),
+        }
+
+
 def persistence_health() -> dict[str, object]:
     """Report durable-write health for /status.
 
@@ -273,12 +415,19 @@ def persistence_health() -> dict[str, object]:
     """
     with _HEALTH_LOCK:
         failures = {name: dict(entry) for name, entry in _WRITE_FAILURES.items()}
-    return {"ok": not failures, "failing": failures}
+        warnings = {name: dict(entry) for name, entry in _HEALTH_WARNINGS.items()}
+    out: dict[str, object] = {"ok": not failures, "failing": failures}
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def reset_persistence_health_for_tests() -> None:
     with _HEALTH_LOCK:
         _WRITE_FAILURES.clear()
+        _HEALTH_WARNINGS.clear()
+    with _FORWARD_BACKUP_CHECKED_LOCK:
+        _FORWARD_BACKUP_CHECKED_PATHS.clear()
 
 
 class _Publisher:
@@ -405,6 +554,18 @@ def _sanitize_thumb_ref(th: object) -> str | None:
     return f"/thumbs/{th}" if _is_safe_thumb_filename(th) else None
 
 
+_JELLYFIN_USER_ID_RE = re.compile(
+    r"\A(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\Z",
+    re.IGNORECASE,
+)
+
+
+def _normalize_jellyfin_controlling_user_id(value: object) -> str:
+    """Allow only server GUID user IDs to be persisted — never tokens or usernames."""
+    raw = str(value or "").strip()
+    return raw if _JELLYFIN_USER_ID_RE.match(raw) else ""
+
+
 def _persistable_queue_item(item: dict) -> dict | None:
     """Normalize a queue entry for disk persistence."""
     if not isinstance(item, dict):
@@ -424,9 +585,9 @@ def _persistable_queue_item(item: dict) -> dict | None:
     if str(provider).strip().lower() == "iptv" and iptv_source_id and iptv_channel_id:
         # IPTV stream URLs can contain path or query credentials. Persist only
         # opaque catalog references; player.play_item resolves them at use time.
-        persisted_url = f"https://iptv.invalid/{iptv_source_id}/{iptv_channel_id}"
+        persisted_url = build_iptv_sentinel_url(iptv_source_id, iptv_channel_id)
     if str(provider).strip().lower() == "plex" and str(item.get("plex_item_id") or "").strip():
-        persisted_url = "https://plex.invalid/item"
+        persisted_url = build_plex_sentinel_url()
     out: dict[str, object] = {
         "url": persisted_url,
         "title": (
@@ -477,6 +638,12 @@ def _persistable_queue_item(item: dict) -> dict | None:
         val = item.get(key)
         if val is not None and str(val).strip() != "":
             out[key] = str(val).strip()
+
+    jf_controlling_uid = _normalize_jellyfin_controlling_user_id(
+        item.get("jellyfin_controlling_user_id")
+    )
+    if jf_controlling_uid:
+        out["jellyfin_controlling_user_id"] = jf_controlling_uid
 
     for key in ("season_number", "episode_number", "year"):
         val = item.get(key)
@@ -829,20 +996,45 @@ AUTO_NEXT_SUPPRESS_UNTIL = 0.0  # epoch seconds; auto-next ignored until this ti
 
 
 def _persist_queue_payload(payload: dict, version: int | None = None) -> bool:
+    envelope = (
+        payload
+        if isinstance(payload, dict)
+        and payload.get("schema_version") == QUEUE_SCHEMA_VERSION
+        and isinstance(payload.get("queue"), list)
+        else migrate_queue_v0_to_v1(payload if isinstance(payload, (dict, list)) else [])
+    )
+    if "saved_at" not in envelope:
+        envelope = {**envelope, "saved_at": int(time.time())}
     return _QUEUE_PUBLISHER.publish(
-        _QUEUE_PUBLISHER.reserve() if version is None else version, payload
+        _QUEUE_PUBLISHER.reserve() if version is None else version, envelope
     )
 
 
 def _persist_history_payload(payload: dict, version: int | None = None) -> bool:
+    envelope = (
+        payload
+        if isinstance(payload, dict)
+        and payload.get("schema_version") == HISTORY_SCHEMA_VERSION
+        and isinstance(payload.get("history"), list)
+        else migrate_history_v0_to_v1(payload if isinstance(payload, (dict, list)) else [])
+    )
+    if "saved_at" not in envelope:
+        envelope = {**envelope, "saved_at": int(time.time())}
     return _HISTORY_PUBLISHER.publish(
-        _HISTORY_PUBLISHER.reserve() if version is None else version, payload
+        _HISTORY_PUBLISHER.reserve() if version is None else version, envelope
     )
 
 
 def _persist_session_payload(payload: dict, version: int | None = None) -> bool:
+    envelope = (
+        payload
+        if isinstance(payload, dict)
+        and payload.get("schema_version") == SESSION_SCHEMA_VERSION
+        and not (isinstance(payload.get("session"), dict) and "session_state" not in payload)
+        else migrate_session_v0_to_v1(payload if isinstance(payload, dict) else {})
+    )
     return _SESSION_PUBLISHER.publish(
-        _SESSION_PUBLISHER.reserve() if version is None else version, payload
+        _SESSION_PUBLISHER.reserve() if version is None else version, envelope
     )
 
 
@@ -856,6 +1048,15 @@ def _session_payload() -> dict:
         # Do not duplicate credential-bearing IPTV stream URLs into session
         # JSON. The opaque catalog reference is resolved again on resume.
         persisted_now = _persistable_history_item(NOW_PLAYING)
+    elif isinstance(NOW_PLAYING, dict) and "jellyfin_controlling_user_id" in NOW_PLAYING:
+        persisted_now = dict(NOW_PLAYING)
+        clean_uid = _normalize_jellyfin_controlling_user_id(
+            persisted_now.get("jellyfin_controlling_user_id")
+        )
+        if clean_uid:
+            persisted_now["jellyfin_controlling_user_id"] = clean_uid
+        else:
+            persisted_now.pop("jellyfin_controlling_user_id", None)
     return {
         "session_state": SESSION_STATE,
         "pause_reason": SESSION_PAUSE_REASON,
@@ -934,7 +1135,7 @@ def _persist_queue() -> bool:
             normalized = _persistable_queue_item(it)
             if isinstance(normalized, dict):
                 queue.append(normalized)
-        payload = {"queue": queue, "saved_at": int(time.time())}
+        payload = wrap_queue_envelope(queue, saved_at=int(time.time()))
     return _persist_queue_payload(payload, version)
 
 
@@ -947,7 +1148,7 @@ def _persist_history() -> bool:
             normalized = _persistable_history_item(it)
             if isinstance(normalized, dict):
                 history.append(normalized)
-        payload = {"history": history, "saved_at": int(time.time())}
+        payload = wrap_history_envelope(history, saved_at=int(time.time()))
     return _persist_history_payload(payload, version)
 
 
@@ -997,11 +1198,11 @@ def _load_persisted_state() -> None:
     qpath = _state_path(QUEUE_STATE_FILE)
     hpath = _state_path(HISTORY_STATE_FILE)
 
-    qdata = _load_json(qpath, {})
-    if isinstance(qdata, dict) and isinstance(qdata.get("queue"), list):
+    qdecoded = _load_store_envelope("queue", qpath)
+    if qdecoded is not None and isinstance(qdecoded.payload, list):
         with QUEUE_LOCK:
             loaded = []
-            for it in qdata.get("queue"):
+            for it in qdecoded.payload:
                 if not isinstance(it, dict):
                     continue
                 normalized = _load_persisted_queue_item(it)
@@ -1010,11 +1211,11 @@ def _load_persisted_state() -> None:
             ensure_queue_item_ids(loaded)
             QUEUE[:] = loaded
 
-    hdata = _load_json(hpath, {})
-    if isinstance(hdata, dict) and isinstance(hdata.get("history"), list):
+    hdecoded = _load_store_envelope("history", hpath)
+    if hdecoded is not None and isinstance(hdecoded.payload, list):
         with HISTORY_LOCK:
             loaded_h = []
-            for it in hdata.get("history"):
+            for it in hdecoded.payload:
                 if not isinstance(it, dict):
                     continue
                 normalized = _load_persisted_history_item(it)
@@ -1032,9 +1233,10 @@ def _load_persisted_session() -> None:
     global PLAYBACK_RUNTIME_LAST_FAILURE_CLASS, PLAYBACK_RUNTIME_LAST_FAILURE_UNIX
     global PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION, PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX
     spath = _state_path(SESSION_STATE_FILE)
-    sdata = _load_json(spath, {})
-    if not isinstance(sdata, dict):
+    sdecoded = _load_store_envelope("session", spath)
+    if sdecoded is None or not isinstance(sdecoded.payload, dict):
         return
+    sdata = sdecoded.payload
     try:
         ss = sdata.get("session_state")
         if isinstance(ss, str) and ss:
@@ -1047,6 +1249,15 @@ def _load_persisted_session() -> None:
         if isinstance(np, dict):
             from .thumb_cache import sync_local_thumbnail
 
+            np = dict(np)
+            if "jellyfin_controlling_user_id" in np:
+                clean_uid = _normalize_jellyfin_controlling_user_id(
+                    np.get("jellyfin_controlling_user_id")
+                )
+                if clean_uid:
+                    np["jellyfin_controlling_user_id"] = clean_uid
+                else:
+                    np.pop("jellyfin_controlling_user_id", None)
             sync_local_thumbnail(np)
             NOW_PLAYING = np
         else:
@@ -1479,6 +1690,9 @@ def _default_settings() -> dict:
         "jellyfin_playback_mode": _normalize_jellyfin_playback_mode(
             os.getenv("RELAYTV_JELLYFIN_PLAYBACK_MODE") or "auto"
         ),
+        "jellyfin_cast_watch_attribution": _normalize_jellyfin_cast_watch_attribution(
+            os.getenv("RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION")
+        ),
         "jellyfin_server_type": _normalize_jellyfin_server_type(
             os.getenv("RELAYTV_JELLYFIN_SERVER_TYPE") or "jellyfin"
         ),
@@ -1495,18 +1709,16 @@ def load_settings() -> None:
     global SETTINGS
     path = _state_path(SETTINGS_STATE_FILE)
     defaults = _default_settings()
-    data = _load_json(path, {})
-    if isinstance(data, dict):
-        defaults.update({k: v for k, v in data.items() if v is not None})
-        if "jellyfin_auth_mode" not in data:
+    decoded = _load_store_envelope("settings", path)
+    if decoded is not None and isinstance(decoded.payload, dict):
+        defaults.update({k: v for k, v in decoded.payload.items() if v is not None})
+        if (
+            "jellyfin_auth_mode" not in decoded.payload
+            or decoded.payload.get("jellyfin_auth_mode") is None
+        ):
             defaults["jellyfin_auth_mode"] = _normalize_jellyfin_auth_mode(
-                None, api_key_configured=bool(str(defaults.get("jellyfin_api_key") or "").strip())
-            )
-        if "seerr_request_mode" not in data:
-            defaults["seerr_request_mode"] = (
-                "shared_admin"
-                if bool(defaults.get("seerr_shared_requests_enabled"))
-                else "disabled"
+                None,
+                api_key_configured=bool(str(defaults.get("jellyfin_api_key") or "").strip()),
             )
     defaults["locale"] = _normalize_locale(defaults.get("locale"))
     defaults["clock_format"] = _normalize_clock_format(defaults.get("clock_format"))
@@ -1528,6 +1740,9 @@ def load_settings() -> None:
     defaults["uploads"] = _normalize_upload_settings(defaults.get("uploads"))
     defaults["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
         defaults.get("jellyfin_playback_mode")
+    )
+    defaults["jellyfin_cast_watch_attribution"] = _normalize_jellyfin_cast_watch_attribution(
+        defaults.get("jellyfin_cast_watch_attribution")
     )
     defaults["jellyfin_auth_mode"] = _normalize_jellyfin_auth_mode(
         defaults.get("jellyfin_auth_mode"),
@@ -1561,7 +1776,7 @@ def load_settings() -> None:
 def persist_settings() -> bool:
     with SETTINGS_LOCK:
         version = _SETTINGS_PUBLISHER.reserve()
-        payload = dict(SETTINGS)
+        payload = wrap_settings_envelope(dict(SETTINGS))
     return _SETTINGS_PUBLISHER.publish(version, payload)
 
 
@@ -1610,6 +1825,7 @@ def update_settings(patch: dict) -> dict:
         "jellyfin_audio_lang",
         "jellyfin_sub_lang",
         "jellyfin_playback_mode",
+        "jellyfin_cast_watch_attribution",
         "jellyfin_server_type",
         "iptv_enabled",
         "plex_enabled",
@@ -1726,6 +1942,10 @@ def update_settings(patch: dict) -> dict:
         clean["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
             clean.get("jellyfin_playback_mode")
         )
+    if "jellyfin_cast_watch_attribution" in clean:
+        clean["jellyfin_cast_watch_attribution"] = _normalize_jellyfin_cast_watch_attribution(
+            clean.get("jellyfin_cast_watch_attribution")
+        )
     if "jellyfin_server_type" in clean:
         clean["jellyfin_server_type"] = _normalize_jellyfin_server_type(
             clean.get("jellyfin_server_type")
@@ -1734,7 +1954,8 @@ def update_settings(patch: dict) -> dict:
         SETTINGS.update(clean)
         version = _SETTINGS_PUBLISHER.reserve()
         payload = dict(SETTINGS)
-    published = _SETTINGS_PUBLISHER.publish(version, payload)
+        envelope = wrap_settings_envelope(payload)
+    published = _SETTINGS_PUBLISHER.publish(version, envelope)
     if not published and not _SETTINGS_PUBLISHER.superseded(version):
         raise RuntimeError("settings persistence failed")
     # A newer concurrent update may have superseded this response as well as

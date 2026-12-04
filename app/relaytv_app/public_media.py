@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlencode, urlunsplit
 
-from . import url_boundary
+from . import media_identity, url_boundary
 
 
 _PRIVATE_ITEM_KEYS = {
@@ -17,6 +17,7 @@ _PRIVATE_ITEM_KEYS = {
     "cookies",
     "headers",
     "http_headers",
+    "jellyfin_controlling_user_id",
     "plex_token",
     "resolved_audio",
     "resolved_source_url",
@@ -58,14 +59,11 @@ _SENSITIVE_QUERY_KEYS = {
 }
 
 _URL_FIELDS = {"art", "image", "input", "poster", "thumbnail", "thumbnail_local", "url"}
-_PLEX_PLACEHOLDER_URL = "https://plex.invalid/item"
-_NETWORK_MEDIA_SCHEMES = frozenset({"http", "https", "rtsp", "rtsps"})
+_PLEX_PLACEHOLDER_URL = media_identity.build_plex_sentinel_url()
+_NETWORK_MEDIA_SCHEMES = frozenset(media_identity.MEDIA_URL_SCHEMES)
 _EMBEDDED_MEDIA_URL_RE = re.compile(r"(?:https?|rtsps?)://[^\s<>'\"`]+", re.IGNORECASE)
 _PUBLIC_URL_PREFIXES = (
-    "http://",
-    "https://",
-    "rtsp://",
-    "rtsps://",
+    *media_identity.USER_MEDIA_SCHEME_PREFIXES,
     "/plex/stream",
     "/browse/stream",
     "/postlive",
@@ -182,8 +180,7 @@ def rtsp_item_has_credentials(item: object) -> bool:
         return False
     raw_url = str(item.get("url") or item.get("input") or "").strip()
     provider = str(item.get("provider") or "").strip().lower()
-    parsed = url_boundary.parse_url(raw_url)
-    is_rtsp = provider == "rtsp" or (parsed is not None and parsed.scheme in ("rtsp", "rtsps"))
+    is_rtsp = provider == "rtsp" or media_identity.is_rtsp_url(raw_url)
     if not is_rtsp:
         return False
     return url_has_credentials(raw_url)

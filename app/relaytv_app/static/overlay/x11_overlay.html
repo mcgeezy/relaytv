@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="__HTML_LANG__" dir="__HTML_DIR__">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>RelayTV Overlay</title>
+  <style>
+    :root{
+      --overlay-debug-bg:__OVERLAY_DEBUG_BG__;
+      --bg0:#070b13;
+      --bg1:#0b1220;
+      --card:rgba(15,22,36,.72);
+      --card-border:rgba(42,168,255,.22);
+      --txt:rgba(241,247,255,.96);
+      --muted:rgba(208,222,245,.72);
+      --accent:#2aa8ff;
+      --ok:#33d18f;
+      --warn:#ffbf43;
+      --err:#ff6f91;
+      --shadow:0 22px 44px rgba(0,0,0,.40);
+      --radius:20px;
+      --overlay-scale:1;
+      --toast-width:620px;
+      --toast-media-width:540px;
+      --toast-min-width:420px;
+      --toast-center-width:540px;
+      --toast-min-height:112px;
+      --toast-gap:14px;
+      --toast-edge-x:56px;
+      --toast-edge-y:44px;
+      --toast-pad-y:14px;
+      --toast-pad-x:16px;
+      --toast-content-pad-right:12px;
+      --toast-radius:26px;
+      --toast-shadow-y:20px;
+      --toast-shadow-blur:48px;
+      --toast-top-gap:22px;
+      --toast-tile-size:84px;
+      --toast-tile-radius:18px;
+      --toast-icon-size:56px;
+      --toast-title-font:25px;
+      --toast-single-font:23px;
+      --toast-text-font:19px;
+      --toast-text-gap:5px;
+      --toast-link-font:17px;
+      --toast-link-gap:6px;
+      --toast-image-gap:14px;
+      --toast-image-height:286px;
+      --toast-image-radius:16px;
+      --toast-enter-dist:180px;
+      --toast-exit-dist:260px;
+      --toast-rim-width:1.5px;
+      --toast-glint-w:150px;
+      --toast-glint-h:3px;
+    }
+    html,body{height:100%;margin:0;overflow:hidden;background:var(--overlay-debug-bg);color:var(--txt);font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;cursor:none!important;-webkit-font-smoothing:antialiased;}
+    body *{cursor:none!important;}
+    body,.stage{pointer-events:none;}
+    .stage{position:fixed;inset:0;opacity:0;visibility:hidden;transition:opacity .20s ease,visibility .20s ease;}
+    body.idle .stage{opacity:1;visibility:visible;}
+    .idleFrame{position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none;}
+
+    @keyframes toastEnter{
+      0%{
+        opacity:0;
+        transform:translate3d(var(--toast-enter-x,0px),var(--toast-enter-y,-164px),0) scale(.94);
+      }
+      38%{
+        opacity:.94;
+      }
+      100%{
+        opacity:1;
+        transform:translate3d(0,0,0) scale(1);
+      }
+    }
+    @keyframes toastExit{
+      0%{
+        opacity:1;
+        transform:translate3d(0,0,0) scale(1);
+      }
+      100%{
+        opacity:0;
+        transform:translate3d(var(--toast-exit-x,-240px),var(--toast-exit-y,0px),0) scale(.965);
+      }
+    }
+    @keyframes toastTileEnter{
+      0%{opacity:.45;transform:scale(.88);}
+      100%{opacity:1;transform:scale(1);}
+    }
+
+    .toasts{position:fixed;max-width:min(var(--toast-width),80vw);display:flex;flex-direction:column;gap:var(--toast-gap);pointer-events:none;z-index:20;}
+    .toasts.top-left{
+      top:var(--toast-edge-y);left:var(--toast-edge-x);right:auto;bottom:auto;transform:none;align-items:flex-start;
+      --toast-enter-x:0px;--toast-enter-y:calc(-100% - var(--toast-edge-y) - 12px);
+      --toast-exit-x:calc(-65% - var(--toast-edge-x));--toast-exit-y:0px;
+    }
+    .toasts.top-right{
+      top:var(--toast-edge-y);right:var(--toast-edge-x);left:auto;bottom:auto;transform:none;align-items:flex-end;
+      --toast-enter-x:0px;--toast-enter-y:calc(-100% - var(--toast-edge-y) - 12px);
+      --toast-exit-x:calc(65% + var(--toast-edge-x));--toast-exit-y:0px;
+    }
+    .toasts.bottom-left{
+      bottom:var(--toast-edge-y);left:var(--toast-edge-x);right:auto;top:auto;transform:none;align-items:flex-start;
+      --toast-enter-x:0px;--toast-enter-y:calc(100% + var(--toast-edge-y) + 12px);
+      --toast-exit-x:calc(-65% - var(--toast-edge-x));--toast-exit-y:0px;
+    }
+    .toasts.bottom-right{
+      bottom:var(--toast-edge-y);right:var(--toast-edge-x);left:auto;top:auto;transform:none;align-items:flex-end;
+      --toast-enter-x:0px;--toast-enter-y:calc(100% + var(--toast-edge-y) + 12px);
+      --toast-exit-x:calc(65% + var(--toast-edge-x));--toast-exit-y:0px;
+    }
+    .toasts.top-center{
+      top:var(--toast-edge-y);left:50%;right:auto;bottom:auto;max-width:min(var(--toast-center-width),80vw);transform:translateX(-50%);align-items:center;
+      --toast-enter-x:0px;--toast-enter-y:calc(-100% - var(--toast-edge-y) - 12px);
+      --toast-exit-x:0px;--toast-exit-y:calc(-100% - var(--toast-edge-y));
+    }
+
+    .toast{
+      --tile-glow-a:rgba(42,168,255,.42);
+      --tile-glow-b:rgba(56,189,248,.36);
+      position:relative;
+      box-sizing:border-box;
+      width:max-content;
+      min-width:min(var(--toast-min-width),76vw);
+      max-width:min(var(--toast-width),80vw);
+      min-height:var(--toast-min-height);
+      overflow:hidden;
+      padding:var(--toast-pad-y) var(--toast-pad-x);
+      border-radius:var(--toast-radius);
+      background:
+        linear-gradient(114deg,rgba(96,189,255,.20) 0%,rgba(42,168,255,.085) 40%,rgba(14,116,244,0) 40.8%),
+        radial-gradient(120% 140% at 12% 0%,rgba(30,144,255,.28) 0%,rgba(14,62,138,0) 62%),
+        linear-gradient(135deg,rgba(13,38,76,.93) 0%,rgba(7,20,44,.96) 100%);
+      border:1px solid rgba(56,189,248,.34);
+      box-shadow:0 var(--toast-shadow-y) var(--toast-shadow-blur) rgba(2,8,23,.62),0 0 28px rgba(42,168,255,.18);
+      color:#f0f7ff;
+      display:flex;
+      flex-direction:column;
+      justify-content:center;
+      pointer-events:none;
+      backface-visibility:hidden;
+      animation:toastEnter 720ms cubic-bezier(.22,1,.36,1) both;
+    }
+    .toast.has-media{
+      width:min(var(--toast-media-width),80vw);
+    }
+    .toasts.top-center .toast{max-width:min(var(--toast-center-width),80vw);}
+    .toast::after{
+      content:"";
+      position:absolute;
+      inset:0;
+      border-radius:inherit;
+      padding:var(--toast-rim-width);
+      background:
+        radial-gradient(var(--toast-glint-w) var(--toast-glint-h) at 36% 0%,rgba(186,230,253,.98),rgba(56,189,248,.45) 55%,rgba(56,189,248,0) 100%),
+        radial-gradient(var(--toast-glint-w) var(--toast-glint-h) at 62% 100%,rgba(125,211,252,.92),rgba(42,168,255,.40) 55%,rgba(42,168,255,0) 100%),
+        linear-gradient(155deg,rgba(96,189,255,.52) 0%,rgba(42,168,255,.18) 48%,rgba(56,189,248,.42) 100%);
+      -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+      -webkit-mask-composite:xor;
+      mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+      mask-composite:exclude;
+      pointer-events:none;
+    }
+    .toast.is-exiting{
+      animation:toastExit __PLAYBACK_NOTIFY_FADE_MS__ms cubic-bezier(.32,0,.67,0) forwards;
+    }
+    .toast.success{--tile-glow-a:rgba(52,211,153,.34);--tile-glow-b:rgba(56,189,248,.30);}
+    .toast.warn{--tile-glow-a:rgba(251,191,36,.34);--tile-glow-b:rgba(56,189,248,.26);}
+    .toast.error{--tile-glow-a:rgba(251,113,133,.36);--tile-glow-b:rgba(56,189,248,.26);}
+
+    .toastTop{display:flex;align-items:center;gap:var(--toast-top-gap);min-width:0;}
+    .toastTile{
+      position:relative;
+      width:var(--toast-tile-size);
+      height:var(--toast-tile-size);
+      flex:0 0 auto;
+      border-radius:var(--toast-tile-radius);
+      overflow:hidden;
+      background:
+        radial-gradient(68% 30% at 50% 90%,var(--tile-glow-b),rgba(0,0,0,0) 100%),
+        radial-gradient(64% 64% at 48% 38%,var(--tile-glow-a),rgba(0,0,0,0) 100%),
+        linear-gradient(160deg,#0d2854 0%,#06132b 100%);
+      border:1px solid rgba(96,189,255,.30);
+      box-shadow:inset 0 1px 0 rgba(186,230,253,.22),0 6px 18px rgba(2,8,24,.48);
+      display:grid;
+      place-items:center;
+      animation:toastTileEnter 580ms cubic-bezier(.22,1,.36,1) 60ms both;
+    }
+    .toastTile svg{width:var(--toast-icon-size);height:var(--toast-icon-size);display:block;overflow:visible;}
+
+    .tContent{display:flex;flex-direction:column;justify-content:center;gap:var(--toast-text-gap);min-width:0;flex:1 1 auto;padding-inline-end:var(--toast-content-pad-right);}
+    .tTitle{
+      font-size:var(--toast-title-font);
+      font-weight:600;
+      letter-spacing:-0.015em;
+      line-height:1.22;
+      color:#f0f7ff;
+      overflow:hidden;
+      text-overflow:ellipsis;
+      white-space:nowrap;
+    }
+    .tTitle.single{
+      font-size:var(--toast-single-font);
+      white-space:normal;
+      display:-webkit-box;
+      -webkit-line-clamp:2;
+      -webkit-box-orient:vertical;
+    }
+    .tTxt{
+      font-size:var(--toast-text-font);
+      font-weight:400;
+      letter-spacing:-0.005em;
+      line-height:1.32;
+      color:rgba(196,222,255,.88);
+      white-space:pre-line;
+      display:-webkit-box;
+      -webkit-line-clamp:2;
+      -webkit-box-orient:vertical;
+      overflow:hidden;
+    }
+    .toast a{color:#60bdff;text-decoration:underline;font-weight:600;font-size:var(--toast-link-font);display:inline-block;margin-top:var(--toast-link-gap);pointer-events:auto;}
+    .toastMedia{
+      position:relative;
+      margin-top:var(--toast-image-gap);
+      width:100%;
+      border-radius:var(--toast-image-radius);
+      overflow:hidden;
+      background:#061226;
+      border:1px solid rgba(96,189,255,.28);
+      box-shadow:0 10px 26px rgba(2,8,24,.50);
+      display:none;
+    }
+    .toastMedia.ready{display:block;}
+    .toastMedia .toastImg{
+      display:block;
+      width:100%;
+      aspect-ratio:16/9;
+      max-height:var(--toast-image-height);
+      object-fit:cover;
+    }
+
+  </style>
+</head>
+<body class="playing">
+  <div class="stage">
+    <iframe class="idleFrame" src="about:blank" title="RelayTV Idle" aria-label="RelayTV Idle"></iframe>
+  </div>
+
+  <div class="toasts top-left" id="toasts"></div>
+
+  <script src="/static/ui/realtime_transport.js?v=__UI_ASSET_V__"></script>
+  <script>
+__OVERLAY_JS__
+  </script>
+</body>
+</html>

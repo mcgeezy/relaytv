@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import threading
 import time
 import uuid
 from typing import Literal
@@ -13,7 +14,38 @@ from pydantic import BaseModel
 from .. import player, playback_service, public_media, resolver, state
 from ..integrations import iptv_service
 from ..integrations.plex_client import PlexError
+from ._shared import (
+    _annotate_upload_item as _shared_annotate_upload_item,
+    _can_preserve_closed_session as _shared_can_preserve_closed_session,
+    _capture_current_playback_state as _shared_capture_current_playback_state,
+    _complete_temporary_playback as _shared_complete_temporary_playback,
+    _control_ack_payload as _shared_control_ack_payload,
+    _control_result_or_raise as _shared_control_result_or_raise,
+    _discard_interrupted_playback_state as _shared_discard_interrupted_playback_state,
+    _jellyfin_emit_stopped_hint as _shared_jellyfin_emit_stopped_hint,
+    _resume_paused_current_session_in_place as _shared_resume_paused_current_session_in_place,
+    _routes_seam,
+    _seek_absolute_result as _shared_seek_absolute_result,
+    _seek_relative_result as _shared_seek_relative_result,
+    _seek_to_live_result as _shared_seek_to_live_result,
+    _seek_transition_hold_sec as _shared_seek_transition_hold_sec,
+    _smart_item_from_url as _shared_smart_item_from_url,
+    _temporary_watchdog as _shared_temporary_watchdog,
+    _tv_locale_settings as _shared_tv_locale_settings,
+    logger as _shared_logger,
+)
+from .capabilities import (
+    _idle_visual_surface_enabled_for_player as _caps_idle_visual_surface_enabled_for_player,
+)
+from .overlay import (
+    _ensure_notification_surface as _overlay_ensure_notification_surface,
+    _playback_notification_display_sec as _overlay_playback_notification_display_sec,
+    _push_overlay_toast as _overlay_push_overlay_toast,
+    _push_queue_added_toast_async as _overlay_push_queue_added_toast_async,
+)
 from .queue import maybe_queue_playlist
+from .realtime import _ui_event_push_queue as _realtime_ui_event_push_queue
+from .status import _playback_state_fast_snapshot as _status_playback_state_fast_snapshot
 
 
 router = APIRouter()
@@ -93,69 +125,54 @@ class PlayAtReq(BaseModel):
 
 
 def _control_ack_payload(result: dict | None) -> dict[str, object]:
-    from . import _control_ack_payload as control_ack_payload
-
-    return control_ack_payload(result)
+    return _routes_seam("_control_ack_payload", _shared_control_ack_payload)(result)
 
 
 def _control_result_or_raise(result: dict | None, *, action: str) -> dict[str, object]:
-    from . import _control_result_or_raise as control_result_or_raise
-
-    return control_result_or_raise(result, action=action)
+    return _routes_seam("_control_result_or_raise", _shared_control_result_or_raise)(
+        result, action=action
+    )
 
 
 def _annotate_upload_item(item: object) -> object:
-    from . import _annotate_upload_item as annotate_upload_item
-
-    return annotate_upload_item(item)
+    return _routes_seam("_annotate_upload_item", _shared_annotate_upload_item)(item)
 
 
 def _seek_transition_hold_sec() -> float:
-    from . import _seek_transition_hold_sec as seek_transition_hold_sec
-
-    return seek_transition_hold_sec()
+    return _routes_seam("_seek_transition_hold_sec", _shared_seek_transition_hold_sec)()
 
 
 def _seek_relative_result(delta_sec: float) -> dict[str, object]:
-    from . import _seek_relative_result as seek_relative_result
-
-    return seek_relative_result(delta_sec)
+    return _routes_seam("_seek_relative_result", _shared_seek_relative_result)(delta_sec)
 
 
 def _seek_absolute_result(target_sec: float) -> dict[str, object]:
-    from . import _seek_absolute_result as seek_absolute_result
-
-    return seek_absolute_result(target_sec)
+    return _routes_seam("_seek_absolute_result", _shared_seek_absolute_result)(target_sec)
 
 
 def _seek_to_live_result() -> dict[str, object]:
-    from . import _seek_to_live_result as seek_to_live_result
-
-    return seek_to_live_result()
+    return _routes_seam("_seek_to_live_result", _shared_seek_to_live_result)()
 
 
 def _playback_state_fast_snapshot() -> dict[str, object]:
-    from . import _playback_state_fast_snapshot as playback_state_fast_snapshot
-
-    return playback_state_fast_snapshot()
+    return _routes_seam("_playback_state_fast_snapshot", _status_playback_state_fast_snapshot)()
 
 
 def _resume_paused_current_session_in_place(*, action: str = "resume") -> dict[str, object] | None:
-    from . import _resume_paused_current_session_in_place as resume_paused_current_session_in_place
-
-    return resume_paused_current_session_in_place(action=action)
+    return _routes_seam(
+        "_resume_paused_current_session_in_place",
+        _shared_resume_paused_current_session_in_place,
+    )(action=action)
 
 
 def _playback_notification_display_sec() -> float:
-    from . import _playback_notification_display_sec as playback_notification_display_sec
-
-    return playback_notification_display_sec()
+    return _routes_seam(
+        "_playback_notification_display_sec", _overlay_playback_notification_display_sec
+    )()
 
 
 def _push_overlay_toast(**kwargs) -> None:
-    from . import _push_overlay_toast as push_overlay_toast
-
-    push_overlay_toast(**kwargs)
+    _routes_seam("_push_overlay_toast", _overlay_push_overlay_toast)(**kwargs)
 
 
 def _ui_event_push_queue(
@@ -164,9 +181,9 @@ def _ui_event_push_queue(
     queue_length: int | None = None,
     source: str = "api",
 ) -> None:
-    from . import _ui_event_push_queue as push_queue_event
-
-    push_queue_event(action, queue=queue, queue_length=queue_length, source=source)
+    _routes_seam("_ui_event_push_queue", _realtime_ui_event_push_queue)(
+        action, queue=queue, queue_length=queue_length, source=source
+    )
 
 
 def _preserve_current_to_queue_front() -> dict | None:
@@ -189,9 +206,9 @@ def _rollback_play_now_preserve(preserved: dict | None) -> None:
 
 
 def _discard_interrupted_playback_state(reason: str) -> None:
-    from . import _discard_interrupted_playback_state as discard_interrupted_playback_state
-
-    discard_interrupted_playback_state(reason)
+    _routes_seam(
+        "_discard_interrupted_playback_state", _shared_discard_interrupted_playback_state
+    )(reason)
 
 
 def _stop_current_for_idle_or_desktop() -> bool:
@@ -209,29 +226,28 @@ def _stop_current_for_idle_or_desktop() -> bool:
 
 
 def _can_preserve_closed_session() -> bool:
-    from . import _can_preserve_closed_session as can_preserve_closed_session
-
-    return can_preserve_closed_session()
+    return _routes_seam("_can_preserve_closed_session", _shared_can_preserve_closed_session)()
 
 
 def _idle_visual_surface_enabled_for_player() -> bool:
-    from . import _idle_visual_surface_enabled_for_player as idle_visual_surface_enabled_for_player
-
-    return idle_visual_surface_enabled_for_player()
+    return _routes_seam(
+        "_idle_visual_surface_enabled_for_player",
+        _caps_idle_visual_surface_enabled_for_player,
+    )()
 
 
 def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
-    from . import _ensure_notification_surface as ensure_notification_surface
-
-    ensure_notification_surface(wait_for_subscriber=wait_for_subscriber)
+    _routes_seam("_ensure_notification_surface", _overlay_ensure_notification_surface)(
+        wait_for_subscriber=wait_for_subscriber
+    )
 
 
 def _jellyfin_emit_stopped_hint(
     position_sec: float | None = None, duration_sec: float | None = None
 ) -> None:
-    from . import _jellyfin_emit_stopped_hint as jellyfin_emit_stopped_hint
-
-    jellyfin_emit_stopped_hint(position_sec, duration_sec)
+    _routes_seam("_jellyfin_emit_stopped_hint", _shared_jellyfin_emit_stopped_hint)(
+        position_sec, duration_sec
+    )
 
 
 def _next_track() -> dict:
@@ -239,52 +255,41 @@ def _next_track() -> dict:
 
 
 def _temporary_playback_stack() -> list[dict]:
-    from . import _TEMP_PLAYBACK_STACK
-
-    return _TEMP_PLAYBACK_STACK
+    return _routes_seam("_TEMP_PLAYBACK_STACK", playback_service._TEMP_PLAYBACK_STACK)
 
 
 def _temporary_playback_lock():
-    from . import _TEMP_PLAYBACK_LOCK
-
-    return _TEMP_PLAYBACK_LOCK
+    return _routes_seam("_TEMP_PLAYBACK_LOCK", playback_service._TEMP_PLAYBACK_LOCK)
 
 
 def _capture_current_playback_state() -> dict | None:
-    from . import _capture_current_playback_state as capture_current_playback_state
-
-    return capture_current_playback_state()
+    return _routes_seam(
+        "_capture_current_playback_state", _shared_capture_current_playback_state
+    )()
 
 
 def _complete_temporary_playback(frame_id: str, reason: str) -> bool:
-    from . import _complete_temporary_playback as complete_temporary_playback
-
-    return complete_temporary_playback(frame_id, reason)
+    return _routes_seam("_complete_temporary_playback", _shared_complete_temporary_playback)(
+        frame_id, reason
+    )
 
 
 def _temporary_watchdog(frame_id: str, timeout_sec: float | None) -> None:
-    from . import _temporary_watchdog as temporary_watchdog
-
-    temporary_watchdog(frame_id, timeout_sec)
+    _routes_seam("_temporary_watchdog", _shared_temporary_watchdog)(frame_id, timeout_sec)
 
 
 def _threading_module():
-    from . import threading as threading_module
-
-    return threading_module
+    return _routes_seam("threading", threading)
 
 
 def _logger():
-    from . import logger
-
-    return logger
+    return _routes_seam("logger", _shared_logger)
 
 
 def _smart_item_from_url(
     url: str, *, start_pos: float | None = None, lightweight: bool = False
 ) -> dict:
-    from . import _smart_item_from_url as smart_item_from_url
-
+    smart_item_from_url = _routes_seam("_smart_item_from_url", _shared_smart_item_from_url)
     if start_pos is not None:
         return smart_item_from_url(url, start_pos=start_pos, lightweight=lightweight)
     if lightweight:
@@ -293,9 +298,9 @@ def _smart_item_from_url(
 
 
 def _push_queue_added_toast_async(item: object, fallback_label: str) -> None:
-    from . import _push_queue_added_toast_async as push_queue_added_toast_async
-
-    push_queue_added_toast_async(item, fallback_label)
+    _routes_seam("_push_queue_added_toast_async", _overlay_push_queue_added_toast_async)(
+        item, fallback_label
+    )
 
 
 def _safe_toast_label(*candidates: object) -> str:
@@ -311,9 +316,9 @@ def _safe_toast_label(*candidates: object) -> str:
 
 def _tv_toast_t(key: str, **variables: object) -> str:
     from .. import i18n
-    from . import _tv_locale_settings
 
-    return i18n.tv_t(key, settings_payload=_tv_locale_settings(), **variables)
+    tv_locale_fn = _routes_seam("_tv_locale_settings", _shared_tv_locale_settings)
+    return i18n.tv_t(key, settings_payload=tv_locale_fn(), **variables)
 
 
 def _toast_playback_failure(exc: Exception, label: str) -> None:
