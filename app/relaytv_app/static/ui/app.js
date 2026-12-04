@@ -3167,11 +3167,43 @@ function weatherLocationSummary(name, lat, lon){
 async function geocodeWeatherCity(cityQuery){
   const q = String(cityQuery || '').trim();
   if (!q) return null;
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=en&format=json`;
-  const r = await fetch(url, {cache:'no-store'});
-  if (!r.ok) return null;
-  const j = await r.json();
-  const first = Array.isArray(j.results) ? j.results[0] : null;
+  let rawLang = 'en';
+  try {
+    const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
+      || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
+      || null;
+    if (api && typeof api.getUiLocale === 'function') {
+      rawLang = api.getUiLocale();
+    } else if (typeof document !== 'undefined' && document && document.documentElement && document.documentElement.lang) {
+      rawLang = document.documentElement.lang;
+    }
+  } catch (_e) {}
+  const cleanedLang = String(rawLang || 'en').trim().toLowerCase();
+  let subtag = (!cleanedLang || cleanedLang === 'auto' || cleanedLang === 'x-pseudo')
+    ? 'en'
+    : (cleanedLang.split(/[-_]/)[0] || 'en');
+  if (subtag === 'iw') subtag = 'he';
+  else if (subtag === 'in') subtag = 'id';
+  else if (subtag === 'ji') subtag = 'yi';
+  const geoLang = /^[a-z]{2,3}$/.test(subtag) ? subtag : 'en';
+
+  const lookup = async (lang) => {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=${encodeURIComponent(lang)}&format=json`;
+    const r = await fetch(url, {cache:'no-store'});
+    if (!r.ok) return {ok: false, first: null};
+    const j = await r.json();
+    const first = (j && Array.isArray(j.results) && j.results.length) ? j.results[0] : null;
+    return {ok: true, first};
+  };
+
+  let attempt = await lookup(geoLang);
+  if (!attempt.ok) return null;
+  let first = attempt.first;
+  if (!first && geoLang !== 'en') {
+    attempt = await lookup('en');
+    if (!attempt.ok) return null;
+    first = attempt.first;
+  }
   if (!first) return null;
   const parts = [first.name, first.admin1, first.country].filter(Boolean);
   return {
@@ -3671,6 +3703,45 @@ function _populateAudioDeviceSelect(audioDev, dev, curAudioDevice){
   audioDev.value = curAudioVal ? (seenAudioIds.get(curNormKey) || curAudioVal) : '';
 }
 
+const __AUDIO_LANG_PRESETS = new Set([
+  '', 'en', 'es', 'de', 'fr', 'pt', 'ja', 'pl', 'ar', 'he', 'ja,en', 'es,en',
+]);
+const __SUB_LANG_PRESETS = new Set([
+  '', 'off', 'en', 'es', 'de', 'fr', 'pt', 'ja', 'pl', 'ar', 'he', 'en,es',
+]);
+
+function _syncMediaLangField(selectEl, customEl, rawValue, presets) {
+  if (!selectEl) return;
+  const val = String(rawValue || '').trim().toLowerCase();
+  if (presets.has(val)) {
+    selectEl.value = val;
+    if (customEl) {
+      customEl.value = '';
+      customEl.classList.add('hidden');
+    }
+  } else {
+    selectEl.value = 'custom';
+    if (customEl) {
+      customEl.value = val;
+      customEl.classList.remove('hidden');
+    }
+  }
+}
+
+function _syncMediaLangCustomVisibility(selectEl, customEl) {
+  if (!selectEl || !customEl) return;
+  customEl.classList.toggle('hidden', selectEl.value !== 'custom');
+}
+
+function _readMediaLangField(selectEl, customEl) {
+  if (!selectEl) return '';
+  const sel = String(selectEl.value || '').trim().toLowerCase();
+  if (sel === 'custom') {
+    return String((customEl && customEl.value) || '').trim().toLowerCase();
+  }
+  return sel;
+}
+
 var __settingsLoadSeq = 0;
 
 async function loadSettingsUi(){
@@ -3707,7 +3778,10 @@ async function loadSettingsUi(){
   const ytdlpAutoUpdate = document.getElementById('setYtdlpAutoUpdate');
   const ytCookiesFile = document.getElementById('setYtCookiesFile');
   const ytCookiesState = document.getElementById('setYtCookiesState');
+  const audioLang = document.getElementById('setAudioLang');
+  const audioLangCustom = document.getElementById('setAudioLangCustom');
   const subs = document.getElementById('setSubs');
+  const subsCustom = document.getElementById('setSubsCustom');
   const cecEnabled = document.getElementById('setCecEnabled');
   const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled');
   const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange');
@@ -3938,9 +4012,8 @@ async function loadSettingsUi(){
     qual.value = sel;
   }
 
-  if (subs){
-    subs.value = (cur.sub_lang || '');
-  }
+  _syncMediaLangField(audioLang, audioLangCustom, cur.audio_lang, __AUDIO_LANG_PRESETS);
+  _syncMediaLangField(subs, subsCustom, cur.sub_lang, __SUB_LANG_PRESETS);
   if (cecEnabled) cecEnabled.checked = ['1', 'true', 'yes', 'on'].includes(String(cur.cec_enabled || '').trim().toLowerCase());
   if (tvTakeoverEnabled) tvTakeoverEnabled.checked = String(cur.tv_takeover_enabled ?? '1').trim() !== '0';
   if (tvPauseOnInputChange) tvPauseOnInputChange.checked = String(cur.tv_pause_on_input_change ?? '1').trim() !== '0';
@@ -4061,6 +4134,13 @@ function bindSettingsUi(){
     _selectSettingsTab(__activeSettingsTab);
   }
 
+  const audioLangSel = document.getElementById('setAudioLang');
+  const audioLangCustom = document.getElementById('setAudioLangCustom');
+  const subsSel = document.getElementById('setSubs');
+  const subsCustom = document.getElementById('setSubsCustom');
+  if (audioLangSel) audioLangSel.onchange = () => _syncMediaLangCustomVisibility(audioLangSel, audioLangCustom);
+  if (subsSel) subsSel.onchange = () => _syncMediaLangCustomVisibility(subsSel, subsCustom);
+
   const weatherCityInput = document.getElementById('setWeatherCity');
   const weatherFindBtn = document.getElementById('setWeatherFindBtn');
   const idleQrSize = document.getElementById('setIdleQrSize');
@@ -4176,16 +4256,19 @@ function bindSettingsUi(){
     ytCookiesState.textContent = text || '';
   }
 
+  let __weatherGeocodeSeq = 0;
   if (weatherFindBtn) weatherFindBtn.onclick = async () => {
     const city = weatherCityInput?.value || '';
     if (!city.trim()) {
       setWeatherLocationMeta(_tt('settings.weather_enter_city', null, 'Enter a city to search.'));
       return;
     }
-    setWeatherLocationMeta('Looking up city…');
+    const reqSeq = ++__weatherGeocodeSeq;
+    setWeatherLocationMeta(_tt('settings.looking_up_city', null, 'Looking up city…'));
     const found = await geocodeWeatherCity(city);
+    if (reqSeq !== __weatherGeocodeSeq) return;
     if (!found) {
-      setWeatherLocationMeta('City not found. Try adding state/country.');
+      setWeatherLocationMeta(_tt('settings.city_not_found', null, 'City not found. Try adding state/country.'));
       return;
     }
     setWeatherLocation(found.location_name, found.latitude, found.longitude);
@@ -4611,7 +4694,14 @@ function bindSettingsUi(){
     const ytUseInvidious = !!document.getElementById('setYtUseInvidious')?.checked;
     const ytInvidiousBase = (document.getElementById('setYtInvidiousBase')?.value || '').trim();
     const ytdlpAutoUpdate = !!document.getElementById('setYtdlpAutoUpdate')?.checked;
-    const subs = document.getElementById('setSubs')?.value || '';
+    const audioLang = _readMediaLangField(
+      document.getElementById('setAudioLang'),
+      document.getElementById('setAudioLangCustom'),
+    );
+    const subs = _readMediaLangField(
+      document.getElementById('setSubs'),
+      document.getElementById('setSubsCustom'),
+    );
     const cecEnabled = !!document.getElementById('setCecEnabled')?.checked;
     const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled')?.checked !== false;
     const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange')?.checked !== false;
@@ -4651,6 +4741,7 @@ function bindSettingsUi(){
     const seerrRequestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
     const typedCity = weatherCityInput?.value || '';
     if (typedCity.trim() && typedCity.trim() !== WEATHER_LOCATION_STATE.location_name) {
+      ++__weatherGeocodeSeq;
       const found = await geocodeWeatherCity(typedCity);
       if (found) {
         setWeatherLocation(found.location_name, found.latitude, found.longitude);
@@ -4679,6 +4770,7 @@ function bindSettingsUi(){
       youtube_use_invidious: ytUseInvidious,
       youtube_invidious_base: ytInvidiousBase,
       ytdlp_auto_update_enabled: ytdlpAutoUpdate,
+      audio_lang: audioLang,
       sub_lang: subs,
       idle_dashboard_enabled: idleDashboardEnabled,
       idle_notifications_enabled: idleNotificationsEnabled,

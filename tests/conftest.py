@@ -26,6 +26,11 @@ def _runtime_config_env_lockstep():
     runtime_config.refresh_from_env()
     yield
     runtime_config.refresh_from_env()
+    from relaytv_app import player
+
+    player._ACTIVE_LANG_OVERRIDES.clear()
+    player._PENDING_LOAD_PROVIDER = None
+    player._LAST_MPV_SUB_FORCED_OFF = False
 
 
 _YTDLP_PROVIDER_KEYS = (

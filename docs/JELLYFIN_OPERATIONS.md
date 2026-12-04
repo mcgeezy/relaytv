@@ -27,6 +27,13 @@ combine watch progress across servers.
   focus entry and restoration.
 - Jellyfin and Emby labels remain driven by detected server type. Unsupported
   Emby rows are omitted without changing supported browse and playback flows.
+- Audio and subtitle track preferences inherit **Settings → Playback & Device**
+  (`audio_lang` and `sub_lang`) whenever `jellyfin_audio_lang` or
+  `jellyfin_sub_lang` is left blank. Both household defaults and Jellyfin/Emby
+  overrides accept ordered comma-separated priority lists (for example `ja,es,en`
+  or `en,es`, and `off` for subtitles) and match tracks in declared priority
+  order across ISO-639-1/2 aliases (including primary Jellyfin/Emby and custom
+  Unified Browse Jellyfin/Emby servers).
 
 The modern browse shell is the sole supported presentation. The former
 `jfui=modern|classic` comparison switch and its local-storage preference were

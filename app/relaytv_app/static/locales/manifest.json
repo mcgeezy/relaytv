@@ -48,6 +48,12 @@
       "native_name": "العربية",
       "dir": "rtl",
       "plural_rule": "ar"
+    },
+    {
+      "code": "he",
+      "native_name": "עברית",
+      "dir": "rtl",
+      "plural_rule": "he"
     }
   ]
 }

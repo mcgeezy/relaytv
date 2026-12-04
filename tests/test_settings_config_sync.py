@@ -70,6 +70,7 @@ def test_settings_apply_syncs_playback_config(quiet_settings_apply) -> None:
         audio_device="alsa/hdmi:CARD=vc4hdmi0,DEV=0",
         video_mode="drm",
         drm_connector="HDMI-A-1",
+        audio_lang="JA, en_US",
         sub_lang="en",
     )
 
@@ -82,6 +83,7 @@ def test_settings_apply_syncs_playback_config(quiet_settings_apply) -> None:
     assert _cfg("MPV_AUDIO_DEVICE") == "alsa/hdmi:CARD=vc4hdmi0,DEV=0"
     assert _cfg("RELAYTV_VIDEO_MODE") == "drm"
     assert _cfg("RELAYTV_DRM_CONNECTOR") == "HDMI-A-1"
+    assert _cfg("RELAYTV_AUDIO_LANG") == "ja,en-us"
     assert _cfg("RELAYTV_SUB_LANG") == "en"
 
 
@@ -322,6 +324,7 @@ def test_settings_apply_does_not_write_env_beyond_mirror_contract(quiet_settings
         video_mode="drm",
         device_name="Containment TV",
         drm_connector="HDMI-A-1",
+        audio_lang="ja,en",
         sub_lang="en",
         cec_enabled="1",
         idle_dashboard_enabled=True,
@@ -357,6 +360,8 @@ def test_startup_sync_populates_runtime_config_from_persisted_settings(
     persisted = {
         "locale": "es_419",
         "clock_format": "12H",
+        "audio_lang": "JA ; en_US",
+        "sub_lang": "en,es",
         "youtube_cookies_path": "/data/cookies.txt",
         "youtube_use_invidious": True,
         "youtube_invidious_base": "https://invidious.example",
@@ -385,6 +390,8 @@ def test_startup_sync_populates_runtime_config_from_persisted_settings(
     with TestClient(create_app(testing=True)):
         assert _cfg("RELAYTV_LOCALE") == "es-419"
         assert _cfg("RELAYTV_CLOCK_FORMAT") == "12h"
+        assert _cfg("RELAYTV_AUDIO_LANG") == "ja,en-us"
+        assert _cfg("RELAYTV_SUB_LANG") == "en,es"
         assert _cfg("RELAYTV_YTDLP_COOKIES") == "/data/cookies.txt"
         assert _cfg("USE_INVIDIOUS") == "true"
         assert _cfg("INVIDIOUS_BASE") == "https://invidious.example"

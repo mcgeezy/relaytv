@@ -3,9 +3,13 @@ import os
 from contextlib import nullcontext
 import math
 import importlib.util
-from .config import env_bool as _env_bool
-from .config import normalize_rtsp_transport as _normalize_rtsp_transport
-from .config import runtime_config
+from .config import (
+    MEDIA_LANG_ISO_MAP,
+    env_bool as _env_bool,
+    normalize_media_lang_list,
+    normalize_rtsp_transport as _normalize_rtsp_transport,
+    runtime_config,
+)
 from .display_credentials import refresh_display_credentials
 import shlex
 import subprocess
@@ -1236,6 +1240,7 @@ def _stop_qt_shell() -> None:
                 _signal_pids(live, signal.SIGKILL)
         QT_SHELL_PROC = None
     _ACTIVE_YTDL_OVERRIDES.clear()
+    _ACTIVE_LANG_OVERRIDES.clear()
 
 
 def _start_qt_shell(
@@ -1268,11 +1273,11 @@ def _start_qt_shell(
         pass
     ipc_path = (os.getenv("MPV_IPC_PATH") or IPC_PATH).strip() or IPC_PATH
     audio_dev = _effective_audio_device(settings)
-    sub_lang = _effective_sub_lang(settings)
-    audio_lang = _effective_audio_lang(settings)
     startup_volume = _configured_start_volume()
     ytdl_enabled = _env_bool("RELAYTV_MPV_YTDL", True)
     provider_hint = _provider_hint_for_stream(stream_url or "", fallback_now_playing=True)
+    sub_lang = _effective_sub_lang(settings, provider=provider_hint)
+    audio_lang = _effective_audio_lang(settings, provider=provider_hint)
     if ytdl_enabled and stream_url and _should_force_ytdl_off(stream_url, provider_hint):
         ytdl_enabled = False
     ytdl_path = (os.getenv("RELAYTV_MPV_YTDL_PATH") or "yt-dlp").strip()
@@ -1964,6 +1969,9 @@ def _provider_hint_for_stream(stream_url: str, fallback_now_playing: bool = True
     if prov and prov != "other":
         return prov
     if fallback_now_playing:
+        pending_prov = str(_PENDING_LOAD_PROVIDER or "").strip().lower()
+        if pending_prov:
+            return pending_prov
         now = state.get_now_playing() if hasattr(state, "get_now_playing") else {}
         now_prov = str((now or {}).get("provider") or "").strip().lower()
         if now_prov:
@@ -1990,6 +1998,9 @@ def _item_http_headers(item: object) -> dict[str, str]:
 
 _ACTIVE_HTTP_HEADERS: dict[str, str] = {}
 _ACTIVE_YTDL_OVERRIDES: dict[str, str] = {}
+_ACTIVE_LANG_OVERRIDES: dict[str, str] = {}
+_PENDING_LOAD_PROVIDER: str | None = None
+_LAST_MPV_SUB_FORCED_OFF: bool = False
 
 
 def _redacted_mpv_args(args: list[str]) -> str:
@@ -2814,6 +2825,7 @@ def stop_mpv(*, restart_splash: bool = True):
     _reset_live_stream_stall_state()
     _reset_playback_seek_state()
     _ACTIVE_YTDL_OVERRIDES.clear()
+    _ACTIVE_LANG_OVERRIDES.clear()
     _set_mpv_process_start_option_active(False)
     if MPV_PROC and MPV_PROC.poll() is None:
         try:
@@ -2972,55 +2984,18 @@ def _x11_mode_active(selected_mode: str | None = None) -> bool:
 
 
 _LANG_ISO_MAP: dict[str, list[str]] = {
-    "eng": ["en"],
-    "en": ["eng"],
-    "jpn": ["ja"],
-    "ja": ["jpn"],
-    "deu": ["de", "ger"],
-    "ger": ["de", "deu"],
-    "de": ["deu", "ger"],
-    "fra": ["fr", "fre"],
-    "fre": ["fr", "fra"],
-    "fr": ["fra", "fre"],
-    "spa": ["es"],
-    "es": ["spa"],
-    "ita": ["it"],
-    "it": ["ita"],
-    "rus": ["ru"],
-    "ru": ["rus"],
-    "kor": ["ko"],
-    "ko": ["kor"],
-    "zho": ["zh", "chi"],
-    "chi": ["zh", "zho"],
-    "zh": ["zho", "chi"],
-    "por": ["pt"],
-    "pt": ["por"],
-    "nld": ["nl", "dut"],
-    "dut": ["nl", "nld"],
-    "nl": ["nld", "dut"],
-    "pol": ["pl"],
-    "pl": ["pol"],
-    "tur": ["tr"],
-    "tr": ["tur"],
-    "swe": ["sv"],
-    "sv": ["swe"],
-    "dan": ["da"],
-    "da": ["dan"],
-    "fin": ["fi"],
-    "fi": ["fin"],
-    "nob": ["nb", "nor"],
-    "nor": ["nb", "nob"],
-    "nb": ["nob", "nor"],
+    code: list(equivalents) for code, equivalents in MEDIA_LANG_ISO_MAP.items()
 }
 
 
 def _format_mpv_lang_list(raw: str) -> str:
     """Format a comma-separated list of language tags for mpv's --alang / --slang options."""
-    if not raw:
+    normalized = normalize_media_lang_list(raw, allow_off=False)
+    if not normalized:
         return ""
     tags: list[str] = []
     seen: set[str] = set()
-    for token in raw.replace(";", ",").split(","):
+    for token in normalized.split(","):
         tok = token.strip().lower().replace("_", "-")
         if not tok or tok in seen:
             continue
@@ -3039,23 +3014,64 @@ def _format_mpv_lang_list(raw: str) -> str:
     return ",".join(tags)
 
 
-def _effective_audio_lang(settings: dict[str, Any] | None = None) -> str:
-    """Resolve preferred audio language from settings."""
-    s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
-    return (
-        str(s.get("jellyfin_audio_lang") or "").strip() or str(s.get("audio_lang") or "").strip()
-    ).strip()
+def _is_jellyfin_provider(provider: str | None) -> bool:
+    return str(provider or "").strip().lower() in {"jellyfin", "emby"}
 
 
-def _effective_sub_lang(settings: dict[str, Any] | None = None) -> str:
-    """Resolve preferred subtitle language from settings or env."""
+def _effective_audio_lang(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+) -> str:
+    """Resolve preferred audio language priority list from settings or runtime config."""
     s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
-    return (
-        str(s.get("sub_lang") or "").strip()
-        or str(s.get("jellyfin_sub_lang") or "").strip()
-        or runtime_config.snapshot().raw("RELAYTV_SUB_LANG")
-        or ""
-    ).strip()
+    if provider is None:
+        if _PENDING_LOAD_PROVIDER:
+            provider = str(_PENDING_LOAD_PROVIDER).strip().lower()
+        else:
+            now = state.get_now_playing() if hasattr(state, "get_now_playing") else {}
+            provider = str((now or {}).get("provider") or "").strip().lower()
+    household = normalize_media_lang_list(
+        s.get("audio_lang") or runtime_config.snapshot().raw("RELAYTV_AUDIO_LANG") or "",
+        allow_off=False,
+    )
+    if _is_jellyfin_provider(provider):
+        jf = normalize_media_lang_list(
+            s.get("jellyfin_audio_lang")
+            or runtime_config.snapshot().raw("RELAYTV_JELLYFIN_AUDIO_LANG")
+            or "",
+            allow_off=False,
+        )
+        return jf or household
+    return household
+
+
+def _effective_sub_lang(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+) -> str:
+    """Resolve preferred subtitle language priority list from settings or runtime config."""
+    s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
+    if provider is None:
+        if _PENDING_LOAD_PROVIDER:
+            provider = str(_PENDING_LOAD_PROVIDER).strip().lower()
+        else:
+            now = state.get_now_playing() if hasattr(state, "get_now_playing") else {}
+            provider = str((now or {}).get("provider") or "").strip().lower()
+    household = normalize_media_lang_list(
+        s.get("sub_lang") or runtime_config.snapshot().raw("RELAYTV_SUB_LANG") or "",
+        allow_off=True,
+    )
+    if _is_jellyfin_provider(provider):
+        jf = normalize_media_lang_list(
+            s.get("jellyfin_sub_lang")
+            or runtime_config.snapshot().raw("RELAYTV_JELLYFIN_SUB_LANG")
+            or "",
+            allow_off=True,
+        )
+        return jf or household
+    return household
 
 
 def _demuxer_max_back_bytes(settings: dict[str, Any] | None = None) -> str:
@@ -3253,9 +3269,9 @@ def _build_mpv_args(
         if conn:
             mpv_args.append(f"--drm-connector={conn}")
 
-    sub_lang = _effective_sub_lang(settings)
+    sub_lang = _effective_sub_lang(settings, provider=provider_hint)
     if sub_lang:
-        sub_off = sub_lang.lower() in {"off", "none", "disabled", "no", "false", "0"}
+        sub_off = sub_lang == "off"
         if sub_off:
             mpv_args.append("--sid=no")
         else:
@@ -3264,7 +3280,7 @@ def _build_mpv_args(
                 mpv_args.append("--sub-auto=fuzzy")
                 mpv_args.append(f"--slang={formatted_sub}")
 
-    audio_lang = _effective_audio_lang(settings)
+    audio_lang = _effective_audio_lang(settings, provider=provider_hint)
     if audio_lang:
         formatted_audio = _format_mpv_lang_list(audio_lang)
         if formatted_audio:
@@ -3431,7 +3447,120 @@ def _recover_audio_output_if_needed(settings: dict[str, Any] | None = None) -> N
         pass
 
 
-def _apply_startup_mpv_runtime_settings(settings: dict[str, Any] | None = None) -> None:
+def _sync_mpv_language_preferences(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+    reset_when_unset: bool = False,
+) -> None:
+    """Apply effective provider-scoped audio/subtitle language preferences to live mpv."""
+    global _LAST_MPV_SUB_FORCED_OFF
+    if settings is None:
+        settings = getattr(state, "get_settings", lambda: {})()
+    audio_lang = _effective_audio_lang(settings, provider=provider)
+    sub_lang = _effective_sub_lang(settings, provider=provider)
+
+    if reset_when_unset:
+        if (
+            not audio_lang
+            and not sub_lang
+            and not _ACTIVE_LANG_OVERRIDES
+            and not _LAST_MPV_SUB_FORCED_OFF
+        ):
+            return
+        if (
+            _qt_shell_backend_enabled()
+            and (not _qt_runtime_uses_external_mpv())
+            and (not os.path.exists(IPC_PATH))
+        ):
+            idle_snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
+            if (
+                isinstance(idle_snap, dict)
+                and idle_snap.get("alive") is True
+                and idle_snap.get("mpv_runtime_initialized") is not True
+            ):
+                _ACTIVE_LANG_OVERRIDES.clear()
+                _LAST_MPV_SUB_FORCED_OFF = False
+                return
+
+    prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
+    prev_sub = _ACTIVE_LANG_OVERRIDES.get("sub_lang", "")
+
+    if audio_lang:
+        formatted_audio = _format_mpv_lang_list(audio_lang)
+        if formatted_audio and (not reset_when_unset or audio_lang != prev_audio):
+            try:
+                mpv_set("alang", formatted_audio)
+            except Exception:
+                pass
+        _ACTIVE_LANG_OVERRIDES["audio_lang"] = audio_lang
+    elif reset_when_unset and prev_audio:
+        try:
+            mpv_set("alang", "")
+        except Exception:
+            pass
+        _ACTIVE_LANG_OVERRIDES.pop("audio_lang", None)
+
+    if sub_lang == "off":
+        if not reset_when_unset or prev_sub != "off" or not _LAST_MPV_SUB_FORCED_OFF:
+            try:
+                mpv_set("sub-auto", "no")
+            except Exception:
+                pass
+            try:
+                mpv_set("slang", "")
+            except Exception:
+                pass
+            try:
+                mpv_set("sid", "no")
+            except Exception:
+                pass
+        _ACTIVE_LANG_OVERRIDES["sub_lang"] = "off"
+        _LAST_MPV_SUB_FORCED_OFF = True
+    elif sub_lang:
+        formatted_sub = _format_mpv_lang_list(sub_lang)
+        if formatted_sub and (not reset_when_unset or sub_lang != prev_sub or _LAST_MPV_SUB_FORCED_OFF):
+            try:
+                mpv_set("sub-auto", "fuzzy")
+            except Exception:
+                pass
+            try:
+                mpv_set("slang", formatted_sub)
+            except Exception:
+                pass
+        if reset_when_unset and _LAST_MPV_SUB_FORCED_OFF:
+            try:
+                mpv_set("sid", "auto")
+            except Exception:
+                pass
+        _ACTIVE_LANG_OVERRIDES["sub_lang"] = sub_lang
+        _LAST_MPV_SUB_FORCED_OFF = False
+    elif reset_when_unset and (prev_sub or _LAST_MPV_SUB_FORCED_OFF):
+        try:
+            mpv_set("slang", "")
+        except Exception:
+            pass
+        if _LAST_MPV_SUB_FORCED_OFF:
+            try:
+                mpv_set("sub-auto", "exact")
+            except Exception:
+                pass
+            try:
+                mpv_set("sid", "auto")
+            except Exception:
+                pass
+        _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
+        _LAST_MPV_SUB_FORCED_OFF = False
+    else:
+        _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
+        _LAST_MPV_SUB_FORCED_OFF = False
+
+
+def _apply_startup_mpv_runtime_settings(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+) -> None:
     """Best-effort runtime settings used by both classic and Qt backends."""
     if settings is None:
         settings = getattr(state, "get_settings", lambda: {})()
@@ -3439,29 +3568,7 @@ def _apply_startup_mpv_runtime_settings(settings: dict[str, Any] | None = None) 
         mpv_set("volume", _configured_start_volume())
     except Exception:
         pass
-    audio_lang = _effective_audio_lang(settings)
-    if audio_lang:
-        formatted_audio = _format_mpv_lang_list(audio_lang)
-        if formatted_audio:
-            try:
-                mpv_set("alang", formatted_audio)
-            except Exception:
-                pass
-    sub_lang = _effective_sub_lang(settings)
-    if sub_lang:
-        sub_off = sub_lang.lower() in {"off", "none", "disabled", "no", "false", "0"}
-        if sub_off:
-            try:
-                mpv_set("sid", "no")
-            except Exception:
-                pass
-        else:
-            formatted_sub = _format_mpv_lang_list(sub_lang)
-            if formatted_sub:
-                try:
-                    mpv_set("slang", formatted_sub)
-                except Exception:
-                    pass
+    _sync_mpv_language_preferences(settings, provider=provider, reset_when_unset=False)
 
 
 def _load_stream_in_existing_mpv(
@@ -3573,6 +3680,7 @@ def _load_stream_in_existing_mpv(
                 # any prior process overrides are already gone, and new overrides
                 # require launching with CLI flags via start_mpv.
                 _ACTIVE_YTDL_OVERRIDES.clear()
+                _ACTIVE_LANG_OVERRIDES.clear()
                 if ytdl_format_override is not None or ytdl_raw_options_override is not None:
                     return False
 
@@ -3623,6 +3731,10 @@ def _load_stream_in_existing_mpv(
 
     stream_url = youtube_stream.proxy_url(stream_url)
     audio_url = youtube_stream.proxy_url(audio_url)
+    load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
+        stream_url, fallback_now_playing=False
+    )
+    _sync_mpv_language_preferences(provider=load_provider, reset_when_unset=True)
     if _qt_shell_runtime_accepts_mpv_commands():
         try:
             if _normalize_start_pos(start_pos) is not None:
@@ -7100,49 +7212,54 @@ def _play_item_owned(
                 x11_overlay.stop_overlay()
             except Exception:
                 pass
-        reused_runtime = _load_stream_in_existing_mpv(
-            stream,
-            audio_url=audio,
-            start_pos=player_start_pos,
-            **http_header_kwargs,
-            **ytdl_handoff_kwargs,
-        )
-        if (not reused_runtime) and _qt_shell_backend_enabled():
-            # ARM hosts can expose a brief control-gap at EOF; retry a couple
-            # of times before escalating to full player restart.
-            try:
-                retries = int(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRIES", "2"))
-            except Exception:
-                retries = 2
-            retries = max(0, min(6, retries))
-            try:
-                delay_sec = float(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC", "0.12"))
-            except Exception:
-                delay_sec = 0.12
-            delay_sec = max(0.01, min(1.0, delay_sec))
-            for _ in range(retries):
-                time.sleep(delay_sec)
-                reused_runtime = _load_stream_in_existing_mpv(
-                    stream,
-                    audio_url=audio,
-                    start_pos=player_start_pos,
-                    **http_header_kwargs,
-                    **ytdl_handoff_kwargs,
-                )
-                if reused_runtime:
-                    break
-        if reused_runtime:
-            # Keep auto-idle/orphan watchdogs suppressed while the reused shell
-            # transitions from idle surface to the newly loaded stream.
-            _mark_playback_transition()
-        if not reused_runtime:
-            start_mpv(
+        global _PENDING_LOAD_PROVIDER
+        _PENDING_LOAD_PROVIDER = provider
+        try:
+            reused_runtime = _load_stream_in_existing_mpv(
                 stream,
                 audio_url=audio,
                 start_pos=player_start_pos,
                 **http_header_kwargs,
                 **ytdl_handoff_kwargs,
             )
+            if (not reused_runtime) and _qt_shell_backend_enabled():
+                # ARM hosts can expose a brief control-gap at EOF; retry a couple
+                # of times before escalating to full player restart.
+                try:
+                    retries = int(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRIES", "2"))
+                except Exception:
+                    retries = 2
+                retries = max(0, min(6, retries))
+                try:
+                    delay_sec = float(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC", "0.12"))
+                except Exception:
+                    delay_sec = 0.12
+                delay_sec = max(0.01, min(1.0, delay_sec))
+                for _ in range(retries):
+                    time.sleep(delay_sec)
+                    reused_runtime = _load_stream_in_existing_mpv(
+                        stream,
+                        audio_url=audio,
+                        start_pos=player_start_pos,
+                        **http_header_kwargs,
+                        **ytdl_handoff_kwargs,
+                    )
+                    if reused_runtime:
+                        break
+            if reused_runtime:
+                # Keep auto-idle/orphan watchdogs suppressed while the reused shell
+                # transitions from idle surface to the newly loaded stream.
+                _mark_playback_transition()
+            if not reused_runtime:
+                start_mpv(
+                    stream,
+                    audio_url=audio,
+                    start_pos=player_start_pos,
+                    **http_header_kwargs,
+                    **ytdl_handoff_kwargs,
+                )
+        finally:
+            _PENDING_LOAD_PROVIDER = None
         debug_log(
             "player",
             f"{'seamless_replace' if reused_runtime else 'start_mpv'} finished in "

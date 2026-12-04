@@ -89,6 +89,17 @@ Jellyfin item ID or stream URL. If the media servers differ, metadata is
 missing, or either configuration changes during validation, the item stays
 request-only.
 
+## Catalog Localization
+
+Seerr discovery, search, item detail, and request-card metadata enrichment
+forward a normalized Seerr/TMDB `language` parameter (`^[a-z]{2}(?:-[A-Z]{2})?$`,
+for example `en`, `es`, `de`, `fr`, `pt-BR`, `ja`, `pl`, `ar`, `he`, `zh-CN`,
+`zh-TW`). RelayTV resolves the caller's language from `?language=`, the
+browser's `relaytv_lang` cookie, `Accept-Language`, or the device `locale`
+setting (when not `auto`), falling back safely to `en`. Request-card metadata
+caches include the normalized language key so concurrent browsers in different
+UI languages never overwrite one another's localized titles or artwork.
+
 ## Safe Verification
 
 After configuration, start with read-only checks:

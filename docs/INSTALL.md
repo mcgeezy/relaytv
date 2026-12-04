@@ -267,7 +267,7 @@ The default container build is now lean and native-Qt-first. Optional feature bu
   - default is `0` (Deno is primary; yt-dlp requires Node >= 22 and rejects Debian 13's Node 20)
 - `RELAYTV_INSTALL_IDLE_BROWSER=1`: include Chromium for the optional browser-backed idle dashboard
 - `RELAYTV_INSTALL_OPS_TOOLS=1`: include extra debug/ops tools (`mesa-utils`, `procps`, `socat`)
-- `RELAYTV_INSTALL_CJK_FONTS=1`: include `fonts-noto-cjk` for baked-in Japanese, Chinese, and Korean font coverage (default `0`; `fonts-noto-core` and `fonts-noto-color-emoji` are included in the default image, and custom or CJK fonts can also be placed in `./data/fonts` without rebuilding)
+- `RELAYTV_INSTALL_CJK_FONTS=1`: include `fonts-noto-cjk` for full multi-weight Noto Japanese, Chinese, and Korean typography (default `0`; `fonts-noto-core`, `fonts-noto-color-emoji`, and the compact pan-CJK `fonts-droid-fallback` are included in the default image, and custom or CJK fonts can also be placed in `./data/fonts` without rebuilding)
 
 `scripts/install.sh` auto-emits `RELAYTV_INSTALL_HEADLESS=1` when headless remote display is enabled on a source checkout, and `RELAYTV_INSTALL_X11_OVERLAY=1` when `RELAYTV_X11_OVERLAY=1` is explicitly enabled.
 
@@ -562,13 +562,13 @@ devices:
 
 RelayTV separates per-browser remote language from the shared living-room TV display:
 
-- `RELAYTV_LOCALE`: default TV display locale (`auto` resolves to English `en`, or set a BCP-47 tag such as `es`, `de`, `ja`, or `ar`). Governs the TV idle dashboard, weather outlook, and server-originated TV notifications, and can also be updated live through `/settings` without restarting `mpv` or the container.
+- `RELAYTV_LOCALE`: default TV display locale (`auto` resolves to English `en`, or set a BCP-47 tag such as `es`, `de`, `ja`, `ar`, or `he`; nine locales ship: `en`, `es`, `de`, `fr`, `pt-BR`, `ja`, `pl`, `ar`, `he`, with `ar` and `he` rendered right-to-left and legacy `iw` accepted as `he`). Governs the TV idle dashboard, weather outlook, and server-originated TV notifications, and can also be updated live through `/settings` without restarting `mpv` or the container.
 - `RELAYTV_CLOCK_FORMAT`: TV idle clock preference (`auto`, `12h`, or `24h`; default `auto` follows the active TV locale).
 
 Container font coverage:
 
-- Base images include `fonts-noto-core` and `fonts-noto-color-emoji` for Latin, Pan-European, Cyrillic, Greek, Arabic, Hebrew, Devanagari, Thai, and emoji glyphs across Qt surfaces, browser overlays, and `mpv` subtitles.
-- `fontconfig` automatically scans `/data/fonts` (`./data/fonts` on the host) via `/etc/fonts/conf.d/99-relaytv-data-fonts.conf`. Drop custom or CJK `.ttf`, `.otf`, or `.ttc` font files into `./data/fonts` to persist them across image upgrades without rebuilding, or build from source with `--build-arg RELAYTV_INSTALL_CJK_FONTS=1`.
+- Base images include `fonts-droid-fallback` (compact pan-CJK, so Japanese renders out of the box), `fonts-noto-core`, and `fonts-noto-color-emoji` for Latin, Pan-European, Cyrillic, Greek, Arabic, Hebrew, Devanagari, Thai, and emoji glyphs across Qt surfaces, browser overlays, and `mpv` subtitles.
+- `fontconfig` automatically scans `/data/fonts` (`./data/fonts` on the host) via `/etc/fonts/conf.d/99-relaytv-data-fonts.conf`. Drop custom or CJK `.ttf`, `.otf`, or `.ttc` font files into `./data/fonts` to persist them across image upgrades without rebuilding, or build from source with `--build-arg RELAYTV_INSTALL_CJK_FONTS=1` for full multi-weight Noto CJK.
 
 ### X11 Overlay
 

@@ -110,9 +110,14 @@ Settings apply checks:
 
 TV fonts and missing-glyph (`□□□`) checks:
 
-- Base images bundle `fonts-noto-core` and `fonts-noto-color-emoji` plus
+- Base images bundle `fonts-noto-core` (including Arabic and Hebrew),
+  `fonts-noto-color-emoji`, and the compact pan-CJK `fonts-droid-fallback`
+  (so Japanese/CJK renders out of the box), plus
   `/etc/fonts/conf.d/99-relaytv-data-fonts.conf` scanning `/data/fonts`.
-- For CJK or custom fonts on published images, place `.ttf`/`.otf`/`.ttc` files
+- RelayTV ships nine locales (`en`, `es`, `de`, `fr`, `pt-BR`, `ja`, `pl`,
+  `ar`, `he`); `ar` and `he` lay out right-to-left, and legacy `iw` is
+  accepted as `he`.
+- For full multi-weight Noto CJK typography or other custom fonts, place `.ttf`/`.otf`/`.ttc` files
   in `/data/fonts` (`./data/fonts` on the host) and restart the container (or
   build custom images with `RELAYTV_INSTALL_CJK_FONTS=1`).
 
