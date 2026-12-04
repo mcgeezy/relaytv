@@ -1060,7 +1060,7 @@
   "settings.tv_control": "Sterowanie TV",
   "settings.tv_language": "Język ekranu TV",
   "settings.tv_language_auto": "Automatycznie (angielski)",
-  "settings.tv_language_hint": "Dotyczy ekranu bezczynności TV, pogody i powiadomień ekranowych. Języki CJK wymagają czcionek w /data/fonts lub RELAYTV_INSTALL_CJK_FONTS=1.",
+  "settings.tv_language_hint": "Dotyczy ekranu bezczynności TV, pogody i powiadomień ekranowych. Zawiera podstawowe glify zastępcze CJK; dodaj czcionki w /data/fonts lub ustaw RELAYTV_INSTALL_CJK_FONTS=1 dla pełnych odmian Noto CJK.",
   "settings.unified_browse_servers": "Serwery połączonej biblioteki",
   "settings.unlink_account": "Odłącz konto",
   "settings.upload_cookies_txt": "Prześlij cookies.txt",

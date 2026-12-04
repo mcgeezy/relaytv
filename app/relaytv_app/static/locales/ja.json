@@ -1006,7 +1006,7 @@
   "settings.tv_control": "テレビ制御",
   "settings.tv_language": "テレビの表示言語",
   "settings.tv_language_auto": "自動 (英語)",
-  "settings.tv_language_hint": "TVの待機画面・天気・画面通知に適用されます。日本語などのCJK表示には /data/fonts へのフォント配置または RELAYTV_INSTALL_CJK_FONTS=1 が必要です。",
+  "settings.tv_language_hint": "TVの待機画面・天気・画面通知に適用されます。標準で軽量なCJKフォールバック字体を含みます。Noto CJKの全ウェイトを使う場合は /data/fonts への配置または RELAYTV_INSTALL_CJK_FONTS=1 を設定してください。",
   "settings.unified_browse_servers": "統合ブラウズサーバー",
   "settings.unlink_account": "アカウント連携を解除",
   "settings.upload_cookies_txt": "cookies.txt をアップロード",

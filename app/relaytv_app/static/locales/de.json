@@ -1006,7 +1006,7 @@
   "settings.tv_control": "TV-Steuerung",
   "settings.tv_language": "TV-Anzeigesprache",
   "settings.tv_language_auto": "Auto (Englisch)",
-  "settings.tv_language_hint": "Gilt für TV-Ruhebildschirm, Wetter und Bildschirmhinweise. CJK-Schriften erfordern Fonts in /data/fonts oder RELAYTV_INSTALL_CJK_FONTS=1.",
+  "settings.tv_language_hint": "Gilt für TV-Ruhebildschirm, Wetter und Bildschirmhinweise. Kompakte CJK-Ersatzzeichen sind enthalten; für vollständige Noto-CJK-Schnitte Fonts in /data/fonts ablegen oder RELAYTV_INSTALL_CJK_FONTS=1 setzen.",
   "settings.unified_browse_servers": "Server für vereinte Mediathek",
   "settings.unlink_account": "Konto trennen",
   "settings.upload_cookies_txt": "cookies.txt hochladen",

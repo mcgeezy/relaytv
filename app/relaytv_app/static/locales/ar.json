@@ -1114,7 +1114,7 @@
   "settings.tv_control": "التحكم في التلفاز",
   "settings.tv_language": "لغة عرض التلفاز",
   "settings.tv_language_auto": "تلقائي (الإنجليزية)",
-  "settings.tv_language_hint": "ينطبق على شاشة سكون التلفاز والطقس والإشعارات على الشاشة. تتطلب لغات CJK خطوطًا في /data/fonts أو RELAYTV_INSTALL_CJK_FONTS=1.",
+  "settings.tv_language_hint": "ينطبق على شاشة سكون التلفاز والطقس والإشعارات على الشاشة. يتضمن محارف CJK احتياطية مدمجة؛ أضف خطوطًا في /data/fonts أو عيّن RELAYTV_INSTALL_CJK_FONTS=1 لأوزان Noto CJK الكاملة.",
   "settings.unified_browse_servers": "خوادم التصفح الموحد",
   "settings.unlink_account": "إلغاء ربط الحساب",
   "settings.upload_cookies_txt": "رفع cookies.txt",

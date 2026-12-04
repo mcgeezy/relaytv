@@ -796,3 +796,16 @@ def test_hebrew_catalog_rtl_legacy_alias_and_plural_selection(monkeypatch) -> No
     he = json.loads((LOCALES_DIR / "he.json").read_text(encoding="utf-8"))
     for stem in ("queue.count", "peers.item_count", "browse.iptv.channel_count"):
         assert {f"{stem}_one", f"{stem}_two", f"{stem}_other"} <= set(he)
+
+    # Real-catalog /ui SSR injects lang="he" dir="rtl" for both ?lang=he and legacy iw-IL.
+    client = TestClient(create_app(testing=True))
+    ui_he = client.get("/ui?lang=he")
+    assert ui_he.status_code == 200
+    assert '<html lang="he" dir="rtl">' in ui_he.text
+    boot_he = _bootstrap_from_html(ui_he.text)
+    assert boot_he["locale"] == "he" and boot_he["dir"] == "rtl"
+    assert boot_he["messages"]["settings.lang_he"] == "עברית"
+
+    ui_iw = client.get("/ui", headers={"Accept-Language": "iw-IL, en;q=0.5"})
+    assert ui_iw.status_code == 200
+    assert '<html lang="he" dir="rtl">' in ui_iw.text

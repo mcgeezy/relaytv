@@ -1006,7 +1006,7 @@
   "settings.tv_control": "Contrôle du téléviseur",
   "settings.tv_language": "Langue d’affichage du téléviseur",
   "settings.tv_language_auto": "Auto (Anglais)",
-  "settings.tv_language_hint": "S’applique à l’écran de veille TV, à la météo et aux notifications à l’écran. Les langues CJK nécessitent des polices dans /data/fonts ou RELAYTV_INSTALL_CJK_FONTS=1.",
+  "settings.tv_language_hint": "S’applique à l’écran de veille TV, à la météo et aux notifications à l’écran. Inclut des glyphes CJK de secours compacts ; ajoutez des polices dans /data/fonts ou définissez RELAYTV_INSTALL_CJK_FONTS=1 pour les graisses Noto CJK complètes.",
   "settings.unified_browse_servers": "Serveurs de bibliothèque unifiée",
   "settings.unlink_account": "Dissocier le compte",
   "settings.upload_cookies_txt": "Importer cookies.txt",

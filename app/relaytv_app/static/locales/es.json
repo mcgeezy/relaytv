@@ -1006,7 +1006,7 @@
   "settings.tv_control": "Control de TV",
   "settings.tv_language": "Idioma de pantalla de la TV",
   "settings.tv_language_auto": "Auto (Inglés)",
-  "settings.tv_language_hint": "Se aplica al panel inactivo del TV, el clima y las notificaciones en pantalla. Los idiomas CJK requieren fuentes en /data/fonts o RELAYTV_INSTALL_CJK_FONTS=1.",
+  "settings.tv_language_hint": "Se aplica al panel inactivo del TV, el clima y las notificaciones en pantalla. Incluye glifos CJK básicos de respaldo; agregue fuentes en /data/fonts o configure RELAYTV_INSTALL_CJK_FONTS=1 para pesos completos de Noto CJK.",
   "settings.unified_browse_servers": "Servidores de exploración unificada",
   "settings.unlink_account": "Desvincular cuenta",
   "settings.upload_cookies_txt": "Subir cookies.txt",

@@ -1006,7 +1006,7 @@
   "settings.tv_control": "TV Control",
   "settings.tv_language": "TV display language",
   "settings.tv_language_auto": "Auto (English)",
-  "settings.tv_language_hint": "Applies to the TV idle dashboard, weather, and on-screen notifications. CJK scripts require fonts in /data/fonts or RELAYTV_INSTALL_CJK_FONTS=1.",
+  "settings.tv_language_hint": "Applies to the TV idle dashboard, weather, and on-screen notifications. Includes compact CJK fallback glyphs; add fonts in /data/fonts or set RELAYTV_INSTALL_CJK_FONTS=1 for full Noto CJK weights.",
   "settings.unified_browse_servers": "Unified Browse Servers",
   "settings.unlink_account": "Unlink account",
   "settings.upload_cookies_txt": "Upload cookies.txt",
