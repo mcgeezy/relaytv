@@ -253,13 +253,50 @@ function _seerrRender(emptyText){
   more.classList.toggle('hidden', __seerrPage >= __seerrTotalPages || !__seerrItems.length);
 }
 
+function _seerrUiLanguage(){
+  try {
+    const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
+      || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
+      || null;
+    if (api) {
+      const raw = typeof api.getLocale === 'function'
+        ? api.getLocale()
+        : (typeof api.getUiLocale === 'function' ? api.getUiLocale() : '');
+      const trimmed = String(raw || '').trim();
+      if (trimmed && trimmed.toLowerCase() !== 'auto') {
+        return trimmed.toLowerCase() === 'x-pseudo' ? 'en' : trimmed;
+      }
+    }
+    const docLang = (typeof document !== 'undefined' && document && document.documentElement)
+      ? String(document.documentElement.lang || '').trim()
+      : '';
+    if (docLang && docLang.toLowerCase() !== 'auto') {
+      return docLang.toLowerCase() === 'x-pseudo' ? 'en' : docLang;
+    }
+  } catch (_e) {}
+  return '';
+}
+
+function _seerrWithLanguage(url){
+  const lang = _seerrUiLanguage();
+  if (!lang) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}language=${encodeURIComponent(lang)}`;
+}
+
 function _seerrBrowseUrl(page){
-  if (__seerrQuery) return `/seerr/search?query=${encodeURIComponent(__seerrQuery)}&page=${page}`;
+  if (__seerrQuery) {
+    return _seerrWithLanguage(`/seerr/search?query=${encodeURIComponent(__seerrQuery)}&page=${page}`);
+  }
   if (__seerrSection === 'requests') {
     const filter = document.getElementById('seerrRequestFilter')?.value || 'all';
-    return `/seerr/requests?take=40&skip=${(page - 1) * 40}&filter=${encodeURIComponent(filter)}`;
+    return _seerrWithLanguage(`/seerr/requests?take=40&skip=${(page - 1) * 40}&filter=${encodeURIComponent(filter)}`);
   }
-  return `/seerr/discover?section=${encodeURIComponent(__seerrSection)}&page=${page}`;
+  return _seerrWithLanguage(`/seerr/discover?section=${encodeURIComponent(__seerrSection)}&page=${page}`);
+}
+
+function _seerrDetailUrl(mediaType, mediaId){
+  return _seerrWithLanguage(`/seerr/item/${encodeURIComponent(mediaType)}/${Number(mediaId)}`);
 }
 
 function _seerrBrowseCountText(total){
@@ -603,7 +640,7 @@ async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
     : _t('browse.seerr.loading_details', null, 'Loading details…');
   _uiPushLayer();
   try {
-    const item = await _seerrFetchJson(`/seerr/item/${encodeURIComponent(mediaType)}/${Number(mediaId)}`, controller);
+    const item = await _seerrFetchJson(_seerrDetailUrl(mediaType, mediaId), controller);
     if (__seerrDetailController !== controller || !__seerrVisible) return;
     __seerrDetailItem = item;
     _seerrRenderDetail(item);
@@ -652,13 +689,57 @@ function closeSeerrShell(options){
   __seerrLastFocus = null;
 }
 
+function _seerrInvalidateCachedCatalog(){
+  _seerrAbortBrowse();
+  if (__seerrDetailController) {
+    __seerrDetailController.abort();
+    __seerrDetailController = null;
+  }
+  __seerrItems = [];
+  __seerrPage = 1;
+  __seerrTotalPages = 1;
+  __seerrTotalResults = 0;
+}
+
+async function _seerrRefreshOpenDetailOnLocaleChange(mediaType, mediaId){
+  if (__seerrDetailController) __seerrDetailController.abort();
+  const controller = new AbortController();
+  __seerrDetailController = controller;
+  try {
+    const refreshed = await _seerrFetchJson(_seerrDetailUrl(mediaType, mediaId), controller);
+    if (__seerrDetailController !== controller || !__seerrVisible || !window.relaytvSeerr.isDetailOpen()) return;
+    if (!refreshed || Number(refreshed.media_id) !== Number(mediaId)) return;
+    __seerrDetailItem = refreshed;
+    _seerrRenderDetail(refreshed);
+  } catch (_e) {
+  } finally {
+    if (__seerrDetailController === controller) __seerrDetailController = null;
+  }
+}
+
 function _seerrRerenderOnLocaleChange(){
   if (__seerrLastStatus) updateSeerrStatus(__seerrLastStatus);
-  if (!__seerrVisible) return;
-  _seerrRender();
-  _seerrSetStatus(_seerrBrowseCountText(__seerrTotalResults), false);
-  if (window.relaytvSeerr.isDetailOpen() && __seerrDetailItem) {
+  if (!__seerrVisible) {
+    _seerrInvalidateCachedCatalog();
+    __seerrDetailItem = null;
+    document.getElementById('seerrGrid')?.replaceChildren();
+    return;
+  }
+  const detailOpen = window.relaytvSeerr.isDetailOpen() && !!__seerrDetailItem;
+  const detailType = detailOpen ? String(__seerrDetailItem.media_type || '') : '';
+  const detailId = detailOpen ? Number(__seerrDetailItem.media_id || 0) : 0;
+  if (detailOpen) {
     _seerrRenderDetail(__seerrDetailItem);
+  }
+  _seerrInvalidateCachedCatalog();
+  if (!(__seerrRequestMode === 'caller_session' && !__seerrCallerConnected)) {
+    loadSeerrBrowse({append:false});
+  } else {
+    _seerrRender();
+    _seerrSetStatus(_t('browse.seerr.connect_to_browse', null, 'Connect your Seerr account to browse.'), false);
+  }
+  if (detailOpen && (detailType === 'movie' || detailType === 'tv') && detailId > 0) {
+    _seerrRefreshOpenDetailOnLocaleChange(detailType, detailId);
   }
 }
 
@@ -695,8 +776,13 @@ function bindSeerrUi(){
   if (!__seerrLocaleBound) {
     __seerrLocaleBound = true;
     try {
-      if (typeof window !== 'undefined' && window && window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
-        window.RelayTVI18n.onChange(_seerrRerenderOnLocaleChange);
+      if (typeof window !== 'undefined' && window) {
+        if (window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
+          window.RelayTVI18n.onChange(_seerrRerenderOnLocaleChange);
+        }
+        if (typeof window.addEventListener === 'function') {
+          window.addEventListener('relaytv:localechange', _seerrRerenderOnLocaleChange);
+        }
       }
     } catch (_e) {}
   }

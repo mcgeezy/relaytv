@@ -29,7 +29,10 @@ function fakeElement(){
     appendChild(child){ this.children.push(child); return child; },
     replaceChildren(...children){ this.children = children; },
     setAttribute(){},
+    addEventListener(){},
     focus(){},
+    style: {},
+    querySelector(){ return null; },
     querySelectorAll(){ return []; },
   };
 }
@@ -243,4 +246,91 @@ test('updateSeerrStatus hides Connected status badge unless caller_session is ac
   })`);
   assert.equal(connection.classList.contains('hidden'), false);
   assert.equal(connection.textContent, 'Connect account');
+});
+
+test('seerr fetches append active UI language and reload on live locale change', async() => {
+  const state = fixture();
+  const detail = fakeElement();
+  const backdrop = fakeElement();
+  state.elements.set('seerrDetail', detail);
+  state.elements.set('seerrDetailBackdrop', backdrop);
+
+  let activeLocale = 'pt-BR';
+  const localeListeners = [];
+  const windowListeners = new Map();
+  state.context.window.RelayTVI18n = {
+    getLocale: () => activeLocale,
+    onChange: fn => localeListeners.push(fn),
+  };
+  state.context.window.addEventListener = (type, fn) => {
+    if(!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(fn);
+  };
+
+  const urls = [];
+  state.context.loadSeerrBrowse = state.realLoadSeerrBrowse;
+  state.context.fetch = async url => {
+    urls.push(String(url));
+    if(String(url).startsWith('/seerr/item/movie/101')){
+      const lang = new URL(url, 'http://relaytv.local').searchParams.get('language');
+      return {
+        ok: true,
+        status: 200,
+        json: async() => ({
+          media_type: 'movie',
+          media_id: 101,
+          title: lang === 'es' ? 'Duna' : 'Duna (BR)',
+          overview: lang === 'es' ? 'Resumen' : 'Sinopse',
+          genres: [],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async() => ({
+        page: 1,
+        total_pages: 1,
+        total_results: 1,
+        results: [{media_type: 'movie', media_id: 101, title: activeLocale === 'es' ? 'Duna' : 'Duna (BR)'}],
+      }),
+    };
+  };
+
+  state.evaluate('bindSeerrUi(); __seerrVisible = true; __seerrSection = "trending";');
+  urls.length = 0;
+
+  // 1. Discover, search, requests, and item detail each append language=<activeLocale>
+  await state.realLoadSeerrBrowse({append: false});
+  assert.equal(urls.at(-1), '/seerr/discover?section=trending&page=1&language=pt-BR');
+
+  state.evaluate('__seerrQuery = "duna";');
+  await state.realLoadSeerrBrowse({append: false});
+  assert.equal(urls.at(-1), '/seerr/search?query=duna&page=1&language=pt-BR');
+
+  state.evaluate('__seerrQuery = ""; __seerrSection = "requests";');
+  await state.realLoadSeerrBrowse({append: false});
+  assert.equal(urls.at(-1), '/seerr/requests?take=40&skip=0&filter=all&language=pt-BR');
+
+  await state.evaluate('openSeerrDetail("movie", 101, "Duna")');
+  assert.equal(urls.at(-1), '/seerr/item/movie/101?language=pt-BR');
+
+  // 2. Live locale switch while open reloads browse and open detail in new language
+  urls.length = 0;
+  activeLocale = 'es';
+  for(const listener of localeListeners) listener({locale: 'es'});
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(urls.includes('/seerr/requests?take=40&skip=0&filter=all&language=es'), true);
+  assert.equal(urls.includes('/seerr/item/movie/101?language=es'), true);
+  assert.equal(state.evaluate('__seerrDetailItem && __seerrDetailItem.title'), 'Duna');
+
+  // 3. Switching locale while shell is closed invalidates cached items via getUiLocale() too
+  delete state.context.window.RelayTVI18n.getLocale;
+  state.context.window.RelayTVI18n.getUiLocale = () => 'ja';
+  state.evaluate('__seerrVisible = false;');
+  for(const fn of (windowListeners.get('relaytv:localechange') || [])) fn();
+  assert.equal(state.evaluate('__seerrItems.length'), 0);
+  assert.equal(state.evaluate('__seerrDetailItem'), null);
+  assert.equal(state.evaluate('_seerrBrowseUrl(1)'), '/seerr/requests?take=40&skip=0&filter=all&language=ja');
 });

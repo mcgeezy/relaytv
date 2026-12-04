@@ -3167,11 +3167,45 @@ function weatherLocationSummary(name, lat, lon){
 async function geocodeWeatherCity(cityQuery){
   const q = String(cityQuery || '').trim();
   if (!q) return null;
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=en&format=json`;
-  const r = await fetch(url, {cache:'no-store'});
-  if (!r.ok) return null;
-  const j = await r.json();
-  const first = Array.isArray(j.results) ? j.results[0] : null;
+  let rawLang = 'en';
+  try {
+    const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
+      || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
+      || null;
+    if (api && typeof api.getLocale === 'function') {
+      rawLang = api.getLocale();
+    } else if (api && typeof api.getUiLocale === 'function') {
+      rawLang = api.getUiLocale();
+    } else if (typeof document !== 'undefined' && document && document.documentElement && document.documentElement.lang) {
+      rawLang = document.documentElement.lang;
+    }
+  } catch (_e) {}
+  const cleanedLang = String(rawLang || 'en').trim().toLowerCase();
+  let subtag = (!cleanedLang || cleanedLang === 'auto' || cleanedLang === 'x-pseudo')
+    ? 'en'
+    : (cleanedLang.split(/[-_]/)[0] || 'en');
+  if (subtag === 'iw') subtag = 'he';
+  else if (subtag === 'in') subtag = 'id';
+  else if (subtag === 'ji') subtag = 'yi';
+  const geoLang = /^[a-z]{2,3}$/.test(subtag) ? subtag : 'en';
+
+  const lookup = async (lang) => {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=${encodeURIComponent(lang)}&format=json`;
+    const r = await fetch(url, {cache:'no-store'});
+    if (!r.ok) return {ok: false, first: null};
+    const j = await r.json();
+    const first = (j && Array.isArray(j.results) && j.results.length) ? j.results[0] : null;
+    return {ok: true, first};
+  };
+
+  let attempt = await lookup(geoLang);
+  if (!attempt.ok) return null;
+  let first = attempt.first;
+  if (!first && geoLang !== 'en') {
+    attempt = await lookup('en');
+    if (!attempt.ok) return null;
+    first = attempt.first;
+  }
   if (!first) return null;
   const parts = [first.name, first.admin1, first.country].filter(Boolean);
   return {

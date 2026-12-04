@@ -6,9 +6,11 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 
+from .. import state
 from ..integrations import seerr_service
 from ..integrations import seerr_sessions
 from ..integrations.seerr_client import SeerrError
+from ._shared import _routes_seam
 
 router = APIRouter()
 
@@ -59,42 +61,79 @@ def seerr_integration_test():
 
 
 @router.get("/seerr/discover")
-def seerr_discover(request: Request, section: str = "trending", page: int = 1):
+def seerr_discover(
+    request: Request,
+    section: str = "trending",
+    page: int = 1,
+    language: str | None = None,
+):
     session_id = _session_id(request)
+    resolved_lang = _resolve_request_language(request, language)
+    kwargs: dict[str, object] = {"session_id": session_id}
+    if resolved_lang is not None:
+        kwargs["language"] = resolved_lang
     try:
-        return seerr_service.discover(section, page, session_id=session_id)
+        return seerr_service.discover(section, page, **kwargs)
     except SeerrError as exc:
         raise _http_error(exc, session_id) from None
 
 
 @router.get("/seerr/search")
-def seerr_search(request: Request, query: str, page: int = 1):
+def seerr_search(
+    request: Request,
+    query: str,
+    page: int = 1,
+    language: str | None = None,
+):
     session_id = _session_id(request)
+    resolved_lang = _resolve_request_language(request, language)
+    kwargs: dict[str, object] = {"session_id": session_id}
+    if resolved_lang is not None:
+        kwargs["language"] = resolved_lang
     try:
-        return seerr_service.search(query, page, session_id=session_id)
+        return seerr_service.search(query, page, **kwargs)
     except SeerrError as exc:
         raise _http_error(exc, session_id) from None
 
 
 @router.get("/seerr/item/{media_type}/{media_id}")
-def seerr_item_detail(request: Request, media_type: str, media_id: int):
+def seerr_item_detail(
+    request: Request,
+    media_type: str,
+    media_id: int,
+    language: str | None = None,
+):
     session_id = _session_id(request)
+    resolved_lang = _resolve_request_language(request, language)
+    kwargs: dict[str, object] = {"session_id": session_id}
+    if resolved_lang is not None:
+        kwargs["language"] = resolved_lang
     try:
-        return seerr_service.item_detail(media_type, media_id, session_id=session_id)
+        return seerr_service.item_detail(media_type, media_id, **kwargs)
     except SeerrError as exc:
         raise _http_error(exc, session_id) from None
 
 
 @router.get("/seerr/requests")
-def seerr_requests(request: Request, take: int = 20, skip: int = 0, filter: str = "all"):
+def seerr_requests(
+    request: Request,
+    take: int = 20,
+    skip: int = 0,
+    filter: str = "all",
+    language: str | None = None,
+):
     session_id = _session_id(request)
+    resolved_lang = _resolve_request_language(request, language)
+    kwargs: dict[str, object] = {
+        "take": take,
+        "skip": skip,
+        "status_filter": filter,
+        "session_id": session_id,
+    }
+    if resolved_lang is not None:
+        kwargs["language"] = resolved_lang
     try:
-        return seerr_service.list_requests(
-            take=take,
-            skip=skip,
-            status_filter=filter,
-            session_id=session_id,
-        )
+        return seerr_service.list_requests(**kwargs)
     except SeerrError as exc:
         raise _http_error(exc, session_id) from None
 
@@ -208,3 +247,37 @@ def seerr_image(size: str, image_path: str):
 
 def _session_id(request: Request) -> str:
     return str(request.cookies.get(seerr_sessions.COOKIE_NAME) or "")
+
+
+def _resolve_request_language(request: Request, language: str | None = None) -> str | None:
+    """Resolve controller language for Seerr catalog reads (?language= -> cookie -> Accept-Language -> settings.locale)."""
+    raw_query = language if language is not None else request.query_params.get("language")
+    if raw_query is not None:
+        stripped = str(raw_query).strip()
+        if stripped and stripped.lower() != "auto":
+            return seerr_service.normalize_seerr_language(stripped)
+
+    cookie_lang = request.cookies.get("relaytv_lang")
+    if cookie_lang:
+        parsed = seerr_service._parse_seerr_language(cookie_lang)
+        if parsed:
+            return parsed
+
+    accept_lang = request.headers.get("accept-language")
+    if accept_lang:
+        negotiated = seerr_service.negotiate_seerr_accept_language(accept_lang)
+        if negotiated:
+            return negotiated
+
+    state_mod = _routes_seam("state", state)
+    settings_payload = state_mod.get_settings() if hasattr(state_mod, "get_settings") else {}
+    if isinstance(settings_payload, dict):
+        device_locale = settings_payload.get("locale")
+        if device_locale is not None and str(device_locale).strip().lower() not in {"", "auto"}:
+            parsed = seerr_service._parse_seerr_language(device_locale)
+            if parsed:
+                return parsed
+
+    if raw_query is not None:
+        return "en"
+    return None

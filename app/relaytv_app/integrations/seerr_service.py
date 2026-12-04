@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import math
 import re
 import threading
 import time
@@ -92,7 +93,137 @@ _REQUEST_METADATA_FIELDS = (
     "rating",
 )
 _REQUEST_METADATA_LOCK = threading.Lock()
-_REQUEST_METADATA_CACHE: dict[tuple[str, str, int], tuple[float, dict[str, object]]] = {}
+_REQUEST_METADATA_CACHE: dict[tuple[str, str, int, str], tuple[float, dict[str, object]]] = {}
+_SEERR_LANGUAGE_RE = re.compile(r"^[a-z]{2}(?:-[A-Z]{2})?$")
+_BCP47_LANG_RE = re.compile(r"^[A-Za-z]{2,3}$")
+_BCP47_SCRIPT_RE = re.compile(r"^[A-Za-z]{4}$")
+_BCP47_REGION_RE = re.compile(r"^(?:[A-Za-z]{2}|[0-9]{3})$")
+_BCP47_VARIANT_RE = re.compile(r"^(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3})$")
+_SEERR_LANG_ALIASES = {
+    "in": "id",
+    "iw": "he",
+    "ji": "yi",
+    "ara": "ar",
+    "chi": "zh",
+    "deu": "de",
+    "eng": "en",
+    "fra": "fr",
+    "fre": "fr",
+    "ger": "de",
+    "heb": "he",
+    "jpn": "ja",
+    "pol": "pl",
+    "por": "pt",
+    "spa": "es",
+    "zho": "zh",
+}
+
+
+def _parse_seerr_language(tag: object) -> str | None:
+    """Parse a BCP-47 locale tag into a Seerr/TMDB language code, or None when invalid."""
+    if tag is None or isinstance(tag, bool):
+        return None
+    raw = str(tag).strip()
+    if not raw or len(raw) > 35:
+        return None
+    if any(ch in raw for ch in ("/", "\\", "..", "\x00", "\r", "\n", "\t", " ")):
+        return None
+    cleaned = raw.replace("_", "-")
+    lowered = cleaned.lower()
+    if lowered in {"auto", "x-pseudo", "*"}:
+        return None
+
+    parts = cleaned.split("-")
+    if not parts or any(not part for part in parts):
+        return None
+    if not _BCP47_LANG_RE.fullmatch(parts[0]):
+        return None
+    lang = _SEERR_LANG_ALIASES.get(parts[0].lower(), parts[0].lower())
+    if len(lang) != 2 or not lang.isalpha() or not lang.isascii():
+        return None
+
+    idx = 1
+    script = ""
+    region = ""
+    seen_variants: set[str] = set()
+
+    if idx < len(parts) and _BCP47_SCRIPT_RE.fullmatch(parts[idx]):
+        script = parts[idx].title()
+        idx += 1
+    if idx < len(parts) and _BCP47_REGION_RE.fullmatch(parts[idx]):
+        region = parts[idx].upper()
+        idx += 1
+    while idx < len(parts):
+        part = parts[idx]
+        if not _BCP47_VARIANT_RE.fullmatch(part):
+            return None
+        variant = part.lower()
+        if variant in seen_variants:
+            return None
+        seen_variants.add(variant)
+        idx += 1
+
+    if lang == "zh":
+        if region == "HK":
+            candidate = "zh-HK"
+        elif script == "Hant" or region in {"TW", "MO"}:
+            candidate = "zh-TW"
+        else:
+            candidate = "zh-CN"
+    elif lang == "pt" and region in {"BR", "PT"}:
+        candidate = f"pt-{region}"
+    else:
+        candidate = lang
+
+    return candidate if _SEERR_LANGUAGE_RE.fullmatch(candidate) else None
+
+
+def normalize_seerr_language(tag: object) -> str:
+    """Normalize a RelayTV or browser BCP-47 locale tag to a Seerr/TMDB language tag."""
+    return _parse_seerr_language(tag) or "en"
+
+
+def negotiate_seerr_accept_language(header: str | None) -> str | None:
+    """Extract the highest-priority valid Seerr/TMDB language tag from Accept-Language."""
+    if not header or not isinstance(header, str):
+        return None
+    parsed: list[tuple[float, int, str]] = []
+    for index, raw_entry in enumerate(header.split(",")):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        subparts = [p.strip() for p in entry.split(";")]
+        tag = subparts[0]
+        if not tag:
+            continue
+        q = 1.0
+        valid_q = True
+        for param in subparts[1:]:
+            if "=" not in param:
+                continue
+            k, v = param.split("=", 1)
+            if k.strip().lower() == "q":
+                try:
+                    q_val = float(v.strip())
+                except ValueError:
+                    valid_q = False
+                    break
+                if math.isnan(q_val) or q_val < 0.0 or q_val > 1.0:
+                    valid_q = False
+                    break
+                q = q_val
+        if not valid_q or q <= 0.0:
+            continue
+        parsed.append((q, index, tag))
+
+    parsed.sort(key=lambda item: (-item[0], item[1]))
+    for _q, _index, tag in parsed:
+        if tag == "*":
+            return None
+        matched = _parse_seerr_language(tag)
+        if matched:
+            return matched
+    return None
 
 
 def _config_status(config: SeerrConfig) -> dict[str, object]:
@@ -209,32 +340,59 @@ def test_connection() -> dict[str, object]:
     return status
 
 
-def discover(section: str, page: int, *, session_id: str | None = None) -> dict[str, object]:
+def discover(
+    section: str,
+    page: int,
+    *,
+    session_id: str | None = None,
+    language: str | None = None,
+) -> dict[str, object]:
     path = _DISCOVER_PATHS.get(str(section or "").strip().lower())
     if path is None:
         raise _invalid("Unknown Seerr discovery section")
     page_number = _bounded_int(page, name="page", minimum=1, maximum=500)
-    payload = _client(session_id=session_id).get(path, query={"page": page_number})
+    query_params: dict[str, object] = {"page": page_number}
+    if language is not None:
+        query_params["language"] = normalize_seerr_language(language)
+    payload = _client(session_id=session_id).get(path, query=query_params)
     return _normalize_media_page(payload, fallback_page=page_number)
 
 
-def search(query: str, page: int, *, session_id: str | None = None) -> dict[str, object]:
+def search(
+    query: str,
+    page: int,
+    *,
+    session_id: str | None = None,
+    language: str | None = None,
+) -> dict[str, object]:
     text = str(query or "").strip()
     if not text or len(text) > 200:
         raise _invalid("Search query must contain between 1 and 200 characters")
     page_number = _bounded_int(page, name="page", minimum=1, maximum=500)
-    payload = _client(session_id=session_id).get(
-        "/search", query={"query": text, "page": page_number}
-    )
+    query_params: dict[str, object] = {"query": text, "page": page_number}
+    if language is not None:
+        query_params["language"] = normalize_seerr_language(language)
+    payload = _client(session_id=session_id).get("/search", query=query_params)
     return _normalize_media_page(payload, fallback_page=page_number)
 
 
 def item_detail(
-    media_type: str, media_id: int, *, session_id: str | None = None
+    media_type: str,
+    media_id: int,
+    *,
+    session_id: str | None = None,
+    language: str | None = None,
 ) -> dict[str, object]:
     kind = _media_type(media_type)
     tmdb_id = _bounded_int(media_id, name="media_id", minimum=1, maximum=2_147_483_647)
-    payload = _client(session_id=session_id).get(f"/{kind}/{tmdb_id}")
+    client = _client(session_id=session_id)
+    if language is not None:
+        payload = client.get(
+            f"/{kind}/{tmdb_id}",
+            query={"language": normalize_seerr_language(language)},
+        )
+    else:
+        payload = client.get(f"/{kind}/{tmdb_id}")
     if not isinstance(payload, dict):
         raise _invalid_upstream()
     item = _normalize_media(payload, fallback_type=kind)
@@ -263,6 +421,7 @@ def list_requests(
     skip: int,
     status_filter: str,
     session_id: str | None = None,
+    language: str | None = None,
 ) -> dict[str, object]:
     take_number = _bounded_int(take, name="take", minimum=1, maximum=100)
     skip_number = _bounded_int(skip, name="skip", minimum=0, maximum=100_000)
@@ -288,7 +447,7 @@ def list_requests(
         for raw in payload["results"]
         if (normalized := _normalize_request(raw)) is not None
     ]
-    _enrich_request_metadata(config, client, results)
+    _enrich_request_metadata(config, client, results, language=language)
     return {
         "page": _safe_int(page_info.get("page")) or (skip_number // take_number) + 1,
         "total_pages": _safe_int(page_info.get("pages")),
@@ -700,15 +859,18 @@ def _enrich_request_metadata(
     config: SeerrConfig,
     client: SeerrClient,
     results: list[dict[str, object]],
+    *,
+    language: str | None = None,
 ) -> None:
-    targets: dict[tuple[str, str, int], list[dict[str, object]]] = {}
-    misses: dict[tuple[str, str, int], tuple[str, int]] = {}
+    normalized_lang = normalize_seerr_language(language)
+    targets: dict[tuple[str, str, int, str], list[dict[str, object]]] = {}
+    misses: dict[tuple[str, str, int, str], tuple[str, int]] = {}
     for item in results:
         kind = _media_type_or_none(item.get("media_type"))
         media_id = _safe_int(item.get("media_id"))
         if kind is None or media_id <= 0:
             continue
-        key = (config.server_url, kind, media_id)
+        key = (config.server_url, kind, media_id, normalized_lang)
         targets.setdefault(key, []).append(item)
         cached = _request_metadata_cache_get(key)
         if cached is None:
@@ -723,7 +885,7 @@ def _enrich_request_metadata(
         thread_name_prefix="relaytv-seerr-metadata",
     ) as executor:
         futures = {
-            executor.submit(_fetch_request_metadata, client, kind, media_id): key
+            executor.submit(_fetch_request_metadata, client, kind, media_id, language=language): key
             for key, (kind, media_id) in misses.items()
         }
         for future in as_completed(futures):
@@ -757,8 +919,20 @@ def _enrich_request_metadata(
                     item.update(metadata)
 
 
-def _fetch_request_metadata(client: SeerrClient, kind: str, media_id: int) -> dict[str, object]:
-    payload = client.get(f"/{kind}/{media_id}")
+def _fetch_request_metadata(
+    client: SeerrClient,
+    kind: str,
+    media_id: int,
+    *,
+    language: str | None = None,
+) -> dict[str, object]:
+    if language is not None:
+        payload = client.get(
+            f"/{kind}/{media_id}",
+            query={"language": normalize_seerr_language(language)},
+        )
+    else:
+        payload = client.get(f"/{kind}/{media_id}")
     if not isinstance(payload, dict):
         raise _invalid_upstream()
     returned_id = _safe_int(payload.get("id"))
@@ -770,7 +944,7 @@ def _fetch_request_metadata(client: SeerrClient, kind: str, media_id: int) -> di
 
 
 def _request_metadata_cache_get(
-    key: tuple[str, str, int],
+    key: tuple[str, str, int, str],
 ) -> dict[str, object] | None:
     now = time.monotonic()
     with _REQUEST_METADATA_LOCK:
@@ -785,7 +959,7 @@ def _request_metadata_cache_get(
 
 
 def _request_metadata_cache_set(
-    key: tuple[str, str, int], metadata: dict[str, object], *, ttl_sec: float
+    key: tuple[str, str, int, str], metadata: dict[str, object], *, ttl_sec: float
 ) -> None:
     now = time.monotonic()
     with _REQUEST_METADATA_LOCK:

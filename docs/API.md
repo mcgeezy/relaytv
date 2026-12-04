@@ -1143,17 +1143,30 @@ origin, and do not survive a RelayTV restart. They are available only in
 Discovery and request endpoints:
 
 - `GET /seerr/discover`
-  - query: `section=trending|movies|tv`, optional `page` (`1` to `500`)
+  - query: `section=trending|movies|tv`, optional `page` (`1` to `500`),
+    optional `language`
 - `GET /seerr/search`
-  - query: `query` (1 to 200 characters), optional `page` (`1` to `500`)
+  - query: `query` (1 to 200 characters), optional `page` (`1` to `500`),
+    optional `language`
 - `GET /seerr/item/{media_type}/{media_id}`
-  - `media_type`: `movie | tv`; `media_id`: positive TMDB ID
+  - `media_type`: `movie | tv`; `media_id`: positive TMDB ID; optional
+    `language` query parameter
   - `playback_available` is true only after an exact active-server Jellyfin
     type and TMDB-provider-ID match
 - `GET /seerr/requests`
-  - query: `take` (`1` to `100`), `skip`, and an allowlisted `filter`
+  - query: `take` (`1` to `100`), `skip`, an allowlisted `filter`, and optional
+    `language`
   - returns sanitized request state plus recognizable title, year, rating, and
     proxied artwork metadata when Seerr detail lookup succeeds
+
+Catalog and request-enrichment read routes resolve the active controller
+language using the same precedence chain as `/ui`: explicit `?language=` query
+parameter, `relaytv_lang` cookie, `Accept-Language` header, configured device
+`locale` (when not `auto`), and `en` fallback. Tags are normalized to allowlisted
+Seerr/TMDB `^[a-z]{2}(?:-[A-Z]{2})?$` codes (such as `en`, `es`, `de`, `fr`,
+`pt-BR`, `ja`, `pl`, `ar`, `he`, `zh-CN`, `zh-TW`; invalid inputs fall back to
+`en`), and cached `/seerr/requests` metadata is isolated per normalized
+language.
 - `POST /seerr/requests`
   - example body:
 
