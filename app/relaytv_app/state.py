@@ -10,6 +10,7 @@ import uuid
 from .config import (
     env_bool as _env_bool,
     normalize_jellyfin_cast_watch_attribution as _normalize_jellyfin_cast_watch_attribution,
+    normalize_media_lang_list as _normalize_media_lang_list,
     normalize_optional_positive_int as _normalize_optional_positive_int,
     normalize_seerr_request_mode as _normalize_seerr_request_mode,
     seerr_settings_from_env,
@@ -1653,7 +1654,10 @@ def _default_settings() -> dict:
         "youtube_use_invidious": _env_bool("USE_INVIDIOUS", False),
         "youtube_invidious_base": _normalize_invidious_base(os.getenv("INVIDIOUS_BASE")),
         "ytdlp_auto_update_enabled": _env_bool("RELAYTV_YTDLP_AUTO_UPDATE", False),
-        "sub_lang": (os.getenv("RELAYTV_SUB_LANG") or "").strip(),
+        "audio_lang": _normalize_media_lang_list(
+            os.getenv("RELAYTV_AUDIO_LANG"), allow_off=False
+        ),
+        "sub_lang": _normalize_media_lang_list(os.getenv("RELAYTV_SUB_LANG"), allow_off=True),
         "cec_enabled": (
             os.getenv("RELAYTV_CEC") or os.getenv("RELAYTV_CEC_ENABLED") or "0"
         ).strip(),
@@ -1683,10 +1687,12 @@ def _default_settings() -> dict:
         "jellyfin_username": (os.getenv("RELAYTV_JELLYFIN_USERNAME") or "").strip(),
         "jellyfin_password": (os.getenv("RELAYTV_JELLYFIN_PASSWORD") or "").strip(),
         "jellyfin_user_id": (os.getenv("RELAYTV_JELLYFIN_USER_ID") or "").strip(),
-        "jellyfin_audio_lang": (os.getenv("RELAYTV_JELLYFIN_AUDIO_LANG") or "").strip(),
-        "jellyfin_sub_lang": (
-            os.getenv("RELAYTV_JELLYFIN_SUB_LANG") or os.getenv("RELAYTV_SUB_LANG") or ""
-        ).strip(),
+        "jellyfin_audio_lang": _normalize_media_lang_list(
+            os.getenv("RELAYTV_JELLYFIN_AUDIO_LANG"), allow_off=False
+        ),
+        "jellyfin_sub_lang": _normalize_media_lang_list(
+            os.getenv("RELAYTV_JELLYFIN_SUB_LANG"), allow_off=True
+        ),
         "jellyfin_playback_mode": _normalize_jellyfin_playback_mode(
             os.getenv("RELAYTV_JELLYFIN_PLAYBACK_MODE") or "auto"
         ),
@@ -1731,6 +1737,16 @@ def load_settings() -> None:
         defaults.get("youtube_invidious_base")
     )
     defaults["ytdlp_auto_update_enabled"] = bool(defaults.get("ytdlp_auto_update_enabled"))
+    defaults["audio_lang"] = _normalize_media_lang_list(
+        defaults.get("audio_lang"), allow_off=False
+    )
+    defaults["sub_lang"] = _normalize_media_lang_list(defaults.get("sub_lang"), allow_off=True)
+    defaults["jellyfin_audio_lang"] = _normalize_media_lang_list(
+        defaults.get("jellyfin_audio_lang"), allow_off=False
+    )
+    defaults["jellyfin_sub_lang"] = _normalize_media_lang_list(
+        defaults.get("jellyfin_sub_lang"), allow_off=True
+    )
     defaults["volume"] = _normalize_volume(defaults.get("volume"), defaults.get("volume", 100.0))
     defaults["idle_dashboard_enabled"] = bool(defaults.get("idle_dashboard_enabled"))
     defaults["idle_notifications_enabled"] = bool(defaults.get("idle_notifications_enabled", True))
@@ -1801,6 +1817,7 @@ def update_settings(patch: dict) -> dict:
         "youtube_use_invidious",
         "youtube_invidious_base",
         "ytdlp_auto_update_enabled",
+        "audio_lang",
         "sub_lang",
         "cec_enabled",
         "tv_takeover_enabled",
@@ -1934,10 +1951,18 @@ def update_settings(patch: dict) -> dict:
         clean["jellyfin_password"] = str(clean.get("jellyfin_password") or "").strip()
     if "jellyfin_user_id" in clean:
         clean["jellyfin_user_id"] = str(clean.get("jellyfin_user_id") or "").strip()
+    if "audio_lang" in clean:
+        clean["audio_lang"] = _normalize_media_lang_list(clean.get("audio_lang"), allow_off=False)
+    if "sub_lang" in clean:
+        clean["sub_lang"] = _normalize_media_lang_list(clean.get("sub_lang"), allow_off=True)
     if "jellyfin_audio_lang" in clean:
-        clean["jellyfin_audio_lang"] = str(clean.get("jellyfin_audio_lang") or "").strip().lower()
+        clean["jellyfin_audio_lang"] = _normalize_media_lang_list(
+            clean.get("jellyfin_audio_lang"), allow_off=False
+        )
     if "jellyfin_sub_lang" in clean:
-        clean["jellyfin_sub_lang"] = str(clean.get("jellyfin_sub_lang") or "").strip().lower()
+        clean["jellyfin_sub_lang"] = _normalize_media_lang_list(
+            clean.get("jellyfin_sub_lang"), allow_off=True
+        )
     if "jellyfin_playback_mode" in clean:
         clean["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
             clean.get("jellyfin_playback_mode")

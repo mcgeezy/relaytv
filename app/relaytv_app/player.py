@@ -3,9 +3,13 @@ import os
 from contextlib import nullcontext
 import math
 import importlib.util
-from .config import env_bool as _env_bool
-from .config import normalize_rtsp_transport as _normalize_rtsp_transport
-from .config import runtime_config
+from .config import (
+    MEDIA_LANG_ISO_MAP,
+    env_bool as _env_bool,
+    normalize_media_lang_list,
+    normalize_rtsp_transport as _normalize_rtsp_transport,
+    runtime_config,
+)
 from .display_credentials import refresh_display_credentials
 import shlex
 import subprocess
@@ -1268,11 +1272,11 @@ def _start_qt_shell(
         pass
     ipc_path = (os.getenv("MPV_IPC_PATH") or IPC_PATH).strip() or IPC_PATH
     audio_dev = _effective_audio_device(settings)
-    sub_lang = _effective_sub_lang(settings)
-    audio_lang = _effective_audio_lang(settings)
     startup_volume = _configured_start_volume()
     ytdl_enabled = _env_bool("RELAYTV_MPV_YTDL", True)
     provider_hint = _provider_hint_for_stream(stream_url or "", fallback_now_playing=True)
+    sub_lang = _effective_sub_lang(settings, provider=provider_hint)
+    audio_lang = _effective_audio_lang(settings, provider=provider_hint)
     if ytdl_enabled and stream_url and _should_force_ytdl_off(stream_url, provider_hint):
         ytdl_enabled = False
     ytdl_path = (os.getenv("RELAYTV_MPV_YTDL_PATH") or "yt-dlp").strip()
@@ -2972,55 +2976,18 @@ def _x11_mode_active(selected_mode: str | None = None) -> bool:
 
 
 _LANG_ISO_MAP: dict[str, list[str]] = {
-    "eng": ["en"],
-    "en": ["eng"],
-    "jpn": ["ja"],
-    "ja": ["jpn"],
-    "deu": ["de", "ger"],
-    "ger": ["de", "deu"],
-    "de": ["deu", "ger"],
-    "fra": ["fr", "fre"],
-    "fre": ["fr", "fra"],
-    "fr": ["fra", "fre"],
-    "spa": ["es"],
-    "es": ["spa"],
-    "ita": ["it"],
-    "it": ["ita"],
-    "rus": ["ru"],
-    "ru": ["rus"],
-    "kor": ["ko"],
-    "ko": ["kor"],
-    "zho": ["zh", "chi"],
-    "chi": ["zh", "zho"],
-    "zh": ["zho", "chi"],
-    "por": ["pt"],
-    "pt": ["por"],
-    "nld": ["nl", "dut"],
-    "dut": ["nl", "nld"],
-    "nl": ["nld", "dut"],
-    "pol": ["pl"],
-    "pl": ["pol"],
-    "tur": ["tr"],
-    "tr": ["tur"],
-    "swe": ["sv"],
-    "sv": ["swe"],
-    "dan": ["da"],
-    "da": ["dan"],
-    "fin": ["fi"],
-    "fi": ["fin"],
-    "nob": ["nb", "nor"],
-    "nor": ["nb", "nob"],
-    "nb": ["nob", "nor"],
+    code: list(equivalents) for code, equivalents in MEDIA_LANG_ISO_MAP.items()
 }
 
 
 def _format_mpv_lang_list(raw: str) -> str:
     """Format a comma-separated list of language tags for mpv's --alang / --slang options."""
-    if not raw:
+    normalized = normalize_media_lang_list(raw, allow_off=False)
+    if not normalized:
         return ""
     tags: list[str] = []
     seen: set[str] = set()
-    for token in raw.replace(";", ",").split(","):
+    for token in normalized.split(","):
         tok = token.strip().lower().replace("_", "-")
         if not tok or tok in seen:
             continue
@@ -3039,23 +3006,58 @@ def _format_mpv_lang_list(raw: str) -> str:
     return ",".join(tags)
 
 
-def _effective_audio_lang(settings: dict[str, Any] | None = None) -> str:
-    """Resolve preferred audio language from settings."""
-    s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
-    return (
-        str(s.get("jellyfin_audio_lang") or "").strip() or str(s.get("audio_lang") or "").strip()
-    ).strip()
+def _is_jellyfin_provider(provider: str | None) -> bool:
+    return str(provider or "").strip().lower() in {"jellyfin", "emby"}
 
 
-def _effective_sub_lang(settings: dict[str, Any] | None = None) -> str:
-    """Resolve preferred subtitle language from settings or env."""
+def _effective_audio_lang(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+) -> str:
+    """Resolve preferred audio language priority list from settings or runtime config."""
     s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
-    return (
-        str(s.get("sub_lang") or "").strip()
-        or str(s.get("jellyfin_sub_lang") or "").strip()
-        or runtime_config.snapshot().raw("RELAYTV_SUB_LANG")
-        or ""
-    ).strip()
+    if provider is None:
+        now = state.get_now_playing() if hasattr(state, "get_now_playing") else {}
+        provider = str((now or {}).get("provider") or "").strip().lower()
+    household = normalize_media_lang_list(
+        s.get("audio_lang") or runtime_config.snapshot().raw("RELAYTV_AUDIO_LANG") or "",
+        allow_off=False,
+    )
+    if _is_jellyfin_provider(provider):
+        jf = normalize_media_lang_list(
+            s.get("jellyfin_audio_lang")
+            or runtime_config.snapshot().raw("RELAYTV_JELLYFIN_AUDIO_LANG")
+            or "",
+            allow_off=False,
+        )
+        return jf or household
+    return household
+
+
+def _effective_sub_lang(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+) -> str:
+    """Resolve preferred subtitle language priority list from settings or runtime config."""
+    s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
+    if provider is None:
+        now = state.get_now_playing() if hasattr(state, "get_now_playing") else {}
+        provider = str((now or {}).get("provider") or "").strip().lower()
+    household = normalize_media_lang_list(
+        s.get("sub_lang") or runtime_config.snapshot().raw("RELAYTV_SUB_LANG") or "",
+        allow_off=True,
+    )
+    if _is_jellyfin_provider(provider):
+        jf = normalize_media_lang_list(
+            s.get("jellyfin_sub_lang")
+            or runtime_config.snapshot().raw("RELAYTV_JELLYFIN_SUB_LANG")
+            or "",
+            allow_off=True,
+        )
+        return jf or household
+    return household
 
 
 def _demuxer_max_back_bytes(settings: dict[str, Any] | None = None) -> str:
@@ -3253,9 +3255,9 @@ def _build_mpv_args(
         if conn:
             mpv_args.append(f"--drm-connector={conn}")
 
-    sub_lang = _effective_sub_lang(settings)
+    sub_lang = _effective_sub_lang(settings, provider=provider_hint)
     if sub_lang:
-        sub_off = sub_lang.lower() in {"off", "none", "disabled", "no", "false", "0"}
+        sub_off = sub_lang == "off"
         if sub_off:
             mpv_args.append("--sid=no")
         else:
@@ -3264,7 +3266,7 @@ def _build_mpv_args(
                 mpv_args.append("--sub-auto=fuzzy")
                 mpv_args.append(f"--slang={formatted_sub}")
 
-    audio_lang = _effective_audio_lang(settings)
+    audio_lang = _effective_audio_lang(settings, provider=provider_hint)
     if audio_lang:
         formatted_audio = _format_mpv_lang_list(audio_lang)
         if formatted_audio:
@@ -3449,7 +3451,7 @@ def _apply_startup_mpv_runtime_settings(settings: dict[str, Any] | None = None) 
                 pass
     sub_lang = _effective_sub_lang(settings)
     if sub_lang:
-        sub_off = sub_lang.lower() in {"off", "none", "disabled", "no", "false", "0"}
+        sub_off = sub_lang == "off"
         if sub_off:
             try:
                 mpv_set("sid", "no")

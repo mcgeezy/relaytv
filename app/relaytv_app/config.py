@@ -19,6 +19,7 @@ in-process config bus.
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -36,6 +37,101 @@ _CAST_WATCH_ATTRIBUTION_OFF_SPELLINGS = frozenset({*_FALSE_SPELLINGS_EXTENDED, "
 SEERR_REQUEST_MODES = frozenset({"disabled", "shared_admin", "caller_session"})
 JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES = frozenset({"initiating_user", "off"})
 RTSP_TRANSPORTS = frozenset({"tcp", "udp", "udp_multicast", "http"})
+_MEDIA_LANG_OFF_SPELLINGS = frozenset({"off", "none", "disabled", "false", "0"})
+_MEDIA_LANG_TAG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
+_MEDIA_LANG_MAX_TAGS = 8
+
+# Bidirectional ISO-639-1 <-> ISO-639-2/B/T equivalents for shipped RelayTV
+# locales and common media-server container tags.
+MEDIA_LANG_ISO_MAP: dict[str, tuple[str, ...]] = {
+    "en": ("eng",),
+    "eng": ("en",),
+    "es": ("spa",),
+    "spa": ("es",),
+    "de": ("deu", "ger"),
+    "deu": ("de", "ger"),
+    "ger": ("de", "deu"),
+    "fr": ("fra", "fre"),
+    "fra": ("fr", "fre"),
+    "fre": ("fr", "fra"),
+    "pt": ("por",),
+    "por": ("pt",),
+    "ja": ("jpn",),
+    "jpn": ("ja",),
+    "pl": ("pol",),
+    "pol": ("pl",),
+    "ar": ("ara",),
+    "ara": ("ar",),
+    "he": ("heb", "iw"),
+    "heb": ("he", "iw"),
+    "iw": ("he", "heb"),
+    "zh": ("zho", "chi"),
+    "zho": ("zh", "chi"),
+    "chi": ("zh", "zho"),
+    "ko": ("kor",),
+    "kor": ("ko",),
+    "it": ("ita",),
+    "ita": ("it",),
+    "ru": ("rus",),
+    "rus": ("ru",),
+    "nl": ("nld", "dut"),
+    "nld": ("nl", "dut"),
+    "dut": ("nl", "nld"),
+    "tr": ("tur",),
+    "tur": ("tr",),
+    "sv": ("swe",),
+    "swe": ("sv",),
+    "da": ("dan",),
+    "dan": ("da",),
+    "fi": ("fin",),
+    "fin": ("fi",),
+    "nb": ("nob", "nor"),
+    "nob": ("nb", "nor"),
+    "nor": ("nb", "nob", "no"),
+    "no": ("nor", "nb", "nob"),
+    "cs": ("ces", "cze"),
+    "ces": ("cs", "cze"),
+    "cze": ("cs", "ces"),
+    "el": ("ell", "gre"),
+    "ell": ("el", "gre"),
+    "gre": ("el", "ell"),
+    "hu": ("hun",),
+    "hun": ("hu",),
+    "ro": ("ron", "rum"),
+    "ron": ("ro", "rum"),
+    "rum": ("ro", "ron"),
+    "uk": ("ukr",),
+    "ukr": ("uk",),
+}
+
+_MEDIA_LANG_NAME_TO_CODE: dict[str, str] = {
+    "english": "en",
+    "spanish": "es",
+    "castilian": "es",
+    "german": "de",
+    "french": "fr",
+    "portuguese": "pt",
+    "japanese": "ja",
+    "polish": "pl",
+    "arabic": "ar",
+    "hebrew": "he",
+    "chinese": "zh",
+    "mandarin": "zh",
+    "korean": "ko",
+    "italian": "it",
+    "russian": "ru",
+    "dutch": "nl",
+    "turkish": "tr",
+    "swedish": "sv",
+    "danish": "da",
+    "finnish": "fi",
+    "norwegian": "nb",
+    "czech": "cs",
+    "greek": "el",
+    "hungarian": "hu",
+    "romanian": "ro",
+    "ukrainian": "uk",
+}
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -182,6 +278,93 @@ def normalize_rtsp_transport(value: object, *, default: str = "tcp") -> str:
     return default
 
 
+def normalize_media_lang_list(value: object, *, allow_off: bool = False) -> str:
+    """Normalize a comma-/semicolon-separated media language priority list.
+
+    Accepts empty/unset strings (``""``) or up to 8 deduplicated BCP-47 /
+    ISO-639-1 / ISO-639-2 language tags normalized lowercase with ``-``.
+    When ``allow_off=True`` (for subtitles), ``off`` / ``none`` / ``disabled`` /
+    ``false`` / ``0`` normalize to ``"off"``. Invalid tokens are stripped
+    cleanly without raising.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "off" if (allow_off and value is False) else ""
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if allow_off and low in _MEDIA_LANG_OFF_SPELLINGS:
+        return "off"
+    tags: list[str] = []
+    seen: set[str] = set()
+    for piece in re.split(r"[,;]+", raw):
+        tok = piece.strip().replace("_", "-").lower()
+        if not tok:
+            continue
+        if tok in _MEDIA_LANG_OFF_SPELLINGS:
+            if allow_off and not tags:
+                return "off"
+            continue
+        if not _MEDIA_LANG_TAG_RE.fullmatch(tok):
+            continue
+        if tok in seen:
+            continue
+        seen.add(tok)
+        tags.append(tok)
+        if len(tags) >= _MEDIA_LANG_MAX_TAGS:
+            break
+    return ",".join(tags)
+
+
+def parse_media_lang_priority(
+    value: object, *, allow_off: bool = False
+) -> tuple[list[str], bool]:
+    """Return ``(ordered_tags, explicitly_off)`` for a media language setting."""
+    normalized = normalize_media_lang_list(value, allow_off=allow_off)
+    if allow_off and normalized == "off":
+        return [], True
+    if not normalized:
+        return [], False
+    return [tok for tok in normalized.split(",") if tok], False
+
+
+def media_lang_aliases(raw: object) -> set[str]:
+    """Expand a single media stream language tag or name into matching aliases."""
+    text = str(raw or "").strip().lower().replace("_", "-")
+    if not text:
+        return set()
+    if "," in text:
+        text = text.split(",", 1)[0].strip()
+    if not text:
+        return set()
+    if text in _MEDIA_LANG_NAME_TO_CODE:
+        text = _MEDIA_LANG_NAME_TO_CODE[text]
+    aliases: set[str] = {text}
+    stem = text.split("-", 1)[0]
+    if stem:
+        aliases.add(stem)
+    for eq in MEDIA_LANG_ISO_MAP.get(text, ()):
+        aliases.add(eq)
+    for eq in MEDIA_LANG_ISO_MAP.get(stem, ()):
+        aliases.add(eq)
+    if "pt" in aliases:
+        aliases.update({"pt-br", "pt-pt"})
+    if "en" in aliases:
+        aliases.update({"en-us", "en-gb"})
+    if "es" in aliases:
+        aliases.update({"es-419", "es-es"})
+    return {a for a in aliases if a}
+
+
+def media_lang_matches(pref_tag: str, candidate: object) -> bool:
+    """Return whether a single preference tag matches a track's language tag/name."""
+    p_aliases = media_lang_aliases(pref_tag)
+    c_aliases = media_lang_aliases(candidate)
+    return bool(p_aliases and c_aliases and p_aliases.intersection(c_aliases))
+
+
 def server_port() -> int:
     """The TCP port the HTTP server listens on.
 
@@ -205,6 +388,7 @@ SETTINGS_BUS_VARS = frozenset(
         "INVIDIOUS_BASE",
         "MPV_AUDIO_DEVICE",
         "RELAYTV_API_TOKEN",
+        "RELAYTV_AUDIO_LANG",
         "RELAYTV_CEC",
         "RELAYTV_CEC_ENABLED",
         "RELAYTV_CLOCK_FORMAT",

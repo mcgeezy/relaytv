@@ -3705,6 +3705,45 @@ function _populateAudioDeviceSelect(audioDev, dev, curAudioDevice){
   audioDev.value = curAudioVal ? (seenAudioIds.get(curNormKey) || curAudioVal) : '';
 }
 
+const __AUDIO_LANG_PRESETS = new Set([
+  '', 'en', 'es', 'de', 'fr', 'pt', 'ja', 'pl', 'ar', 'he', 'ja,en', 'es,en',
+]);
+const __SUB_LANG_PRESETS = new Set([
+  '', 'off', 'en', 'es', 'de', 'fr', 'pt', 'ja', 'pl', 'ar', 'he', 'en,es',
+]);
+
+function _syncMediaLangField(selectEl, customEl, rawValue, presets) {
+  if (!selectEl) return;
+  const val = String(rawValue || '').trim().toLowerCase();
+  if (presets.has(val)) {
+    selectEl.value = val;
+    if (customEl) {
+      customEl.value = '';
+      customEl.classList.add('hidden');
+    }
+  } else {
+    selectEl.value = 'custom';
+    if (customEl) {
+      customEl.value = val;
+      customEl.classList.remove('hidden');
+    }
+  }
+}
+
+function _syncMediaLangCustomVisibility(selectEl, customEl) {
+  if (!selectEl || !customEl) return;
+  customEl.classList.toggle('hidden', selectEl.value !== 'custom');
+}
+
+function _readMediaLangField(selectEl, customEl) {
+  if (!selectEl) return '';
+  const sel = String(selectEl.value || '').trim().toLowerCase();
+  if (sel === 'custom') {
+    return String((customEl && customEl.value) || '').trim().toLowerCase();
+  }
+  return sel;
+}
+
 var __settingsLoadSeq = 0;
 
 async function loadSettingsUi(){
@@ -3741,7 +3780,10 @@ async function loadSettingsUi(){
   const ytdlpAutoUpdate = document.getElementById('setYtdlpAutoUpdate');
   const ytCookiesFile = document.getElementById('setYtCookiesFile');
   const ytCookiesState = document.getElementById('setYtCookiesState');
+  const audioLang = document.getElementById('setAudioLang');
+  const audioLangCustom = document.getElementById('setAudioLangCustom');
   const subs = document.getElementById('setSubs');
+  const subsCustom = document.getElementById('setSubsCustom');
   const cecEnabled = document.getElementById('setCecEnabled');
   const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled');
   const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange');
@@ -3972,9 +4014,8 @@ async function loadSettingsUi(){
     qual.value = sel;
   }
 
-  if (subs){
-    subs.value = (cur.sub_lang || '');
-  }
+  _syncMediaLangField(audioLang, audioLangCustom, cur.audio_lang, __AUDIO_LANG_PRESETS);
+  _syncMediaLangField(subs, subsCustom, cur.sub_lang, __SUB_LANG_PRESETS);
   if (cecEnabled) cecEnabled.checked = ['1', 'true', 'yes', 'on'].includes(String(cur.cec_enabled || '').trim().toLowerCase());
   if (tvTakeoverEnabled) tvTakeoverEnabled.checked = String(cur.tv_takeover_enabled ?? '1').trim() !== '0';
   if (tvPauseOnInputChange) tvPauseOnInputChange.checked = String(cur.tv_pause_on_input_change ?? '1').trim() !== '0';
@@ -4094,6 +4135,13 @@ function bindSettingsUi(){
     });
     _selectSettingsTab(__activeSettingsTab);
   }
+
+  const audioLangSel = document.getElementById('setAudioLang');
+  const audioLangCustom = document.getElementById('setAudioLangCustom');
+  const subsSel = document.getElementById('setSubs');
+  const subsCustom = document.getElementById('setSubsCustom');
+  if (audioLangSel) audioLangSel.onchange = () => _syncMediaLangCustomVisibility(audioLangSel, audioLangCustom);
+  if (subsSel) subsSel.onchange = () => _syncMediaLangCustomVisibility(subsSel, subsCustom);
 
   const weatherCityInput = document.getElementById('setWeatherCity');
   const weatherFindBtn = document.getElementById('setWeatherFindBtn');
@@ -4645,7 +4693,14 @@ function bindSettingsUi(){
     const ytUseInvidious = !!document.getElementById('setYtUseInvidious')?.checked;
     const ytInvidiousBase = (document.getElementById('setYtInvidiousBase')?.value || '').trim();
     const ytdlpAutoUpdate = !!document.getElementById('setYtdlpAutoUpdate')?.checked;
-    const subs = document.getElementById('setSubs')?.value || '';
+    const audioLang = _readMediaLangField(
+      document.getElementById('setAudioLang'),
+      document.getElementById('setAudioLangCustom'),
+    );
+    const subs = _readMediaLangField(
+      document.getElementById('setSubs'),
+      document.getElementById('setSubsCustom'),
+    );
     const cecEnabled = !!document.getElementById('setCecEnabled')?.checked;
     const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled')?.checked !== false;
     const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange')?.checked !== false;
@@ -4713,6 +4768,7 @@ function bindSettingsUi(){
       youtube_use_invidious: ytUseInvidious,
       youtube_invidious_base: ytInvidiousBase,
       ytdlp_auto_update_enabled: ytdlpAutoUpdate,
+      audio_lang: audioLang,
       sub_lang: subs,
       idle_dashboard_enabled: idleDashboardEnabled,
       idle_notifications_enabled: idleNotificationsEnabled,

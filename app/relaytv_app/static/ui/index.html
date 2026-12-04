@@ -649,27 +649,60 @@
               <div class="hint" data-i18n="settings.auto_picks_the_hdmi_alsa">Auto picks the HDMI ALSA device that best matches the active connector.</div>
             </div>
 
+            <div class="fieldRow">
+              <label class="fieldLbl" for="setQuality" data-i18n="settings.quality_cap">Quality cap</label>
+              <select id="setQuality" class="input">
+                <option value="" data-i18n="common.auto">Auto</option>
+                <option value="1080">≤1080p</option>
+                <option value="720">≤720p</option>
+                <option value="480">≤480p</option>
+                <option value="360">≤360p</option>
+                <option value="worst" data-i18n="settings.worst">Worst</option>
+              </select>
+              <div class="hint" data-i18n="settings.capped_modes_prefer_non_av1">Capped modes prefer non-AV1 formats with safe fallback.</div>
+            </div>
+
             <div class="fieldGrid2">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setQuality" data-i18n="settings.quality_cap">Quality cap</label>
-                <select id="setQuality" class="input">
-                  <option value="" data-i18n="common.auto">Auto</option>
-                  <option value="1080">≤1080p</option>
-                  <option value="720">≤720p</option>
-                  <option value="480">≤480p</option>
-                  <option value="360">≤360p</option>
-                  <option value="worst" data-i18n="settings.worst">Worst</option>
+                <label class="fieldLbl" for="setAudioLang" data-i18n="settings.default_audio_language">Default audio language</label>
+                <select id="setAudioLang" class="input">
+                  <option value="" data-i18n="settings.audio_lang_auto">Auto (original)</option>
+                  <option value="en" data-i18n="settings.english">English</option>
+                  <option value="es" data-i18n="settings.lang_es">Spanish</option>
+                  <option value="de" data-i18n="settings.lang_de">German</option>
+                  <option value="fr" data-i18n="settings.lang_fr">French</option>
+                  <option value="pt" data-i18n="settings.lang_pt">Portuguese</option>
+                  <option value="ja" data-i18n="settings.lang_ja">Japanese</option>
+                  <option value="pl" data-i18n="settings.lang_pl">Polish</option>
+                  <option value="ar" data-i18n="settings.lang_ar">Arabic</option>
+                  <option value="he" data-i18n="settings.lang_he">Hebrew</option>
+                  <option value="ja,en" data-i18n="settings.lang_ja_en">Japanese, then English</option>
+                  <option value="es,en" data-i18n="settings.lang_es_en">Spanish, then English</option>
+                  <option value="custom" data-i18n="settings.lang_custom">Custom priority list…</option>
                 </select>
-                <div class="hint" data-i18n="settings.capped_modes_prefer_non_av1">Capped modes prefer non-AV1 formats with safe fallback.</div>
+                <input id="setAudioLangCustom" class="input hidden" dir="ltr" placeholder="ja,en" autocomplete="off" aria-label="Custom audio language priority list" data-i18n-aria-label="settings.audio_lang_custom_aria" style="margin-top:6px;" />
+                <div class="hint" data-i18n="settings.default_audio_lang_hint">Inherited by direct streams, Unified Browse, Jellyfin/Emby, and Plex unless overridden per source.</div>
               </div>
 
               <div class="fieldRow">
-                <label class="fieldLbl" for="setSubs" data-i18n="remote.subtitles">Subtitles</label>
+                <label class="fieldLbl" for="setSubs" data-i18n="settings.default_subtitles">Default subtitles</label>
                 <select id="setSubs" class="input">
                   <option value="" data-i18n="common.off">Off</option>
+                  <option value="off" data-i18n="settings.sub_lang_force_off">Always off (all sources)</option>
                   <option value="en" data-i18n="settings.english">English</option>
+                  <option value="es" data-i18n="settings.lang_es">Spanish</option>
+                  <option value="de" data-i18n="settings.lang_de">German</option>
+                  <option value="fr" data-i18n="settings.lang_fr">French</option>
+                  <option value="pt" data-i18n="settings.lang_pt">Portuguese</option>
+                  <option value="ja" data-i18n="settings.lang_ja">Japanese</option>
+                  <option value="pl" data-i18n="settings.lang_pl">Polish</option>
+                  <option value="ar" data-i18n="settings.lang_ar">Arabic</option>
+                  <option value="he" data-i18n="settings.lang_he">Hebrew</option>
+                  <option value="en,es" data-i18n="settings.lang_en_es">English, then Spanish</option>
+                  <option value="custom" data-i18n="settings.lang_custom">Custom priority list…</option>
                 </select>
-                <div class="hint" data-i18n="settings.default_subtitle_preference_for_direct">Default subtitle preference for direct streams.</div>
+                <input id="setSubsCustom" class="input hidden" dir="ltr" placeholder="en,es" autocomplete="off" aria-label="Custom subtitle language priority list" data-i18n-aria-label="settings.sub_lang_custom_aria" style="margin-top:6px;" />
+                <div class="hint" data-i18n="settings.default_sub_lang_hint">Inherited by direct streams, Unified Browse, Jellyfin/Emby, and Plex unless overridden per source.</div>
               </div>
             </div>
 
@@ -966,13 +999,13 @@
             <div class="fieldGrid2">
               <div class="fieldRow">
                 <label class="fieldLbl" for="setJfAudioLang" data-i18n="settings.preferred_audio_language">Preferred audio language</label>
-                <input id="setJfAudioLang" class="input" placeholder="e.g. en, pt-BR"  data-i18n-placeholder="settings.e_g_en_pt_br"/>
-                <div class="hint" data-i18n="settings.used_when_selecting_server_audio">Used when selecting server audio tracks.</div>
+                <input id="setJfAudioLang" class="input" dir="ltr" placeholder="e.g. en, pt-BR"  data-i18n-placeholder="settings.e_g_en_pt_br"/>
+                <div class="hint" data-i18n="settings.jf_audio_lang_override_hint">Overrides the default audio language for Jellyfin/Emby. Leave empty to inherit Playback defaults (supports comma-separated lists, e.g. ja,en).</div>
               </div>
               <div class="fieldRow">
                 <label class="fieldLbl" for="setJfSubLang" data-i18n="settings.preferred_subtitle_language">Preferred subtitle language</label>
-                <input id="setJfSubLang" class="input" placeholder="e.g. en, pt-BR, or off"  data-i18n-placeholder="settings.e_g_en_pt_br_2"/>
-                <div class="hint"><span data-i18n="settings.jf_sub_off_hint_prefix">Set</span> <code>off</code> <span data-i18n="settings.jf_sub_off_hint_suffix">to prefer no subtitles by default.</span></div>
+                <input id="setJfSubLang" class="input" dir="ltr" placeholder="e.g. en, pt-BR, or off"  data-i18n-placeholder="settings.e_g_en_pt_br_2"/>
+                <div class="hint"><span data-i18n="settings.jf_sub_off_hint_prefix">Set</span> <code>off</code> <span data-i18n="settings.jf_sub_lang_override_hint_suffix">to force subtitles off, or leave empty to inherit Playback defaults (supports comma-separated lists, e.g. en,es).</span></div>
               </div>
             </div>
             <div class="fieldRow">

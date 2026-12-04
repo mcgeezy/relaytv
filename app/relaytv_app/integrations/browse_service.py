@@ -2634,6 +2634,34 @@ def perform_unified_action(
         sidx = jellyfin_service._normalize_optional_stream_index(
             subtitle_id, allow_off=True, field_name="subtitle_id"
         )
+        if aidx == "" or sidx == "":
+            detail_audio_streams = detail.get("audio_streams")
+            detail_sub_streams = detail.get("subtitle_streams")
+            if mid and isinstance(detail.get("media_sources"), list):
+                matched_src = next(
+                    (
+                        src
+                        for src in detail["media_sources"]
+                        if isinstance(src, dict) and str(src.get("id") or "").strip() == mid
+                    ),
+                    None,
+                )
+                if isinstance(matched_src, dict):
+                    detail_audio_streams = matched_src.get("audio_streams", detail_audio_streams)
+                    detail_sub_streams = matched_src.get("subtitle_streams", detail_sub_streams)
+            if aidx == "":
+                audio_tags = jellyfin_service._effective_audio_lang_list()
+                aidx = jellyfin_service._select_preferred_stream_index(
+                    detail_audio_streams, audio_tags
+                )
+            if sidx == "":
+                sub_tags, sub_off = jellyfin_service._effective_sub_lang_pref()
+                if sub_off:
+                    sidx = "-1"
+                elif sub_tags:
+                    sidx = jellyfin_service._select_preferred_stream_index(
+                        detail_sub_streams, sub_tags
+                    )
         stream_url = f"{base}/Videos/{_urlparse.quote(raw_id, safe='')}/stream?static=true"
         if token:
             stream_url += f"&api_key={_urlparse.quote(token, safe='')}"
@@ -2873,6 +2901,9 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
     selected_audio_lang = ""
     selected_sub_lang = ""
     streams = part.get("Stream") if isinstance(part.get("Stream"), list) else []
+    settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
+    if not isinstance(settings_snapshot, dict):
+        settings_snapshot = {}
     if audio_id:
         matched_audio = next(
             (
@@ -2894,6 +2925,23 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
         selected_audio_lang = str(
             matched_audio.get("languageCode") or matched_audio.get("language") or ""
         ).strip()
+    else:
+        audio_tags, _ = config.parse_media_lang_priority(
+            settings_snapshot.get("audio_lang"), allow_off=False
+        )
+        matched_audio = plex_service.PlexCatalogService._match_preferred_stream(
+            part, audio_tags, stream_type=2
+        )
+        if matched_audio is not None:
+            matched_audio_id = str(matched_audio.get("id") or "").strip()
+            if matched_audio_id:
+                stream_select_query["audioStreamID"] = matched_audio_id
+            selected_audio_lang = str(
+                matched_audio.get("languageCode")
+                or matched_audio.get("languageTag")
+                or matched_audio.get("language")
+                or ""
+            ).strip()
     if subtitle_id:
         if subtitle_id in {"-1", "0", "off"}:
             stream_select_query["subtitleStreamID"] = 0
@@ -2919,6 +2967,27 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
             selected_sub_lang = str(
                 matched_sub.get("languageCode") or matched_sub.get("language") or ""
             ).strip()
+    else:
+        sub_tags, sub_off = config.parse_media_lang_priority(
+            settings_snapshot.get("sub_lang"), allow_off=True
+        )
+        if sub_off:
+            stream_select_query["subtitleStreamID"] = 0
+            selected_sub_lang = "off"
+        elif sub_tags:
+            matched_sub = plex_service.PlexCatalogService._match_preferred_stream(
+                part, sub_tags, stream_type=3
+            )
+            if matched_sub is not None:
+                matched_sub_id = str(matched_sub.get("id") or "").strip()
+                if matched_sub_id:
+                    stream_select_query["subtitleStreamID"] = matched_sub_id
+                selected_sub_lang = str(
+                    matched_sub.get("languageCode")
+                    or matched_sub.get("languageTag")
+                    or matched_sub.get("language")
+                    or ""
+                ).strip()
     part_num_id = str(part.get("id") or "").strip()
     if stream_select_query and re.fullmatch(r"\d+", part_num_id):
         try:

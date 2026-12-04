@@ -26,6 +26,7 @@ from .x11_overlay import start_overlay as start_x11_overlay, stop_overlay as sto
 from . import api_auth
 from .config import (
     normalize_jellyfin_cast_watch_attribution,
+    normalize_media_lang_list,
     normalize_seerr_request_mode,
     runtime_config,
 )
@@ -109,8 +110,16 @@ def create_app(*, testing: bool = False) -> FastAPI:
             runtime_config.set_value(
                 "RELAYTV_DRM_CONNECTOR", str(s.get("drm_connector") or "").strip()
             )
+        if "audio_lang" in s and s.get("audio_lang") is not None:
+            runtime_config.set_value(
+                "RELAYTV_AUDIO_LANG",
+                normalize_media_lang_list(s.get("audio_lang"), allow_off=False),
+            )
         if "sub_lang" in s and s.get("sub_lang") is not None:
-            runtime_config.set_value("RELAYTV_SUB_LANG", str(s.get("sub_lang") or "").strip())
+            runtime_config.set_value(
+                "RELAYTV_SUB_LANG",
+                normalize_media_lang_list(s.get("sub_lang"), allow_off=True),
+            )
         if "cec_enabled" in s and s.get("cec_enabled") is not None:
             cec_raw = s.get("cec_enabled")
             cec_on = (
@@ -183,10 +192,12 @@ def create_app(*, testing: bool = False) -> FastAPI:
             "RELAYTV_JELLYFIN_USER_ID", str(s.get("jellyfin_user_id") or "").strip()
         )
         runtime_config.set_value(
-            "RELAYTV_JELLYFIN_AUDIO_LANG", str(s.get("jellyfin_audio_lang") or "").strip().lower()
+            "RELAYTV_JELLYFIN_AUDIO_LANG",
+            normalize_media_lang_list(s.get("jellyfin_audio_lang"), allow_off=False),
         )
         runtime_config.set_value(
-            "RELAYTV_JELLYFIN_SUB_LANG", str(s.get("jellyfin_sub_lang") or "").strip().lower()
+            "RELAYTV_JELLYFIN_SUB_LANG",
+            normalize_media_lang_list(s.get("jellyfin_sub_lang"), allow_off=True),
         )
         runtime_config.set_value(
             "RELAYTV_JELLYFIN_PLAYBACK_MODE",

@@ -854,7 +854,16 @@ native Qt control surface.
     - `youtube_use_invidious`
     - `youtube_invidious_base`
     - `ytdlp_auto_update_enabled`
-    - `sub_lang`
+    - `audio_lang` (empty for original/auto, or a comma-separated priority list
+      of up to 8 BCP-47 / ISO-639-1 / ISO-639-2 language tags such as `ja,en`;
+      sets household default audio preference for direct `mpv` streams via
+      `--alang` and is inherited by Unified Browse, Jellyfin/Emby, and Plex
+      unless overridden per source or per play; `RELAYTV_AUDIO_LANG`)
+    - `sub_lang` (empty for default/off, `off` to explicitly disable subtitles
+      across all sources, or a comma-separated priority list of up to 8
+      language tags such as `en,es`; drives direct `mpv` `--slang` / `--sid=no`
+      and is inherited by Unified Browse, Jellyfin/Emby, and Plex unless
+      overridden; `RELAYTV_SUB_LANG`)
     - `cec_enabled`
     - `tv_takeover_enabled`
     - `tv_pause_on_input_change`
@@ -875,8 +884,11 @@ native Qt control surface.
     - `jellyfin_username`
     - `jellyfin_password`
     - `jellyfin_user_id`
-    - `jellyfin_audio_lang`
-    - `jellyfin_sub_lang`
+    - `jellyfin_audio_lang` (optional Jellyfin/Emby audio override; accepts a
+      comma-separated language priority list; leave empty to inherit `audio_lang`)
+    - `jellyfin_sub_lang` (optional Jellyfin/Emby subtitle override; accepts
+      `off` or a comma-separated language priority list; leave empty to inherit
+      `sub_lang`)
     - `jellyfin_playback_mode`
     - `jellyfin_cast_watch_attribution` (`initiating_user | off`; defaults to
       `initiating_user`; controls whether shared API-key casts mirror watch
@@ -1046,7 +1058,13 @@ the transient session and stops it on disconnect, playback stop/replacement,
 natural end, or application shutdown. An explicit audio or subtitle choice
 uses PMS conversion so the result behaves consistently across RelayTV player
 backends; subtitles are burned into the converted video. Direct mode rejects
-an explicit track choice with a clear client error. `/seek` and `/seek_abs`
+an explicit track choice with a clear client error. When no explicit per-play
+`audio_id` or `subtitle_id` is supplied, Plex inherits household `audio_lang`
+and `sub_lang` priority lists automatically: in `auto` and `transcode` modes,
+matching part streams are selected in priority order; in `direct` mode, RelayTV
+omits transcode-only track IDs so `direct` playback never raises
+`plex_track_requires_transcode` and lets `mpv` apply `--alang`/`--slang`
+directly on the stream. `/seek` and `/seek_abs`
 restart an active Plex remux/transcode at the requested PMS time offset while
 preserving the queue and selected version/tracks; direct Plex files retain the
 ordinary player byte-seek path.

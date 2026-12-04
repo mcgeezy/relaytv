@@ -26,7 +26,14 @@ from typing import Callable, Literal, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .. import playback_service, player, resolver, state, url_boundary, video_profile
-from ..config import normalize_jellyfin_cast_watch_attribution, runtime_config
+from ..config import (
+    media_lang_aliases,
+    media_lang_matches,
+    normalize_jellyfin_cast_watch_attribution,
+    normalize_media_lang_list,
+    parse_media_lang_priority,
+    runtime_config,
+)
 from ..debug import get_logger
 from ..thumb_cache import attach_local_thumbnail
 from . import jellyfin_receiver
@@ -1954,69 +1961,51 @@ def _normalize_lang_pref(raw: str) -> str:
 
 
 def _language_aliases(raw: str) -> set[str]:
-    base = _normalize_lang_pref(raw)
-    if not base:
-        return set()
-    aliases: set[str] = {base}
-    # Normalize common locale stems.
-    if "-" in base:
-        aliases.add(base.split("-", 1)[0])
-    # Map common ISO-639-2 and alternate spellings to ISO-639-1 stems.
-    to_stem = {
-        "eng": "en",
-        "por": "pt",
-        "spa": "es",
-        "jpn": "ja",
-        "deu": "de",
-        "ger": "de",
-        "fra": "fr",
-        "fre": "fr",
-        "ita": "it",
-        "rus": "ru",
-        "kor": "ko",
-        "zho": "zh",
-        "chi": "zh",
-        "ara": "ar",
-        "ces": "cs",
-        "cze": "cs",
-        "nld": "nl",
-        "dut": "nl",
-        "pol": "pl",
-        "tur": "tr",
-        "hun": "hu",
-        "dan": "da",
-        "fin": "fi",
-        "ron": "ro",
-        "rum": "ro",
-        "swe": "sv",
-        "ell": "el",
-        "gre": "el",
-        "nob": "nb",
-    }
-    stem = to_stem.get(base, "")
-    if stem:
-        aliases.add(stem)
-    short = base.split("-", 1)[0]
-    if short in to_stem:
-        aliases.add(to_stem[short])
-    # Regional variants used by stream metadata.
-    if "pt" in aliases:
-        aliases.update({"pt-br", "pt-pt"})
-    if "en" in aliases:
-        aliases.update({"en-us", "en-gb"})
-    if "es" in aliases:
-        aliases.update({"es-419", "es-es"})
-    return {a for a in aliases if a}
+    return media_lang_aliases(raw)
 
 
 def _language_matches(pref: str, candidate: str) -> bool:
-    p_alias = _language_aliases(pref)
-    c_alias = _language_aliases(candidate)
-    if not p_alias or not c_alias:
-        return False
-    if p_alias.intersection(c_alias):
-        return True
-    return False
+    return media_lang_matches(pref, candidate)
+
+
+def _effective_audio_lang_list(settings: dict | None = None) -> list[str]:
+    s = settings if isinstance(settings, dict) else (
+        state.get_settings() if hasattr(state, "get_settings") else {}
+    )
+    if not isinstance(s, dict):
+        s = {}
+    effective = normalize_media_lang_list(
+        s.get("jellyfin_audio_lang"), allow_off=False
+    ) or normalize_media_lang_list(s.get("audio_lang"), allow_off=False)
+    tags, _ = parse_media_lang_priority(effective, allow_off=False)
+    return tags
+
+
+def _effective_sub_lang_pref(settings: dict | None = None) -> tuple[list[str], bool]:
+    s = settings if isinstance(settings, dict) else (
+        state.get_settings() if hasattr(state, "get_settings") else {}
+    )
+    if not isinstance(s, dict):
+        s = {}
+    jf_sub = normalize_media_lang_list(s.get("jellyfin_sub_lang"), allow_off=True)
+    effective = jf_sub or normalize_media_lang_list(s.get("sub_lang"), allow_off=True)
+    return parse_media_lang_priority(effective, allow_off=True)
+
+
+def _select_preferred_stream_index(streams: object, pref_tags: list[str]) -> str:
+    """Pick the first matching stream index respecting ordered language priority."""
+    if not pref_tags or not isinstance(streams, list):
+        return ""
+    for pref_tag in pref_tags:
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            if _language_matches(pref_tag, str(stream.get("language") or "")):
+                try:
+                    return str(int(stream.get("index")))
+                except Exception:
+                    continue
+    return ""
 
 
 def preferred_stream_indices(
@@ -2029,11 +2018,10 @@ def preferred_stream_indices(
     if not iid:
         return "", ""
     settings = state.get_settings() if hasattr(state, "get_settings") else {}
-    audio_pref = _normalize_lang_pref(str(settings.get("jellyfin_audio_lang") or ""))
-    sub_pref = _normalize_lang_pref(str(settings.get("jellyfin_sub_lang") or ""))
-    if not audio_pref and not sub_pref:
+    audio_tags = _effective_audio_lang_list(settings)
+    sub_tags, sub_off = _effective_sub_lang_pref(settings)
+    if not audio_tags and not sub_tags and not sub_off:
         return "", ""
-    sub_off = sub_pref in {"off", "none", "disabled", "no", "false", "0"}
     try:
         detail = _get_item_detail_for_source(
             iid, media_source_id=media_source_id, user_id_override=user_id_override
@@ -2042,30 +2030,8 @@ def preferred_stream_indices(
         detail = {}
     audio_streams = detail.get("audio_streams") if isinstance(detail, dict) else []
     subtitle_streams = detail.get("subtitle_streams") if isinstance(detail, dict) else []
-    audio_idx = ""
-    sub_idx = "-1" if sub_off else ""
-    if audio_pref and isinstance(audio_streams, list):
-        for stream in audio_streams:
-            if not isinstance(stream, dict):
-                continue
-            if _language_matches(audio_pref, str(stream.get("language") or "")):
-                try:
-                    audio_idx = str(int(stream.get("index")))
-                except Exception:
-                    audio_idx = ""
-                if audio_idx:
-                    break
-    if sub_pref and (not sub_off) and isinstance(subtitle_streams, list):
-        for stream in subtitle_streams:
-            if not isinstance(stream, dict):
-                continue
-            if _language_matches(sub_pref, str(stream.get("language") or "")):
-                try:
-                    sub_idx = str(int(stream.get("index")))
-                except Exception:
-                    sub_idx = ""
-                if sub_idx:
-                    break
+    audio_idx = _select_preferred_stream_index(audio_streams, audio_tags)
+    sub_idx = "-1" if sub_off else _select_preferred_stream_index(subtitle_streams, sub_tags)
     return audio_idx, sub_idx
 
 
@@ -2473,7 +2439,7 @@ def try_set_mpv_audio_track(
     display: str = "",
     preferred_stream_index: int | None = None,
 ) -> bool:
-    target_lang = _normalize_lang_pref(str(language or ""))
+    target_langs, _ = parse_media_lang_priority(language, allow_off=False)
     target_display = str(display or "").strip().lower()
     target_display_tokens = [
         tok for tok in re.split(r"[^a-z0-9]+", target_display) if len(tok) >= 3
@@ -2515,8 +2481,11 @@ def try_set_mpv_audio_track(
                 score += 20
             if src_id is not None and (src_id - 1) == preferred_stream_index:
                 score += 18
-        if target_lang and _language_matches(target_lang, lang):
-            score += 6
+        if target_langs:
+            for rank, pref_tag in enumerate(target_langs):
+                if _language_matches(pref_tag, lang):
+                    score += 6 + max(1, 8 - rank)
+                    break
         if target_display and title:
             if target_display in title or title in target_display:
                 score += 4
@@ -2567,7 +2536,7 @@ def try_set_mpv_audio_track(
                     return True
             lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
             title = str(row.get("title") or row.get("name") or "").strip().lower()
-            if target_lang and _language_matches(target_lang, lang):
+            if target_langs and any(_language_matches(pref_tag, lang) for pref_tag in target_langs):
                 return True
             if target_display and target_display in title:
                 return True
@@ -2592,7 +2561,7 @@ def try_set_mpv_subtitle_track(
         except Exception:
             return False
 
-    target_lang = _normalize_lang_pref(str(language or ""))
+    target_langs, _ = parse_media_lang_priority(language, allow_off=False)
     target_display = str(display or "").strip().lower()
     target_display_tokens = [
         tok for tok in re.split(r"[^a-z0-9]+", target_display) if len(tok) >= 3
@@ -2634,8 +2603,11 @@ def try_set_mpv_subtitle_track(
                 score += 20
             if src_id is not None and (src_id - 1) == preferred_stream_index:
                 score += 18
-        if target_lang and _language_matches(target_lang, lang):
-            score += 6
+        if target_langs:
+            for rank, pref_tag in enumerate(target_langs):
+                if _language_matches(pref_tag, lang):
+                    score += 6 + max(1, 8 - rank)
+                    break
         if target_display and title:
             if target_display in title or title in target_display:
                 score += 4
@@ -2688,7 +2660,7 @@ def try_set_mpv_subtitle_track(
                     return True
             lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
             title = str(row.get("title") or row.get("name") or "").strip().lower()
-            if target_lang and _language_matches(target_lang, lang):
+            if target_langs and any(_language_matches(pref_tag, lang) for pref_tag in target_langs):
                 return True
             if target_display and target_display in title:
                 return True
@@ -2770,18 +2742,18 @@ def apply_startup_stream_tracks(
             s = state.get_settings()
         except Exception:
             s = {}
-        target_audio_lang = str(s.get("jellyfin_audio_lang") or "").strip()
+        target_audio_lang = ",".join(_effective_audio_lang_list(s))
 
     if not target_sub_lang and target_sub_idx is None and not sub_off:
         try:
             s = state.get_settings()
         except Exception:
             s = {}
-        sub_pref = str(s.get("jellyfin_sub_lang") or "").strip()
-        if sub_pref.lower() in ("off", "none", "no", "disabled"):
+        sub_tags, pref_sub_off = _effective_sub_lang_pref(s)
+        if pref_sub_off:
             sub_off = True
         else:
-            target_sub_lang = sub_pref
+            target_sub_lang = ",".join(sub_tags)
 
     has_track_target = not (
         target_audio_idx is None

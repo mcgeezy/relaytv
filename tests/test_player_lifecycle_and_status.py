@@ -2469,25 +2469,40 @@ def test_format_mpv_lang_list() -> None:
 
 
 def test_build_mpv_args_audio_sub_languages(monkeypatch) -> None:
+    monkeypatch.setattr(state, "get_now_playing", lambda: None)
     monkeypatch.setattr(
-        state, "get_settings", lambda: {"jellyfin_audio_lang": "eng", "sub_lang": "off"}
+        state,
+        "get_settings",
+        lambda: {"audio_lang": "eng", "jellyfin_audio_lang": "spa", "sub_lang": "off"},
     )
     args = player._build_mpv_args("http://example.com/stream.mkv", None, mode="x11")
     assert "--alang=eng,en" in args
     assert "--sid=no" in args
 
     monkeypatch.setattr(
-        state, "get_settings", lambda: {"jellyfin_audio_lang": "jpn", "sub_lang": "eng"}
+        state, "get_settings", lambda: {"audio_lang": "jpn", "sub_lang": "eng"}
     )
     args_sub = player._build_mpv_args("http://example.com/stream.mkv", None, mode="x11")
     assert "--alang=jpn,ja" in args_sub
     assert "--slang=eng,en" in args_sub
 
+    # Jellyfin streams honor jellyfin_audio_lang / jellyfin_sub_lang overrides.
+    monkeypatch.setattr(state, "get_now_playing", lambda: {"provider": "jellyfin"})
+    monkeypatch.setattr(
+        state,
+        "get_settings",
+        lambda: {"audio_lang": "en", "jellyfin_audio_lang": "jpn", "sub_lang": "eng"},
+    )
+    args_jf = player._build_mpv_args("http://example.com/stream.mkv", None, mode="x11")
+    assert "--alang=jpn,ja" in args_jf
+    assert "--slang=eng,en" in args_jf
+
 
 def test_apply_startup_mpv_runtime_settings(monkeypatch) -> None:
     calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(state, "get_now_playing", lambda: None)
     monkeypatch.setattr(player, "mpv_set", lambda k, v: calls.append((k, v)))
-    settings = {"jellyfin_audio_lang": "eng", "sub_lang": "off"}
+    settings = {"audio_lang": "eng", "sub_lang": "off"}
     player._apply_startup_mpv_runtime_settings(settings)
     assert ("alang", "eng,en") in calls
     assert ("sid", "no") in calls

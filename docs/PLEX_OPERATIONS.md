@@ -62,7 +62,15 @@ and process shutdown all retire the transient PMS session. Explicit audio or
 subtitle selection uses Plex conversion in Automatic and Always transcode
 modes, and burned subtitles provide the same result on every RelayTV player
 backend. Direct play rejects an explicit track choice because it bypasses
-conversion. Track references are encrypted, version-scoped, and persisted with
+conversion. When no explicit per-play audio or subtitle track is picked, Plex
+automatically inherits the household **Default audio language** (`audio_lang`)
+and **Default subtitles** (`sub_lang`) priority lists from **Settings →
+Playback & Device**: in **Automatic** and **Always transcode** modes, matching
+audio/subtitle tracks are selected in priority order (with ISO-639-1/2 alias
+matching, and `sub_lang=off` keeping subtitles off); in **Direct play** mode,
+RelayTV never attaches transcode-only track IDs (so direct play never fails
+with `plex_track_requires_transcode`) and lets `mpv` apply `--alang`/`--slang`
+directly to the stream. Track references are encrypted, version-scoped, and persisted with
 the item so queued and interrupted playback keeps the requested choice.
 Seeking a Plex conversion replaces its non-byte-seekable stream with a new PMS
 session at the requested second, keeps the current queue, and restores pause
