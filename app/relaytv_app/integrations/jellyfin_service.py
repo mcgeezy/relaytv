@@ -28,6 +28,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .. import playback_service, player, resolver, state, url_boundary, video_profile
 from ..config import (
     media_lang_aliases,
+    media_lang_match_rank,
     media_lang_matches,
     normalize_jellyfin_cast_watch_attribution,
     normalize_media_lang_list,
@@ -1993,18 +1994,29 @@ def _effective_sub_lang_pref(settings: dict | None = None) -> tuple[list[str], b
 
 
 def _select_preferred_stream_index(streams: object, pref_tags: list[str]) -> str:
-    """Pick the first matching stream index respecting ordered language priority."""
+    """Pick the best matching stream index respecting ordered language priority."""
     if not pref_tags or not isinstance(streams, list):
         return ""
     for pref_tag in pref_tags:
+        best_idx = ""
+        best_rank = 0
         for stream in streams:
             if not isinstance(stream, dict):
                 continue
-            if _language_matches(pref_tag, str(stream.get("language") or "")):
-                try:
-                    return str(int(stream.get("index")))
-                except Exception:
-                    continue
+            raw_lang = str(stream.get("language") or "")
+            rank = media_lang_match_rank(pref_tag, raw_lang)
+            if rank <= best_rank:
+                continue
+            try:
+                candidate_idx = str(int(stream.get("index")))
+            except Exception:
+                continue
+            best_rank = rank
+            best_idx = candidate_idx
+            if best_rank >= 3:
+                return best_idx
+        if best_idx != "":
+            return best_idx
     return ""
 
 
@@ -2483,8 +2495,9 @@ def try_set_mpv_audio_track(
                 score += 18
         if target_langs:
             for rank, pref_tag in enumerate(target_langs):
-                if _language_matches(pref_tag, lang):
-                    score += 6 + max(1, 8 - rank)
+                match_rank = media_lang_match_rank(pref_tag, lang)
+                if match_rank > 0:
+                    score += 6 + max(1, 8 - rank) * 4 + match_rank
                     break
         if target_display and title:
             if target_display in title or title in target_display:
@@ -2605,8 +2618,9 @@ def try_set_mpv_subtitle_track(
                 score += 18
         if target_langs:
             for rank, pref_tag in enumerate(target_langs):
-                if _language_matches(pref_tag, lang):
-                    score += 6 + max(1, 8 - rank)
+                match_rank = media_lang_match_rank(pref_tag, lang)
+                if match_rank > 0:
+                    score += 6 + max(1, 8 - rank) * 4 + match_rank
                     break
         if target_display and title:
             if target_display in title or title in target_display:

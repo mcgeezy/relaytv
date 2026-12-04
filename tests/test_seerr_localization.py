@@ -327,3 +327,49 @@ def test_malicious_language_parameters_normalize_safely_over_real_http(
         "/api/v1/discover/movies?page=1&language=zh-TW",
     ]
     assert all("evil" not in p and "passwd" not in p for p in observed_paths)
+
+
+def test_unhinted_request_metadata_cache_does_not_poison_explicit_english(monkeypatch) -> None:
+    """Unhinted language=None fetches use Seerr's server default and must not poison language='en'."""
+    assert seerr_service.normalize_seerr_language("zh-Hans-HK") == "zh-CN"
+    seerr_service._REQUEST_METADATA_CACHE.clear()
+    config = SeerrConfig(
+        enabled=True,
+        server_url="http://seerr.local:5055",
+        api_key="server-secret",
+        shared_requests_enabled=False,
+        request_user_id=None,
+    )
+    monkeypatch.setattr(seerr_service.SeerrConfig, "current", lambda: config)
+
+    class _FakeClient:
+        def __init__(self, _cfg=None) -> None:
+            self.queries: list[dict[str, object] | None] = []
+
+        def get(self, path: str, **kwargs) -> dict:
+            if path == "/request":
+                return {
+                    "pageInfo": {"page": 1, "pages": 1, "results": 1},
+                    "results": [
+                        {
+                            "id": 1,
+                            "status": 2,
+                            "media": {"mediaType": "movie", "tmdbId": 77, "status": 5},
+                        }
+                    ],
+                }
+            query = kwargs.get("query")
+            self.queries.append(dict(query) if query else None)
+            if not query or "language" not in query:
+                return {"id": 77, "mediaType": "movie", "title": "Der Wüstenplanet"}
+            return {"id": 77, "mediaType": "movie", "title": "Dune"}
+
+    fake = _FakeClient()
+    monkeypatch.setattr(seerr_service, "SeerrClient", lambda _cfg: fake)
+
+    unhinted = seerr_service.list_requests(take=20, skip=0, status_filter="all", language=None)
+    assert unhinted["results"][0]["title"] == "Der Wüstenplanet"
+
+    explicit_en = seerr_service.list_requests(take=20, skip=0, status_filter="all", language="en")
+    assert explicit_en["results"][0]["title"] == "Dune"
+    assert fake.queries == [None, {"language": "en"}]

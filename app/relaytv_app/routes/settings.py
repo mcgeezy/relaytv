@@ -909,6 +909,14 @@ def _update_settings(req: SettingsReq):
             else (existing or {}).get("jellyfin_sub_lang"),
             allow_off=True,
         )
+        has_explicit_jf_audio = bool(
+            is_jf_now
+            and str((cur_now or {}).get("jellyfin_audio_stream_index") or "").strip() != ""
+        )
+        has_explicit_jf_sub = bool(
+            is_jf_now
+            and str((cur_now or {}).get("jellyfin_subtitle_stream_index") or "").strip() != ""
+        )
         try:
             if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
                 cur_audio = normalize_media_lang_list(updated.get("audio_lang"), allow_off=False)
@@ -917,7 +925,7 @@ def _update_settings(req: SettingsReq):
                         cur_audio
                     )
                     player.mpv_set("alang", formatted_audio)
-                    if is_jf_now and cur_audio:
+                    if is_jf_now and cur_audio and not has_explicit_jf_audio:
                         try:
                             from ..integrations import jellyfin_service
 
@@ -932,18 +940,19 @@ def _update_settings(req: SettingsReq):
                 cur_sub = normalize_media_lang_list(updated.get("sub_lang"), allow_off=True)
                 if not (is_jf_now and effective_jf_sub_override):
                     sub_off = cur_sub == "off"
-                    if not cur_sub or sub_off:
+                    if sub_off:
                         player.mpv_set("sub-auto", "no")
                         player.mpv_set("slang", "")
-                        if sub_off or not is_jf_now:
-                            player.mpv_set("sid", "no")
+                        player.mpv_set("sid", "no")
+                    elif not cur_sub:
+                        player.mpv_set("slang", "")
                     else:
                         formatted_sub = getattr(player, "_format_mpv_lang_list", lambda x: x)(
                             cur_sub
                         )
                         player.mpv_set("sub-auto", "fuzzy")
                         player.mpv_set("slang", formatted_sub)
-                    if is_jf_now and (sub_off or cur_sub):
+                    if is_jf_now and (sub_off or cur_sub) and not has_explicit_jf_sub:
                         try:
                             from ..integrations import jellyfin_service
 

@@ -41,6 +41,10 @@ def test_normalize_media_lang_list_variants() -> None:
     # ISO-639-1 Norwegian ("no") must remain a valid language tag, not "off".
     assert normalize_media_lang_list("no,en", allow_off=True) == "no,en"
     assert normalize_media_lang_list("no", allow_off=True) == "no"
+    # Mixed "off" with real language tags strips "off" regardless of token order.
+    assert normalize_media_lang_list("off,en", allow_off=True) == "en"
+    assert normalize_media_lang_list("en,off", allow_off=True) == "en"
+    assert normalize_media_lang_list("off,none", allow_off=True) == "off"
 
 
 # ---------------------------------------------------------------------------
@@ -151,14 +155,22 @@ def test_live_settings_apply_updates_mpv_and_jellyfin_tracks(monkeypatch) -> Non
     assert "sub_lang" in res["live_applied"]
     assert jf_audio_calls == []
 
-    # 2. Disabling subtitles on direct stream turns sid off.
+    # 2. Disabling subtitles on direct stream turns sid off, whereas clearing sub_lang=""
+    #    only clears slang without killing active subtitles (sid stays untouched).
     mpv_calls.clear()
     settings_routes.update_settings(settings_routes.SettingsReq(sub_lang="off"))
     assert ("sub-auto", "no") in mpv_calls
     assert ("slang", "") in mpv_calls
     assert ("sid", "no") in mpv_calls
 
-    # 3. Active Jellyfin playback without source override inherits live household updates.
+    mpv_calls.clear()
+    settings_routes.update_settings(settings_routes.SettingsReq(sub_lang=""))
+    assert ("slang", "") in mpv_calls
+    assert ("sid", "no") not in mpv_calls
+    assert ("sub-auto", "no") not in mpv_calls
+
+    # 3. Active Jellyfin playback without source override or explicit per-play stream index
+    #    inherits live household updates.
     mpv_calls.clear()
     monkeypatch.setattr(state, "NOW_PLAYING", {"provider": "jellyfin"})
     settings_routes.update_settings(
@@ -167,11 +179,71 @@ def test_live_settings_apply_updates_mpv_and_jellyfin_tracks(monkeypatch) -> Non
     assert jf_audio_calls == ["es,en"]
     assert jf_sub_calls == [("fr,en", False)]
 
-    # 4. When Jellyfin has an explicit override, updating household audio_lang does not clobber it.
+    # 4. When Jellyfin has an explicit per-play stream index on NOW_PLAYING, patching
+    #    household audio_lang / sub_lang does not clobber that active play's track choice.
     jf_audio_calls.clear()
+    jf_sub_calls.clear()
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {
+            "provider": "jellyfin",
+            "jellyfin_audio_stream_index": "2",
+            "jellyfin_subtitle_stream_index": "5",
+        },
+    )
+    settings_routes.update_settings(
+        settings_routes.SettingsReq(audio_lang="de", sub_lang="es")
+    )
+    assert jf_audio_calls == []
+    assert jf_sub_calls == []
+
+    # 5. When Jellyfin has an explicit source override, updating household audio_lang does not clobber it.
+    jf_audio_calls.clear()
+    monkeypatch.setattr(state, "NOW_PLAYING", {"provider": "jellyfin"})
     stored["jellyfin_audio_lang"] = "ja"
     settings_routes.update_settings(settings_routes.SettingsReq(audio_lang="de"))
     assert jf_audio_calls == []
+
+
+def test_provider_transitions_do_not_leak_previous_now_playing_overrides(monkeypatch) -> None:
+    """Cold start and seamless replace must resolve language prefs from incoming provider, not stale NOW_PLAYING."""
+    mpv_set_calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        state,
+        "get_settings",
+        lambda: {
+            "audio_lang": "en",
+            "sub_lang": "en",
+            "jellyfin_audio_lang": "ja",
+            "jellyfin_sub_lang": "off",
+        },
+    )
+    # Outgoing NOW_PLAYING is still Jellyfin while the next direct stream starts loading.
+    monkeypatch.setattr(state, "get_now_playing", lambda: {"provider": "jellyfin"})
+    monkeypatch.setattr(player, "mpv_set", lambda k, v: mpv_set_calls.append((k, v)))
+    monkeypatch.setattr(player, "_configured_start_volume", lambda: 70)
+
+    # Simulate play_item setting _PENDING_LOAD_PROVIDER for an incoming direct stream ("other").
+    monkeypatch.setattr(player, "_ACTIVE_LANG_OVERRIDES", {})
+    monkeypatch.setattr(player, "_PENDING_LOAD_PROVIDER", "other")
+    monkeypatch.setattr(player, "_LAST_MPV_SUB_FORCED_OFF", True)
+    direct_args = player._build_mpv_args("https://cdn.example.com/video.mkv", None, mode="x11")
+    assert "--alang=en,eng" in direct_args
+    assert "--slang=en,eng" in direct_args
+    assert "--sid=no" not in direct_args
+
+    player._apply_startup_mpv_runtime_settings()
+    assert ("alang", "en,eng") in mpv_set_calls
+    assert ("slang", "en,eng") in mpv_set_calls
+    assert ("sid", "no") not in mpv_set_calls
+
+    # Seamless replace after a forced-off Jellyfin play resets sid="auto" for the new direct stream.
+    mpv_set_calls.clear()
+    monkeypatch.setattr(player, "_LAST_MPV_SUB_FORCED_OFF", True)
+    player._sync_mpv_language_preferences(provider="other", reset_when_unset=True)
+    assert ("sid", "auto") in mpv_set_calls
+    assert ("slang", "en,eng") in mpv_set_calls
 
 
 # ---------------------------------------------------------------------------
@@ -315,10 +387,35 @@ class _FakePlexClient:
     def __init__(self, metadata_record: dict) -> None:
         self._record = metadata_record
         self.calls: list[tuple[str, dict]] = []
+        self.allow_direct_play: bool = True
 
     def get(self, path: str, *, query: dict | None = None) -> dict:
-        self.calls.append((path, dict(query or {})))
+        q = dict(query or {})
+        self.calls.append((path, q))
         if path == plex_service.TRANSCODE_DECISION_PATH:
+            if self.allow_direct_play and int(q.get("directPlay") or 0) == 1:
+                return {
+                    "MediaContainer": {
+                        "directPlayDecisionCode": 1000,
+                        "Metadata": [
+                            {
+                                "Media": [
+                                    {
+                                        "Part": [
+                                            {
+                                                "decision": "directplay",
+                                                "Stream": [
+                                                    {"streamType": 1, "decision": "copy"},
+                                                    {"streamType": 2, "decision": "copy"},
+                                                ],
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ],
+                    }
+                }
             return {
                 "MediaContainer": {
                     "directPlayDecisionCode": 2000,
@@ -418,12 +515,14 @@ def _make_plex_catalog() -> tuple[plex_service.PlexCatalogService, plex_auth.Ple
     return plex_service.PlexCatalogService(_FakeAuth()), session, client
 
 
-def test_plex_auto_mode_inherits_priority_list_and_direct_mode_never_raises(monkeypatch) -> None:
+def test_plex_auto_mode_preserves_direct_play_and_persisted_queue_switch_to_direct(
+    monkeypatch,
+) -> None:
     catalog, session, client = _make_plex_catalog()
     item_id = catalog._reference(session, "item", "/library/metadata/10", "movie")
 
-    # 1. Auto mode: audio_lang="ja,es,en" picks Spanish (202) over English (201),
-    #    and sub_lang="fr,en,es" picks English (301) over Spanish (302).
+    # 1. Auto mode on a compatible container MUST keep directPlay=1 (no forced CPU transcode
+    #    or burned-in subtitles when household audio_lang/sub_lang match embedded streams!).
     settings = {
         "plex_playback_mode": "auto",
         "audio_lang": "ja,es,en",
@@ -433,35 +532,48 @@ def test_plex_auto_mode_inherits_priority_list_and_direct_mode_never_raises(monk
     monkeypatch.setattr(plex_service.video_profile, "get_profile", lambda: {"decode_profile": "direct"})
 
     durable_auto = catalog.durable_item(item_id)
+    assert "plex_audio_id" not in durable_auto
+    assert "plex_subtitle_id" not in durable_auto
     assert durable_auto["audio_language"] == "spa"
     assert durable_auto["subtitle_language"] == "eng"
-    assert durable_auto.get("plex_audio_id")
-    assert durable_auto.get("plex_subtitle_id")
 
-    resolved_auto = catalog.resolve_playback_item(durable_auto)
+    resolved_direct_auto = catalog.resolve_playback_item(durable_auto)
     decision_call = next(c for c in client.calls if c[0] == plex_service.TRANSCODE_DECISION_PATH)
-    assert decision_call[1]["audioStreamID"] == "202"
-    assert decision_call[1]["subtitleStreamID"] == "301"
-    assert resolved_auto["audio_language"] == "spa"
-    assert resolved_auto["subtitle_language"] == "eng"
+    assert decision_call[1]["directPlay"] == 1
+    assert "audioStreamID" not in decision_call[1]
+    assert decision_call[1]["subtitles"] == "none"
+    assert resolved_direct_auto["plex_stream_mode"] == "direct"
+    assert resolved_direct_auto["audio_language"] == "spa"
+    assert resolved_direct_auto["subtitle_language"] == "eng"
 
-    # 2. Direct mode: household preferences MUST NOT raise plex_track_requires_transcode,
-    #    MUST NOT set transcode-only plex_audio_id / plex_subtitle_id, and still record metadata.
+    # 2. When conversion IS required (e.g. Always transcode or server rejects direct play),
+    #    non-default matched stream IDs ARE attached in priority order, while matching the
+    #    already-default audio stream ("en" -> 201) omits a redundant audioStreamID.
+    client.calls.clear()
+    client.allow_direct_play = False
+    resolved_transcode = catalog.resolve_playback_item(durable_auto)
+    transcode_calls = [c for c in client.calls if c[0] == plex_service.TRANSCODE_DECISION_PATH]
+    assert transcode_calls[-1][1]["audioStreamID"] == "202"
+    assert transcode_calls[-1][1]["subtitleStreamID"] == "301"
+    assert resolved_transcode["plex_stream_mode"] == "transcode"
+
+    client.calls.clear()
+    settings["plex_playback_mode"] = "transcode"
+    settings["audio_lang"] = "en"
+    settings["sub_lang"] = "off"
+    resolved_default_audio = catalog.resolve_playback_item(durable_auto)
+    tc_default_call = next(c for c in client.calls if c[0] == plex_service.TRANSCODE_DECISION_PATH)
+    assert "audioStreamID" not in tc_default_call[1]
+    assert "subtitleStreamID" not in tc_default_call[1]
+    assert resolved_default_audio["subtitle_language"] == "off"
+
+    # 3. Persisting durable_auto through state._persistable_queue_item (and NOW_PLAYING)
+    #    then switching to direct mode must NEVER raise plex_track_requires_transcode,
+    #    whereas an explicit per-play audio_id still raises plex_track_requires_transcode.
     settings["plex_playback_mode"] = "direct"
-    durable_direct = catalog.durable_item(item_id)
-    assert "plex_audio_id" not in durable_direct
-    assert "plex_subtitle_id" not in durable_direct
-    assert durable_direct["audio_language"] == "spa"
-    assert durable_direct["subtitle_language"] == "eng"
-
-    resolved_direct = catalog.resolve_playback_item(durable_direct)
-    assert resolved_direct["plex_stream_mode"] == "direct"
-    assert resolved_direct["audio_language"] == "spa"
-    assert resolved_direct["subtitle_language"] == "eng"
-
-    # 3. Switching a queued auto-preferred item to direct mode also must not fail,
-    #    while an explicit per-play audio_id still raises plex_track_requires_transcode.
-    resolved_switched = catalog.resolve_playback_item(durable_auto)
+    persisted_roundtrip = state._persistable_queue_item(durable_auto)
+    assert persisted_roundtrip is not None
+    resolved_switched = catalog.resolve_playback_item(persisted_roundtrip)
     assert resolved_switched["plex_stream_mode"] == "direct"
 
     explicit_audio_ref = catalog._reference(session, "audio_track", "/library/streams/202", "audio")
@@ -470,7 +582,9 @@ def test_plex_auto_mode_inherits_priority_list_and_direct_mode_never_raises(monk
     assert exc_info.value.code == "plex_track_requires_transcode"
 
 
-def test_custom_plex_inherits_household_language_priority_and_sub_off(monkeypatch) -> None:
+def test_custom_plex_does_not_mutate_server_parts_on_auto_preferences_and_ranks_regional_tags(
+    monkeypatch,
+) -> None:
     puts: list[tuple[str, dict]] = []
     record = {
         "type": "movie",
@@ -486,9 +600,10 @@ def test_custom_plex_inherits_household_language_priority_and_sub_off(monkeypatc
                         "id": "77",
                         "key": "/library/parts/77/movie.mkv",
                         "Stream": [
-                            {"id": "201", "streamType": 2, "languageCode": "eng"},
-                            {"id": "202", "streamType": 2, "languageCode": "spa"},
-                            {"id": "301", "streamType": 3, "languageCode": "eng"},
+                            {"id": "201", "streamType": 2, "languageTag": "pt-PT", "languageCode": "por"},
+                            {"id": "202", "streamType": 2, "languageTag": "pt-BR", "languageCode": "por"},
+                            {"id": "301", "streamType": 3, "languageTag": "zh-Hans", "languageCode": "zho"},
+                            {"id": "302", "streamType": 3, "languageTag": "zh-Hant", "languageCode": "zho"},
                         ],
                     }
                 ],
@@ -512,14 +627,33 @@ def test_custom_plex_inherits_household_language_priority_and_sub_off(monkeypatc
     monkeypatch.setattr(
         state,
         "get_settings",
-        lambda: {"audio_lang": "ja,es,en", "sub_lang": "off"},
+        lambda: {"audio_lang": "pt-br", "sub_lang": "zh-hant"},
     )
 
+    # Automatic preferences must pick exact regional/script matches (pt-BR over pt-PT,
+    # zh-Hant over zh-Hans) WITHOUT issuing permanent PUT /library/parts/77 mutations!
     resolved = browse_service.resolve_custom_plex_playback_item(
         {"plex_item_id": "ms~p_custom~/library/metadata/10"}
     )
-    assert resolved["audio_language"] == "spa"
-    assert resolved["subtitle_language"] == "off"
+    assert resolved["plex_stream_mode"] == "direct"
+    assert puts == []
+    matched_audio = plex_service.PlexCatalogService._match_preferred_stream(
+        record["Media"][0]["Part"][0], ["pt-br"], stream_type=2
+    )
+    assert matched_audio is not None and matched_audio["id"] == "202"
+    matched_sub = plex_service.PlexCatalogService._match_preferred_stream(
+        record["Media"][0]["Part"][0], ["zh-hant"], stream_type=3
+    )
+    assert matched_sub is not None and matched_sub["id"] == "302"
+
+    # Explicit per-play audio_id / subtitle_id STILL updates /library/parts/77.
+    browse_service.resolve_custom_plex_playback_item(
+        {
+            "plex_item_id": "ms~p_custom~/library/metadata/10",
+            "plex_audio_id": "202",
+            "plex_subtitle_id": "off",
+        }
+    )
     assert puts == [
         ("PUT /library/parts/77", {"allParts": 1, "audioStreamID": "202", "subtitleStreamID": 0})
     ]

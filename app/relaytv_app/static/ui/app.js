@@ -3172,9 +3172,7 @@ async function geocodeWeatherCity(cityQuery){
     const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
       || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
       || null;
-    if (api && typeof api.getLocale === 'function') {
-      rawLang = api.getLocale();
-    } else if (api && typeof api.getUiLocale === 'function') {
+    if (api && typeof api.getUiLocale === 'function') {
       rawLang = api.getUiLocale();
     } else if (typeof document !== 'undefined' && document && document.documentElement && document.documentElement.lang) {
       rawLang = document.documentElement.lang;
@@ -4258,16 +4256,19 @@ function bindSettingsUi(){
     ytCookiesState.textContent = text || '';
   }
 
+  let __weatherGeocodeSeq = 0;
   if (weatherFindBtn) weatherFindBtn.onclick = async () => {
     const city = weatherCityInput?.value || '';
     if (!city.trim()) {
       setWeatherLocationMeta(_tt('settings.weather_enter_city', null, 'Enter a city to search.'));
       return;
     }
-    setWeatherLocationMeta('Looking up city…');
+    const reqSeq = ++__weatherGeocodeSeq;
+    setWeatherLocationMeta(_tt('settings.looking_up_city', null, 'Looking up city…'));
     const found = await geocodeWeatherCity(city);
+    if (reqSeq !== __weatherGeocodeSeq) return;
     if (!found) {
-      setWeatherLocationMeta('City not found. Try adding state/country.');
+      setWeatherLocationMeta(_tt('settings.city_not_found', null, 'City not found. Try adding state/country.'));
       return;
     }
     setWeatherLocation(found.location_name, found.latitude, found.longitude);
@@ -4740,6 +4741,7 @@ function bindSettingsUi(){
     const seerrRequestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
     const typedCity = weatherCityInput?.value || '';
     if (typedCity.trim() && typedCity.trim() !== WEATHER_LOCATION_STATE.location_name) {
+      ++__weatherGeocodeSeq;
       const found = await geocodeWeatherCity(typedCity);
       if (found) {
         setWeatherLocation(found.location_name, found.latitude, found.longitude);

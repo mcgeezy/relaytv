@@ -58,10 +58,10 @@ function makeSandbox({relaytvI18n = null, docLang = '', fetchImpl} = {}){
 
 test('geocodeWeatherCity sends primary language subtag for de, ja, pt-BR, and he/iw', async() => {
   const cases = [
-    [{getLocale: () => 'de-DE'}, 'München', 'de', {name: 'München', admin1: 'Bayern', country: 'Deutschland', latitude: 48.1374, longitude: 11.5755}],
+    [{getUiLocale: () => 'de-DE'}, 'München', 'de', {name: 'München', admin1: 'Bayern', country: 'Deutschland', latitude: 48.1374, longitude: 11.5755}],
     [{getUiLocale: () => 'ja'}, '東京', 'ja', {name: '東京都', country: '日本', latitude: 35.6895, longitude: 139.6917}],
     [{getUiLocale: () => 'pt-BR'}, 'São Paulo', 'pt', {name: 'São Paulo', admin1: 'São Paulo', country: 'Brasil', latitude: -23.5475, longitude: -46.6361}],
-    [{getLocale: () => 'iw-IL'}, 'ירושלים', 'he', {name: 'ירושלים', country: 'ישראל', latitude: 31.769, longitude: 35.2163}],
+    [{getUiLocale: () => 'iw-IL'}, 'ירושלים', 'he', {name: 'ירושלים', country: 'ישראל', latitude: 31.769, longitude: 35.2163}],
   ];
 
   for(const [i18nStub, query, expectedLang, hit] of cases){

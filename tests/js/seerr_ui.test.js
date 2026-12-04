@@ -257,14 +257,9 @@ test('seerr fetches append active UI language and reload on live locale change',
 
   let activeLocale = 'pt-BR';
   const localeListeners = [];
-  const windowListeners = new Map();
   state.context.window.RelayTVI18n = {
-    getLocale: () => activeLocale,
+    getUiLocale: () => activeLocale,
     onChange: fn => localeListeners.push(fn),
-  };
-  state.context.window.addEventListener = (type, fn) => {
-    if(!windowListeners.has(type)) windowListeners.set(type, []);
-    windowListeners.get(type).push(fn);
   };
 
   const urls = [];
@@ -325,11 +320,10 @@ test('seerr fetches append active UI language and reload on live locale change',
   assert.equal(urls.includes('/seerr/item/movie/101?language=es'), true);
   assert.equal(state.evaluate('__seerrDetailItem && __seerrDetailItem.title'), 'Duna');
 
-  // 3. Switching locale while shell is closed invalidates cached items via getUiLocale() too
-  delete state.context.window.RelayTVI18n.getLocale;
-  state.context.window.RelayTVI18n.getUiLocale = () => 'ja';
+  // 3. Switching locale while shell is closed invalidates cached items via RelayTVI18n.onChange
+  activeLocale = 'ja';
   state.evaluate('__seerrVisible = false;');
-  for(const fn of (windowListeners.get('relaytv:localechange') || [])) fn();
+  for(const listener of localeListeners) listener({locale: 'ja'});
   assert.equal(state.evaluate('__seerrItems.length'), 0);
   assert.equal(state.evaluate('__seerrDetailItem'), null);
   assert.equal(state.evaluate('_seerrBrowseUrl(1)'), '/seerr/requests?take=40&skip=0&filter=all&language=ja');

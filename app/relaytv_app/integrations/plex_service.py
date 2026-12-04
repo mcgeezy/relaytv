@@ -404,8 +404,6 @@ class PlexCatalogService:
                 "Plex track selection requires Automatic or Always transcode playback",
                 status_code=400,
             )
-        auto_audio_id = False
-        auto_subtitle_id = False
         matched_audio_lang = ""
         matched_subtitle_lang = ""
         if not selected_audio_id:
@@ -417,16 +415,6 @@ class PlexCatalogService:
             )
             if matched_audio is not None:
                 matched_audio_lang = self._stream_language_label(matched_audio)
-                if configured_mode != "direct":
-                    sid = str(matched_audio.get("id") or "").strip()
-                    if sid:
-                        selected_audio_id = self._reference(
-                            session,
-                            "audio_track",
-                            f"/library/streams/{sid}",
-                            "audio",
-                        )
-                        auto_audio_id = True
         if not selected_subtitle_id:
             sub_tags, sub_off = config.parse_media_lang_priority(
                 settings.get("sub_lang"), allow_off=True
@@ -439,16 +427,6 @@ class PlexCatalogService:
                 )
                 if matched_sub is not None:
                     matched_subtitle_lang = self._stream_language_label(matched_sub)
-                    if configured_mode != "direct":
-                        sid = str(matched_sub.get("id") or "").strip()
-                        if sid:
-                            selected_subtitle_id = self._reference(
-                                session,
-                                "subtitle_track",
-                                f"/library/streams/{sid}",
-                                "subtitle",
-                            )
-                            auto_subtitle_id = True
         durable = {
             "url": "https://plex.invalid/item",
             "provider": "plex",
@@ -458,9 +436,7 @@ class PlexCatalogService:
             "type": str(item.get("type") or ""),
             **({"plex_part_id": selected_part_id} if selected_part_id else {}),
             **({"plex_audio_id": selected_audio_id} if selected_audio_id else {}),
-            **({"plex_audio_auto": True} if auto_audio_id else {}),
             **({"plex_subtitle_id": selected_subtitle_id} if selected_subtitle_id else {}),
-            **({"plex_subtitle_auto": True} if auto_subtitle_id else {}),
             **({"audio_language": matched_audio_lang} if matched_audio_lang else {}),
             **({"subtitle_language": matched_subtitle_lang} if matched_subtitle_lang else {}),
             **({"thumbnail": item["poster_url"]} if item.get("poster_url") else {}),
@@ -517,20 +493,18 @@ class PlexCatalogService:
             max_bitrate = 0
         selected_audio = ""
         selected_subtitle = ""
+        auto_transcode_audio = ""
+        auto_transcode_subtitle = ""
         resolved_audio_lang = str(item.get("audio_language") or "").strip()
         resolved_subtitle_lang = str(item.get("subtitle_language") or "").strip()
-        if item.get("plex_audio_id") and not (
-            playback_mode == "direct" and bool(item.get("plex_audio_auto"))
-        ):
+        if item.get("plex_audio_id"):
             selected_audio = self._selected_stream_id(
                 session,
                 str(item["plex_audio_id"]),
                 part,
                 stream_type=2,
             )
-        if item.get("plex_subtitle_id") and not (
-            playback_mode == "direct" and bool(item.get("plex_subtitle_auto"))
-        ):
+        if item.get("plex_subtitle_id"):
             selected_subtitle = self._selected_stream_id(
                 session,
                 str(item["plex_subtitle_id"]),
@@ -543,16 +517,16 @@ class PlexCatalogService:
                 "Plex track selection requires Automatic or Always transcode playback",
                 status_code=400,
             )
-        if not selected_audio and not item.get("plex_audio_id"):
+        if not selected_audio:
             audio_tags, _ = config.parse_media_lang_priority(
                 settings.get("audio_lang"), allow_off=False
             )
             matched_audio = self._match_preferred_stream(part, audio_tags, stream_type=2)
             if matched_audio is not None:
                 resolved_audio_lang = self._stream_language_label(matched_audio)
-                if playback_mode != "direct":
-                    selected_audio = str(matched_audio.get("id") or "").strip()
-        if not selected_subtitle and not item.get("plex_subtitle_id"):
+                if not self._is_default_stream(part, matched_audio, stream_type=2):
+                    auto_transcode_audio = str(matched_audio.get("id") or "").strip()
+        if not selected_subtitle:
             sub_tags, sub_off = config.parse_media_lang_priority(
                 settings.get("sub_lang"), allow_off=True
             )
@@ -562,8 +536,7 @@ class PlexCatalogService:
                 matched_sub = self._match_preferred_stream(part, sub_tags, stream_type=3)
                 if matched_sub is not None:
                     resolved_subtitle_lang = self._stream_language_label(matched_sub)
-                    if playback_mode != "direct":
-                        selected_subtitle = str(matched_sub.get("id") or "").strip()
+                    auto_transcode_subtitle = str(matched_sub.get("id") or "").strip()
         stream_mode = "direct"
         stream_path = part_path
         stream_kind = "stream"
@@ -572,25 +545,49 @@ class PlexCatalogService:
             profile_requires_transcode = (
                 playback_mode == "auto" and self._profile_requires_transcode(media, part)
             )
+            can_attempt_direct_play = (
+                playback_mode == "auto"
+                and not selected_audio
+                and not selected_subtitle
+                and not profile_requires_transcode
+            )
+            # In auto mode, keep directPlay=1 when no explicit per-play track IDs were
+            # requested so compatible containers direct-play through mpv (which selects
+            # preferred embedded tracks via --alang/--slang without server transcoding or
+            # subtitle burn-in). Only attach automatic stream IDs when a transcode/remux
+            # session is actually used.
+            eff_audio = selected_audio or ("" if can_attempt_direct_play else auto_transcode_audio)
+            eff_sub = selected_subtitle or (
+                "" if can_attempt_direct_play else auto_transcode_subtitle
+            )
             decision_query = self._transcode_query(
                 reference["path"],
                 media_index=media_index,
                 part_index=part_index,
                 session_id=session_id,
                 start_pos=start_pos,
-                direct_play=(
-                    playback_mode == "auto"
-                    and not selected_audio
-                    and not selected_subtitle
-                    and not profile_requires_transcode
-                ),
+                direct_play=can_attempt_direct_play,
                 media=media,
                 max_bitrate=max_bitrate,
-                audio_stream_id=selected_audio,
-                subtitle_stream_id=selected_subtitle,
+                audio_stream_id=eff_audio,
+                subtitle_stream_id=eff_sub,
             )
             decision = self._playback_decision(session, decision_query)
             if decision != "direct":
+                if can_attempt_direct_play and (auto_transcode_audio or auto_transcode_subtitle):
+                    decision_query = self._transcode_query(
+                        reference["path"],
+                        media_index=media_index,
+                        part_index=part_index,
+                        session_id=session_id,
+                        start_pos=start_pos,
+                        direct_play=False,
+                        media=media,
+                        max_bitrate=max_bitrate,
+                        audio_stream_id=auto_transcode_audio,
+                        subtitle_stream_id=auto_transcode_subtitle,
+                    )
+                    decision = self._playback_decision(session, decision_query)
                 stream_mode = decision
                 stream_kind = "transcode_stream"
                 stream_path = f"{TRANSCODE_START_PATH}?{urllib.parse.urlencode(decision_query)}"
@@ -1221,6 +1218,37 @@ class PlexCatalogService:
         ).strip()
 
     @staticmethod
+    def _is_default_stream(
+        part: dict[str, Any],
+        target: dict[str, Any],
+        *,
+        stream_type: int,
+    ) -> bool:
+        streams = part.get("Stream") if isinstance(part.get("Stream"), list) else []
+        candidates = [
+            stream
+            for stream in streams
+            if isinstance(stream, dict)
+            and _integer(stream.get("streamType")) == stream_type
+            and re.fullmatch(r"\d+", str(stream.get("id") or "").strip()) is not None
+        ]
+        if not candidates:
+            return False
+        target_id = str(target.get("id") or "").strip()
+        selected_or_default = next(
+            (
+                stream
+                for stream in candidates
+                if bool(stream.get("selected")) or _integer(stream.get("default")) == 1
+            ),
+            candidates[0] if stream_type == 2 else None,
+        )
+        return bool(
+            selected_or_default is not None
+            and str(selected_or_default.get("id") or "").strip() == target_id
+        )
+
+    @staticmethod
     def _match_preferred_stream(
         part: dict[str, Any],
         pref_tags: list[str],
@@ -1240,11 +1268,23 @@ class PlexCatalogService:
         if not candidates:
             return None
         for pref_tag in pref_tags:
+            best_stream: dict[str, Any] | None = None
+            best_rank = 0
             for stream in candidates:
+                stream_rank = 0
                 for field_name in ("languageTag", "languageCode", "language"):
                     raw_lang = str(stream.get(field_name) or "").strip()
-                    if raw_lang and config.media_lang_matches(pref_tag, raw_lang):
-                        return stream
+                    if raw_lang:
+                        stream_rank = max(
+                            stream_rank, config.media_lang_match_rank(pref_tag, raw_lang)
+                        )
+                if stream_rank > best_rank:
+                    best_rank = stream_rank
+                    best_stream = stream
+                    if best_rank >= 3:
+                        return best_stream
+            if best_stream is not None:
+                return best_stream
         return None
 
     def _selected_stream_id(

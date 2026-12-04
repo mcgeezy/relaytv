@@ -164,7 +164,9 @@ def _parse_seerr_language(tag: object) -> str | None:
         idx += 1
 
     if lang == "zh":
-        if region == "HK":
+        if script == "Hans":
+            candidate = "zh-CN"
+        elif region == "HK":
             candidate = "zh-HK"
         elif script == "Hant" or region in {"TW", "MO"}:
             candidate = "zh-TW"
@@ -862,7 +864,8 @@ def _enrich_request_metadata(
     *,
     language: str | None = None,
 ) -> None:
-    normalized_lang = normalize_seerr_language(language)
+    has_explicit_lang = language is not None and bool(str(language).strip())
+    cache_lang = normalize_seerr_language(language) if has_explicit_lang else "__default__"
     targets: dict[tuple[str, str, int, str], list[dict[str, object]]] = {}
     misses: dict[tuple[str, str, int, str], tuple[str, int]] = {}
     for item in results:
@@ -870,7 +873,7 @@ def _enrich_request_metadata(
         media_id = _safe_int(item.get("media_id"))
         if kind is None or media_id <= 0:
             continue
-        key = (config.server_url, kind, media_id, normalized_lang)
+        key = (config.server_url, kind, media_id, cache_lang)
         targets.setdefault(key, []).append(item)
         cached = _request_metadata_cache_get(key)
         if cached is None:

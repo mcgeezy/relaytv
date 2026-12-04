@@ -299,13 +299,13 @@ def normalize_media_lang_list(value: object, *, allow_off: bool = False) -> str:
         return "off"
     tags: list[str] = []
     seen: set[str] = set()
+    saw_off = False
     for piece in re.split(r"[,;]+", raw):
         tok = piece.strip().replace("_", "-").lower()
         if not tok:
             continue
         if tok in _MEDIA_LANG_OFF_SPELLINGS:
-            if allow_off and not tags:
-                return "off"
+            saw_off = True
             continue
         if not _MEDIA_LANG_TAG_RE.fullmatch(tok):
             continue
@@ -315,6 +315,8 @@ def normalize_media_lang_list(value: object, *, allow_off: bool = False) -> str:
         tags.append(tok)
         if len(tags) >= _MEDIA_LANG_MAX_TAGS:
             break
+    if allow_off and saw_off and not tags:
+        return "off"
     return ",".join(tags)
 
 
@@ -328,6 +330,73 @@ def parse_media_lang_priority(
     if not normalized:
         return [], False
     return [tok for tok in normalized.split(",") if tok], False
+
+
+def _canonical_media_lang_parts(raw: object) -> tuple[str, str]:
+    """Return ``(canonical_base, subtag_suffix)`` for a single language tag/name."""
+    text = str(raw or "").strip().lower().replace("_", "-")
+    if not text:
+        return "", ""
+    if "," in text:
+        text = text.split(",", 1)[0].strip()
+    if not text:
+        return "", ""
+    if text in _MEDIA_LANG_NAME_TO_CODE:
+        text = _MEDIA_LANG_NAME_TO_CODE[text]
+    stem, _, rest = text.partition("-")
+    if stem in {"no", "nor", "nob", "nno", "nb", "nn"}:
+        base = "no"
+    elif stem in {"iw", "heb", "he"}:
+        base = "he"
+    else:
+        iso_eq = MEDIA_LANG_ISO_MAP.get(stem, ())
+        two_letter = next((code for code in (stem, *iso_eq) if len(code) == 2), "")
+        base = two_letter or stem
+    return base, rest
+
+
+def _chinese_script_group(suffix: str) -> str:
+    if not suffix:
+        return ""
+    parts = [p for p in suffix.split("-") if p]
+    if "hant" in parts:
+        return "hant"
+    if "hans" in parts:
+        return "hans"
+    if any(p in {"tw", "hk", "mo"} for p in parts):
+        return "hant"
+    if any(p in {"cn", "sg"} for p in parts):
+        return "hans"
+    return ""
+
+
+def media_lang_match_rank(pref_tag: str, candidate: object) -> int:
+    """Score how closely ``candidate`` matches ``pref_tag`` (0 = no match, 1..3 = best).
+
+    - ``3``: exact regional/script match (or both base-only, e.g. ``en`` == ``eng``)
+    - ``2``: generic base match against a regional tag (e.g. ``pt-br`` vs ``por``)
+    - ``1``: sibling regional fallback (e.g. ``pt-br`` vs ``pt-PT`` when no ``pt-BR`` exists)
+    - ``0``: unrelated language, or opposite Chinese script (``zh-hant`` vs ``zh-hans``)
+    """
+    p_base, p_rest = _canonical_media_lang_parts(pref_tag)
+    c_base, c_rest = _canonical_media_lang_parts(candidate)
+    if not p_base or not c_base or p_base != c_base:
+        return 0
+    if p_base == "zh":
+        p_zh = _chinese_script_group(p_rest)
+        c_zh = _chinese_script_group(c_rest)
+        if p_zh and c_zh:
+            if p_zh != c_zh:
+                return 0
+            return 3 if p_rest == c_rest else 2
+        if not p_zh and not c_zh:
+            return 3
+        return 1
+    if p_rest and c_rest:
+        return 3 if p_rest == c_rest else 1
+    if not p_rest and not c_rest:
+        return 3
+    return 2
 
 
 def media_lang_aliases(raw: object) -> set[str]:
@@ -360,9 +429,7 @@ def media_lang_aliases(raw: object) -> set[str]:
 
 def media_lang_matches(pref_tag: str, candidate: object) -> bool:
     """Return whether a single preference tag matches a track's language tag/name."""
-    p_aliases = media_lang_aliases(pref_tag)
-    c_aliases = media_lang_aliases(candidate)
-    return bool(p_aliases and c_aliases and p_aliases.intersection(c_aliases))
+    return media_lang_match_rank(pref_tag, candidate) > 0
 
 
 def server_port() -> int:

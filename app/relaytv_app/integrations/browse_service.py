@@ -2933,9 +2933,6 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
             part, audio_tags, stream_type=2
         )
         if matched_audio is not None:
-            matched_audio_id = str(matched_audio.get("id") or "").strip()
-            if matched_audio_id:
-                stream_select_query["audioStreamID"] = matched_audio_id
             selected_audio_lang = str(
                 matched_audio.get("languageCode")
                 or matched_audio.get("languageTag")
@@ -2972,16 +2969,12 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
             settings_snapshot.get("sub_lang"), allow_off=True
         )
         if sub_off:
-            stream_select_query["subtitleStreamID"] = 0
             selected_sub_lang = "off"
         elif sub_tags:
             matched_sub = plex_service.PlexCatalogService._match_preferred_stream(
                 part, sub_tags, stream_type=3
             )
             if matched_sub is not None:
-                matched_sub_id = str(matched_sub.get("id") or "").strip()
-                if matched_sub_id:
-                    stream_select_query["subtitleStreamID"] = matched_sub_id
                 selected_sub_lang = str(
                     matched_sub.get("languageCode")
                     or matched_sub.get("languageTag")

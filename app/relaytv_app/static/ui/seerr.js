@@ -258,11 +258,8 @@ function _seerrUiLanguage(){
     const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
       || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
       || null;
-    if (api) {
-      const raw = typeof api.getLocale === 'function'
-        ? api.getLocale()
-        : (typeof api.getUiLocale === 'function' ? api.getUiLocale() : '');
-      const trimmed = String(raw || '').trim();
+    if (api && typeof api.getUiLocale === 'function') {
+      const trimmed = String(api.getUiLocale() || '').trim();
       if (trimmed && trimmed.toLowerCase() !== 'auto') {
         return trimmed.toLowerCase() === 'x-pseudo' ? 'en' : trimmed;
       }
@@ -779,9 +776,6 @@ function bindSeerrUi(){
       if (typeof window !== 'undefined' && window) {
         if (window.RelayTVI18n && typeof window.RelayTVI18n.onChange === 'function') {
           window.RelayTVI18n.onChange(_seerrRerenderOnLocaleChange);
-        }
-        if (typeof window.addEventListener === 'function') {
-          window.addEventListener('relaytv:localechange', _seerrRerenderOnLocaleChange);
         }
       }
     } catch (_e) {}

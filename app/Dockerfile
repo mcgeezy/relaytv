@@ -55,7 +55,7 @@ RUN set -eux; \
     if [ "${RELAYTV_INSTALL_OPS_TOOLS}" = "1" ]; then \
       pkgs="$pkgs mesa-utils procps socat"; \
     fi; \
-    # Compact pan-CJK fallback (~2 MB) so Japanese/Chinese/Korean render out of the box. \
+    # Compact pan-CJK fallback (~2 MB download, ~7 MB installed) so CJK glyphs render out of the box. \
     if pkg_is_installable fonts-droid-fallback; then \
       pkgs="$pkgs fonts-droid-fallback"; \
     fi; \
