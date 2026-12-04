@@ -773,3 +773,26 @@ def test_catalog_cache_thread_safety_under_concurrent_workers() -> None:
         results = list(pool.map(_worker, range(64)))
 
     assert all(r and r != "MUTATED" and r != "common.close" for r in results)
+
+
+def test_hebrew_catalog_rtl_legacy_alias_and_plural_selection(monkeypatch) -> None:
+    i18n.clear_caches()
+    manifest = json.loads((LOCALES_DIR / "manifest.json").read_text(encoding="utf-8"))
+    he_entry = next(e for e in manifest["locales"] if e["code"] == "he")
+    assert he_entry["dir"] == "rtl" and he_entry["plural_rule"] == "he"
+    assert he_entry["native_name"] == "עברית"
+
+    # Legacy Android/Java codes resolve to he in negotiation and normalization.
+    supported = [e["code"] for e in manifest["locales"]]
+    assert i18n.normalize_locale("iw") == "he"
+    assert i18n.normalize_locale("iw-IL") == "he-IL"
+    assert i18n.negotiate_accept_language("iw-IL, en;q=0.5", supported) == "he"
+    assert i18n.is_rtl("he") is True and i18n.is_rtl("iw-IL") is True
+
+    # Real-catalog plural selection: one / two / other.
+    assert i18n.t("queue.count", locale="he", count=1) == "1 פריט"
+    assert i18n.t("queue.count", locale="he", count=2) == "2 פריטים"
+    assert i18n.t("queue.count", locale="he", count=5) == "5 פריטים"
+    he = json.loads((LOCALES_DIR / "he.json").read_text(encoding="utf-8"))
+    for stem in ("queue.count", "peers.item_count", "browse.iptv.channel_count"):
+        assert {f"{stem}_one", f"{stem}_two", f"{stem}_other"} <= set(he)

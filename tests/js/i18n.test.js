@@ -1430,3 +1430,25 @@ test('syncBrowseLaunchButtons, _uploadBadge, and renderIdlePanelSettings localiz
     [['split', 'dividido'], ['minimal', 'mínimo']],
   );
 });
+
+test('Hebrew: legacy iw alias, RTL, and one/two/other plurals', () => {
+  assert.equal(i18nModule.normalizeLocale('iw'), 'he');
+  assert.equal(i18nModule.normalizeLocale('iw-IL'), 'he-IL');
+
+  const heEnv = createFakeEnvironment({
+    bootstrap: {
+      locale: 'he',
+      dir: 'rtl',
+      messages: {
+        'queue.count_one': '{count} פריט',
+        'queue.count_two': '{count} פריטים (שני)',
+        'queue.count_other': '{count} פריטים',
+      },
+    },
+  });
+  assert.equal(heEnv.api.isRtl('he'), true);
+  assert.equal(heEnv.api.isRtl('iw-IL'), true);
+  assert.equal(heEnv.api.t('queue.count', { count: 1 }), '1 פריט');
+  assert.equal(heEnv.api.t('queue.count', { count: 2 }), '2 פריטים (שני)');
+  assert.equal(heEnv.api.t('queue.count', { count: 5 }), '5 פריטים');
+});

@@ -106,6 +106,21 @@ def test_idle_and_overlay_pages_inject_locale_dir_bootstrap_and_pass_node_check(
     assert rtl_overlay_boot["locale"] == "ar"
     assert rtl_overlay_boot["dir"] == "rtl"
 
+    # Hebrew is RTL too, and legacy Android "iw" resolves to "he".
+    for configured in ("he", "iw-IL"):
+        monkeypatch.setattr(
+            state,
+            "get_settings",
+            lambda configured=configured: {"locale": configured, "clock_format": "24h"},
+        )
+        for path in ("/idle", "/x11/overlay"):
+            page = client.get(path)
+            assert re.search(r'<html lang="he(-IL)?" dir="rtl">', page.text), (configured, path)
+            boot = _extract_bootstrap_json(_extract_inline_scripts(page.text)[0])
+            assert boot["locale"].split("-")[0] == "he"
+            assert boot["dir"] == "rtl"
+            assert boot["messages"]["tv.idle.status_idle"] == "במצב המתנה"
+
     # Pseudo-locale server first-paint localization when enabled
     monkeypatch.setenv("RELAYTV_I18N_PSEUDO", "1")
     monkeypatch.setattr(
@@ -1173,6 +1188,9 @@ def test_dockerfile_and_operator_docs_include_fonts_and_locale_controls() -> Non
     dockerfile = (REPO_ROOT / "app" / "Dockerfile").read_text(encoding="utf-8")
     assert "fonts-noto-core" in dockerfile
     assert "fonts-noto-color-emoji" in dockerfile
+    # Compact pan-CJK fallback ships in the stock image, guarded for release resilience.
+    assert 'pkg_is_installable fonts-droid-fallback' in dockerfile
+    assert 'pkgs="$pkgs fonts-droid-fallback"' in dockerfile
     assert "ARG RELAYTV_INSTALL_CJK_FONTS=0" in dockerfile
     assert 'if [ "${RELAYTV_INSTALL_CJK_FONTS}" = "1" ]' in dockerfile
     assert "fonts-noto-cjk" in dockerfile
