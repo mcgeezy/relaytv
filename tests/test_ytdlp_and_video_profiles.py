@@ -175,6 +175,8 @@ def test_rumble_browser_impersonation_dependency_is_bundled_and_declared() -> No
     assert requirement in dockerfile
     assert requirement in pyproject
     assert "`curl-cffi`" in notices
+    assert "opentelemetry-api<1.46" in dockerfile
+    assert "opentelemetry-api<1.46" in pyproject
 
 
 def test_compose_device_passthrough_lives_in_generated_override() -> None:

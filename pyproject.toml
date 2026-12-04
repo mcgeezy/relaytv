@@ -13,6 +13,10 @@ classifiers = [
 dependencies = [
   "cryptography>=43,<47",
   "fastapi>=0.115,<1",
+  # fastapi <= 0.165.1 calls opentelemetry._logs.get_logger() with positional
+  # arguments that opentelemetry-api 1.46.0 made keyword-only, crashing every
+  # ASGI request with TypeError until FastAPI ships a 1.46-compatible release.
+  "opentelemetry-api<1.46",
   "PyJWT>=2.9,<3",
   "python-multipart>=0.0.9,<1",
   "uvicorn[standard]>=0.30,<1",
