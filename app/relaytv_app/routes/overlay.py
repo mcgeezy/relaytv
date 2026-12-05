@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import threading
@@ -12,7 +13,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from .. import api_auth, i18n, playback_service, player, public_media, state, video_profile, x11_overlay
+from .. import api_auth, config, i18n, playback_service, player, public_media, state, url_boundary, video_profile, x11_overlay
 from ..debug import debug_log
 from ..realtime import OVERLAY_CHANNEL, realtime_hub
 from ..thumb_cache import attach_local_thumbnail, ensure_cached_sync, local_rel_path, thumb_id
@@ -109,19 +110,54 @@ def _overlay_allow_images() -> bool:
     return True
 
 
+def _toast_image_host_blocked(parsed: "url_boundary.ParsedUrl") -> bool:
+    host = parsed.hostname
+    if host in {"metadata.google.internal", "metadata"}:
+        return True
+    if url_boundary.is_forbidden_ip_literal(host):
+        return True
+    loopback = host == "localhost" or host.endswith(".localhost")
+    if not loopback:
+        try:
+            ip = ipaddress.ip_address(host.split("%", 1)[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            loopback = bool(ip.is_loopback or (mapped is not None and mapped.is_loopback))
+        except ValueError:
+            loopback = False
+    if loopback:
+        try:
+            own_port = int(config.server_port())
+        except Exception:
+            own_port = 8787
+        default_port = 443 if parsed.scheme == "https" else 80
+        return (parsed.port or default_port) != own_port
+    return False
+
+
 def _native_qt_toast_image_url(image_url: str | None) -> str | None:
     text = str(image_url or "").strip()
-    if not text:
+    if not text or any(ch in text for ch in ("\r", "\n", "\x00")):
+        return None
+    lowered = text.lower()
+    if lowered.startswith("data:image/"):
+        return text
+    if text.startswith("/") and not text.startswith("//"):
+        return text
+    parsed = url_boundary.parse_url(text)
+    if (
+        parsed is None
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or _toast_image_host_blocked(parsed)
+    ):
         return None
     prefers_native = _routes_seam(
         "_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast
     )
     if not prefers_native(text):
-        return text
-    lowered = text.lower()
-    if lowered.startswith("data:image/") or text.startswith("/"):
-        return text
-    if not lowered.startswith(("http://", "https://")):
+        # Web overlay: the TV browser fetches it; scheme/host filter already applied.
         return text
     try:
         item = {"thumbnail": text}
@@ -134,7 +170,8 @@ def _native_qt_toast_image_url(image_url: str | None) -> str | None:
             return local_rel_path(tid)
     except Exception:
         pass
-    return text
+    # Never hand a rejected external URL to a renderer (SSRF boundary).
+    return None
 
 
 def _overlay_debug_bg_css() -> str:
@@ -228,6 +265,20 @@ def _push_overlay_toast(
                     )
             except Exception:
                 pass
+    try:
+        if (
+            realtime_hub.subscriber_count(OVERLAY_CHANNEL) <= 0
+            and _routes_seam(
+                "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
+            )()
+            and not _routes_seam(
+                "_idle_dashboard_enabled_for_player", _idle_dashboard_enabled_for_player
+            )()
+            and not _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)()
+        ):
+            x11_overlay.start_overlay()
+    except Exception:
+        pass
     _routes_seam("_x11_overlay_push", _x11_overlay_push)(payload)
     return "overlay"
 
@@ -411,6 +462,19 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
         "_idle_visual_surface_enabled_for_player", _idle_visual_surface_enabled_for_player
     )
     if visual_surface_enabled_fn():
+        dashboard_enabled_fn = _routes_seam(
+            "_idle_dashboard_enabled_for_player", _idle_dashboard_enabled_for_player
+        )
+        try:
+            if (
+                not dashboard_enabled_fn()
+                and bool(getattr(player, "_qt_shell_running", lambda: False)())
+                and x11_overlay.overlay_enabled()
+                and x11_overlay.x11_session()
+            ):
+                playback_service.stop_all(restart_splash=False)
+        except Exception:
+            pass
         _routes_seam("_ensure_idle_dashboard_surface", _ensure_idle_dashboard_surface)()
         _routes_seam("_ensure_notification_surface", _ensure_notification_surface)(
             wait_for_subscriber=False

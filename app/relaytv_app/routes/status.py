@@ -201,7 +201,7 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
 
     ipc_demuxer_cache: dict[str, object] | None = None
 
-    def fill_from_mpv_ipc(*, force: bool = False) -> bool:
+    def fill_from_mpv_ipc(*, force: bool = False, preserve_source: bool = False) -> bool:
         nonlocal ipc_demuxer_cache
         if not force and not (bool(payload.get("playing")) or bool(payload.get("paused"))):
             return False
@@ -232,8 +232,9 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
             payload["paused"] = fallback_paused
             filled = True
         if filled:
-            payload["playback_telemetry_source"] = "mpv_ipc"
-            payload["playback_telemetry_freshness"] = "unknown"
+            if not (preserve_source and payload.get("playback_telemetry_source") == "qt_runtime"):
+                payload["playback_telemetry_source"] = "mpv_ipc"
+                payload["playback_telemetry_freshness"] = "unknown"
             payload["backend_ready"] = True
         return filled
 
@@ -313,12 +314,15 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
             "mpv_runtime_playback_started",
         )
     )
-    sample_detail = str(qt_runtime.get("mpv_runtime_sample_detail") or "").strip().lower()
     missing_runtime_fields = [field for field, _key in field_map if payload.get(field) is None]
-    if (bool(payload.get("playing")) or runtime_playing) and (
-        missing_runtime_fields or sample_detail.startswith("subprocess_runtime")
-    ):
-        fill_from_mpv_ipc(force=runtime_playing)
+    if (bool(payload.get("playing")) or runtime_playing) and bool(missing_runtime_fields):
+        qt_contributed = isinstance(runtime_paused, bool) or any(
+            qt_runtime.get(key) is not None for _field, key in field_map
+        )
+        fill_from_mpv_ipc(
+            force=runtime_playing,
+            preserve_source=bool(source == "qt_runtime" and qt_contributed),
+        )
     if runtime_playing and not closed_stop_hold and not natural_idle_clear_hold:
         payload["playing"] = True
         payload["state"] = "paused" if bool(payload.get("paused")) else "playing"
