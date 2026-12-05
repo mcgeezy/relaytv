@@ -74,17 +74,24 @@ git history.
   windowing/WebEngine composition, `QFileSystemWatcher` control wakeup,
   event-driven `libmpv` OpenGL frame callback, persistent cursor hiding, and
   WebEngine overlay watchdog paired with `qt_shell_engine.py`'s pure-Python
-  `LibMpvEngine`, `SubprocessMpvEngine` with idle option staging and canonical
-  runtime telemetry snapshots, `request_id`-deduped `QtRuntimeController`, and
-  live mpv log rotation), X11 click-through GTK/Qt WebEngine notification/idle
-  overlay fallback coordinated through `player.reconcile_idle_surfaces()`, and
-  X11 / Wayland display authority discovery and refresh.
-- `app/relaytv_app/video_profile.py`, `app/relaytv_app/ytdlp_format_policy.py`,
-  and `app/relaytv_app/ytdlp_update.py`: host GPU/Pi generation hardware decode
-  profiles, provider- and profile-aware `yt-dlp` format selection and fallback
-  policy, and the wake-coalesced, generation-stoppable persistent-volume
-  `yt-dlp` update worker coordinated with `container_entrypoint.py`'s atomic
-  `.ytdlp-current` / `.ytdlp-slots` slot promotion.
+  `LibMpvEngine`, `SubprocessMpvEngine` with idle option staging, safe default
+  `hwdec` (`auto-safe,v4l2m2m-copy`), and canonical runtime telemetry snapshots
+  including live `hwdec-current`, `request_id`-deduped `QtRuntimeController`,
+  and live mpv log rotation), X11 click-through GTK/Qt WebEngine
+  notification/idle overlay fallback coordinated through
+  `player.reconcile_idle_surfaces()`, and X11 / Wayland display authority
+  discovery and refresh.
+- `app/relaytv_app/host_topology.py`, `app/relaytv_app/video_profile.py`,
+  `app/relaytv_app/ytdlp_format_policy.py`, and `app/relaytv_app/ytdlp_update.py`:
+  pure-stdlib sysfs host/Pi/GPU/V4L2 topology and hotplug fingerprinting shared
+  with `container_entrypoint.py` (`host_topology.py`), single-flight cached
+  runtime-verified GPU/VAAPI (`vainfo`)/V4L2/`libdav1d` decode and EDID DRM
+  display capability profiles (`video_profile.py`), provider- and profile-aware
+  `yt-dlp` format selection and non-HW-AV1 fallback policy
+  (`ytdlp_format_policy.py`), and the wake-coalesced, generation-stoppable
+  persistent-volume `yt-dlp` update worker coordinated with
+  `container_entrypoint.py`'s atomic `.ytdlp-current` / `.ytdlp-slots` slot
+  promotion.
 - `app/relaytv_app/upload_store.py` and `app/relaytv_app/routes/uploads.py`:
   bounded local media upload storage, `schema_version`-stamped upload and
   progressive-ingest session metadata, range-capable playback serving, and
@@ -99,13 +106,14 @@ git history.
 - `app/relaytv_app/url_boundary.py`: shared URL validation, redirect policy, and
   connect-time DNS-rebinding / private-range SSRF guards across resolver, peer,
   thumbnail, and integration HTTP transports.
-- `app/relaytv_app/devices.py`: DRM connector, CEC adapter, and curated audio
-  output discovery (PipeWire, PulseAudio, and confirmed ALSA HDMI/analog/optical
-  sinks).
+- `app/relaytv_app/devices.py`: single-flight, sysfs-hotplug-invalidated DRM
+  connector (`HDMI`, `DP`/`DisplayPort`, `eDP`, `DSI`, `LVDS`, `DVI`), CEC
+  adapter, and curated audio output discovery (PipeWire, PulseAudio, and
+  confirmed ALSA HDMI/analog/optical sinks).
 - `app/relaytv_app/device_identity.py`: this install's stable identity —
   `device_id` (persisted outside `settings.json` so it survives a settings
-  reset), display name, LAN address, and the identity payload advertised to
-  peers and over mDNS.
+  reset), display name, TTL-cached and offline-VLAN-resilient LAN address, and
+  the identity payload advertised to peers and over mDNS.
 - `app/relaytv_app/realtime.py`: versioned realtime protocol primitives and the
   process-local publication hub. Producers publish transport-neutral events;
   the hub performs thread-to-event-loop handoff, bounded delivery, snapshot

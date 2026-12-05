@@ -14,14 +14,18 @@ from .. import (
     state,
     upload_store,
     url_boundary,
+    video_profile,
     ytdlp_update,
 )
 from ..config import (
     JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES,
     SEERR_REQUEST_MODES,
+    normalize_drm_connector,
+    normalize_drm_mode,
     normalize_jellyfin_cast_watch_attribution,
     normalize_media_lang_list,
     normalize_seerr_request_mode,
+    normalize_video_mode,
     runtime_config,
 )
 from ..debug import get_logger
@@ -129,6 +133,9 @@ def _settings_for_client(raw: dict | None) -> dict:
     out["seerr_shared_requests_enabled"] = request_mode == "shared_admin"
     out["locale"] = i18n.normalize_locale_setting(out.get("locale"))
     out["clock_format"] = i18n.normalize_clock_format(out.get("clock_format"))
+    out["video_mode"] = normalize_video_mode(out.get("video_mode"), strict=False)
+    out["drm_connector"] = normalize_drm_connector(out.get("drm_connector"), strict=False)
+    out["drm_mode"] = normalize_drm_mode(out.get("drm_mode"), strict=False)
     out["audio_lang"] = normalize_media_lang_list(out.get("audio_lang"), allow_off=False)
     out["sub_lang"] = normalize_media_lang_list(out.get("sub_lang"), allow_off=True)
     out["jellyfin_audio_lang"] = normalize_media_lang_list(
@@ -599,6 +606,23 @@ def _update_settings(req: SettingsReq):
         patch["locale"] = i18n.normalize_locale_setting(patch.get("locale"))
     if "clock_format" in requested_keys:
         patch["clock_format"] = i18n.normalize_clock_format(patch.get("clock_format"))
+    if "video_mode" in requested_keys and patch.get("video_mode") is not None:
+        try:
+            patch["video_mode"] = normalize_video_mode(patch.get("video_mode"), strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    if "drm_connector" in requested_keys and patch.get("drm_connector") is not None:
+        try:
+            patch["drm_connector"] = normalize_drm_connector(
+                patch.get("drm_connector"), strict=True
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    if "drm_mode" in requested_keys and patch.get("drm_mode") is not None:
+        try:
+            patch["drm_mode"] = normalize_drm_mode(patch.get("drm_mode"), strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
     if "audio_lang" in requested_keys:
         patch["audio_lang"] = normalize_media_lang_list(patch.get("audio_lang"), allow_off=False)
     if "sub_lang" in requested_keys:
@@ -683,7 +707,9 @@ def _update_settings(req: SettingsReq):
         else:
             runtime_config.set_value("MPV_AUDIO_DEVICE", configured_audio)
     if "video_mode" in requested_keys and updated.get("video_mode") is not None:
-        runtime_config.set_value("RELAYTV_VIDEO_MODE", str(updated.get("video_mode") or "auto"))
+        runtime_config.set_value(
+            "RELAYTV_VIDEO_MODE", normalize_video_mode(updated.get("video_mode"), strict=False)
+        )
     if "device_name" in requested_keys and updated.get("device_name") is not None:
         clean_name = str(updated.get("device_name") or "RelayTV")
         runtime_config.set_value("RELAYTV_DEVICE_NAME", clean_name)
@@ -698,7 +724,32 @@ def _update_settings(req: SettingsReq):
             "RELAYTV_CLOCK_FORMAT", i18n.normalize_clock_format(updated.get("clock_format"))
         )
     if "drm_connector" in requested_keys and updated.get("drm_connector") is not None:
-        runtime_config.set_value("RELAYTV_DRM_CONNECTOR", str(updated.get("drm_connector") or ""))
+        runtime_config.set_value(
+            "RELAYTV_DRM_CONNECTOR",
+            normalize_drm_connector(updated.get("drm_connector"), strict=False),
+        )
+    if "drm_mode" in requested_keys and updated.get("drm_mode") is not None:
+        runtime_config.set_value(
+            "RELAYTV_DRM_MODE",
+            normalize_drm_mode(updated.get("drm_mode"), strict=False),
+        )
+    if "drm_connector" in requested_keys or "drm_mode" in requested_keys:
+        for mod in (video_profile, devices):
+            inv = getattr(mod, "invalidate_cache", None)
+            if callable(inv):
+                try:
+                    inv()
+                except Exception:
+                    pass
+        if not callable(getattr(video_profile, "invalidate_cache", None)) and hasattr(
+            video_profile, "_CACHE_LOCK"
+        ):
+            try:
+                with video_profile._CACHE_LOCK:
+                    video_profile._CACHE_PROFILE = None
+                    video_profile._CACHE_TS = 0.0
+            except Exception:
+                pass
     if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
         runtime_config.set_value(
             "RELAYTV_AUDIO_LANG",
@@ -869,11 +920,15 @@ def _update_settings(req: SettingsReq):
         if key not in live_applied
     )
     playing_now = bool(player.is_playing())
-    if (not apply_now) and playing_now:
+    live_runtime_ready = playing_now or bool(
+        getattr(player, "can_apply_live_runtime_settings", lambda: False)()
+    )
+    if (not apply_now) and live_runtime_ready:
         try:
             if "volume" in requested_keys and updated.get("volume") is not None:
                 v = max(0.0, min(200.0, float(updated.get("volume"))))
                 player.mpv_set("volume", v)
+                getattr(player, "note_settings_volume_synced", lambda _v: None)(v)
                 live_applied.append("volume")
         except Exception:
             live_apply_failed.append("volume")
@@ -890,9 +945,13 @@ def _update_settings(req: SettingsReq):
                     except Exception:
                         cur_audio = ""
                 player.mpv_set("audio-device", (cur_audio or "auto"))
+                getattr(player, "note_settings_audio_synced", lambda _s=None, _d="": None)(
+                    updated, (cur_audio or "auto")
+                )
                 live_applied.append("audio_device")
         except Exception:
             live_apply_failed.append("audio_device")
+    if (not apply_now) and playing_now:
         cur_now = getattr(state, "NOW_PLAYING", None)
         is_jf_now = isinstance(cur_now, dict) and str(
             cur_now.get("provider") or ""

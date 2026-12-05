@@ -1254,6 +1254,11 @@ def native_auto_transcode_guard_active(*, profile: dict | None = None) -> bool:
     decode_profile = str(vp.get("decode_profile") or "").strip().lower()
     if decode_profile in ("intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"):
         return False
+    if decode_profile == "vaapi_generic" and (
+        bool(vp.get("vaapi_hevc_10bit"))
+        or str(vp.get("gpu_vendor") or "").strip().lower() == "amd"
+    ):
+        return False
     if decode_profile in ("software", "arm_safe", "vaapi_generic", "vulkan_generic"):
         return True
     # Unknown native profile stays conservative.
@@ -1327,6 +1332,11 @@ def auto_prefers_transcode(
 
     decode_profile = str(vp.get("decode_profile") or "").strip().lower()
     av1_allowed = bool(vp.get("av1_allowed"))
+    raw_pi_gen = vp.get("pi_generation")
+    try:
+        pi_gen = int(raw_pi_gen) if raw_pi_gen is not None else None
+    except Exception:
+        pi_gen = None
     try:
         display_cap_height = int(vp.get("display_cap_height") or 0)
     except Exception:
@@ -1334,26 +1344,34 @@ def auto_prefers_transcode(
 
     if codec in ("av1", "av01") and not av1_allowed:
         return True, "av1_not_allowed"
+    if codec in ("av1", "av01") and height > 1080 and vp.get("av1_hwdec") is False:
+        return True, "av1_software_high_res"
     if display_cap_height > 0 and height > 0 and height > display_cap_height:
         return True, "exceeds_display_cap"
     if decode_profile in ("software", "arm_safe"):
-        if codec in ("hevc", "h265", "av1", "vp9") and height >= 1080:
-            return True, "software_decode_high_cost"
-        if bit_depth > 8 and codec in ("hevc", "h265", "av1"):
-            return True, "software_decode_10bit"
+        if decode_profile == "arm_safe" and pi_gen == 5:
+            if codec in ("hevc", "h265", "av1", "av01", "vp9") and height > 1080:
+                return True, "software_decode_high_cost"
+        else:
+            if codec in ("hevc", "h265", "av1", "av01", "vp9") and height >= 1080:
+                return True, "software_decode_high_cost"
+            if bit_depth > 8 and codec in ("hevc", "h265", "av1", "av01"):
+                return True, "software_decode_10bit"
         if bitrate > 25_000_000:
             return True, "software_decode_high_bitrate"
-    if (
-        codec in ("hevc", "h265")
-        and bit_depth > 8
-        and decode_profile
-        not in (
-            "intel_amd64_qsv",
-            "intel_amd64_vaapi",
-            "nvidia_cuda",
+    if codec in ("hevc", "h265") and bit_depth > 8:
+        hevc_10bit_ok = (
+            decode_profile
+            in (
+                "intel_amd64_qsv",
+                "intel_amd64_vaapi",
+                "nvidia_cuda",
+            )
+            or bool(vp.get("vaapi_hevc_10bit")) is True
+            or (decode_profile == "arm_safe" and pi_gen == 5 and height <= 1080)
         )
-    ):
-        return True, "limited_hevc_10bit_support"
+        if not hevc_10bit_ok:
+            return True, "limited_hevc_10bit_support"
     return False, "direct_ok"
 
 

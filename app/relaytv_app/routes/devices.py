@@ -8,5 +8,5 @@ router = APIRouter()
 
 
 @router.get("/devices")
-def get_devices():
-    return devices.discover()
+def get_devices(refresh: bool = False):
+    return devices.discover(force_refresh=bool(refresh))

@@ -25,9 +25,12 @@ from .player import (
 from .x11_overlay import start_overlay as start_x11_overlay, stop_overlay as stop_x11_overlay
 from . import api_auth
 from .config import (
+    normalize_drm_connector,
+    normalize_drm_mode,
     normalize_jellyfin_cast_watch_attribution,
     normalize_media_lang_list,
     normalize_seerr_request_mode,
+    normalize_video_mode,
     runtime_config,
 )
 from .i18n import normalize_clock_format, normalize_locale_setting
@@ -104,11 +107,17 @@ def create_app(*, testing: bool = False) -> FastAPI:
         if "video_mode" in s and s.get("video_mode") is not None:
             runtime_config.set_value(
                 "RELAYTV_VIDEO_MODE",
-                str(s.get("video_mode") or "auto").strip().lower() or "auto",
+                normalize_video_mode(s.get("video_mode"), strict=False),
             )
         if "drm_connector" in s and s.get("drm_connector") is not None:
             runtime_config.set_value(
-                "RELAYTV_DRM_CONNECTOR", str(s.get("drm_connector") or "").strip()
+                "RELAYTV_DRM_CONNECTOR",
+                normalize_drm_connector(s.get("drm_connector"), strict=False),
+            )
+        if "drm_mode" in s and s.get("drm_mode") is not None:
+            runtime_config.set_value(
+                "RELAYTV_DRM_MODE",
+                normalize_drm_mode(s.get("drm_mode"), strict=False),
             )
         if "audio_lang" in s and s.get("audio_lang") is not None:
             runtime_config.set_value(

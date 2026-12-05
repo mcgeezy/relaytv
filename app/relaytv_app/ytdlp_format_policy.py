@@ -105,11 +105,23 @@ def _av1_allowed(profile: dict[str, Any] | None) -> bool:
     return False
 
 
+def _av1_hwdec(profile: dict[str, Any] | None) -> bool | None:
+    if isinstance(profile, dict) and "av1_hwdec" in profile and profile.get("av1_hwdec") is not None:
+        return bool(profile.get("av1_hwdec"))
+    return None
+
+
 def _arm_default_quality_cap() -> int:
     return _parse_cap(os.getenv("RELAYTV_ARM_DEFAULT_QUALITY")) or 1080
 
 
-def _auto_provider_format(provider: str, cap: int, *, av1_allowed: bool) -> str:
+def _auto_provider_format(
+    provider: str,
+    cap: int,
+    *,
+    av1_allowed: bool,
+    av1_hwdec: bool | None = None,
+) -> str:
     p = str(provider or "other").strip().lower() or "other"
     if p == "rumble":
         # Rumble HLS manifests have shown that plain `best[...]` can still pick
@@ -120,8 +132,18 @@ def _auto_provider_format(provider: str, cap: int, *, av1_allowed: bool) -> str:
         )
     if p in ("twitch", "tiktok", "bitchute"):
         return f"best[height<={cap}][fps<=60]/best"
-    vcodec = "" if av1_allowed else "[vcodec!*=av01]"
-    return f"bestvideo{vcodec}[height<={cap}][fps<=60]+bestaudio/best{vcodec}[height<={cap}]/best"
+    if not av1_allowed:
+        return (
+            f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio"
+            f"/best[vcodec!*=av01][height<={cap}]/best"
+        )
+    if av1_hwdec is False and cap > 1080:
+        return (
+            f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio"
+            f"/bestvideo[height<=1080][fps<=60]+bestaudio"
+            f"/best[vcodec!*=av01][height<={cap}]/best"
+        )
+    return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 
 
 def youtube_progressive_startup_format(
@@ -224,5 +246,10 @@ def effective_ytdlp_format(
     if mode == "manual" and explicit:
         return _arm_safe_if_needed(explicit, mode=mode, cap=cap)
 
-    out = _auto_provider_format(provider, cap, av1_allowed=_av1_allowed(profile))
+    out = _auto_provider_format(
+        provider,
+        cap,
+        av1_allowed=_av1_allowed(profile),
+        av1_hwdec=_av1_hwdec(profile),
+    )
     return _arm_safe_if_needed(out, mode=mode, cap=cap)

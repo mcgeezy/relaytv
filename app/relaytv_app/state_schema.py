@@ -19,6 +19,11 @@ import tempfile
 import time
 from typing import Any, Callable
 
+from .config import (
+    normalize_drm_connector,
+    normalize_drm_mode,
+    normalize_video_mode,
+)
 from .debug import get_logger
 
 
@@ -41,6 +46,12 @@ CURRENT_SCHEMA_VERSIONS: dict[str, int] = {
 }
 
 MAX_CORRUPT_QUARANTINE_FILES = 3
+
+DEFAULT_VIDEO_SETTINGS: dict[str, str] = {
+    "video_mode": "auto",
+    "drm_connector": "",
+    "drm_mode": "",
+}
 
 _SESSION_TOP_LEVEL_KEYS = frozenset(
     {
@@ -243,6 +254,16 @@ def migrate_settings_v0_to_v1(raw: Any) -> dict[str, Any]:
             if bool(settings_body.get("seerr_shared_requests_enabled"))
             else "disabled"
         )
+    if "video_mode" in settings_body and settings_body.get("video_mode") is not None:
+        settings_body["video_mode"] = normalize_video_mode(
+            settings_body.get("video_mode"), strict=False
+        )
+    if "drm_connector" in settings_body and settings_body.get("drm_connector") is not None:
+        settings_body["drm_connector"] = normalize_drm_connector(
+            settings_body.get("drm_connector"), strict=False
+        )
+    if "drm_mode" in settings_body and settings_body.get("drm_mode") is not None:
+        settings_body["drm_mode"] = normalize_drm_mode(settings_body.get("drm_mode"), strict=False)
 
     return wrap_settings_envelope(settings_body)
 
@@ -304,10 +325,26 @@ def _extract_payload(store: str, doc: dict[str, Any], *, forward_version: bool) 
         if non_version_keys == ["settings"]:
             body = doc.get("settings")
             if isinstance(body, dict):
-                return dict(body)
-            if not forward_version:
+                out_settings = dict(body)
+            elif not forward_version:
                 raise StateSchemaError("v1 settings envelope has non-dict 'settings'")
-        return {k: v for k, v in doc.items() if k != "schema_version"}
+            else:
+                out_settings = {}
+        else:
+            out_settings = {k: v for k, v in doc.items() if k != "schema_version"}
+        if "video_mode" in out_settings and out_settings.get("video_mode") is not None:
+            out_settings["video_mode"] = normalize_video_mode(
+                out_settings.get("video_mode"), strict=False
+            )
+        if "drm_connector" in out_settings and out_settings.get("drm_connector") is not None:
+            out_settings["drm_connector"] = normalize_drm_connector(
+                out_settings.get("drm_connector"), strict=False
+            )
+        if "drm_mode" in out_settings and out_settings.get("drm_mode") is not None:
+            out_settings["drm_mode"] = normalize_drm_mode(
+                out_settings.get("drm_mode"), strict=False
+            )
+        return out_settings
 
     if store in ("upload_meta", "upload_session"):
         return {k: v for k, v in doc.items() if k != "schema_version"}
