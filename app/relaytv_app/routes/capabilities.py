@@ -564,6 +564,9 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
         "native_qt_mpv_runtime_current_ao": str(
             qt_runtime_telemetry.get("mpv_runtime_current_ao") or ""
         ),
+        "native_qt_mpv_runtime_hwdec_current": str(
+            qt_runtime_telemetry.get("mpv_runtime_hwdec_current") or ""
+        ),
         "native_qt_mpv_runtime_aid": qt_runtime_telemetry.get("mpv_runtime_aid"),
         "native_qt_mpv_runtime_demuxer_cache_state": qt_runtime_telemetry.get(
             "mpv_runtime_demuxer_cache_state"
@@ -596,6 +599,13 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
         "display_cap_height": profile.get("display_cap_height"),
         "decode_profile": profile.get("decode_profile"),
         "av1_allowed": bool(profile.get("av1_allowed")),
+        "av1_hwdec": bool(profile.get("av1_hwdec")),
+        "gpu_vendor": str(profile.get("gpu_vendor") or ""),
+        "hwdec_current": str(
+            qt_runtime_telemetry.get("mpv_runtime_hwdec_current")
+            or getattr(player, "current_hwdec", lambda: "")()
+            or ""
+        ),
     }
 
 

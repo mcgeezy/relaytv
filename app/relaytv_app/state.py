@@ -9,10 +9,13 @@ import tempfile
 import uuid
 from .config import (
     env_bool as _env_bool,
+    normalize_drm_connector as _normalize_drm_connector,
+    normalize_drm_mode as _normalize_drm_mode,
     normalize_jellyfin_cast_watch_attribution as _normalize_jellyfin_cast_watch_attribution,
     normalize_media_lang_list as _normalize_media_lang_list,
     normalize_optional_positive_int as _normalize_optional_positive_int,
     normalize_seerr_request_mode as _normalize_seerr_request_mode,
+    normalize_video_mode as _normalize_video_mode,
     seerr_settings_from_env,
 )
 from .i18n import (
@@ -1654,8 +1657,9 @@ def _default_settings() -> dict:
         "device_name": device_name,
         "locale": _normalize_locale(os.getenv("RELAYTV_LOCALE")),
         "clock_format": _normalize_clock_format(os.getenv("RELAYTV_CLOCK_FORMAT")),
-        "video_mode": (os.getenv("RELAYTV_VIDEO_MODE", "auto") or "auto").strip().lower(),
-        "drm_connector": (os.getenv("RELAYTV_DRM_CONNECTOR") or "").strip(),
+        "video_mode": _normalize_video_mode(os.getenv("RELAYTV_VIDEO_MODE", "auto"), strict=False),
+        "drm_connector": _normalize_drm_connector(os.getenv("RELAYTV_DRM_CONNECTOR"), strict=False),
+        "drm_mode": _normalize_drm_mode(os.getenv("RELAYTV_DRM_MODE"), strict=False),
         # Empty means "auto-detect" at playback time.
         "audio_device": "",
         "quality_mode": quality_mode,
@@ -1741,6 +1745,11 @@ def load_settings() -> None:
             )
     defaults["locale"] = _normalize_locale(defaults.get("locale"))
     defaults["clock_format"] = _normalize_clock_format(defaults.get("clock_format"))
+    defaults["video_mode"] = _normalize_video_mode(defaults.get("video_mode"), strict=False)
+    defaults["drm_connector"] = _normalize_drm_connector(
+        defaults.get("drm_connector"), strict=False
+    )
+    defaults["drm_mode"] = _normalize_drm_mode(defaults.get("drm_mode"), strict=False)
     defaults["ytdlp_format"] = _normalize_ytdlp_format(defaults.get("ytdlp_format"))
     defaults["quality_mode"] = _normalize_quality_mode(defaults.get("quality_mode"))
     defaults["quality_cap"] = _normalize_quality_cap(defaults.get("quality_cap"))
@@ -1822,6 +1831,7 @@ def update_settings(patch: dict) -> dict:
         "clock_format",
         "video_mode",
         "drm_connector",
+        "drm_mode",
         "audio_device",
         "quality_mode",
         "quality_cap",
@@ -1879,6 +1889,12 @@ def update_settings(patch: dict) -> dict:
         clean["locale"] = _normalize_locale(clean.get("locale"))
     if "clock_format" in clean:
         clean["clock_format"] = _normalize_clock_format(clean.get("clock_format"))
+    if "video_mode" in clean:
+        clean["video_mode"] = _normalize_video_mode(clean.get("video_mode"), strict=False)
+    if "drm_connector" in clean:
+        clean["drm_connector"] = _normalize_drm_connector(clean.get("drm_connector"), strict=False)
+    if "drm_mode" in clean:
+        clean["drm_mode"] = _normalize_drm_mode(clean.get("drm_mode"), strict=False)
     if "ytdlp_format" in clean:
         clean["ytdlp_format"] = _normalize_ytdlp_format(clean.get("ytdlp_format"))
     if "quality_mode" in clean:

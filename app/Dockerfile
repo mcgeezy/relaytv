@@ -46,6 +46,18 @@ RUN set -eux; \
     else \
       pkgs="$pkgs libgles2"; \
     fi; \
+    if pkg_is_installable intel-media-va-driver; then \
+      pkgs="$pkgs intel-media-va-driver"; \
+    fi; \
+    if pkg_is_installable i965-va-driver; then \
+      pkgs="$pkgs i965-va-driver"; \
+    fi; \
+    if pkg_is_installable libvpl2; then \
+      pkgs="$pkgs libvpl2"; \
+    fi; \
+    if pkg_is_installable vainfo; then \
+      pkgs="$pkgs vainfo"; \
+    fi; \
     if [ "${RELAYTV_INSTALL_NODE}" = "1" ]; then \
       pkgs="$pkgs nodejs"; \
     fi; \

@@ -189,7 +189,7 @@ detect_pi_generation() {
   local model="$1"
   local model_lc
   model_lc="$(printf "%s" "$model" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$model_lc" =~ raspberry[[:space:]]pi[[:space:]]5([[:space:]]|$) ]]; then
+  if [[ "$model_lc" =~ raspberry[[:space:]]pi[[:space:]]5([[:space:]]|$) || "$model_lc" =~ compute[[:space:]]module[[:space:]]5([[:space:]]|$) || "$model_lc" == *"pi 500"* ]]; then
     printf "5"
   elif [[ "$model_lc" =~ raspberry[[:space:]]pi[[:space:]]4([[:space:]]|$) || "$model_lc" =~ compute[[:space:]]module[[:space:]]4([[:space:]]|$) || "$model_lc" == *"pi 400"* ]]; then
     printf "4"

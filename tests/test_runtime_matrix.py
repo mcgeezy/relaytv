@@ -17,6 +17,7 @@ hermetic: the backend default path probes display sockets on the host and
 is covered separately by the explicit-override tests below.
 """
 
+import inspect
 import re
 import sys
 from pathlib import Path
@@ -44,6 +45,7 @@ _MATRIX_ENV_VARS = (
     "RELAYTV_QT_SHELL_MODULE",
     "QT_QPA_PLATFORM",
     "RELAYTV_VIDEO_PROFILE_ALLOW_AV1",
+    "RELAYTV_PI_GENERATION",
 )
 
 
@@ -149,7 +151,7 @@ RUNTIME_PROFILE_MATRIX = [
     },
     {
         "profile": "raspi-wayland-native-qt-embed",
-        "description": "Raspberry Pi, Wayland session via xcb QPA, native Qt embedded with GLES mpv args",
+        "description": "Raspberry Pi 5, Wayland session via xcb QPA, native Qt embedded with GLES mpv args",
         "env": {
             "RELAYTV_MODE": "wayland",
             "RELAYTV_HOST_SESSION_TYPE": "wayland",
@@ -158,6 +160,30 @@ RUNTIME_PROFILE_MATRIX = [
         },
         "host": {"machine": "aarch64", "model": "Raspberry Pi 5 Model B Rev 1.0", "has_dri": True},
         "decode": {"hwaccels": ["drm"], "av1_paths": ["libdav1d"]},
+        "expected": {
+            "host_profile": "raspi",
+            "entrypoint_defaults": {
+                "RELAYTV_QT_RUNTIME_MODE": "embed",
+                "RELAYTV_QT_SHELL_MPV_ARGS": "--gpu-api=opengl --opengl-es=yes",
+            },
+            "qt_backend_enabled": True,
+            "qt_runtime_mode_configured": "embed",
+            "qt_runtime_mode_effective": "embed",
+            "decode_profile": "arm_safe",
+            "av1_allowed": True,
+        },
+    },
+    {
+        "profile": "raspi4-wayland-native-qt-embed",
+        "description": "Raspberry Pi 4, Wayland session via xcb QPA, native Qt embedded with GLES mpv args and AV1 disabled",
+        "env": {
+            "RELAYTV_MODE": "wayland",
+            "RELAYTV_HOST_SESSION_TYPE": "wayland",
+            "RELAYTV_PLAYER_BACKEND": "qt",
+            "QT_QPA_PLATFORM": "xcb",
+        },
+        "host": {"machine": "aarch64", "model": "Raspberry Pi 4 Model B Rev 1.4", "has_dri": True},
+        "decode": {"hwaccels": ["v4l2m2m", "drm"], "av1_paths": ["libdav1d"]},
         "expected": {
             "host_profile": "raspi",
             "entrypoint_defaults": {
@@ -233,12 +259,20 @@ def test_runtime_profile_matrix(monkeypatch, row) -> None:
     assert player.qt_runtime_mode_effective() == expected["qt_runtime_mode_effective"]
 
     decode = row["decode"]
+    decode_kwargs: dict[str, object] = {}
+    if "gpu_vendor" in inspect.signature(video_profile._decode_profile).parameters:
+        decode_kwargs["gpu_vendor"] = host.get("gpu_vendor", "")
     assert (
-        video_profile._decode_profile(host["machine"], bool(host["has_dri"]), decode["hwaccels"])
+        video_profile._decode_profile(
+            host["machine"], bool(host["has_dri"]), decode["hwaccels"], **decode_kwargs
+        )
         == expected["decode_profile"]
     )
     assert (
-        video_profile._av1_allowed(host["machine"], decode["av1_paths"]) is expected["av1_allowed"]
+        video_profile._av1_allowed(
+            host["machine"], decode["av1_paths"], model=host.get("model") or ""
+        )
+        is expected["av1_allowed"]
     )
 
 
