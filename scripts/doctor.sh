@@ -124,6 +124,36 @@ read_configured_port() {
   printf '%d\n' "$((10#$port))"
 }
 
+read_env_scalar() {
+  local target_key="$1" val="" line
+  if [[ -n "${!target_key:-}" ]]; then
+    printf '%s' "${!target_key}"
+    return 0
+  fi
+  if [[ -f .env ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] && [[ "${BASH_REMATCH[2]}" == "$target_key" ]]; then
+        val="$(parse_dotenv_scalar "$line")"
+      fi
+    done < .env
+  fi
+  printf '%s' "$val"
+}
+
+map_pci_vendor() {
+  local raw
+  raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$raw" in
+    0x8086) printf "Intel (0x8086)" ;;
+    0x1002) printf "AMD (0x1002)" ;;
+    0x10de) printf "NVIDIA (0x10de)" ;;
+    *) printf "%s" "$raw" ;;
+  esac
+}
+
+CONTAINER_NAME="${CONTAINER_NAME:-relaytv}"
+
 if [[ -f .env ]]; then
   say ".env"
   if command -v stat >/dev/null 2>&1; then
@@ -139,6 +169,32 @@ else
 fi
 
 say "Host devices"
+host_model=""
+for model_path in /proc/device-tree/model /sys/firmware/devicetree/base/model; do
+  if [[ -r "$model_path" ]]; then
+    host_model="$(tr -d '\0\r\n' < "$model_path" 2>/dev/null || true)"
+    [[ -n "$host_model" ]] && break
+  fi
+done
+if [[ -n "$host_model" ]]; then
+  kv "Host model:" "$host_model"
+fi
+
+drm_vendors=""
+for vf in /sys/class/drm/renderD*/device/vendor /sys/class/drm/card*/device/vendor; do
+  if [[ -r "$vf" ]]; then
+    raw_vendor="$(tr -d '[:space:]' < "$vf" 2>/dev/null || true)"
+    if [[ -n "$raw_vendor" ]]; then
+      mapped_vendor="$(map_pci_vendor "$raw_vendor")"
+      case ",$drm_vendors," in
+        *,"$mapped_vendor",*) ;;
+        *) drm_vendors="${drm_vendors:+${drm_vendors}, }${mapped_vendor}" ;;
+      esac
+    fi
+  fi
+done
+kv "DRM GPU vendor(s):" "${drm_vendors:-none detected}"
+
 for p in /dev/dri /dev/dri/renderD128 /dev/snd /dev/cec0 /sys/class/drm /dev/tty0; do
   if [[ -e "$p" ]]; then
     kv "$p" "✓ present"
@@ -146,6 +202,17 @@ for p in /dev/dri /dev/dri/renderD128 /dev/snd /dev/cec0 /sys/class/drm /dev/tty
     kv "$p" "- missing"
   fi
 done
+
+arch_name="$(uname -m)"
+if [[ "$arch_name" == "aarch64" || "$arch_name" == arm* || "${host_model,,}" == *raspberry*pi* ]]; then
+  for p in /dev/video10 /dev/video19 /dev/dma_heap; do
+    if [[ -e "$p" ]]; then
+      kv "$p" "✓ present"
+    else
+      kv "$p" "- missing"
+    fi
+  done
+fi
 
 say "Docker"
 DOCKER_CMD=(docker)
@@ -188,6 +255,27 @@ else
   echo "  (docker not installed)"
 fi
 
+say "Container VAAPI"
+if command -v docker >/dev/null 2>&1 && [[ -e /dev/dri/renderD128 ]]; then
+  if "${DOCKER_CMD[@]}" inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null | grep -qx 'true'; then
+    vainfo_rc=0
+    vainfo_out="$("${DOCKER_CMD[@]}" exec "${CONTAINER_NAME}" vainfo --display drm --device /dev/dri/renderD128 2>&1)" || vainfo_rc=$?
+    driver_line="$(printf '%s\n' "$vainfo_out" | grep -iE 'Driver version:|Trying to open' | tail -n 1 || true)"
+    if (( vainfo_rc == 0 )) || printf '%s\n' "$vainfo_out" | grep -qE 'VAProfile|Driver version:'; then
+      kv "VAAPI (${CONTAINER_NAME}):" "ok (${driver_line:-vainfo succeeded})"
+    elif (( vainfo_rc == 127 )) || printf '%s\n' "$vainfo_out" | grep -qiE 'executable file not found|vainfo: not found'; then
+      kv "VAAPI (${CONTAINER_NAME}):" "skipped (vainfo not installed in container)"
+    else
+      first_err="$(printf '%s\n' "$vainfo_out" | grep -v '^[[:space:]]*$' | head -n 1 || true)"
+      kv "VAAPI (${CONTAINER_NAME}):" "warn (${first_err:-vainfo exited ${vainfo_rc}})"
+    fi
+  else
+    kv "VAAPI (${CONTAINER_NAME}):" "skipped (container ${CONTAINER_NAME} not running)"
+  fi
+else
+  kv "VAAPI (${CONTAINER_NAME}):" "skipped (/dev/dri/renderD128 or docker unavailable)"
+fi
+
 port="$(read_configured_port)"
 say "HTTP health checks"
 if command -v curl >/dev/null 2>&1; then
@@ -198,6 +286,54 @@ if command -v curl >/dev/null 2>&1; then
   done
 else
   echo "  curl not installed; skipping HTTP checks"
+fi
+
+say "Runtime capabilities"
+if command -v curl >/dev/null 2>&1; then
+  base="${RELAYTV_BASE:-http://127.0.0.1:${port}}"
+  api_token="$(read_env_scalar RELAYTV_API_TOKEN)"
+  curl_auth_args=()
+  if [[ -n "$api_token" ]]; then
+    curl_auth_args=(-H "Authorization: Bearer ${api_token}")
+  fi
+  caps_json=""
+  if caps_json="$(curl -fsS --max-time 3 "${curl_auth_args[@]}" "${base}/runtime/capabilities" 2>/dev/null)"; then
+    if command -v python3 >/dev/null 2>&1; then
+      caps_summary="$(
+        CAPS_JSON="$caps_json" python3 - <<'PYEOF' 2>/dev/null || true
+import json, os, sys
+try:
+    data = json.loads(os.environ.get("CAPS_JSON", ""))
+except Exception:
+    sys.exit(1)
+vp = data.get("video_profile") if isinstance(data.get("video_profile"), dict) else {}
+def pick(*vals):
+    for v in vals:
+        if v is not None and v != "":
+            return v
+    return "unknown"
+print("decode_profile=" + str(pick(data.get("decode_profile"), vp.get("decode_profile"))))
+print("av1_allowed=" + str(pick(data.get("av1_allowed"), vp.get("av1_allowed"))))
+print("av1_hwdec=" + str(pick(data.get("av1_hwdec"), vp.get("av1_hwdec"))))
+print("hwdec_current=" + str(pick(data.get("hwdec_current"), data.get("mpv_hwdec_current"), vp.get("hwdec_current"))))
+PYEOF
+      )"
+    else
+      caps_summary=""
+    fi
+    if [[ -n "$caps_summary" ]]; then
+      while IFS='=' read -r ck cv; do
+        [[ -n "$ck" ]] && kv "${ck}:" "$cv"
+      done <<<"$caps_summary"
+    else
+      kv "/runtime/capabilities:" "ok (parse unavailable)"
+    fi
+  else
+    kv "/runtime/capabilities:" "unavailable (endpoint unreachable or unauthorized)"
+  fi
+  unset api_token curl_auth_args
+else
+  echo "  curl not installed; skipping runtime capabilities check"
 fi
 
 say "Overlay runtime hints"

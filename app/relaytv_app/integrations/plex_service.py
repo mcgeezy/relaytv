@@ -738,24 +738,37 @@ class PlexCatalogService:
         bitrate = _integer(media.get("bitrate") or video_stream.get("bitrate"))
         decode_profile = str(profile.get("decode_profile") or "").strip().lower()
         display_cap_height = _integer(profile.get("display_cap_height"))
+        raw_pi_gen = profile.get("pi_generation")
+        try:
+            pi_gen = int(raw_pi_gen) if raw_pi_gen is not None else None
+        except Exception:
+            pi_gen = None
 
         if codec in {"av1", "av01"} and not bool(profile.get("av1_allowed")):
+            return True
+        if codec in {"av1", "av01"} and height > 1080 and profile.get("av1_hwdec") is False:
             return True
         if display_cap_height > 0 and height > display_cap_height:
             return True
         if decode_profile in {"software", "arm_safe"}:
-            if codec in {"hevc", "h265", "av1", "vp9"} and height >= 1080:
-                return True
-            if bit_depth > 8 and codec in {"hevc", "h265", "av1"}:
-                return True
+            if decode_profile == "arm_safe" and pi_gen == 5:
+                if codec in {"hevc", "h265", "av1", "av01", "vp9"} and height > 1080:
+                    return True
+            else:
+                if codec in {"hevc", "h265", "av1", "av01", "vp9"} and height >= 1080:
+                    return True
+                if bit_depth > 8 and codec in {"hevc", "h265", "av1", "av01"}:
+                    return True
             if bitrate > 25_000:
                 return True
-        if (
-            codec in {"hevc", "h265"}
-            and bit_depth > 8
-            and decode_profile not in {"intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"}
-        ):
-            return True
+        if codec in {"hevc", "h265"} and bit_depth > 8:
+            hevc_10bit_ok = (
+                decode_profile in {"intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"}
+                or bool(profile.get("vaapi_hevc_10bit")) is True
+                or (decode_profile == "arm_safe" and pi_gen == 5 and height <= 1080)
+            )
+            if not hevc_10bit_ok:
+                return True
         return False
 
     def _transcode_query(
