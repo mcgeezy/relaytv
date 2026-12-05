@@ -55,9 +55,13 @@ THUMB_QUEUE_MAX = max(16, int(os.getenv("RELAYTV_THUMB_QUEUE_MAX") or "512"))
 THUMB_FAILURE_BACKOFF_SEC = max(0, int(os.getenv("RELAYTV_THUMB_FAILURE_BACKOFF_SEC") or "900"))
 THUMB_FAILURE_MAP_MAX = max(1, int(os.getenv("RELAYTV_THUMB_FAILURE_MAP_MAX") or "2048"))
 
-_Q: "queue.Queue[tuple[str, str]]" = queue.Queue(maxsize=THUMB_QUEUE_MAX)
+_Q: "queue.Queue[tuple[str, str] | None]" = queue.Queue(maxsize=THUMB_QUEUE_MAX)
 _STARTED = False
 _LOCK = threading.Lock()
+_WORKER_GENERATION = 0
+_STOP_EVENT: threading.Event | None = None
+_WORKER_THREAD: threading.Thread | None = None
+_WORKER_POLL_SEC = 0.25
 _PRUNE_LOCK = threading.Lock()
 _SRC_LOCK = threading.Lock()
 _SRC_BY_ID: dict[str, str] = {}
@@ -337,10 +341,47 @@ def _normalize_to_jpg(src_fp: str, dst_fp: str) -> bool:
     return p.returncode == 0 and os.path.isfile(dst_fp) and os.path.getsize(dst_fp) > 0
 
 
-def _worker() -> None:
+def _owns_worker_generation(generation: int | None) -> bool:
+    if generation is None:
+        return True
+    with _LOCK:
+        return _WORKER_GENERATION == generation
+
+
+def _worker(
+    generation: int | None = None,
+    stop_event: threading.Event | None = None,
+) -> None:
     _ensure_dir()
     while True:
-        url, tid = _Q.get()
+        if stop_event is not None and stop_event.is_set():
+            return
+        if not _owns_worker_generation(generation):
+            return
+        try:
+            item = _Q.get(timeout=max(0.01, float(_WORKER_POLL_SEC)))
+        except queue.Empty:
+            continue
+        if item is None:
+            try:
+                _Q.task_done()
+            except Exception:
+                pass
+            if (stop_event is not None and stop_event.is_set()) or (
+                not _owns_worker_generation(generation)
+            ):
+                return
+            continue
+        url, tid = item
+        if (stop_event is not None and stop_event.is_set()) or (
+            not _owns_worker_generation(generation)
+        ):
+            _release_thumb(tid, failed=False)
+            try:
+                _Q.task_done()
+            except Exception:
+                pass
+            return
         failed = True
         try:
             dst = local_abs_path(tid)
@@ -382,14 +423,51 @@ def _worker() -> None:
 
 
 def start_worker() -> None:
-    global _STARTED
+    global _STARTED, _WORKER_GENERATION, _STOP_EVENT, _WORKER_THREAD
     with _LOCK:
         if _STARTED:
             return
+        _WORKER_GENERATION += 1
+        gen = _WORKER_GENERATION
+        stop_ev = threading.Event()
+        t = threading.Thread(
+            target=_worker,
+            args=(gen, stop_ev),
+            name=f"relaytv-thumb-worker-{gen}",
+            daemon=True,
+        )
+        _STOP_EVENT = stop_ev
+        _WORKER_THREAD = t
         _STARTED = True
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
+        try:
+            t.start()
+        except Exception:
+            _STARTED = False
+            _STOP_EVENT = None
+            _WORKER_THREAD = None
+            raise
     _prune_thumb_dir(force=True)
+
+
+def stop_worker(timeout: float = 2.0) -> None:
+    """Retire the thumbnail worker generation and wait briefly for exit."""
+    global _STARTED, _WORKER_GENERATION, _STOP_EVENT, _WORKER_THREAD
+    with _LOCK:
+        _WORKER_GENERATION += 1
+        _STARTED = False
+        stop_ev = _STOP_EVENT
+        thread = _WORKER_THREAD
+        _STOP_EVENT = None
+        _WORKER_THREAD = None
+        if stop_ev is not None:
+            stop_ev.set()
+    if stop_ev is not None or thread is not None:
+        try:
+            _Q.put_nowait(None)
+        except queue.Full:
+            pass
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=max(0.0, float(timeout)))
 
 
 def attach_local_thumbnail(item: dict) -> dict:

@@ -35,6 +35,11 @@ _ACTIVE_UPLOADS: set[str] = set()
 _FORWARD_BACKUP_CHECKED_LOCK = threading.Lock()
 _FORWARD_BACKUP_CHECKED_PATHS: set[str] = set()
 _CLEANUP_WORKER_STARTED = False
+_CLEANUP_WORKER_LOCK = threading.Lock()
+_CLEANUP_WORKER_GENERATION = 0
+_CLEANUP_STOP_EVENT: threading.Event | None = None
+_CLEANUP_WORKER_THREAD: threading.Thread | None = None
+_CLEANUP_INTERVAL_SEC = 900.0
 _UPLOADS_ROOT = os.getenv("RELAYTV_UPLOADS_DIR", "/data/uploads").strip() or "/data/uploads"
 _UPLOAD_URL_PREFIX = "/media/uploads/"
 _DEFAULT_MAX_SIZE_GB = 5.0
@@ -783,23 +788,61 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
     }
 
 
+def _cleanup_worker_loop(gen: int, stop_ev: threading.Event) -> None:
+    while not stop_ev.is_set():
+        with _CLEANUP_WORKER_LOCK:
+            if _CLEANUP_WORKER_GENERATION != gen or stop_ev.is_set():
+                return
+        try:
+            from . import state
+
+            settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
+            cleanup_uploads(settings_snapshot)
+        except Exception as exc:
+            logger.warning("upload_cleanup_worker_failed error=%s", exc)
+        if stop_ev.wait(timeout=max(0.01, float(_CLEANUP_INTERVAL_SEC))):
+            return
+
+
 def start_cleanup_worker() -> None:
-    global _CLEANUP_WORKER_STARTED
-    with _UPLOAD_LOCK:
+    global _CLEANUP_WORKER_STARTED, _CLEANUP_WORKER_GENERATION
+    global _CLEANUP_STOP_EVENT, _CLEANUP_WORKER_THREAD
+    with _CLEANUP_WORKER_LOCK:
         if _CLEANUP_WORKER_STARTED:
             return
+        _CLEANUP_WORKER_GENERATION += 1
+        gen = _CLEANUP_WORKER_GENERATION
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=_cleanup_worker_loop,
+            args=(gen, stop_ev),
+            name=f"relaytv-upload-cleanup-{gen}",
+            daemon=True,
+        )
+        _CLEANUP_STOP_EVENT = stop_ev
+        _CLEANUP_WORKER_THREAD = thread
         _CLEANUP_WORKER_STARTED = True
+        try:
+            thread.start()
+        except Exception:
+            _CLEANUP_WORKER_STARTED = False
+            _CLEANUP_STOP_EVENT = None
+            _CLEANUP_WORKER_THREAD = None
+            raise
 
-    def _loop() -> None:
-        while True:
-            try:
-                from . import state
 
-                settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
-                cleanup_uploads(settings_snapshot)
-            except Exception as exc:
-                logger.warning("upload_cleanup_worker_failed error=%s", exc)
-            time.sleep(900)
-
-    thread = threading.Thread(target=_loop, name="relaytv-upload-cleanup", daemon=True)
-    thread.start()
+def stop_cleanup_worker(timeout: float = 2.0) -> None:
+    """Retire the upload cleanup worker generation and wait briefly for exit."""
+    global _CLEANUP_WORKER_STARTED, _CLEANUP_WORKER_GENERATION
+    global _CLEANUP_STOP_EVENT, _CLEANUP_WORKER_THREAD
+    with _CLEANUP_WORKER_LOCK:
+        _CLEANUP_WORKER_GENERATION += 1
+        _CLEANUP_WORKER_STARTED = False
+        stop_ev = _CLEANUP_STOP_EVENT
+        thread = _CLEANUP_WORKER_THREAD
+        _CLEANUP_STOP_EVENT = None
+        _CLEANUP_WORKER_THREAD = None
+        if stop_ev is not None:
+            stop_ev.set()
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=max(0.0, float(timeout)))

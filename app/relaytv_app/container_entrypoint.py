@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -683,10 +685,12 @@ def _yt_dlp_auto_update(env: dict[str, str]) -> None:
 def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
     """Run one yt-dlp pip-upgrade check; returns True when the check ran ok.
 
-    Shared by the entrypoint startup check and the backend's settings-driven
-    worker (relaytv_app.ytdlp_update); the interval gate lives in the state
-    file so both callers share one schedule. ``force`` bypasses the interval
-    (used when the settings toggle is switched on).
+    Shared by the backend's settings-driven background worker
+    (``relaytv_app.ytdlp_update``, which performs the initial post-startup
+    check asynchronously once the server starts) and ``_yt_dlp_auto_update``;
+    the interval gate lives in the state file so all callers share one
+    schedule. ``force`` bypasses the interval (used when the settings toggle is
+    switched on).
 
     pip installs into a fresh slot directory, never over the live copy; the
     slot is probed and only then promoted with one atomic rename, so callers
@@ -1031,17 +1035,73 @@ def _start_headless_remote(env: dict[str, str]) -> list[subprocess.Popen]:
     return procs
 
 
-def _terminate(proc: subprocess.Popen | None) -> None:
+_MAIN_TERMINATE_TIMEOUT_SEC = 12.0
+_HELPER_TERMINATE_TIMEOUT_SEC = 3.0
+_REAP_POLL_INTERVAL_SEC = 0.25
+
+
+def _status_to_returncode(status: int) -> int:
+    """Convert a raw os.waitpid status into a Popen-compatible returncode."""
+    if hasattr(os, "waitstatus_to_exitcode"):
+        try:
+            return int(os.waitstatus_to_exitcode(status))
+        except ValueError:
+            pass
+    if os.WIFEXITED(status):
+        return int(os.WEXITSTATUS(status))
+    if os.WIFSIGNALED(status):
+        return -int(os.WTERMSIG(status))
+    return 1
+
+
+def _reap_children(tracked_procs: list[subprocess.Popen]) -> dict[int, int]:
+    """Non-blockingly reap any terminated child/reparented grandchild processes.
+
+    Preserves exit codes onto matching tracked ``subprocess.Popen`` instances so
+    subsequent ``poll()`` / ``wait()`` calls do not hit ECHILD and lose status.
+    """
+    by_pid: dict[int, subprocess.Popen] = {}
+    for proc in tracked_procs:
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            by_pid[pid] = proc
+    reaped: dict[int, int] = {}
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        except OSError:
+            break
+        if pid <= 0:
+            break
+        code = _status_to_returncode(status)
+        reaped[pid] = code
+        proc = by_pid.get(pid)
+        if proc is not None and getattr(proc, "returncode", None) is None:
+            proc.returncode = code
+    return reaped
+
+
+def _terminate(proc: subprocess.Popen | None, *, timeout_sec: float | None = None) -> None:
     if proc is None:
         return
+    budget = max(
+        0.0,
+        float(_HELPER_TERMINATE_TIMEOUT_SEC if timeout_sec is None else timeout_sec),
+    )
     try:
         if proc.poll() is None:
             proc.terminate()
-            proc.wait(timeout=3.0)
+            proc.wait(timeout=budget)
     except Exception:
         try:
             if proc.poll() is None:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1080,8 +1140,46 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ)
     helper_procs: list[subprocess.Popen] = []
     main_proc: subprocess.Popen | None = None
+    wake_r: int | None = None
+    wake_w: int | None = None
+    signals_installed = False
+    prev_sigterm = None
+    prev_sigint = None
+    prev_sigchld = None
 
     try:
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        received_signal: int | None = None
+
+        def _wake() -> None:
+            if wake_w is None:
+                return
+            try:
+                os.write(wake_w, b"\x01")
+            except OSError:
+                pass
+
+        def _handle_shutdown(signum: int, _frame) -> None:
+            nonlocal received_signal
+            if received_signal is None:
+                received_signal = int(signum)
+            _wake()
+
+        def _handle_sigchld(_signum: int, _frame) -> None:
+            _wake()
+
+        if threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGTERM, _handle_shutdown)
+            signal.signal(signal.SIGINT, _handle_shutdown)
+            if hasattr(signal, "SIGCHLD"):
+                prev_sigchld = signal.getsignal(signal.SIGCHLD)
+                signal.signal(signal.SIGCHLD, _handle_sigchld)
+            signals_installed = True
+
         _normalize_path_env(env)
         # Prune before the update toggle is consulted. The PATH prefix above is
         # unconditional, so an operator who enabled auto-update once, turned it
@@ -1092,31 +1190,82 @@ def main(argv: list[str] | None = None) -> int:
         _normalize_runtime_defaults(env)
         env = refresh_display_credentials(env)
         _sync_legacy_brand_assets()
-        _yt_dlp_auto_update(env)
+        # Network yt-dlp auto-updates run asynchronously after uvicorn starts
+        # via ytdlp_update.start_worker() so startup cannot stall port 8787.
+        if received_signal is not None:
+            return 128 + int(received_signal)
         if _is_true(env.get("RELAYTV_HEADLESS_REMOTE_ENABLED"), False):
             helper_procs = _start_headless_remote(env)
+        if received_signal is not None:
+            return 128 + int(received_signal)
         main_proc = subprocess.Popen(args, env=env)
+        tracked_procs = [main_proc, *helper_procs]
+        has_real_pid = isinstance(getattr(main_proc, "pid", None), int) and main_proc.pid > 0
 
-        def _handle_signal(signum: int, _frame) -> None:
-            _terminate(main_proc)
-            for proc in reversed(helper_procs):
-                _terminate(proc)
-            raise SystemExit(128 + int(signum))
+        if received_signal is not None:
+            return 128 + int(received_signal)
+        rc = main_proc.poll()
+        if rc is not None:
+            if has_real_pid:
+                _reap_children(tracked_procs)
+            return int(rc)
 
-        signal.signal(signal.SIGTERM, _handle_signal)
-        signal.signal(signal.SIGINT, _handle_signal)
-
-        return int(main_proc.wait())
+        while True:
+            if has_real_pid:
+                reaped = _reap_children(tracked_procs)
+                if main_proc.pid in reaped:
+                    return int(reaped[main_proc.pid])
+            rc = main_proc.poll()
+            if rc is not None:
+                return int(rc)
+            if received_signal is not None:
+                return 128 + int(received_signal)
+            try:
+                readable, _, _ = select.select(
+                    [wake_r],
+                    [],
+                    [],
+                    max(0.01, float(_REAP_POLL_INTERVAL_SEC)),
+                )
+            except InterruptedError:
+                continue
+            if readable:
+                while True:
+                    try:
+                        if not os.read(wake_r, 64):
+                            break
+                    except OSError:
+                        break
     finally:
-        _terminate(main_proc)
-        for proc in reversed(helper_procs):
-            _terminate(proc)
         while _TEMP_VNC_PASSWORD_FILES:
             tmp_path = _TEMP_VNC_PASSWORD_FILES.pop()
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        _terminate(main_proc, timeout_sec=_MAIN_TERMINATE_TIMEOUT_SEC)
+        for proc in reversed(helper_procs):
+            _terminate(proc, timeout_sec=_HELPER_TERMINATE_TIMEOUT_SEC)
+        reap_targets = [
+            p
+            for p in [main_proc, *helper_procs]
+            if p is not None and isinstance(getattr(p, "pid", None), int) and p.pid > 0
+        ]
+        if reap_targets:
+            _reap_children(reap_targets)
+        if signals_installed:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if hasattr(signal, "SIGCHLD") and prev_sigchld is not None:
+                signal.signal(signal.SIGCHLD, prev_sigchld)
+        for fd in (wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

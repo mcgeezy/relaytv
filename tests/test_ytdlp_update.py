@@ -67,3 +67,33 @@ def test_poll_interval_sec_minimum():
 def test_poll_interval_sec_invalid():
     with mock.patch.dict(os.environ, {"RELAYTV_YTDLP_AUTO_UPDATE_POLL_SEC": "invalid"}):
         assert ytdlp_update._poll_interval_sec() == 3600.0
+
+
+def test_start_worker_runs_initial_check_only_when_enabled(monkeypatch):
+    import threading
+    import time
+
+    ytdlp_update.stop_worker(timeout=2.0)
+    monkeypatch.setenv("RELAYTV_YTDLP_AUTO_UPDATE_POLL_SEC", "3600")
+    calls: list[bool] = []
+    ran = threading.Event()
+
+    def _fake_check(*, force: bool = False) -> bool:
+        calls.append(force)
+        ran.set()
+        return True
+
+    monkeypatch.setattr(ytdlp_update, "run_update_check", _fake_check)
+    try:
+        runtime_config.set_value("RELAYTV_YTDLP_AUTO_UPDATE", "0")
+        ytdlp_update.start_worker()
+        time.sleep(0.05)
+        assert calls == []
+        ytdlp_update.stop_worker(timeout=2.0)
+
+        runtime_config.set_value("RELAYTV_YTDLP_AUTO_UPDATE", "1")
+        ytdlp_update.start_worker()
+        assert ran.wait(timeout=2.0)
+        assert calls == [False]
+    finally:
+        ytdlp_update.stop_worker(timeout=2.0)

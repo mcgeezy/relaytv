@@ -163,9 +163,19 @@ ENV PYTHONPATH=/usr/lib/python3/dist-packages
 # build args for X11 overlay fallback, headless/VNC, yt-dlp Node helpers,
 # browser-backed idle, and extra ops/debug tools.
 RUN set -eux; \
-    pip install --no-cache-dir 'yt-dlp[default,curl-cffi]' 'cryptography>=43,<47' fastapi 'opentelemetry-api<1.46' 'PyJWT>=2.9,<3' uvicorn[standard] zeroconf qrcode python-multipart; \
+    pip install --no-cache-dir \
+      'cryptography>=43,<47' \
+      'fastapi>=0.115,<1' \
+      'opentelemetry-api<1.46' \
+      'PyJWT>=2.9,<3' \
+      'python-multipart>=0.0.9,<1' \
+      'qrcode>=7.4,<9' \
+      'uvicorn[standard]>=0.30,<1' \
+      'websockets>=15,<17' \
+      'yt-dlp[default,curl-cffi]>=2024.1' \
+      'zeroconf>=0.132,<1'; \
     if [ "${RELAYTV_INSTALL_QT}" = "1" ]; then \
-      pip install --no-cache-dir PySide6; \
+      pip install --no-cache-dir 'PySide6>=6.7'; \
     fi
 
 WORKDIR /app
