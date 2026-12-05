@@ -6199,12 +6199,12 @@ def _post_live_upgrade_step(token: str, expected_url: str, path_misses: int) -> 
         pos = None
     with MPV_LOCK:
         now_item = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-        if isinstance(now_item, dict):
-            now_stream = str(now_item.get("stream") or "").strip()
-            if now_item.get("closed") is True or (
-                now_stream and _relay_token_from_url(now_stream) != token
-            ):
-                return "stop", 0
+        if (
+            isinstance(now_item, dict)
+            and _relay_token_from_url(str(now_item.get("stream") or "")) == token
+            and now_item.get("closed") is True
+        ):
+            return "stop", 0
         try:
             locked_current = str(mpv_get("path") or "").strip()
         except Exception:
