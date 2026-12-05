@@ -1,0 +1,672 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const UI_DIR = path.join(__dirname, '../../app/relaytv_app/static/ui');
+const APP_JS = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
+const IPTV_JS = fs.readFileSync(path.join(UI_DIR, 'iptv.js'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
+
+function createSettingsHarness(initialServerSettings = {}) {
+  const elements = new Map();
+  const groups = [];
+  const tabBtns = [];
+
+  function makeNode(tag, id = '', initialClasses = [], attrs = {}) {
+    const classes = new Set(initialClasses);
+    const attributes = new Map(Object.entries(attrs));
+    const listeners = new Map();
+    const children = [];
+    let textVal = '';
+    let focused = false;
+
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id,
+      value: '',
+      checked: false,
+      disabled: false,
+      open: attributes.has('open'),
+      href: '#',
+      parentElement: null,
+      children,
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        contains: (name) => classes.has(name),
+        toggle: (name, on) => {
+          const shouldAdd = on === undefined ? !classes.has(name) : Boolean(on);
+          if (shouldAdd) classes.add(name);
+          else classes.delete(name);
+          return shouldAdd;
+        },
+      },
+      setAttribute: (name, val) => {
+        attributes.set(name, String(val));
+        if (name === 'open') el.open = true;
+      },
+      getAttribute: (name) => (attributes.has(name) ? attributes.get(name) : null),
+      hasAttribute: (name) => attributes.has(name),
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatchEvent: (ev, eventObj = {}) => {
+        const payload = {target: el, preventDefault() {}, ...eventObj};
+        for (const fn of listeners.get(ev) || []) fn(payload);
+      },
+      appendChild: (child) => {
+        child.parentElement = el;
+        children.push(child);
+        return child;
+      },
+      replaceChildren: (...next) => {
+        children.length = 0;
+        next.forEach((c) => {
+          c.parentElement = el;
+          children.push(c);
+        });
+      },
+      contains: (other) => {
+        let cur = other;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      closest: (sel) => {
+        if (sel === '.settingsGroup') {
+          let cur = el;
+          while (cur) {
+            if (cur.classList && cur.classList.contains('settingsGroup')) return cur;
+            cur = cur.parentElement;
+          }
+        }
+        return null;
+      },
+      querySelector: (sel) => {
+        if (sel === 'summary') return el._summaryEl || null;
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        if (sel.includes('.fieldRow')) return el._rows || [];
+        if (sel === 'input, select, textarea') return el._inputs || [];
+        return [];
+      },
+      scrollIntoView() {},
+      focus() {
+        focused = true;
+        doc.activeElement = el;
+      },
+      get isFocused() {
+        return focused && doc.activeElement === el;
+      },
+      get textContent() {
+        if (children.length > 0) return children.map((c) => c.textContent).join(' ');
+        return textVal;
+      },
+      set textContent(v) {
+        children.length = 0;
+        textVal = String(v ?? '');
+      },
+      get innerHTML() {
+        return '';
+      },
+      set innerHTML(v) {
+        if (String(v ?? '') === '') {
+          children.length = 0;
+          textVal = '';
+        }
+      },
+    };
+    return el;
+  }
+
+  for (const match of INDEX_HTML.matchAll(/<([a-z0-9]+)([^>]*\bid="((?:set|settings)[^"]+)"[^>]*)>/gi)) {
+    const [, tag, rawAttrs, id] = match;
+    const clsMatch = rawAttrs.match(/\bclass="([^"]*)"/i);
+    const classes = clsMatch ? clsMatch[1].split(/\s+/).filter(Boolean) : [];
+    const attrs = {};
+    for (const attrMatch of rawAttrs.matchAll(/\b(data-[a-z0-9-]+|role|aria-[a-z-]+)="([^"]*)"/gi)) {
+      attrs[attrMatch[1]] = attrMatch[2];
+    }
+    if (/\bopen(?:\s|>|$)/i.test(rawAttrs)) attrs.open = '';
+    const node = makeNode(tag, id, classes, attrs);
+    elements.set(id, node);
+    if (classes.includes('settingsGroup')) groups.push(node);
+    if (classes.includes('settingsTabBtn')) tabBtns.push(node);
+  }
+
+  // Wire key controls to their parent .settingsGroup for tab/search/focus routing
+  const groupMembership = {
+    setRemoteGroup: ['setUiLocale', 'setApiTokenWrap', 'setApiTokenInput', 'setApiTokenSaveBtn', 'setApiTokenClearBtn', 'setApiTokenStatus'],
+    setPlaybackGroup: ['setDeviceName', 'setOpenPeersBtn', 'setAudioDev', 'setAudioRefreshBtn', 'setQuality', 'setAudioLang', 'setAudioLangCustom', 'setSubs', 'setSubsCustom', 'setHardwareDiagWrap', 'setHardwareDiag'],
+    setIdleGroup: ['setDeviceLocale', 'setClockFormat', 'setIdleDashboardEnabled', 'setIdleNotificationsEnabled', 'setIdleQrSection', 'setIdleQrEnabled', 'setIdleQrSize', 'setIdleWeatherSection', 'setWeatherDays', 'setWeatherCity', 'setWeatherFindBtn', 'setWeatherCandidates', 'setWeatherLocationMeta'],
+    setTvControlGroup: ['setCecEnabled', 'setCecChildOptions', 'setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'],
+    setJfGroup: ['setJfEnabled', 'setJfConfigBody', 'setJfServerUrl', 'setJfUsername', 'setJfPassword', 'setJfClearPassword', 'setJfPasswordState', 'setJfUserId', 'setJfSharedCastEnabled', 'setJfApiKey', 'setJfClearApiKey', 'setJfApiKeyState', 'setJfCastWatchAttribution', 'setJfCastWatchAttributionRow', 'setJfAudioLangPreset', 'setJfAudioLang', 'setJfSubLangPreset', 'setJfSubLang', 'setJfPlaybackMode', 'setJfApplyBtn', 'setJfApplyResult', 'setJfSyncDiag'],
+    setPlexGroup: ['setPlexEnabled', 'setPlexConfigBody', 'setPlexServer', 'setPlexPlaybackMode', 'setPlexMaxBitrate', 'setPlexApplyBtn', 'setPlexLinkBtn', 'setPlexPollBtn', 'setPlexCancelBtn', 'setPlexUnlinkBtn', 'setPlexTestBtn', 'setPlexApplyResult'],
+    setSeerrGroup: ['setSeerrEnabled', 'setSeerrConfigBody', 'setSeerrServerUrl', 'setSeerrApiKey', 'setSeerrClearApiKey', 'setSeerrApiKeyState', 'setSeerrRequestMode', 'setSeerrRequestUser', 'setSeerrApplyBtn'],
+    setYoutubeGroup: ['setYtdlpAutoUpdate', 'setYtUseInvidious', 'setYtInvidiousRow', 'setYtInvidiousBase', 'setYtCookiesFile', 'setYtCookiesUploadBtn', 'setYtCookiesClearBtn', 'setYtCookiesState'],
+    setIptvGroup: ['setIptvEnabled', 'setIptvManageSourcesBtn', 'setIptvSummary'],
+    setUploadsGroup: ['setUploadMaxSize', 'setUploadRetentionHours'],
+  };
+  for (const [gid, childIds] of Object.entries(groupMembership)) {
+    const g = elements.get(gid);
+    if (!g) continue;
+    g._summaryEl = {textContent: gid};
+    g._rows = [];
+    for (const cid of childIds) {
+      const child = elements.get(cid);
+      if (!child) continue;
+      child.parentElement = g;
+      const fakeRow = makeNode('div', `row-${cid}`, ['fieldRow']);
+      fakeRow.textContent = `${cid}`;
+      fakeRow._inputs = [child];
+      g._rows.push(fakeRow);
+    }
+  }
+
+  let serverSettings = {
+    device_name: 'Living Room TV',
+    locale: 'auto',
+    clock_format: 'auto',
+    audio_device: '',
+    quality_mode: 'auto_profile',
+    quality_cap: '',
+    ytdlp_format: '',
+    audio_lang: 'en',
+    sub_lang: '',
+    youtube_use_invidious: false,
+    youtube_invidious_base: '',
+    ytdlp_auto_update_enabled: true,
+    youtube_cookies_configured: false,
+    idle_dashboard_enabled: true,
+    idle_notifications_enabled: true,
+    idle_qr_enabled: true,
+    idle_qr_size: 168,
+    idle_panels: {},
+    weather: {forecast_days: 7, latitude: 40.7128, longitude: -74.006, location_name: 'New York, NY'},
+    uploads: {max_size_gb: 5, retention_hours: 24},
+    iptv_enabled: true,
+    jellyfin_enabled: true,
+    jellyfin_server_url: '',
+    jellyfin_auth_mode: 'shared_api_key',
+    jellyfin_cast_watch_attribution: 'initiating_user',
+    jellyfin_api_key_configured: false,
+    jellyfin_password_configured: false,
+    jellyfin_username: '',
+    jellyfin_user_id: '',
+    jellyfin_audio_lang: '',
+    jellyfin_sub_lang: '',
+    jellyfin_playback_mode: 'auto',
+    plex_enabled: false,
+    plex_playback_mode: 'auto',
+    plex_max_bitrate: 0,
+    seerr_enabled: false,
+    seerr_server_url: '',
+    seerr_api_key_configured: false,
+    seerr_request_mode: 'disabled',
+    cec_enabled: '1',
+    tv_takeover_enabled: '1',
+    tv_pause_on_input_change: '1',
+    tv_auto_resume_on_return: '0',
+    ...initialServerSettings,
+  };
+
+  let jfStatus = {
+    enabled: true,
+    cast_target_ready: false,
+    cast_target_scope: 'unavailable',
+    connected: false,
+    authenticated: false,
+    sync_health: 'ok',
+  };
+  let tvStatus = {cec_controller: {availability: {available: true, devices: ['/dev/cec0']}}};
+  let healthBody = {ok: true, token_required: false};
+  let geocodeResponses = new Map();
+  const posts = [];
+  const alerts = [];
+  const localStore = new Map();
+
+  const doc = {
+    activeElement: null,
+    documentElement: {lang: 'en'},
+    getElementById: (id) => elements.get(id) || null,
+    createElement: (tag) => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel === '.settingsTabBtn') return tabBtns;
+      if (sel === '.settingsGroup[data-settings-cat]' || sel === '.settingsGroup') return groups;
+      if (sel === '.settingsRowMatch') {
+        const matched = [];
+        groups.forEach((g) => (g._rows || []).forEach((r) => {
+          if (r.classList.contains('settingsRowMatch')) matched.push(r);
+        }));
+        return matched;
+      }
+      return [];
+    },
+  };
+
+  const win = {
+    location: {href: 'http://10.0.55.10:8787/ui', origin: 'http://10.0.55.10:8787', hostname: '10.0.55.10'},
+    localStorage: {
+      getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: (k, v) => localStore.set(k, String(v)),
+      removeItem: (k) => localStore.delete(k),
+    },
+    addEventListener() {},
+    relaytvPeers: {opened: 0, open() { this.opened += 1; }},
+    relaytvSeerr: {updateStatus() {}, refreshStatus() {}},
+    relaytvPlex: {updateStatus() {}},
+  };
+
+  const context = vm.createContext({
+    window: win,
+    document: doc,
+    URL,
+    Headers,
+    Set,
+    Map,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    console,
+    __uiNavDepth: 0,
+    _uiPushLayer() { context.__uiNavDepth += 1; },
+    history: {
+      back() {
+        if (context.__uiNavDepth > 0) context.__uiNavDepth -= 1;
+        context.closeSettings({fromNav: true});
+      },
+    },
+    closeHeaderMenu() {},
+    applyJfBranding() {},
+    jfBrandName: () => 'Jellyfin',
+    _seerrPopulateRequestUsers() {},
+    _seerrErrorMessage: (_b, s) => `Seerr HTTP ${s}`,
+    _populateLocaleSelects: (cur) => {
+      if (elements.get('setDeviceLocale')) elements.get('setDeviceLocale').value = cur.locale || 'auto';
+      if (elements.get('setClockFormat')) elements.get('setClockFormat').value = cur.clock_format || 'auto';
+    },
+    _readDeviceLocaleSettings: () => ({
+      locale: elements.get('setDeviceLocale')?.value || 'auto',
+      clock_format: elements.get('setClockFormat')?.value || 'auto',
+    }),
+    alert: (m) => alerts.push(m),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    fetch: async (url, options) => {
+      const u = String(url);
+      if (u.startsWith('https://geocoding-api.open-meteo.com/')) {
+        const parsed = new URL(u);
+        const q = parsed.searchParams.get('name') || '';
+        const results = geocodeResponses.get(q) || [];
+        return {ok: true, status: 200, json: async () => ({results})};
+      }
+      if (u === '/auth/check') {
+        if (healthBody.token_required) {
+          const authHdr = options && options.headers && typeof options.headers.get === 'function'
+            ? options.headers.get('Authorization')
+            : '';
+          if (!authHdr) {
+            return {ok: false, status: 401, headers: new Headers({'www-authenticate': 'Bearer realm="relaytv"'}), json: async () => ({detail: 'unauthorized'})};
+          }
+        }
+        return {ok: true, status: 200, headers: new Headers(), json: async () => ({ok: true, token_required: !!healthBody.token_required})};
+      }
+      if (u === '/settings' && (!options || !options.method || options.method === 'GET')) {
+        return {ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(serverSettings))};
+      }
+      if (u === '/settings' && options && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        posts.push(body);
+        serverSettings = {...serverSettings, ...body};
+        if (Object.hasOwn(body, 'jellyfin_api_key')) {
+          serverSettings.jellyfin_api_key_configured = Boolean(body.jellyfin_api_key);
+          jfStatus = {
+            ...jfStatus,
+            cast_target_ready: Boolean(body.jellyfin_api_key),
+            cast_target_scope: body.jellyfin_api_key ? 'shared' : 'unavailable',
+          };
+        }
+        return {ok: true, status: 200, json: async () => ({ok: true, settings: serverSettings})};
+      }
+      if (u === '/integrations/jellyfin/status') {
+        return {ok: true, status: 200, json: async () => ({...jfStatus})};
+      }
+      if (u === '/tv/status') {
+        return {ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(tvStatus))};
+      }
+      if (u.startsWith('/devices')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            audio_devices: u.includes('refresh=true')
+              ? [{id: 'alsa/hdmi:CARD=PCH,DEV=1', label: 'HDMI 2 (Refreshed)'}]
+              : [{id: 'alsa/hdmi:CARD=PCH,DEV=0', label: 'HDMI 1'}],
+            drm_connectors: [{name: 'HDMI-A-1', status: 'connected'}],
+          }),
+        };
+      }
+      if (u === '/runtime/capabilities') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            visual_runtime_mode: 'qt_shell',
+            display_cap_height: 1080,
+            decode_profile: 'vaapi',
+            gpu_vendor: 'intel',
+            hwdec_current: 'vaapi',
+            av1_hwdec: true,
+          }),
+        };
+      }
+      if (u === '/iptv/sources') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({items: [{id: 's1', enabled: true, channel_count: 42}]}),
+        };
+      }
+      return {ok: true, status: 200, json: async () => ({})};
+    },
+  });
+  win.fetch = context.fetch;
+
+  // Load client token IIFE + full settings slice from openSettings through bindSettingsUi
+  const iifeEnd = APP_JS.indexOf('})();') + 5;
+  vm.runInContext(APP_JS.slice(0, iifeEnd), context);
+  context.fetch = win.fetch;
+
+  const settingsSliceStart = APP_JS.indexOf('function openSettings()');
+  const settingsSliceEnd = APP_JS.indexOf('// Consume the', settingsSliceStart);
+  vm.runInContext(APP_JS.slice(settingsSliceStart, settingsSliceEnd), context);
+  context.bindSettingsUi();
+
+  return {
+    el: (id) => elements.get(id),
+    context,
+    win,
+    posts,
+    alerts,
+    localStore,
+    setGeocode: (q, results) => geocodeResponses.set(q, results),
+    setHealth: (next) => { healthBody = {...healthBody, ...next}; },
+    getServerSettings: () => serverSettings,
+  };
+}
+
+test('baseline dirty tracking clears on revert and guards accidental close with 2-tap confirm', async () => {
+  const h = createSettingsHarness();
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+
+  assert.equal(h.context.__settingsDirty, false);
+  assert.equal(h.el('settingsDirtyStatus').textContent, '');
+
+  // Edit device name -> dirty (1 unsaved change)
+  h.el('setDeviceName').value = 'Bedroom TV';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setDeviceName')});
+  assert.equal(h.context.__settingsDirty, true);
+  assert.equal(h.el('settingsDirtyStatus').textContent, '1 unsaved change');
+
+  // First close attempt arms discard guard instead of closing modal
+  h.context.closeSettings();
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
+  assert.equal(h.el('settingsCancelBtn').textContent, 'Discard changes?');
+  assert.equal(h.el('settingsCancelBtn').classList.contains('danger'), true);
+
+  // Reverting edit back to baseline automatically clears dirty state and disarms guard!
+  h.el('setDeviceName').value = 'Living Room TV';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setDeviceName')});
+  assert.equal(h.context.__settingsDirty, false);
+  assert.equal(h.el('settingsDirtyStatus').textContent, '');
+  assert.equal(h.el('settingsCancelBtn').textContent, 'Cancel');
+  assert.equal(h.el('settingsCancelBtn').classList.contains('danger'), false);
+
+  // Re-dirty and verify second close tap confirms discard and closes
+  h.el('setDeviceName').value = 'Patio TV';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setDeviceName')});
+  h.context.closeSettings();
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
+  h.context.closeSettings();
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), true);
+  assert.equal(h.context.__settingsDirty, false);
+});
+
+test('scoped Save & Test Jellyfin refreshes status and secret state while preserving unsaved edits in other tabs', async () => {
+  const h = createSettingsHarness({
+    jellyfin_server_url: 'http://10.0.55.2:8096',
+  });
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+
+  // User makes unsaved edits in TV & Idle and Streams & Storage
+  h.el('setWeatherDays').value = '3';
+  h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setWeatherDays')});
+  h.el('setUploadRetentionHours').value = '48';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setUploadRetentionHours')});
+  assert.equal(h.context.__settingsDirty, true);
+
+  // User enters a new Jellyfin API key and clicks Save & Test Jellyfin
+  h.el('setJfApiKey').value = 'new-shared-cast-key';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setJfApiKey')});
+  await h.el('setJfApplyBtn').onclick();
+
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].jellyfin_api_key, 'new-shared-cast-key');
+
+  // Jellyfin status & secret flag refreshed even though __settingsDirty was true!
+  assert.equal(h.el('setJfApiKey').value, '');
+  assert.equal(h.el('setJfApiKeyState').getAttribute('data-configured'), '1');
+  assert.equal(h.el('setJfStatus').textContent, 'Shared Cast');
+
+  // Meanwhile, unsaved edits in TV & Idle and Streams & Storage were NOT clobbered!
+  assert.equal(h.el('setWeatherDays').value, '3');
+  assert.equal(h.el('setUploadRetentionHours').value, '48');
+  assert.equal(h.context.__settingsDirty, true);
+  assert.equal(h.el('settingsDirtyStatus').textContent, '2 unsaved changes');
+});
+
+test('Save (stay open) vs Save & Close computes smart apply_now and avoids polluting empty Jellyfin URL', async () => {
+  const h = createSettingsHarness({jellyfin_enabled: false, jellyfin_server_url: ''});
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+
+  // Empty jellyfin_server_url stays empty in .value while default hint goes to placeholder
+  assert.equal(h.el('setJfServerUrl').value, '');
+  assert.equal(h.el('setJfServerUrl').getAttribute('placeholder'), 'http://10.0.55.10:8096');
+
+  // Non-restart change via Save (stay open) sends apply_now: false and keeps modal open
+  h.el('setClockFormat').value = '24h';
+  h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setClockFormat')});
+  await h.el('settingsApplyStayBtn').onclick();
+
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].clock_format, '24h');
+  assert.equal(h.posts[0].jellyfin_server_url, '');
+  assert.equal(h.posts[0].apply_now, false);
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
+  assert.equal(h.context.__settingsDirty, false);
+  assert.equal(h.el('settingsDirtyStatus').textContent, 'Saved.');
+
+  // Stream-restart change (quality cap) via Save & Close sends apply_now: true and closes modal
+  h.el('setQuality').value = '720';
+  h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setQuality')});
+  await h.el('settingsSaveBtn').onclick();
+
+  assert.equal(h.posts.length, 2);
+  assert.equal(h.posts[1].quality_cap, '720');
+  assert.equal(h.posts[1].apply_now, true);
+});
+
+test('unverified weather city blocks save with inline error focus instead of saving stale coordinates, and multi-match pills select candidates', async () => {
+  const h = createSettingsHarness();
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+
+  // Type an invalid city without clicking Find city -> Save must fail inline without posting New York coordinates
+  h.setGeocode('NoSuchPlace999', []);
+  h.el('setWeatherCity').value = 'NoSuchPlace999';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setWeatherCity')});
+
+  const ok = await h.el('settingsSaveBtn').onclick();
+  assert.equal(ok, false);
+  assert.equal(h.posts.length, 0);
+  assert.deepEqual(h.alerts, []);
+  assert.equal(h.el('settingsErrorBanner').classList.contains('hidden'), false);
+  assert.match(h.el('settingsErrorText').textContent, /City not found/i);
+  assert.equal(vm.runInContext('__activeSettingsTab', h.context), 'tv');
+  assert.equal(h.el('setWeatherCity').classList.contains('inputError'), true);
+
+  // Multi-match lookup deduplicates identical coordinates and renders candidate pills
+  h.setGeocode('Springfield', [
+    {name: 'Springfield', admin1: 'Illinois', country: 'United States', latitude: 39.7817, longitude: -89.6501},
+    {name: 'Springfield', admin1: 'Illinois', country: 'United States', latitude: 39.782, longitude: -89.6504}, // same 0.01 grid -> deduped
+    {name: 'Springfield', admin1: 'Missouri', country: 'United States', latitude: 37.209, longitude: -93.2923},
+  ]);
+  h.el('setWeatherCity').value = 'Springfield';
+  await h.el('setWeatherFindBtn').onclick();
+
+  const weatherState = vm.runInContext('WEATHER_LOCATION_STATE', h.context);
+  assert.equal(h.el('setWeatherCandidates').classList.contains('hidden'), false);
+  assert.equal(h.el('setWeatherCandidates').children.length, 2);
+  assert.equal(weatherState.location_name, 'Springfield, Illinois, United States');
+
+  // Selecting the 2nd candidate pill updates location and coordinates
+  h.el('setWeatherCandidates').children[1].onclick();
+  assert.equal(weatherState.location_name, 'Springfield, Missouri, United States');
+  assert.equal(weatherState.latitude, 37.209);
+});
+
+test('instant search, progressive disclosure, audio refresh, room devices shortcut, and browser-only API token work cohesively', async () => {
+  const h = createSettingsHarness({jellyfin_enabled: false, cec_enabled: '0'});
+  h.setHealth({token_required: true});
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+
+  // Progressive disclosure hides disabled Jellyfin body and disables CEC children
+  assert.equal(h.el('setJfConfigBody').classList.contains('hidden'), true);
+  assert.equal(h.el('setTvTakeoverEnabled').disabled, true);
+  h.el('setCecEnabled').checked = true;
+  h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setCecEnabled')});
+  assert.equal(h.el('setTvTakeoverEnabled').disabled, false);
+
+  // Hardware & IPTV summary populated from /runtime/capabilities and /iptv/sources
+  assert.equal(h.el('setHardwareDiag').children.length, 5);
+  assert.match(h.el('setIptvSummary').textContent, /1 playlist\(s\) · 42 channels/);
+
+  // Instant search reveals matching group across tabs and restores tab state when cleared
+  h.context._selectSettingsTab('device');
+  assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), true);
+  h.el('settingsSearchInput').value = 'setYtInvidiousBase';
+  h.el('settingsSearchInput').dispatchEvent('input');
+  assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), false);
+  h.el('settingsSearchClearBtn').onclick();
+  assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), true);
+
+  // Audio refresh calls /devices?refresh=true and updates options
+  await h.el('setAudioRefreshBtn').onclick();
+  assert.equal(h.el('setAudioDev').children[1].textContent, 'HDMI 2 (Refreshed)');
+
+  // Browser-local API token card saves/forgets in localStorage ONLY and never leaks into /settings POST
+  assert.equal(h.el('setApiTokenWrap').classList.contains('hidden'), false);
+  h.el('setApiTokenInput').value = 'browser-secret-token';
+  await h.el('setApiTokenSaveBtn').onclick();
+  assert.equal(h.localStore.get('relaytv_api_token'), 'browser-secret-token');
+  assert.equal(h.el('setApiTokenClearBtn').classList.contains('hidden'), false);
+
+  await h.el('settingsSaveBtn').onclick();
+  assert.equal(h.posts.length, 1);
+  assert.equal(Object.keys(h.posts[0]).some((k) => k.includes('token')), false);
+
+  await h.el('setApiTokenClearBtn').onclick();
+  assert.equal(h.localStore.has('relaytv_api_token'), false);
+
+  // Room devices shortcut force-closes Settings and opens window.relaytvPeers
+  h.el('settingsBackdrop').classList.remove('hidden');
+  h.el('setOpenPeersBtn').onclick();
+  assert.equal(h.win.relaytvPeers.opened, 1);
+});
+
+test('IPTV Manage playlists button closes Settings and opens IPTV Sources directly', async () => {
+  const closeCalls = [];
+  const elements = new Map();
+  for (const id of ['iptvShell', 'iptvBrowsePanel', 'iptvDiscoverPanel', 'iptvSourcesPanel', 'iptvStatus', 'setIptvManageSourcesBtn', 'iptvOpenBtn']) {
+    const classes = new Set(id === 'iptvShell' || id === 'iptvDiscoverPanel' || id === 'iptvSourcesPanel' ? ['hidden'] : []);
+    const listeners = new Map();
+    elements.set(id, {
+      id,
+      value: '',
+      textContent: '',
+      disabled: false,
+      classList: {
+        add: (...n) => n.forEach((x) => classes.add(x)),
+        remove: (...n) => n.forEach((x) => classes.delete(x)),
+        contains: (n) => classes.has(n),
+        toggle: (n, on) => (on ? classes.add(n) : classes.delete(n)),
+      },
+      setAttribute() {},
+      getAttribute: () => null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatchEvent: (ev) => {
+        for (const fn of listeners.get(ev) || []) fn({target: elements.get(id), preventDefault() {}});
+      },
+      replaceChildren() {},
+      focus() {},
+    });
+  }
+  const ctx = vm.createContext({
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+    URLSearchParams,
+    console,
+    window: {addEventListener() {}},
+    document: {
+      activeElement: null,
+      body: {classList: {toggle() {}}},
+      addEventListener() {},
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+      createElement: () => ({classList: {add() {}, remove() {}, toggle() {}}, setAttribute() {}, appendChild() {}, replaceChildren() {}}),
+      createDocumentFragment: () => ({appendChild() {}}),
+    },
+    _uiPushLayer() {},
+    closeSettings: (opts) => closeCalls.push({...opts}),
+    fetch: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => (String(url).includes('/settings') ? {iptv_enabled: true} : {items: [], groups: []}),
+    }),
+  });
+  vm.runInContext(IPTV_JS, ctx);
+  elements.get('setIptvManageSourcesBtn').dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(closeCalls, [{fromNav: true, force: true}]);
+  assert.equal(elements.get('iptvShell').classList.contains('hidden'), false);
+  assert.equal(elements.get('iptvSourcesPanel').classList.contains('hidden'), false);
+});

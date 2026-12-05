@@ -83,9 +83,29 @@ function _langLabel(code){
         }
       }
     }
-    return res;
-  };
-})();
+      return res;
+    };
+    try {
+      window.RelayTVClientAuth = {
+        hasToken: () => !!storedToken(),
+        setToken: (val) => { storeToken(val); promptedThisLoad = false; },
+        clearToken: () => { storeToken(''); promptedThisLoad = false; },
+        probeStatus: async () => {
+          const tok = storedToken();
+          const reqOpts = tok ? withAuth({method: 'POST'}, tok) : {method: 'POST'};
+          const r = await nativeFetch('/auth/check', reqOpts);
+          if (r && r.status === 401) {
+            return {tokenRequired: true, authorized: false, hasStored: !!tok};
+          }
+          if (r && r.ok) {
+            const j = await r.json().catch(() => ({}));
+            return {tokenRequired: !!j.token_required, authorized: true, hasStored: !!tok};
+          }
+          return {tokenRequired: false, authorized: true, hasStored: !!tok};
+        },
+      };
+    } catch(_e) {}
+  })();
 
 function _fetchWithTimeout(url, opts, timeoutMs){
   const ms = Number(timeoutMs || 0);
@@ -3051,21 +3071,48 @@ function openSettings(){
   closeHeaderMenu();
   const bd = document.getElementById('settingsBackdrop');
   if (!bd || !bd.classList.contains('hidden')) return;
+  try {
+    if (typeof window !== 'undefined' && window) {
+      window.__settingsLastFocus = (typeof document !== 'undefined' && document && document.activeElement) || null;
+    }
+  } catch (_e) {}
   __settingsDirty = false;
+  if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
+  if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
+  if (typeof _clearSettingsSearch === 'function') _clearSettingsSearch();
   bd.classList.remove('hidden');
   _uiPushLayer();
   loadSettingsUi().catch(console.warn);
+  try {
+    const closeEl = document.getElementById('settingsCloseBtn');
+    if (closeEl && typeof closeEl.focus === 'function') closeEl.focus();
+  } catch (_e) {}
 }
 function closeSettings(opts){
   const bd = document.getElementById('settingsBackdrop');
   if (!bd) return;
   const fromNav = !!(opts && opts.fromNav);
+  const force = !!(opts && opts.force);
+  if (!fromNav && !force && !bd.classList.contains('hidden') && __settingsDirty) {
+    if (typeof _confirmOrArmSettingsDiscard === 'function' && !_confirmOrArmSettingsDiscard()) {
+      return;
+    }
+  }
+  if (typeof _stopPlexAutoPoll === 'function') _stopPlexAutoPoll();
   if (!fromNav && !bd.classList.contains('hidden') && __uiNavDepth > 0) {
+    __settingsDirty = false;
+    if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
     try { history.back(); } catch (_e) {}
     return;
   }
   __settingsDirty = false;
+  if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
   bd.classList.add('hidden');
+  try {
+    const lf = (typeof window !== 'undefined' && window) ? window.__settingsLastFocus : null;
+    if (typeof window !== 'undefined' && window) window.__settingsLastFocus = null;
+    if (lf && typeof lf.focus === 'function') lf.focus();
+  } catch (_e) {}
 }
 
 function qualityToFormat(q) {
@@ -3144,9 +3191,14 @@ function collectIdlePanelSettings(){
 const WEATHER_LOCATION_STATE = { latitude: null, longitude: null, location_name: '' };
 let SETTINGS_TV_CONTROL_BASELINE = null;
 
-function setWeatherLocationMeta(msg){
+function setWeatherLocationMeta(msg, cls){
   const el = document.getElementById('setWeatherLocationMeta');
-  if (el) el.textContent = msg || '';
+  if (!el) return;
+  if (el.classList && typeof el.classList.remove === 'function') {
+    el.classList.remove('err');
+    if (cls) el.classList.add(cls);
+  }
+  el.textContent = msg || '';
 }
 
 function setWeatherLocation(name, latitude, longitude){
@@ -3213,6 +3265,60 @@ async function geocodeWeatherCity(cityQuery){
   };
 }
 
+async function geocodeWeatherCandidates(cityQuery, maxCount){
+  const q = String(cityQuery || '').trim();
+  if (!q) return [];
+  const limit = Math.max(1, Math.min(8, Number(maxCount) || 5));
+  let rawLang = 'en';
+  try {
+    const api = (typeof window !== 'undefined' && window && window.RelayTVI18n)
+      || (typeof globalThis !== 'undefined' && globalThis.RelayTVI18n)
+      || null;
+    if (api && typeof api.getUiLocale === 'function') rawLang = api.getUiLocale();
+    else if (typeof document !== 'undefined' && document && document.documentElement && document.documentElement.lang) rawLang = document.documentElement.lang;
+  } catch (_e) {}
+  const cleanedLang = String(rawLang || 'en').trim().toLowerCase();
+  let subtag = (!cleanedLang || cleanedLang === 'auto' || cleanedLang === 'x-pseudo')
+    ? 'en'
+    : (cleanedLang.split(/[-_]/)[0] || 'en');
+  if (subtag === 'iw') subtag = 'he';
+  else if (subtag === 'in') subtag = 'id';
+  else if (subtag === 'ji') subtag = 'yi';
+  const geoLang = /^[a-z]{2,3}$/.test(subtag) ? subtag : 'en';
+
+  const lookup = async (lang) => {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=${limit}&language=${encodeURIComponent(lang)}&format=json`;
+    const r = await fetch(url, {cache:'no-store'});
+    if (!r.ok) return {ok: false, list: []};
+    const j = await r.json();
+    const list = (j && Array.isArray(j.results)) ? j.results : [];
+    return {ok: true, list};
+  };
+
+  let attempt = await lookup(geoLang);
+  if (!attempt.ok) return [];
+  let list = attempt.list;
+  if (!list.length && geoLang !== 'en') {
+    attempt = await lookup('en');
+    if (!attempt.ok) return [];
+    list = attempt.list;
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item) continue;
+    const lat = Number(item.latitude);
+    const lon = Number(item.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parts = [item.name, item.admin1, item.country].filter(Boolean);
+    out.push({latitude: lat, longitude: lon, location_name: parts.join(', ') || q});
+  }
+  return out;
+}
+
 function defaultJellyfinServerUrl(){
   try {
     const host = (window.location.hostname || '').trim();
@@ -3257,6 +3363,10 @@ function syncJellyfinAuthModeUi(){
       ? tt('settings.jf_auth_shared_hint', null, 'Requires a server API key. Client login remains active for browsing. Leave login empty for a cast-only setup.')
       : tt('settings.jf_auth_login_hint', null, 'Casting uses the client login’s session and server permissions. Any stored API key is retained but inactive.');
   }
+  const attrSel = document.getElementById('setJfCastWatchAttribution');
+  const attrRow = document.getElementById('setJfCastWatchAttributionRow');
+  if (attrSel) attrSel.disabled = !shared;
+  if (attrRow && attrRow.classList) attrRow.classList.toggle('isDisabled', !shared);
 }
 
 function jellyfinCredentialsError({enabled, server, shared, apiKey, clearApiKey, apiKeyConfigured, user, password, clearPassword, passwordConfigured}){
@@ -3388,16 +3498,310 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
 let __browseServersCache = [];
 let __activeSettingsTab = 'device';
 var __settingsDirty = false;
+var __settingsBaseline = null;
+let __settingsSearchActive = false;
+let __settingsDiscardArmed = false;
+let __settingsDiscardTimer = null;
+let __plexAutoPollTimer = null;
+let __plexPollInFlight = false;
+let __cecAdapterAvailable = false;
+
+const __SETTINGS_PERSISTED_CONTROLS = [
+  {id: 'setDeviceName', kind: 'value'},
+  {id: 'setAudioDev', kind: 'value'},
+  {id: 'setQuality', kind: 'value'},
+  {id: 'setAudioLang', kind: 'value'},
+  {id: 'setAudioLangCustom', kind: 'value'},
+  {id: 'setSubs', kind: 'value'},
+  {id: 'setSubsCustom', kind: 'value'},
+  {id: 'setDeviceLocale', kind: 'value'},
+  {id: 'setClockFormat', kind: 'value'},
+  {id: 'setIdleDashboardEnabled', kind: 'checked'},
+  {id: 'setIdleNotificationsEnabled', kind: 'checked'},
+  {id: 'setIdleQrEnabled', kind: 'checked'},
+  {id: 'setIdleQrSize', kind: 'value'},
+  {id: 'setWeatherDays', kind: 'value'},
+  {id: 'setWeatherCity', kind: 'value'},
+  {id: 'setCecEnabled', kind: 'checked'},
+  {id: 'setTvTakeoverEnabled', kind: 'checked'},
+  {id: 'setTvPauseOnInputChange', kind: 'checked'},
+  {id: 'setTvAutoResumeOnReturn', kind: 'checked'},
+  {id: 'setJfEnabled', kind: 'checked'},
+  {id: 'setJfServerUrl', kind: 'value'},
+  {id: 'setJfUsername', kind: 'value'},
+  {id: 'setJfPassword', kind: 'value'},
+  {id: 'setJfClearPassword', kind: 'checked'},
+  {id: 'setJfUserId', kind: 'value'},
+  {id: 'setJfSharedCastEnabled', kind: 'checked'},
+  {id: 'setJfApiKey', kind: 'value'},
+  {id: 'setJfClearApiKey', kind: 'checked'},
+  {id: 'setJfCastWatchAttribution', kind: 'value'},
+  {id: 'setJfAudioLang', kind: 'value'},
+  {id: 'setJfSubLang', kind: 'value'},
+  {id: 'setJfPlaybackMode', kind: 'value'},
+  {id: 'setPlexEnabled', kind: 'checked'},
+  {id: 'setPlexServer', kind: 'value'},
+  {id: 'setPlexPlaybackMode', kind: 'value'},
+  {id: 'setPlexMaxBitrate', kind: 'value'},
+  {id: 'setSeerrEnabled', kind: 'checked'},
+  {id: 'setSeerrServerUrl', kind: 'value'},
+  {id: 'setSeerrApiKey', kind: 'value'},
+  {id: 'setSeerrClearApiKey', kind: 'checked'},
+  {id: 'setSeerrRequestMode', kind: 'value'},
+  {id: 'setSeerrRequestUser', kind: 'value'},
+  {id: 'setYtdlpAutoUpdate', kind: 'checked'},
+  {id: 'setYtUseInvidious', kind: 'checked'},
+  {id: 'setYtInvidiousBase', kind: 'value'},
+  {id: 'setIptvEnabled', kind: 'checked'},
+  {id: 'setUploadMaxSize', kind: 'value'},
+  {id: 'setUploadRetentionHours', kind: 'value'},
+];
+
+const __SETTINGS_STREAM_RESTART_IDS = new Set([
+  'setQuality',
+  'setYtUseInvidious',
+  'setYtInvidiousBase',
+  'setJfEnabled',
+  'setJfServerUrl',
+  'setJfPlaybackMode',
+  'setPlexEnabled',
+  'setPlexServer',
+  'setPlexPlaybackMode',
+  'setPlexMaxBitrate',
+]);
+
+function _isLocalOnlySettingsTarget(el){
+  if (!el) return true;
+  const id = String(el.id || '');
+  if (
+    id === 'setUiLocale'
+    || id === 'settingsSearchInput'
+    || id === 'setApiTokenInput'
+    || id === 'setYtCookiesFile'
+    || id === 'setJfAudioLangPreset'
+    || id === 'setJfSubLangPreset'
+    || id.startsWith('setBrowseForm')
+  ) {
+    return true;
+  }
+  if (typeof el.getAttribute === 'function' && el.getAttribute('data-settings-local') === '1') {
+    return true;
+  }
+  return false;
+}
+
+function _snapshotSettingsControls(){
+  const snap = {};
+  for (const spec of __SETTINGS_PERSISTED_CONTROLS) {
+    const el = document.getElementById(spec.id);
+    if (!el) continue;
+    snap[spec.id] = spec.kind === 'checked' ? !!el.checked : String(el.value ?? '');
+  }
+  if (typeof document.querySelectorAll === 'function') {
+    const idleEls = document.querySelectorAll('#setIdlePanels [data-idle-enable], #setIdlePanels [data-idle-layout]');
+    if (idleEls && typeof idleEls.forEach === 'function') {
+      idleEls.forEach((el) => {
+        const enKey = typeof el.getAttribute === 'function' ? el.getAttribute('data-idle-enable') : null;
+        const layKey = typeof el.getAttribute === 'function' ? el.getAttribute('data-idle-layout') : null;
+        if (enKey) snap[`idle_enable:${enKey}`] = !!el.checked;
+        else if (layKey) snap[`idle_layout:${layKey}`] = String(el.value ?? '');
+      });
+    }
+  }
+  return snap;
+}
+
+function _applySettingsControlValues(entries){
+  if (!entries || typeof entries !== 'object') return;
+  for (const spec of __SETTINGS_PERSISTED_CONTROLS) {
+    if (!Object.prototype.hasOwnProperty.call(entries, spec.id)) continue;
+    const el = document.getElementById(spec.id);
+    if (!el) continue;
+    if (spec.kind === 'checked') el.checked = !!entries[spec.id];
+    else el.value = String(entries[spec.id] ?? '');
+  }
+  if (typeof document.querySelector === 'function') {
+    Object.keys(entries).forEach((k) => {
+      if (k.startsWith('idle_enable:')) {
+        const panelKey = k.slice('idle_enable:'.length);
+        const el = document.querySelector(`[data-idle-enable="${panelKey}"]`);
+        if (el) el.checked = !!entries[k];
+      } else if (k.startsWith('idle_layout:')) {
+        const panelKey = k.slice('idle_layout:'.length);
+        const el = document.querySelector(`[data-idle-layout="${panelKey}"]`);
+        if (el) el.value = String(entries[k] ?? '');
+      }
+    });
+  }
+}
+
+function _getSettingsDirtyKeys(){
+  if (!__settingsBaseline) return [];
+  const cur = _snapshotSettingsControls();
+  const dirty = [];
+  for (const key of Object.keys(cur)) {
+    if (Object.prototype.hasOwnProperty.call(__settingsBaseline, key) && cur[key] !== __settingsBaseline[key]) {
+      dirty.push(key);
+    }
+  }
+  return dirty;
+}
+
+function _renderSettingsDirtyStatus(customText, customCls){
+  const el = document.getElementById('settingsDirtyStatus');
+  if (!el) return;
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  if (el.classList && typeof el.classList.remove === 'function') {
+    el.classList.remove('isDirty', 'isSaved');
+  }
+  if (typeof customText === 'string' && customText) {
+    if (customCls && el.classList && typeof el.classList.add === 'function') el.classList.add(customCls);
+    el.textContent = customText;
+    return;
+  }
+  if (!__settingsDirty) {
+    el.textContent = '';
+    return;
+  }
+  const count = __settingsBaseline ? Math.max(1, _getSettingsDirtyKeys().length) : 1;
+  if (el.classList && typeof el.classList.add === 'function') el.classList.add('isDirty');
+  el.textContent = tt(
+    'settings.unsaved_changes',
+    {count},
+    count === 1 ? '1 unsaved change' : `${count} unsaved changes`,
+  );
+}
+
+function _disarmSettingsDiscardGuard(){
+  if (__settingsDiscardTimer) {
+    try { clearTimeout(__settingsDiscardTimer); } catch (_e) {}
+    __settingsDiscardTimer = null;
+  }
+  __settingsDiscardArmed = false;
+  const cancelBtn = document.getElementById('settingsCancelBtn');
+  if (cancelBtn && typeof cancelBtn.getAttribute === 'function' && cancelBtn.getAttribute('data-discard-armed') === '1') {
+    const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+    cancelBtn.setAttribute('data-discard-armed', '0');
+    if (cancelBtn.classList && typeof cancelBtn.classList.remove === 'function') cancelBtn.classList.remove('danger');
+    cancelBtn.textContent = tt('common.cancel', null, 'Cancel');
+  }
+}
+
+function _confirmOrArmSettingsDiscard(){
+  if (!__settingsDirty) return true;
+  const cancelBtn = document.getElementById('settingsCancelBtn');
+  if (!cancelBtn || typeof cancelBtn.setAttribute !== 'function') return true;
+  if (__settingsDiscardArmed) {
+    _disarmSettingsDiscardGuard();
+    return true;
+  }
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  __settingsDiscardArmed = true;
+  cancelBtn.setAttribute('data-discard-armed', '1');
+  if (cancelBtn.classList && typeof cancelBtn.classList.add === 'function') cancelBtn.classList.add('danger');
+  cancelBtn.textContent = tt('settings.discard_changes_confirm', null, 'Discard changes?');
+  _renderSettingsDirtyStatus(
+    tt('settings.discard_changes_hint', null, 'Unsaved changes — press Cancel or Close again to discard.'),
+    'isDirty',
+  );
+  try {
+    if (typeof setTimeout === 'function') {
+      __settingsDiscardTimer = setTimeout(() => {
+        _disarmSettingsDiscardGuard();
+        _renderSettingsDirtyStatus();
+      }, 3500);
+    }
+  } catch (_e) {}
+  return false;
+}
+
+function _recomputeSettingsDirty(){
+  if (!__settingsBaseline) return __settingsDirty;
+  const dirtyKeys = _getSettingsDirtyKeys();
+  __settingsDirty = dirtyKeys.length > 0;
+  if (!__settingsDirty) _disarmSettingsDiscardGuard();
+  _renderSettingsDirtyStatus();
+  return __settingsDirty;
+}
+
+function _hasStreamRestartChanges(plexMachineId){
+  const serverSelect = document.getElementById('setPlexServer');
+  const selectedMachineId = String(serverSelect?.getAttribute?.('data-selected-machine-id') || '').trim();
+  if (plexMachineId && plexMachineId !== selectedMachineId) return true;
+  if (!__settingsBaseline) return false;
+  return _getSettingsDirtyKeys().some((k) => __SETTINGS_STREAM_RESTART_IDS.has(k));
+}
+
+function _clearSettingsErrorBanner(){
+  const banner = document.getElementById('settingsErrorBanner');
+  const text = document.getElementById('settingsErrorText');
+  if (text) text.textContent = '';
+  if (banner && banner.classList) banner.classList.add('hidden');
+}
+
+function _focusSettingsField(controlId){
+  if (!controlId) return;
+  const el = document.getElementById(controlId);
+  if (!el) return;
+  if (typeof __settingsSearchActive !== 'undefined' && __settingsSearchActive && typeof _clearSettingsSearch === 'function') {
+    _clearSettingsSearch();
+  }
+  let group = (typeof el.closest === 'function') ? el.closest('.settingsGroup') : null;
+  if (!group && typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('.settingsGroup').forEach((g) => {
+      if (!group && typeof g.contains === 'function' && g.contains(el)) group = g;
+    });
+  }
+  if (group) {
+    const cat = String(group.getAttribute?.('data-settings-cat') || '');
+    if (cat && __activeSettingsTab !== 'all' && __activeSettingsTab !== cat) {
+      _selectSettingsTab(cat);
+    }
+    group.open = true;
+    if (typeof group.setAttribute === 'function') group.setAttribute('open', '');
+  }
+  if (el.classList && typeof el.classList.add === 'function') {
+    el.classList.add('inputError');
+    if (typeof el.addEventListener === 'function' && !el.__errClearBound) {
+      el.__errClearBound = true;
+      const clearErr = () => el.classList.remove('inputError');
+      el.addEventListener('input', clearErr);
+      el.addEventListener('change', clearErr);
+    }
+  }
+  if (typeof el.scrollIntoView === 'function') {
+    try { el.scrollIntoView({behavior: 'smooth', block: 'center'}); } catch (_e) {}
+  }
+  if (typeof el.focus === 'function') {
+    try { el.focus(); } catch (_e) {}
+  }
+}
+
+function _showSettingsError(message, focusId){
+  const banner = document.getElementById('settingsErrorBanner');
+  const text = document.getElementById('settingsErrorText');
+  if (text) text.textContent = String(message || '');
+  if (banner && banner.classList) banner.classList.remove('hidden');
+  if (focusId) _focusSettingsField(focusId);
+}
 
 function _selectSettingsTab(tabName){
   const tab = String(tabName || 'device').trim().toLowerCase();
-  __activeSettingsTab = ['device', 'media', 'sources', 'all'].includes(tab) ? tab : 'device';
+  __activeSettingsTab = ['device', 'tv', 'media', 'sources', 'all'].includes(tab) ? tab : 'device';
   if (typeof document.querySelectorAll !== 'function') return;
+  let activeTabId = '';
   document.querySelectorAll('.settingsTabBtn').forEach((btn) => {
     const active = String(btn.getAttribute('data-settings-tab') || '') === __activeSettingsTab;
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.setAttribute('tabindex', active ? '0' : '-1');
+    if (active && btn.id) activeTabId = btn.id;
   });
+  const panel = document.getElementById('settingsTabPanel');
+  if (panel && activeTabId && typeof panel.setAttribute === 'function') {
+    panel.setAttribute('aria-labelledby', activeTabId);
+  }
+  if (typeof __settingsSearchActive !== 'undefined' && __settingsSearchActive) return;
   let anyOpenInTab = false;
   let firstInTab = null;
   document.querySelectorAll('.settingsGroup[data-settings-cat]').forEach((group) => {
@@ -3415,9 +3819,246 @@ function _selectSettingsTab(tabName){
   }
 }
 
+function _applySettingsSearchFilter(rawQuery){
+  const q = String(rawQuery || '').trim().toLowerCase();
+  const clearBtn = document.getElementById('settingsSearchClearBtn');
+  const emptyEl = document.getElementById('settingsSearchEmpty');
+  const tabsNav = document.getElementById('settingsTabs');
+  if (clearBtn && clearBtn.classList) clearBtn.classList.toggle('hidden', !q);
+  if (typeof document.querySelectorAll !== 'function') return;
+
+  document.querySelectorAll('.settingsRowMatch').forEach((el) => {
+    el.classList.remove('settingsRowMatch');
+  });
+
+  if (!q) {
+    __settingsSearchActive = false;
+    if (emptyEl && emptyEl.classList) emptyEl.classList.add('hidden');
+    if (tabsNav && tabsNav.classList) tabsNav.classList.remove('hidden');
+    _selectSettingsTab(__activeSettingsTab);
+    return;
+  }
+
+  __settingsSearchActive = true;
+  if (tabsNav && tabsNav.classList) tabsNav.classList.add('hidden');
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const matchesAll = (haystack) => {
+    const low = String(haystack || '').toLowerCase();
+    return tokens.every((tok) => low.includes(tok));
+  };
+
+  let visibleGroups = 0;
+  document.querySelectorAll('.settingsGroup[data-settings-cat]').forEach((group) => {
+    const summaryEl = typeof group.querySelector === 'function' ? group.querySelector('summary') : null;
+    const summaryMatch = summaryEl ? matchesAll(summaryEl.textContent || '') : false;
+    let rowMatchCount = 0;
+    if (typeof group.querySelectorAll === 'function') {
+      group.querySelectorAll('.fieldRow, .toggleRow, .settingsSubSection, .settingsDiag').forEach((row) => {
+        let extra = '';
+        if (typeof row.querySelectorAll === 'function') {
+          row.querySelectorAll('input, select, textarea').forEach((inp) => {
+            const ph = typeof inp.getAttribute === 'function' ? (inp.getAttribute('placeholder') || '') : '';
+            extra += ` ${ph} ${inp.id || ''}`;
+          });
+        }
+        if (matchesAll(`${row.textContent || ''} ${extra}`)) {
+          rowMatchCount += 1;
+          if (!summaryMatch && (row.classList.contains('fieldRow') || row.classList.contains('toggleRow'))) {
+            row.classList.add('settingsRowMatch');
+          }
+        }
+      });
+    }
+    const matched = summaryMatch || rowMatchCount > 0;
+    group.classList.toggle('hidden', !matched);
+    if (matched) {
+      visibleGroups += 1;
+      group.open = true;
+      if (typeof group.setAttribute === 'function') group.setAttribute('open', '');
+    }
+  });
+  if (emptyEl && emptyEl.classList) emptyEl.classList.toggle('hidden', visibleGroups > 0);
+}
+
+function _clearSettingsSearch(){
+  const inp = document.getElementById('settingsSearchInput');
+  if (inp) inp.value = '';
+  _applySettingsSearchFilter('');
+}
+
+function _syncJfLangPresetFromInput(presetId, inputId, presets){
+  const presetEl = document.getElementById(presetId);
+  const inputEl = document.getElementById(inputId);
+  if (!presetEl || !inputEl) return;
+  const val = String(inputEl.value || '').trim().toLowerCase();
+  if (presets.has(val)) {
+    presetEl.value = val;
+    if (inputEl.classList) inputEl.classList.add('hidden');
+  } else {
+    presetEl.value = 'custom';
+    if (inputEl.classList) inputEl.classList.remove('hidden');
+  }
+}
+
+function _syncSettingsProgressiveDisclosure(){
+  const jfEnabled = document.getElementById('setJfEnabled');
+  const jfBody = document.getElementById('setJfConfigBody');
+  if (jfBody && jfEnabled && jfBody.classList) {
+    jfBody.classList.toggle('hidden', !jfEnabled.checked);
+  }
+  const plexEnabled = document.getElementById('setPlexEnabled');
+  const plexBody = document.getElementById('setPlexConfigBody');
+  if (plexBody && plexEnabled && plexBody.classList) {
+    plexBody.classList.toggle('hidden', !plexEnabled.checked && !__plexLinkFlowId);
+  }
+  const seerrEnabled = document.getElementById('setSeerrEnabled');
+  const seerrBody = document.getElementById('setSeerrConfigBody');
+  if (seerrBody && seerrEnabled && seerrBody.classList) {
+    seerrBody.classList.toggle('hidden', !seerrEnabled.checked);
+  }
+  const ytUseInv = document.getElementById('setYtUseInvidious');
+  const ytInvRow = document.getElementById('setYtInvidiousRow');
+  const ytInvBase = document.getElementById('setYtInvidiousBase');
+  if (ytUseInv) {
+    const invOn = !!ytUseInv.checked;
+    if (ytInvRow && ytInvRow.classList) ytInvRow.classList.toggle('isDisabled', !invOn);
+    if (ytInvBase) ytInvBase.disabled = !invOn;
+  }
+  const cecEnabled = document.getElementById('setCecEnabled');
+  const cecChildren = document.getElementById('setCecChildOptions');
+  if (cecEnabled) {
+    cecEnabled.disabled = !__cecAdapterAvailable;
+    const childActive = __cecAdapterAvailable && !!cecEnabled.checked;
+    if (cecChildren && cecChildren.classList) cecChildren.classList.toggle('isDisabled', !childActive);
+    ['setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = !childActive;
+    });
+  }
+  const idleDash = document.getElementById('setIdleDashboardEnabled');
+  const dashOn = idleDash ? !!idleDash.checked : true;
+  const qrSec = document.getElementById('setIdleQrSection');
+  const qrEnabled = document.getElementById('setIdleQrEnabled');
+  const qrSize = document.getElementById('setIdleQrSize');
+  if (qrSec && qrSec.classList) qrSec.classList.toggle('isDisabled', !dashOn);
+  if (qrEnabled) qrEnabled.disabled = !dashOn;
+  if (qrSize) qrSize.disabled = !dashOn || (qrEnabled ? !qrEnabled.checked : false);
+
+  const weatherSec = document.getElementById('setIdleWeatherSection');
+  if (weatherSec && weatherSec.classList) weatherSec.classList.toggle('isDisabled', !dashOn);
+  const weatherToggle = (typeof document.querySelector === 'function')
+    ? document.querySelector('[data-idle-enable="weather"]')
+    : null;
+  if (weatherToggle) weatherToggle.disabled = !dashOn;
+  const weatherOn = dashOn && (weatherToggle ? !!weatherToggle.checked : true);
+  const weatherLayout = (typeof document.querySelector === 'function')
+    ? document.querySelector('[data-idle-layout="weather"]')
+    : null;
+  if (weatherLayout) weatherLayout.disabled = !weatherOn;
+  ['setWeatherDays', 'setWeatherCity', 'setWeatherFindBtn'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !weatherOn;
+  });
+
+  const iptvEnabled = document.getElementById('setIptvEnabled');
+  const iptvManageBtn = document.getElementById('setIptvManageSourcesBtn');
+  if (iptvEnabled && iptvManageBtn) iptvManageBtn.disabled = !iptvEnabled.checked;
+
+  if (typeof syncJellyfinAuthModeUi === 'function') syncJellyfinAuthModeUi();
+  if (typeof syncSeerrRequestModeUi === 'function') syncSeerrRequestModeUi();
+}
+
+function _renderDiagRows(hostEl, rows, fallbackText){
+  if (!hostEl) return;
+  if (
+    !Array.isArray(rows)
+    || !rows.length
+    || typeof hostEl.replaceChildren !== 'function'
+    || typeof document.createElement !== 'function'
+  ) {
+    hostEl.textContent = String(fallbackText || '');
+    return;
+  }
+  hostEl.replaceChildren();
+  rows.forEach((item) => {
+    if (!item) return;
+    const row = document.createElement('div');
+    row.className = 'settingsDiagRow';
+    const k = document.createElement('span');
+    k.className = 'settingsDiagKey';
+    k.textContent = String(item.label || '');
+    const v = document.createElement('span');
+    v.className = 'settingsDiagVal';
+    v.textContent = String(item.value ?? '');
+    row.appendChild(k);
+    row.appendChild(v);
+    hostEl.appendChild(row);
+  });
+}
+
+function _stopPlexAutoPoll(){
+  if (__plexAutoPollTimer) {
+    try {
+      if (typeof window !== 'undefined' && window && typeof window.clearInterval === 'function') {
+        window.clearInterval(__plexAutoPollTimer);
+      } else if (typeof clearInterval === 'function') {
+        clearInterval(__plexAutoPollTimer);
+      }
+    } catch (_e) {}
+    __plexAutoPollTimer = null;
+  }
+}
+
+function _startPlexAutoPoll(pollOnceFn){
+  _stopPlexAutoPoll();
+  if (!__plexLinkFlowId || typeof pollOnceFn !== 'function') return;
+  const setInt = (typeof window !== 'undefined' && window && typeof window.setInterval === 'function')
+    ? window.setInterval.bind(window)
+    : null;
+  if (!setInt) return;
+  __plexAutoPollTimer = setInt(() => {
+    const bd = document.getElementById('settingsBackdrop');
+    if (!__plexLinkFlowId || (bd && bd.classList && bd.classList.contains('hidden'))) {
+      _stopPlexAutoPoll();
+      return;
+    }
+    pollOnceFn({silentWaiting: true}).catch(() => {});
+  }, 3000);
+}
+
+async function _refreshApiTokenSettingsUi(){
+  const wrap = document.getElementById('setApiTokenWrap');
+  if (!wrap) return;
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const authApi = (typeof window !== 'undefined' && window && window.RelayTVClientAuth) || null;
+  let hasStored = !!(authApi && typeof authApi.hasToken === 'function' && authApi.hasToken());
+  let tokenRequired = false;
+  let authorized = true;
+  if (authApi && typeof authApi.probeStatus === 'function') {
+    try {
+      const st = await authApi.probeStatus();
+      tokenRequired = !!st.tokenRequired;
+      authorized = st.authorized !== false;
+      hasStored = !!st.hasStored;
+    } catch (_e) {}
+  }
+  const show = tokenRequired || hasStored;
+  if (wrap.classList) wrap.classList.toggle('hidden', !show);
+  const statusEl = document.getElementById('setApiTokenStatus');
+  const clearBtn = document.getElementById('setApiTokenClearBtn');
+  if (clearBtn && clearBtn.classList) clearBtn.classList.toggle('hidden', !hasStored);
+  if (statusEl) {
+    statusEl.classList.toggle('err', tokenRequired && !authorized);
+    statusEl.textContent = (hasStored && authorized)
+      ? tt('settings.api_token_saved_browser', null, 'API token is saved in this browser.')
+      : tt('settings.api_token_required_browser', null, 'This RelayTV requires RELAYTV_API_TOKEN for control actions.');
+  }
+}
+
 function _focusSettingsGroup(groupId){
   const group = document.getElementById(groupId);
   if (!group) return;
+  if (typeof __settingsSearchActive !== 'undefined' && __settingsSearchActive) _clearSettingsSearch();
   const cat = String(group.getAttribute('data-settings-cat') || '');
   if (cat && __activeSettingsTab !== 'all' && __activeSettingsTab !== cat) {
     _selectSettingsTab(cat);
@@ -3668,10 +4309,11 @@ function _normalizeAudioSelectionKey(rawId){
 
 function _populateAudioDeviceSelect(audioDev, dev, curAudioDevice){
   if (!audioDev) return;
+  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   audioDev.innerHTML = '';
   const optAuto = document.createElement('option');
   optAuto.value = '';
-  optAuto.textContent = 'Auto (System Default)';
+  optAuto.textContent = _tt('settings.audio_device_auto', null, 'Auto (System Default)');
   audioDev.appendChild(optAuto);
 
   const audioList = Array.isArray(dev?.audio_devices)
@@ -3696,7 +4338,7 @@ function _populateAudioDeviceSelect(audioDev, dev, curAudioDevice){
     seenAudioIds.set(curNormKey, curAudioVal);
     const oCur = document.createElement('option');
     oCur.value = curAudioVal;
-    oCur.textContent = `${curAudioVal} (current)`;
+    oCur.textContent = _tt('settings.audio_device_current', {device: curAudioVal}, `${curAudioVal} (current)`);
     oCur.title = curAudioVal;
     audioDev.appendChild(oCur);
   }
@@ -3745,31 +4387,66 @@ function _readMediaLangField(selectEl, customEl) {
 var __settingsLoadSeq = 0;
 
 async function loadSettingsUi(){
+  const opts = arguments.length > 0 ? arguments[0] : undefined;
   const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const preserveDirty = !!(opts && opts.preserveDirty);
+  const resetSet = new Set(Array.isArray(opts && opts.resetIds) ? opts.resetIds : []);
+  let preservedEntries = null;
+  let preservedWeatherState = null;
+  if (preserveDirty && typeof _snapshotSettingsControls === 'function' && __settingsBaseline) {
+    const preSnap = _snapshotSettingsControls();
+    preservedEntries = {};
+    Object.keys(preSnap).forEach((k) => {
+      if (!resetSet.has(k) && Object.prototype.hasOwnProperty.call(__settingsBaseline, k) && preSnap[k] !== __settingsBaseline[k]) {
+        preservedEntries[k] = preSnap[k];
+      }
+    });
+    if (
+      Object.prototype.hasOwnProperty.call(preservedEntries, 'setWeatherCity')
+      && typeof WEATHER_LOCATION_STATE === 'object'
+      && WEATHER_LOCATION_STATE
+    ) {
+      const metaEl = document.getElementById('setWeatherLocationMeta');
+      preservedWeatherState = {
+        latitude: WEATHER_LOCATION_STATE.latitude,
+        longitude: WEATHER_LOCATION_STATE.longitude,
+        location_name: WEATHER_LOCATION_STATE.location_name,
+        metaText: metaEl ? String(metaEl.textContent || '') : '',
+      };
+    }
+  }
+
   const seq = ++__settingsLoadSeq;
-  const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes] = await Promise.all([
-    fetch('/devices').catch(() => null),
+  const safeWrap = (fn) => Promise.resolve().then(fn).catch(() => null);
+  const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes, capsRes, iptvSourcesRes] = await Promise.all([
+    safeWrap(() => fetch('/devices')),
     fetch('/settings'),
-    fetch('/tv/status').catch(() => null),
-    fetch('/integrations/jellyfin/status').catch(() => null),
-    fetch('/integrations/plex/status').catch(() => null),
-    fetch('/integrations/seerr/status').catch(() => null),
-    fetch('/integrations/seerr/users').catch(() => null)
+    safeWrap(() => fetch('/tv/status')),
+    safeWrap(() => fetch('/integrations/jellyfin/status')),
+    safeWrap(() => fetch('/integrations/plex/status')),
+    safeWrap(() => fetch('/integrations/seerr/status')),
+    safeWrap(() => fetch('/integrations/seerr/users')),
+    safeWrap(() => fetch('/runtime/capabilities')),
+    safeWrap(() => fetch('/iptv/sources')),
   ]);
-  _refreshBrowseServersSettings();
+  if (typeof _refreshBrowseServersSettings === 'function') _refreshBrowseServersSettings();
+  if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   const dev = (devRes && devRes.ok) ? await devRes.json().catch(() => ({})) : {};
   const cur = await setRes.json();
-  const tvStatus = (tvRes && tvRes.ok) ? await tvRes.json() : null;
-  const jfStatus = (jfRes && jfRes.ok) ? await jfRes.json() : null;
-  const plexStatus = (plexRes && plexRes.ok) ? await plexRes.json() : null;
+  const tvStatus = (tvRes && tvRes.ok) ? await tvRes.json().catch(() => null) : null;
+  const jfStatus = (jfRes && jfRes.ok) ? await jfRes.json().catch(() => null) : null;
+  const plexStatus = (plexRes && plexRes.ok) ? await plexRes.json().catch(() => null) : null;
   let plexServers = null;
   if (plexStatus && plexStatus.linked) {
-    const plexServersRes = await fetch('/plex/servers').catch(() => null);
-    plexServers = (plexServersRes && plexServersRes.ok) ? await plexServersRes.json() : null;
+    const plexServersRes = await safeWrap(() => fetch('/plex/servers'));
+    plexServers = (plexServersRes && plexServersRes.ok) ? await plexServersRes.json().catch(() => null) : null;
   }
-  const seerrStatus = (seerrRes && seerrRes.ok) ? await seerrRes.json() : null;
-  const seerrUsers = (seerrUsersRes && seerrUsersRes.ok) ? await seerrUsersRes.json() : null;
-  if (seq !== __settingsLoadSeq || __settingsDirty) return;
+  const seerrStatus = (seerrRes && seerrRes.ok) ? await seerrRes.json().catch(() => null) : null;
+  const seerrUsers = (seerrUsersRes && seerrUsersRes.ok) ? await seerrUsersRes.json().catch(() => null) : null;
+  const runtimeCaps = (capsRes && capsRes.ok) ? await capsRes.json().catch(() => null) : null;
+  const iptvSourcesBody = (iptvSourcesRes && iptvSourcesRes.ok) ? await iptvSourcesRes.json().catch(() => null) : null;
+  if (seq !== __settingsLoadSeq || (!preserveDirty && __settingsDirty)) return;
+
   const deviceName = document.getElementById('setDeviceName');
   const audioDev = document.getElementById('setAudioDev');
   const qual = document.getElementById('setQuality');
@@ -3797,9 +4474,11 @@ async function loadSettingsUi(){
   const uploadMaxSize = document.getElementById('setUploadMaxSize');
   const uploadRetentionHours = document.getElementById('setUploadRetentionHours');
   const iptvEnabled = document.getElementById('setIptvEnabled');
+  const iptvSummary = document.getElementById('setIptvSummary');
   const jfEnabled = document.getElementById('setJfEnabled');
   const jfServerUrl = document.getElementById('setJfServerUrl');
   const jfSharedCast = document.getElementById('setJfSharedCastEnabled');
+  const jfCastAttr = document.getElementById('setJfCastWatchAttribution');
   const jfApiKeyInput = document.getElementById('setJfApiKey');
   const jfClearApiKey = document.getElementById('setJfClearApiKey');
   const jfApiKeyState = document.getElementById('setJfApiKeyState');
@@ -3822,6 +4501,7 @@ async function loadSettingsUi(){
   const seerrRequestMode = document.getElementById('setSeerrRequestMode');
   const seerrRequestUser = document.getElementById('setSeerrRequestUser');
   const seerrDiag = document.getElementById('setSeerrDiag');
+  const hwDiag = document.getElementById('setHardwareDiag');
 
   if (deviceName) deviceName.value = (cur.device_name || 'RelayTV');
   if (typeof _populateLocaleSelects === 'function') _populateLocaleSelects(cur);
@@ -3832,22 +4512,43 @@ async function loadSettingsUi(){
     iptvBadge.classList.remove('up', 'down', 'warn', 'unknown');
     iptvBadge.classList.add(cur.iptv_enabled ? 'up' : 'unknown');
   }
+  if (iptvSummary) {
+    const srcItems = iptvSourcesBody && Array.isArray(iptvSourcesBody.items) ? iptvSourcesBody.items : [];
+    const enabledSrcs = srcItems.filter((s) => s && s.enabled !== false).length;
+    const totalCh = srcItems.reduce((acc, s) => acc + (s && s.enabled !== false ? Number(s.channel_count || 0) : 0), 0);
+    iptvSummary.textContent = srcItems.length > 0
+      ? _tt('settings.iptv_sources_summary', {sources: enabledSrcs, channels: totalCh}, `${enabledSrcs} playlist(s) · ${totalCh} channels`)
+      : _tt('settings.iptv_sources_empty', null, 'No playlists configured yet.');
+  }
   if (ytUseInvidious) ytUseInvidious.checked = !!cur.youtube_use_invidious;
   if (ytInvidiousBase) ytInvidiousBase.value = (cur.youtube_invidious_base || '');
   if (ytdlpAutoUpdate) ytdlpAutoUpdate.checked = !!cur.ytdlp_auto_update_enabled;
   if (ytCookiesFile) ytCookiesFile.value = '';
-  if (ytCookiesState) {
+  if (ytCookiesState && !preserveDirty) {
     ytCookiesState.classList.remove('ok', 'err');
     ytCookiesState.textContent = cur.youtube_cookies_configured ? _tt('settings.yt_cookies_configured', null, 'cookies.txt is configured.') : _tt('settings.yt_cookies_missing', null, 'No cookies.txt uploaded.');
   }
-  applyJfBranding(
-    (jfStatus && jfStatus.server_type) || cur.jellyfin_server_type,
-    !!String(cur.jellyfin_server_url || '').trim()
-  );
+  if (typeof applyJfBranding === 'function') {
+    applyJfBranding(
+      (jfStatus && jfStatus.server_type) || cur.jellyfin_server_type,
+      !!String(cur.jellyfin_server_url || '').trim()
+    );
+  }
   if (jfEnabled) jfEnabled.checked = !!cur.jellyfin_enabled;
-  if (jfServerUrl) jfServerUrl.value = (cur.jellyfin_server_url || defaultJellyfinServerUrl());
+  if (jfServerUrl) {
+    jfServerUrl.value = String(cur.jellyfin_server_url || '');
+    const defUrl = (typeof defaultJellyfinServerUrl === 'function') ? defaultJellyfinServerUrl() : '';
+    if (defUrl && typeof jfServerUrl.setAttribute === 'function') {
+      jfServerUrl.setAttribute('placeholder', defUrl);
+    }
+  }
   if (jfSharedCast) jfSharedCast.checked = (cur.jellyfin_auth_mode || (cur.jellyfin_api_key_configured ? 'shared_api_key' : 'user_login')) === 'shared_api_key';
-  syncJellyfinAuthModeUi();
+  if (jfCastAttr) {
+    jfCastAttr.value = String(cur.jellyfin_cast_watch_attribution || '').trim().toLowerCase() === 'off'
+      ? 'off'
+      : 'initiating_user';
+  }
+  if (typeof syncJellyfinAuthModeUi === 'function') syncJellyfinAuthModeUi();
   if (jfApiKeyInput) jfApiKeyInput.value = '';
   if (jfClearApiKey) jfClearApiKey.checked = false;
   if (jfApiKeyState) {
@@ -3866,8 +4567,12 @@ async function loadSettingsUi(){
       ? _tt('settings.jf_user_id_rejected', {id: rejected}, `“${rejected}” is not a server user ID, so it is being ignored. Use the ID from the server’s user page, or clear this field to use the signed-in account.`)
       : '';
   }
-  if (jfAudioLang) jfAudioLang.value = (cur.jellyfin_audio_lang || '');
-  if (jfSubLang) jfSubLang.value = (cur.jellyfin_sub_lang || '');
+  if (jfAudioLang) jfAudioLang.value = String(cur.jellyfin_audio_lang || '').trim().toLowerCase();
+  if (jfSubLang) jfSubLang.value = String(cur.jellyfin_sub_lang || '').trim().toLowerCase();
+  if (typeof _syncJfLangPresetFromInput === 'function') {
+    _syncJfLangPresetFromInput('setJfAudioLangPreset', 'setJfAudioLang', __AUDIO_LANG_PRESETS);
+    _syncJfLangPresetFromInput('setJfSubLangPreset', 'setJfSubLang', __SUB_LANG_PRESETS);
+  }
   if (jfPlaybackMode) jfPlaybackMode.value = (cur.jellyfin_playback_mode || 'auto');
   if (jfPwInput) jfPwInput.value = '';
   if (jfClearPw) jfClearPw.checked = false;
@@ -3919,7 +4624,8 @@ async function loadSettingsUi(){
   }
   if (jfSyncDiag) {
     if (!jfStatus) {
-      jfSyncDiag.textContent = 'Status unavailable.';
+      if (typeof _renderDiagRows === 'function') _renderDiagRows(jfSyncDiag, [], _tt('settings.status_unavailable', null, 'Status unavailable.'));
+      else jfSyncDiag.textContent = _tt('settings.status_unavailable', null, 'Status unavailable.');
     } else {
       const pOk = Number(jfStatus.progress_success_count || 0);
       const pFail = Number(jfStatus.progress_failure_count || 0);
@@ -3946,17 +4652,30 @@ async function loadSettingsUi(){
       const cacheClearReason = (jfStatus.catalog_cache_last_cleared_reason || '').toString().trim();
       const health = (jfStatus.sync_health || 'unknown').toString();
       const healthReason = (jfStatus.sync_health_reason || '').toString().trim();
+      const attrMode = (jfStatus.cast_watch_attribution_mode || cur.jellyfin_cast_watch_attribution || 'initiating_user').toString();
       const err = (jfStatus.last_error || '').toString().trim();
-      jfSyncDiag.textContent =
-        `Health: ${health}${healthReason ? ` (${healthReason})` : ''} · Cast: ${castReady}, ${castScope} (${controlAuth}) · Catalog: ${catalogReady} (${catalogAuth}), login: ${auth}, user: ${catalogUser} · Cache: ${cacheDiag} (clears: ${cacheClears}${cacheClearReason ? `, ${cacheClearReason}` : ''}) · Progress ok/fail: ${pOk}/${pFail} (${pLat}) · Stopped ok/fail: ${sOk}/${sFail} (${sLat}) · Stop dedupe: ${sSupp}` +
+      const diagText =
+        `Health: ${health}${healthReason ? ` (${healthReason})` : ''} · Cast: ${castReady}, ${castScope} (${controlAuth}) · Watch sync: ${attrMode} · Catalog: ${catalogReady} (${catalogAuth}), login: ${auth}, user: ${catalogUser} · Cache: ${cacheDiag} (clears: ${cacheClears}${cacheClearReason ? `, ${cacheClearReason}` : ''}) · Progress ok/fail: ${pOk}/${pFail} (${pLat}) · Stopped ok/fail: ${sOk}/${sFail} (${sLat}) · Stop dedupe: ${sSupp}` +
         (err ? ` · Last error: ${err}` : '');
+      const rows = [
+        {label: _tt('settings.diag_sync_health', null, 'Sync health'), value: `${health}${healthReason ? ` (${healthReason})` : ''}`},
+        {label: _tt('settings.diag_cast_target', null, 'Cast target'), value: `${castReady} · ${castScope} (${controlAuth})`},
+        {label: _tt('settings.diag_cast_watch_sync', null, 'Cast watch sync'), value: attrMode},
+        {label: _tt('settings.diag_catalog', null, 'Catalog'), value: `${catalogReady} (${catalogAuth}) · login: ${auth}`},
+        {label: _tt('settings.diag_catalog_user', null, 'Catalog user'), value: catalogUser},
+        {label: _tt('settings.diag_catalog_cache', null, 'Catalog cache'), value: `${cacheDiag} (clears: ${cacheClears}${cacheClearReason ? `, ${cacheClearReason}` : ''})`},
+        {label: _tt('settings.diag_progress_stop', null, 'Progress / Stop'), value: `${pOk}/${pFail} (${pLat}) · ${sOk}/${sFail} (${sLat}) · dedupe ${sSupp}`},
+      ];
+      if (err) rows.push({label: _tt('settings.diag_last_error', null, 'Last error'), value: err});
+      if (typeof _renderDiagRows === 'function') _renderDiagRows(jfSyncDiag, rows, diagText);
+      else jfSyncDiag.textContent = diagText;
     }
   }
-  if (jfCacheClearMsg) {
+  if (jfCacheClearMsg && !preserveDirty) {
     jfCacheClearMsg.classList.remove('ok', 'err');
     jfCacheClearMsg.textContent = '';
   }
-  _renderPlexSettings(cur, plexStatus, plexServers);
+  if (typeof _renderPlexSettings === 'function') _renderPlexSettings(cur, plexStatus, plexServers);
   if (seerrEnabled) seerrEnabled.checked = !!cur.seerr_enabled;
   if (seerrServerUrl) seerrServerUrl.value = String(cur.seerr_server_url || '');
   if (seerrApiKey) seerrApiKey.value = '';
@@ -3969,8 +4688,8 @@ async function loadSettingsUi(){
     seerrApiKeyState.setAttribute('data-configured', configured ? '1' : '0');
   }
   if (seerrRequestMode) seerrRequestMode.value = String(cur.seerr_request_mode || (cur.seerr_shared_requests_enabled ? 'shared_admin' : 'disabled'));
-  syncSeerrRequestModeUi();
-  _seerrPopulateRequestUsers(seerrRequestUser, seerrUsers, cur.seerr_request_user_id);
+  if (typeof syncSeerrRequestModeUi === 'function') syncSeerrRequestModeUi();
+  if (typeof _seerrPopulateRequestUsers === 'function') _seerrPopulateRequestUsers(seerrRequestUser, seerrUsers, cur.seerr_request_user_id);
   const seerrBadge = document.getElementById('setSeerrStatus');
   if (seerrBadge) {
     const enabled = seerrStatus ? !!seerrStatus.enabled : !!cur.seerr_enabled;
@@ -3992,9 +4711,38 @@ async function loadSettingsUi(){
         : _tt('settings.seerr_diag_not_authenticated', null, 'not authenticated'),
     ].filter(Boolean).join(' · ');
   }
-  if (window.relaytvSeerr) window.relaytvSeerr.updateStatus(seerrStatus || {enabled:!!cur.seerr_enabled, configured:!!cur.seerr_api_key_configured});
+  if (typeof window !== 'undefined' && window && window.relaytvSeerr) {
+    window.relaytvSeerr.updateStatus(seerrStatus || {enabled:!!cur.seerr_enabled, configured:!!cur.seerr_api_key_configured});
+  }
 
-  _populateAudioDeviceSelect(audioDev, dev, cur.audio_device);
+  if (typeof _populateAudioDeviceSelect === 'function') {
+    _populateAudioDeviceSelect(audioDev, dev, cur.audio_device);
+  }
+  if (hwDiag) {
+    if (!runtimeCaps) {
+      if (typeof _renderDiagRows === 'function') _renderDiagRows(hwDiag, [], _tt('settings.status_unavailable', null, 'Status unavailable.'));
+      else hwDiag.textContent = _tt('settings.status_unavailable', null, 'Status unavailable.');
+    } else {
+      const connectors = Array.isArray(dev?.drm_connectors) ? dev.drm_connectors : [];
+      const activeConn = connectors.find((c) => c && (c.status === 'connected' || c.connected)) || connectors[0] || null;
+      const connLabel = activeConn ? String(activeConn.name || activeConn.connector || '') : '';
+      const modeStr = String(runtimeCaps.visual_runtime_mode || runtimeCaps.player_backend || 'auto');
+      const capHeight = runtimeCaps.display_cap_height ? `${runtimeCaps.display_cap_height}p` : _tt('common.auto', null, 'Auto');
+      const decodeProf = [runtimeCaps.decode_profile || 'auto', runtimeCaps.gpu_vendor || ''].filter(Boolean).join(' · ');
+      const hwdecCur = String(runtimeCaps.hwdec_current || 'idle');
+      const av1Hw = runtimeCaps.av1_hwdec ? 'yes' : 'no';
+      const fallbackHw = `Mode: ${modeStr}${connLabel ? ` (${connLabel})` : ''} · Cap: ${capHeight} · Decode: ${decodeProf} · hwdec: ${hwdecCur} · AV1 hwdec: ${av1Hw}`;
+      const hwRows = [
+        {label: _tt('settings.diag_display_runtime', null, 'Display runtime'), value: connLabel ? `${modeStr} (${connLabel})` : modeStr},
+        {label: _tt('settings.diag_display_cap', null, 'Display cap'), value: capHeight},
+        {label: _tt('settings.diag_decode_profile', null, 'Decode profile'), value: decodeProf},
+        {label: _tt('settings.diag_active_hwdec', null, 'Active hwdec'), value: hwdecCur},
+        {label: _tt('settings.diag_av1_hwdec', null, 'AV1 hwdec'), value: av1Hw},
+      ];
+      if (typeof _renderDiagRows === 'function') _renderDiagRows(hwDiag, hwRows, fallbackHw);
+      else hwDiag.textContent = fallbackHw;
+    }
+  }
 
   // Quality dropdown from quality_mode/quality_cap (fallback: ytdlp_format heuristic)
   if (qual){
@@ -4012,8 +4760,10 @@ async function loadSettingsUi(){
     qual.value = sel;
   }
 
-  _syncMediaLangField(audioLang, audioLangCustom, cur.audio_lang, __AUDIO_LANG_PRESETS);
-  _syncMediaLangField(subs, subsCustom, cur.sub_lang, __SUB_LANG_PRESETS);
+  if (typeof _syncMediaLangField === 'function') {
+    _syncMediaLangField(audioLang, audioLangCustom, cur.audio_lang, __AUDIO_LANG_PRESETS);
+    _syncMediaLangField(subs, subsCustom, cur.sub_lang, __SUB_LANG_PRESETS);
+  }
   if (cecEnabled) cecEnabled.checked = ['1', 'true', 'yes', 'on'].includes(String(cur.cec_enabled || '').trim().toLowerCase());
   if (tvTakeoverEnabled) tvTakeoverEnabled.checked = String(cur.tv_takeover_enabled ?? '1').trim() !== '0';
   if (tvPauseOnInputChange) tvPauseOnInputChange.checked = String(cur.tv_pause_on_input_change ?? '1').trim() !== '0';
@@ -4027,6 +4777,7 @@ async function loadSettingsUi(){
   {
     const availability = tvStatus?.cec_controller?.availability || {};
     const cecAvailable = availability.available === true;
+    __cecAdapterAvailable = cecAvailable;
     const cecKnown = !!tvStatus && typeof tvStatus.cec_controller === 'object';
     [cecEnabled, tvTakeoverEnabled, tvPauseOnInputChange, tvAutoResumeOnReturn].forEach(el => {
       if (el) el.disabled = !cecAvailable;
@@ -4072,15 +4823,55 @@ async function loadSettingsUi(){
   }
 
   const weather = cur.weather || {};
-  setWeatherLocation(
-    weather.location_name || 'New York, NY',
-    weather.latitude,
-    weather.longitude,
-  );
-  setWeatherLocationMeta(weatherLocationSummary(WEATHER_LOCATION_STATE.location_name, WEATHER_LOCATION_STATE.latitude, WEATHER_LOCATION_STATE.longitude));
+  if (typeof setWeatherLocation === 'function') {
+    setWeatherLocation(
+      weather.location_name || 'New York, NY',
+      weather.latitude,
+      weather.longitude,
+    );
+  }
+  if (typeof setWeatherLocationMeta === 'function' && typeof weatherLocationSummary === 'function' && typeof WEATHER_LOCATION_STATE === 'object') {
+    setWeatherLocationMeta(weatherLocationSummary(WEATHER_LOCATION_STATE.location_name, WEATHER_LOCATION_STATE.latitude, WEATHER_LOCATION_STATE.longitude));
+  }
+  const weatherCandEl = document.getElementById('setWeatherCandidates');
+  if (weatherCandEl && !preserveDirty) {
+    if (typeof weatherCandEl.replaceChildren === 'function') weatherCandEl.replaceChildren();
+    if (weatherCandEl.classList) weatherCandEl.classList.add('hidden');
+  }
 
-  renderIdlePanelSettings(cur.idle_panels || {});
-  __settingsDirty = false;
+  if (typeof renderIdlePanelSettings === 'function') renderIdlePanelSettings(cur.idle_panels || {});
+  if (typeof _snapshotSettingsControls === 'function') {
+    __settingsBaseline = _snapshotSettingsControls();
+  }
+  if (preserveDirty && preservedEntries && Object.keys(preservedEntries).length > 0 && typeof _applySettingsControlValues === 'function') {
+    _applySettingsControlValues(preservedEntries);
+    if (preservedWeatherState && typeof WEATHER_LOCATION_STATE === 'object') {
+      WEATHER_LOCATION_STATE.latitude = preservedWeatherState.latitude;
+      WEATHER_LOCATION_STATE.longitude = preservedWeatherState.longitude;
+      WEATHER_LOCATION_STATE.location_name = preservedWeatherState.location_name;
+      if (preservedWeatherState.metaText && typeof setWeatherLocationMeta === 'function') {
+        setWeatherLocationMeta(preservedWeatherState.metaText);
+      }
+    }
+    if (typeof _syncMediaLangCustomVisibility === 'function') {
+      _syncMediaLangCustomVisibility(audioLang, audioLangCustom);
+      _syncMediaLangCustomVisibility(subs, subsCustom);
+    }
+    if (typeof _syncJfLangPresetFromInput === 'function') {
+      _syncJfLangPresetFromInput('setJfAudioLangPreset', 'setJfAudioLang', __AUDIO_LANG_PRESETS);
+      _syncJfLangPresetFromInput('setJfSubLangPreset', 'setJfSubLang', __SUB_LANG_PRESETS);
+    }
+  }
+  if (typeof _syncSettingsProgressiveDisclosure === 'function') {
+    _syncSettingsProgressiveDisclosure();
+  }
+  if (preserveDirty && typeof _recomputeSettingsDirty === 'function' && __settingsBaseline) {
+    _recomputeSettingsDirty();
+  } else {
+    __settingsDirty = false;
+    if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
+    if (typeof _renderSettingsDirtyStatus === 'function') _renderSettingsDirtyStatus();
+  }
 }
 
 function bindSettingsUi(){
@@ -4088,30 +4879,75 @@ function bindSettingsUi(){
   const btn = document.getElementById('settingsBtn');
   const closeBtn = document.getElementById('settingsCloseBtn');
   const cancelBtn = document.getElementById('settingsCancelBtn');
+  const applyStayBtn = document.getElementById('settingsApplyStayBtn');
   const saveBtn = document.getElementById('settingsSaveBtn');
   const bd = document.getElementById('settingsBackdrop');
 
   if (btn) btn.onclick = openSettings;
-  if (closeBtn) closeBtn.onclick = closeSettings;
-  if (cancelBtn) cancelBtn.onclick = closeSettings;
+  if (closeBtn) closeBtn.onclick = () => closeSettings();
+  if (cancelBtn) cancelBtn.onclick = () => closeSettings();
   if (bd) {
     bd.addEventListener('click', (e) => { if (e.target === bd) closeSettings(); });
     const markSettingsDirty = (e) => {
       const t = e && e.target;
-      if (t === bd) return;
-      if (t && t.id === 'setUiLocale') return;
+      if (!t || t === bd) return;
+      if (typeof _isLocalOnlySettingsTarget === 'function' ? _isLocalOnlySettingsTarget(t) : (t.id === 'setUiLocale')) {
+        return;
+      }
       const tag = String((t && t.tagName) || '').toUpperCase();
       if (!tag || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(t && t.isContentEditable)) {
-        __settingsDirty = true;
+        if (typeof _syncSettingsProgressiveDisclosure === 'function') _syncSettingsProgressiveDisclosure();
+        if (typeof _recomputeSettingsDirty === 'function' && typeof __settingsBaseline !== 'undefined' && __settingsBaseline !== null) {
+          _recomputeSettingsDirty();
+        } else {
+          __settingsDirty = true;
+          if (typeof _renderSettingsDirtyStatus === 'function') _renderSettingsDirtyStatus();
+        }
       }
     };
     bd.addEventListener('input', markSettingsDirty);
     bd.addEventListener('change', markSettingsDirty);
   }
   window.addEventListener('keydown', (e) => {
+    const open = bd && !bd.classList.contains('hidden');
+    if (!open) return;
     if (e.key === 'Escape') {
-      const open = bd && !bd.classList.contains('hidden');
-      if (open) closeSettings();
+      const searchEl = document.getElementById('settingsSearchInput');
+      if (searchEl && searchEl.value && typeof _clearSettingsSearch === 'function') {
+        _clearSettingsSearch();
+        e.preventDefault?.();
+        return;
+      }
+      closeSettings();
+      return;
+    }
+    if (e.key === 'Tab' && typeof bd.querySelectorAll === 'function') {
+      const focusable = Array.from(
+        bd.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])')
+      ).filter((el) => {
+        if (!el || (el.classList && el.classList.contains('hidden'))) return false;
+        let curEl = el.parentElement;
+        while (curEl && curEl !== bd) {
+          if (curEl.classList && curEl.classList.contains('hidden')) return false;
+          if (curEl.tagName === 'DETAILS' && !(curEl.open || (typeof curEl.hasAttribute === 'function' && curEl.hasAttribute('open'))) && el.tagName !== 'SUMMARY') {
+            return false;
+          }
+          curEl = curEl.parentElement;
+        }
+        return true;
+      });
+      if (focusable.length >= 2) {
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey && active === first) {
+          last.focus?.();
+          e.preventDefault?.();
+        } else if (!e.shiftKey && active === last) {
+          first.focus?.();
+          e.preventDefault?.();
+        }
+      }
     }
   });
 
@@ -4120,9 +4956,12 @@ function bindSettingsUi(){
     tabBtns.forEach((tabBtn, idx) => {
       tabBtn.onclick = () => _selectSettingsTab(tabBtn.getAttribute('data-settings-tab'));
       tabBtn.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-          const delta = e.key === 'ArrowRight' ? 1 : -1;
-          const next = tabBtns[(idx + delta + tabBtns.length) % tabBtns.length];
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+          let nextIdx = idx;
+          if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = tabBtns.length - 1;
+          else nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabBtns.length) % tabBtns.length;
+          const next = tabBtns[nextIdx];
           if (next) {
             next.focus();
             next.click();
@@ -4134,6 +4973,78 @@ function bindSettingsUi(){
     _selectSettingsTab(__activeSettingsTab);
   }
 
+  const searchInput = document.getElementById('settingsSearchInput');
+  const searchClearBtn = document.getElementById('settingsSearchClearBtn');
+  const errDismissBtn = document.getElementById('settingsErrorDismissBtn');
+  if (searchInput && typeof searchInput.addEventListener === 'function') {
+    searchInput.addEventListener('input', () => {
+      if (typeof _applySettingsSearchFilter === 'function') _applySettingsSearchFilter(searchInput.value);
+    });
+  }
+  if (searchClearBtn) {
+    searchClearBtn.onclick = () => {
+      if (typeof _clearSettingsSearch === 'function') _clearSettingsSearch();
+      if (searchInput && typeof searchInput.focus === 'function') searchInput.focus();
+    };
+  }
+  if (errDismissBtn) {
+    errDismissBtn.onclick = () => {
+      if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
+    };
+  }
+
+  const openPeersBtn = document.getElementById('setOpenPeersBtn');
+  if (openPeersBtn) {
+    openPeersBtn.onclick = () => {
+      closeSettings({fromNav: true, force: true});
+      const peersApi = (typeof window !== 'undefined' && window && window.relaytvPeers) || null;
+      if (peersApi && typeof peersApi.open === 'function') peersApi.open();
+    };
+  }
+
+  const audioRefreshBtn = document.getElementById('setAudioRefreshBtn');
+  if (audioRefreshBtn) {
+    audioRefreshBtn.onclick = async () => {
+      const audioDevEl = document.getElementById('setAudioDev');
+      const curVal = audioDevEl ? audioDevEl.value : '';
+      audioRefreshBtn.disabled = true;
+      try {
+        const res = await fetch('/devices?refresh=true');
+        if (res && res.ok) {
+          const devData = await res.json().catch(() => ({}));
+          if (typeof _populateAudioDeviceSelect === 'function') {
+            _populateAudioDeviceSelect(audioDevEl, devData, curVal);
+          }
+        }
+      } catch (_e) {}
+      finally {
+        audioRefreshBtn.disabled = false;
+      }
+    };
+  }
+
+  const apiTokenInput = document.getElementById('setApiTokenInput');
+  const apiTokenSaveBtn = document.getElementById('setApiTokenSaveBtn');
+  const apiTokenClearBtn = document.getElementById('setApiTokenClearBtn');
+  if (apiTokenSaveBtn) {
+    apiTokenSaveBtn.onclick = async () => {
+      const tok = String(apiTokenInput?.value || '').trim();
+      const authApi = (typeof window !== 'undefined' && window && window.RelayTVClientAuth) || null;
+      if (!tok || !authApi || typeof authApi.setToken !== 'function') return;
+      authApi.setToken(tok);
+      if (apiTokenInput) apiTokenInput.value = '';
+      if (typeof _refreshApiTokenSettingsUi === 'function') await _refreshApiTokenSettingsUi();
+    };
+  }
+  if (apiTokenClearBtn) {
+    apiTokenClearBtn.onclick = async () => {
+      const authApi = (typeof window !== 'undefined' && window && window.RelayTVClientAuth) || null;
+      if (authApi && typeof authApi.clearToken === 'function') authApi.clearToken();
+      if (apiTokenInput) apiTokenInput.value = '';
+      if (typeof _refreshApiTokenSettingsUi === 'function') await _refreshApiTokenSettingsUi();
+    };
+  }
+
   const audioLangSel = document.getElementById('setAudioLang');
   const audioLangCustom = document.getElementById('setAudioLangCustom');
   const subsSel = document.getElementById('setSubs');
@@ -4141,8 +5052,40 @@ function bindSettingsUi(){
   if (audioLangSel) audioLangSel.onchange = () => _syncMediaLangCustomVisibility(audioLangSel, audioLangCustom);
   if (subsSel) subsSel.onchange = () => _syncMediaLangCustomVisibility(subsSel, subsCustom);
 
+  const jfAudioPreset = document.getElementById('setJfAudioLangPreset');
+  const jfAudioInput = document.getElementById('setJfAudioLang');
+  const jfSubPreset = document.getElementById('setJfSubLangPreset');
+  const jfSubInput = document.getElementById('setJfSubLang');
+  if (jfAudioPreset && jfAudioInput) {
+    jfAudioPreset.onchange = () => {
+      const sel = String(jfAudioPreset.value || '').trim().toLowerCase();
+      if (sel === 'custom') {
+        if (jfAudioInput.classList) jfAudioInput.classList.remove('hidden');
+        if (typeof jfAudioInput.focus === 'function') jfAudioInput.focus();
+      } else {
+        jfAudioInput.value = sel;
+        if (jfAudioInput.classList) jfAudioInput.classList.add('hidden');
+      }
+      if (typeof _recomputeSettingsDirty === 'function' && __settingsBaseline !== null) _recomputeSettingsDirty();
+    };
+  }
+  if (jfSubPreset && jfSubInput) {
+    jfSubPreset.onchange = () => {
+      const sel = String(jfSubPreset.value || '').trim().toLowerCase();
+      if (sel === 'custom') {
+        if (jfSubInput.classList) jfSubInput.classList.remove('hidden');
+        if (typeof jfSubInput.focus === 'function') jfSubInput.focus();
+      } else {
+        jfSubInput.value = sel;
+        if (jfSubInput.classList) jfSubInput.classList.add('hidden');
+      }
+      if (typeof _recomputeSettingsDirty === 'function' && __settingsBaseline !== null) _recomputeSettingsDirty();
+    };
+  }
+
   const weatherCityInput = document.getElementById('setWeatherCity');
   const weatherFindBtn = document.getElementById('setWeatherFindBtn');
+  const weatherCandidatesEl = document.getElementById('setWeatherCandidates');
   const idleQrSize = document.getElementById('setIdleQrSize');
   const idleQrSizeVal = document.getElementById('setIdleQrSizeVal');
   const jfApplyBtn = document.getElementById('setJfApplyBtn');
@@ -4257,23 +5200,75 @@ function bindSettingsUi(){
   }
 
   let __weatherGeocodeSeq = 0;
-  if (weatherFindBtn) weatherFindBtn.onclick = async () => {
+  function clearWeatherCandidates(){
+    if (!weatherCandidatesEl) return;
+    if (typeof weatherCandidatesEl.replaceChildren === 'function') weatherCandidatesEl.replaceChildren();
+    if (weatherCandidatesEl.classList) weatherCandidatesEl.classList.add('hidden');
+  }
+  async function runWeatherLookup(){
     const city = weatherCityInput?.value || '';
+    clearWeatherCandidates();
     if (!city.trim()) {
       setWeatherLocationMeta(_tt('settings.weather_enter_city', null, 'Enter a city to search.'));
       return;
     }
     const reqSeq = ++__weatherGeocodeSeq;
     setWeatherLocationMeta(_tt('settings.looking_up_city', null, 'Looking up city…'));
-    const found = await geocodeWeatherCity(city);
+    let list = [];
+    if (typeof geocodeWeatherCandidates === 'function') {
+      list = await geocodeWeatherCandidates(city, 5);
+    } else if (typeof geocodeWeatherCity === 'function') {
+      const single = await geocodeWeatherCity(city);
+      if (single) list = [single];
+    }
     if (reqSeq !== __weatherGeocodeSeq) return;
-    if (!found) {
-      setWeatherLocationMeta(_tt('settings.city_not_found', null, 'City not found. Try adding state/country.'));
+    if (!list.length) {
+      setWeatherLocationMeta(_tt('settings.city_not_found', null, 'City not found. Try adding state/country.'), 'err');
       return;
     }
-    setWeatherLocation(found.location_name, found.latitude, found.longitude);
-    setWeatherLocationMeta(weatherLocationSummary(found.location_name, found.latitude, found.longitude));
-  };
+    const first = list[0];
+    setWeatherLocation(first.location_name, first.latitude, first.longitude);
+    setWeatherLocationMeta(weatherLocationSummary(first.location_name, first.latitude, first.longitude));
+    if (typeof _recomputeSettingsDirty === 'function' && __settingsBaseline !== null) _recomputeSettingsDirty();
+
+    if (list.length > 1 && weatherCandidatesEl && typeof weatherCandidatesEl.appendChild === 'function' && typeof document.createElement === 'function') {
+      const pillBtns = [];
+      list.forEach((cand, idx) => {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = idx === 0 ? 'weatherCandidateBtn active' : 'weatherCandidateBtn';
+        if (typeof pill.setAttribute === 'function') {
+          pill.setAttribute('role', 'option');
+          pill.setAttribute('aria-selected', idx === 0 ? 'true' : 'false');
+        }
+        pill.textContent = cand.location_name;
+        pill.onclick = () => {
+          setWeatherLocation(cand.location_name, cand.latitude, cand.longitude);
+          setWeatherLocationMeta(weatherLocationSummary(cand.location_name, cand.latitude, cand.longitude));
+          pillBtns.forEach((b, bIdx) => {
+            if (b.classList) b.classList.toggle('active', bIdx === idx);
+            if (typeof b.setAttribute === 'function') b.setAttribute('aria-selected', bIdx === idx ? 'true' : 'false');
+          });
+          if (typeof _recomputeSettingsDirty === 'function' && __settingsBaseline !== null) _recomputeSettingsDirty();
+        };
+        pillBtns.push(pill);
+        weatherCandidatesEl.appendChild(pill);
+      });
+      if (weatherCandidatesEl.classList) weatherCandidatesEl.classList.remove('hidden');
+    }
+  }
+  if (weatherFindBtn) weatherFindBtn.onclick = runWeatherLookup;
+  if (weatherCityInput && typeof weatherCityInput.addEventListener === 'function') {
+    weatherCityInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault?.();
+        runWeatherLookup();
+      }
+    });
+    weatherCityInput.addEventListener('input', () => {
+      clearWeatherCandidates();
+    });
+  }
 
   if (idleQrSize) {
     const syncQrSizeLabel = () => {
@@ -4288,11 +5283,11 @@ function bindSettingsUi(){
   if (ytUploadBtn) ytUploadBtn.onclick = async () => {
     const file = ytCookiesFile?.files && ytCookiesFile.files[0] ? ytCookiesFile.files[0] : null;
     if (!file) {
-      setYtCookiesStatus('Choose a cookies.txt file first.', 'err');
+      setYtCookiesStatus(_tt('settings.yt_cookies_choose_first', null, 'Choose a cookies.txt file first.'), 'err');
       return;
     }
     ytUploadBtn.disabled = true;
-    setYtCookiesStatus('Uploading cookies.txt…');
+    setYtCookiesStatus(_tt('settings.yt_cookies_uploading', null, 'Uploading cookies.txt…'));
     try {
       const text = await file.text();
       const r = await fetch('/settings/youtube/cookies', {
@@ -4302,14 +5297,16 @@ function bindSettingsUi(){
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
-        setYtCookiesStatus(`Upload failed: ${String((j && j.detail) || `HTTP ${r.status}`)}`, 'err');
+        const detail = String((j && j.detail) || `HTTP ${r.status}`);
+        setYtCookiesStatus(_tt('settings.yt_cookies_upload_failed', {error: detail}, `Upload failed: ${detail}`), 'err');
         return;
       }
-      setYtCookiesStatus('cookies.txt uploaded and applied.', 'ok');
+      setYtCookiesStatus(_tt('settings.yt_cookies_uploaded', null, 'cookies.txt uploaded and applied.'), 'ok');
       if (ytCookiesFile) ytCookiesFile.value = '';
-      await loadSettingsUi();
+      await loadSettingsUi({preserveDirty: true});
     } catch (e) {
-      setYtCookiesStatus(`Upload failed: ${e && e.message ? e.message : e}`, 'err');
+      const detail = e && e.message ? e.message : String(e);
+      setYtCookiesStatus(_tt('settings.yt_cookies_upload_failed', {error: detail}, `Upload failed: ${detail}`), 'err');
     } finally {
       ytUploadBtn.disabled = false;
     }
@@ -4317,19 +5314,21 @@ function bindSettingsUi(){
 
   if (ytClearBtn) ytClearBtn.onclick = async () => {
     ytClearBtn.disabled = true;
-    setYtCookiesStatus('Clearing cookies configuration…');
+    setYtCookiesStatus(_tt('settings.yt_cookies_clearing', null, 'Clearing cookies configuration…'));
     try {
       const r = await fetch('/settings/youtube/cookies/clear', {method:'POST'});
       const j = await r.json().catch(() => ({}));
       if (!r.ok) {
-        setYtCookiesStatus(`Clear failed: ${String((j && j.detail) || `HTTP ${r.status}`)}`, 'err');
+        const detail = String((j && j.detail) || `HTTP ${r.status}`);
+        setYtCookiesStatus(_tt('settings.yt_cookies_clear_failed', {error: detail}, `Clear failed: ${detail}`), 'err');
         return;
       }
-      setYtCookiesStatus('cookies.txt configuration cleared.', 'ok');
+      setYtCookiesStatus(_tt('settings.yt_cookies_cleared', null, 'cookies.txt configuration cleared.'), 'ok');
       if (ytCookiesFile) ytCookiesFile.value = '';
-      await loadSettingsUi();
+      await loadSettingsUi({preserveDirty: true});
     } catch (e) {
-      setYtCookiesStatus(`Clear failed: ${e && e.message ? e.message : e}`, 'err');
+      const detail = e && e.message ? e.message : String(e);
+      setYtCookiesStatus(_tt('settings.yt_cookies_clear_failed', {error: detail}, `Clear failed: ${detail}`), 'err');
     } finally {
       ytClearBtn.disabled = false;
     }
@@ -4343,6 +5342,8 @@ function bindSettingsUi(){
     const jfEnabled = !!document.getElementById('setJfEnabled')?.checked;
     const jfServer = (document.getElementById('setJfServerUrl')?.value || '').trim();
     const jfAuthMode = document.getElementById('setJfSharedCastEnabled')?.checked ? 'shared_api_key' : 'user_login';
+    const jfCastAttrRaw = String(document.getElementById('setJfCastWatchAttribution')?.value || 'initiating_user').trim().toLowerCase();
+    const jfCastAttr = jfCastAttrRaw === 'off' ? 'off' : 'initiating_user';
     const jfApiKey = (document.getElementById('setJfApiKey')?.value || '').trim();
     const jfClearApiKey = !!document.getElementById('setJfClearApiKey')?.checked;
     const jfApiKeyConfigured = (document.getElementById('setJfApiKeyState')?.getAttribute('data-configured') || '') === '1';
@@ -4371,6 +5372,7 @@ function bindSettingsUi(){
       jellyfin_enabled: jfEnabled,
       jellyfin_server_url: jfServer,
       jellyfin_auth_mode: jfAuthMode,
+      jellyfin_cast_watch_attribution: jfCastAttr,
       jellyfin_username: jfUser,
       jellyfin_user_id: jfUserId,
       jellyfin_audio_lang: jfAudioLang,
@@ -4404,7 +5406,15 @@ function bindSettingsUi(){
           jfApplyMsg.textContent = _tt('settings.jellyfin_applied', null, 'Jellyfin settings applied.');
         }
       }
-      await loadSettingsUi();
+      await loadSettingsUi({
+        preserveDirty: true,
+        resetIds: [
+          'setDeviceName', 'setJfEnabled', 'setJfServerUrl', 'setJfSharedCastEnabled',
+          'setJfCastWatchAttribution', 'setJfApiKey', 'setJfClearApiKey', 'setJfUsername',
+          'setJfUserId', 'setJfPassword', 'setJfClearPassword', 'setJfAudioLang',
+          'setJfSubLang', 'setJfPlaybackMode',
+        ],
+      });
     } catch (_e) {
       if (jfApplyMsg) {
         jfApplyMsg.classList.add('err');
@@ -4465,7 +5475,10 @@ function bindSettingsUi(){
         setPlexMessage(_tt('browse.plex.settings_saved_restart_failed', null, 'Plex settings saved, but current playback could not be restarted.'), 'err');
         return false;
       }
-      await loadSettingsUi();
+      await loadSettingsUi({
+        preserveDirty: true,
+        resetIds: ['setPlexEnabled', 'setPlexServer', 'setPlexPlaybackMode', 'setPlexMaxBitrate'],
+      });
       setPlexMessage(
         enabled
           ? _tt('browse.plex.settings_applied', null, 'Plex settings applied.')
@@ -4483,6 +5496,46 @@ function bindSettingsUi(){
   }
 
   if (plexApplyBtn) plexApplyBtn.onclick = applyPlexOnly;
+
+  async function pollPlexFlowOnce(pollOpts){
+    if (!__plexLinkFlowId || __plexPollInFlight) return false;
+    const silentWaiting = !!(pollOpts && pollOpts.silentWaiting);
+    __plexPollInFlight = true;
+    if (plexPollBtn && !silentWaiting) plexPollBtn.disabled = true;
+    if (!silentWaiting) {
+      setPlexMessage(_tt('browse.plex.checking_authorization', null, 'Checking Plex authorization…'));
+    }
+    try {
+      const response = await fetch('/integrations/plex/auth/poll', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({flow_id:__plexLinkFlowId}),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (typeof _stopPlexAutoPoll === 'function') _stopPlexAutoPoll();
+        throw new Error(_plexErrorMessage(body, response.status));
+      }
+      if (!body.linked) {
+        if (!silentWaiting) {
+          setPlexMessage(_tt('browse.plex.still_waiting_approval', null, 'Still waiting for approval on Plex.'), '');
+        }
+        return false;
+      }
+      __plexLinkFlowId = '';
+      if (typeof _stopPlexAutoPoll === 'function') _stopPlexAutoPoll();
+      if (plexLinkUrl) plexLinkUrl.href = '#';
+      await loadSettingsUi({preserveDirty: true, resetIds: ['setPlexServer']});
+      setPlexMessage(_tt('browse.plex.account_linked_choose_server', null, 'Plex account linked. Choose a library server.'), 'ok');
+      return true;
+    } catch (error) {
+      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_finish_failed', null, 'Could not finish Plex linking.'), 'err');
+      return false;
+    } finally {
+      __plexPollInFlight = false;
+      if (plexPollBtn) plexPollBtn.disabled = false;
+    }
+  }
 
   if (plexLinkBtn) plexLinkBtn.onclick = async () => {
     plexLinkBtn.disabled = true;
@@ -4503,8 +5556,10 @@ function bindSettingsUi(){
       if (plexPollBtn) plexPollBtn.classList.remove('hidden');
       if (plexCancelBtn) plexCancelBtn.classList.remove('hidden');
       plexLinkBtn.classList.add('hidden');
-      if (plexAccountStatus) plexAccountStatus.textContent = _tt('settings.plex_approve_hint', null, 'Open Plex, approve RelayTV, then choose Check link.');
+      if (typeof _syncSettingsProgressiveDisclosure === 'function') _syncSettingsProgressiveDisclosure();
+      if (plexAccountStatus) plexAccountStatus.textContent = _tt('settings.plex_approve_hint', null, 'Open Plex and approve RelayTV — status updates automatically (or choose Check link).');
       setPlexMessage(_tt('browse.plex.link_ready', null, 'Plex link is ready.'), 'ok');
+      if (typeof _startPlexAutoPoll === 'function') _startPlexAutoPoll(pollPlexFlowOnce);
     } catch (error) {
       setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_start_failed', null, 'Could not start Plex linking.'), 'err');
     } finally {
@@ -4512,32 +5567,7 @@ function bindSettingsUi(){
     }
   };
 
-  if (plexPollBtn) plexPollBtn.onclick = async () => {
-    if (!__plexLinkFlowId) return;
-    plexPollBtn.disabled = true;
-    setPlexMessage(_tt('browse.plex.checking_authorization', null, 'Checking Plex authorization…'));
-    try {
-      const response = await fetch('/integrations/plex/auth/poll', {
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({flow_id:__plexLinkFlowId}),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
-      if (!body.linked) {
-        setPlexMessage(_tt('browse.plex.still_waiting_approval', null, 'Still waiting for approval on Plex.'), '');
-        return;
-      }
-      __plexLinkFlowId = '';
-      if (plexLinkUrl) plexLinkUrl.href = '#';
-      await loadSettingsUi();
-      setPlexMessage(_tt('browse.plex.account_linked_choose_server', null, 'Plex account linked. Choose a library server.'), 'ok');
-    } catch (error) {
-      setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_finish_failed', null, 'Could not finish Plex linking.'), 'err');
-    } finally {
-      plexPollBtn.disabled = false;
-    }
-  };
+  if (plexPollBtn) plexPollBtn.onclick = () => pollPlexFlowOnce({silentWaiting: false});
 
   if (plexCancelBtn) plexCancelBtn.onclick = async () => {
     if (!__plexLinkFlowId) return;
@@ -4551,8 +5581,9 @@ function bindSettingsUi(){
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       __plexLinkFlowId = '';
+      if (typeof _stopPlexAutoPoll === 'function') _stopPlexAutoPoll();
       if (plexLinkUrl) plexLinkUrl.href = '#';
-      await loadSettingsUi();
+      await loadSettingsUi({preserveDirty: true, resetIds: ['setPlexServer']});
       setPlexMessage(_tt('browse.plex.link_cancelled', null, 'Plex link cancelled.'));
     } catch (error) {
       setPlexMessage(error && error.message ? error.message : _tt('browse.plex.link_cancel_failed', null, 'Could not cancel Plex linking.'), 'err');
@@ -4569,8 +5600,9 @@ function bindSettingsUi(){
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
       __plexLinkFlowId = '';
+      if (typeof _stopPlexAutoPoll === 'function') _stopPlexAutoPoll();
       if (plexLinkUrl) plexLinkUrl.href = '#';
-      await loadSettingsUi();
+      await loadSettingsUi({preserveDirty: true, resetIds: ['setPlexServer']});
       setPlexMessage(_tt('browse.plex.account_unlinked', null, 'Plex account unlinked.'), 'ok');
     } catch (error) {
       setPlexMessage(error && error.message ? error.message : _tt('browse.plex.unlink_failed', null, 'Could not unlink Plex.'), 'err');
@@ -4586,7 +5618,7 @@ function bindSettingsUi(){
       const response = await fetch('/integrations/plex/test', {method:'POST'});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
-      await loadSettingsUi();
+      await loadSettingsUi({preserveDirty: true, resetIds: ['setPlexServer']});
       setPlexMessage(
         body.version
           ? _tt('browse.plex.connected_pms_version', {version: body.version}, `Connected to PMS ${body.version}.`)
@@ -4616,7 +5648,7 @@ function bindSettingsUi(){
       seerr_server_url: serverUrl,
       seerr_request_mode: requestMode,
       seerr_request_user_id: requestUserRaw ? Number(requestUserRaw) : null,
-      apply_now: true,
+      apply_now: false,
     };
     if (apiKey) payload.seerr_api_key = apiKey;
     if (clearKey) payload.seerr_api_key_clear = true;
@@ -4639,7 +5671,13 @@ function bindSettingsUi(){
           ? _tt('browse.seerr.connected_as', {user: who}, `Connected as ${who}.`)
           : _tt('browse.seerr.connected_dot', null, 'Connected.');
       }
-      await loadSettingsUi();
+      await loadSettingsUi({
+        preserveDirty: true,
+        resetIds: [
+          'setSeerrEnabled', 'setSeerrServerUrl', 'setSeerrApiKey',
+          'setSeerrClearApiKey', 'setSeerrRequestMode', 'setSeerrRequestUser',
+        ],
+      });
       if (seerrApplyMsg) { seerrApplyMsg.classList.add('ok'); seerrApplyMsg.textContent = message; }
       if (window.relaytvSeerr) window.relaytvSeerr.refreshStatus();
       return true;
@@ -4674,7 +5712,7 @@ function bindSettingsUi(){
         jfCacheClearMsg.classList.add('ok');
         jfCacheClearMsg.textContent = _tt('settings.catalog_cache_cleared', null, 'Catalog cache cleared.');
       }
-      await loadSettingsUi();
+      await loadSettingsUi({preserveDirty: true});
     } catch (_e) {
       if (jfCacheClearMsg) {
         jfCacheClearMsg.classList.add('err');
@@ -4687,21 +5725,22 @@ function bindSettingsUi(){
 
   if (jfCacheClearBtn) jfCacheClearBtn.onclick = clearJellyfinCatalogCache;
 
-  if (saveBtn) saveBtn.onclick = async () => {
+  async function _submitSettingsSave(saveOpts){
+    const closeOnSuccess = !(saveOpts && saveOpts.closeOnSuccess === false);
+    if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
+
     const deviceName = (document.getElementById('setDeviceName')?.value || '').trim();
     const audioDev = document.getElementById('setAudioDev')?.value || '';
     const qual = document.getElementById('setQuality')?.value || '';
     const ytUseInvidious = !!document.getElementById('setYtUseInvidious')?.checked;
     const ytInvidiousBase = (document.getElementById('setYtInvidiousBase')?.value || '').trim();
     const ytdlpAutoUpdate = !!document.getElementById('setYtdlpAutoUpdate')?.checked;
-    const audioLang = _readMediaLangField(
-      document.getElementById('setAudioLang'),
-      document.getElementById('setAudioLangCustom'),
-    );
-    const subs = _readMediaLangField(
-      document.getElementById('setSubs'),
-      document.getElementById('setSubsCustom'),
-    );
+    const audioLang = (typeof _readMediaLangField === 'function')
+      ? _readMediaLangField(document.getElementById('setAudioLang'), document.getElementById('setAudioLangCustom'))
+      : '';
+    const subs = (typeof _readMediaLangField === 'function')
+      ? _readMediaLangField(document.getElementById('setSubs'), document.getElementById('setSubsCustom'))
+      : '';
     const cecEnabled = !!document.getElementById('setCecEnabled')?.checked;
     const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled')?.checked !== false;
     const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange')?.checked !== false;
@@ -4717,6 +5756,8 @@ function bindSettingsUi(){
     const jfEnabled = !!document.getElementById('setJfEnabled')?.checked;
     const jfServer = (document.getElementById('setJfServerUrl')?.value || '').trim();
     const jfAuthMode = document.getElementById('setJfSharedCastEnabled')?.checked ? 'shared_api_key' : 'user_login';
+    const jfCastAttrRaw = String(document.getElementById('setJfCastWatchAttribution')?.value || 'initiating_user').trim().toLowerCase();
+    const jfCastAttr = jfCastAttrRaw === 'off' ? 'off' : 'initiating_user';
     const jfApiKey = (document.getElementById('setJfApiKey')?.value || '').trim();
     const jfClearApiKey = !!document.getElementById('setJfClearApiKey')?.checked;
     const jfApiKeyConfigured = (document.getElementById('setJfApiKeyState')?.getAttribute('data-configured') || '') === '1';
@@ -4739,26 +5780,59 @@ function bindSettingsUi(){
     const seerrApiKeyConfigured = document.getElementById('setSeerrApiKeyState')?.getAttribute('data-configured') === '1';
     const seerrRequestMode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
     const seerrRequestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
-    const typedCity = weatherCityInput?.value || '';
-    if (typedCity.trim() && typedCity.trim() !== WEATHER_LOCATION_STATE.location_name) {
+
+    const failValidation = (msg, focusId) => {
+      if (typeof _showSettingsError === 'function' && document.getElementById('settingsErrorBanner')) {
+        _showSettingsError(msg, focusId);
+      } else if (typeof alert === 'function') {
+        alert(msg);
+      }
+      return false;
+    };
+
+    const typedCity = (weatherCityInput?.value || '').trim();
+    if (typedCity && typedCity !== String(WEATHER_LOCATION_STATE.location_name || '').trim()) {
       ++__weatherGeocodeSeq;
-      const found = await geocodeWeatherCity(typedCity);
-      if (found) {
-        setWeatherLocation(found.location_name, found.latitude, found.longitude);
+      if (typeof geocodeWeatherCity === 'function') {
+        const found = await geocodeWeatherCity(typedCity);
+        if (!found) {
+          const msg = _tt('settings.city_not_found', null, 'City not found. Try adding state/country.');
+          if (typeof setWeatherLocationMeta === 'function') setWeatherLocationMeta(msg, 'err');
+          return failValidation(msg, 'setWeatherCity');
+        }
+        if (typeof setWeatherLocation === 'function') {
+          setWeatherLocation(found.location_name, found.latitude, found.longitude);
+        }
+        if (typeof setWeatherLocationMeta === 'function' && typeof weatherLocationSummary === 'function') {
+          setWeatherLocationMeta(weatherLocationSummary(found.location_name, found.latitude, found.longitude));
+        }
       }
     }
     if (ytUseInvidious && !ytInvidiousBase) {
-      alert(_tt('settings.invidious_required', null, 'Invidious server URL is required when YouTube Invidious mode is enabled.'));
-      return;
+      return failValidation(
+        _tt('settings.invidious_required', null, 'Invidious server URL is required when YouTube Invidious mode is enabled.'),
+        'setYtInvidiousBase',
+      );
     }
     const jfError = jellyfinCredentialsError({
       enabled: jfEnabled, server: jfServer, shared: jfAuthMode === 'shared_api_key',
       apiKey: jfApiKey, clearApiKey: jfClearApiKey, apiKeyConfigured: jfApiKeyConfigured,
       user: jfUser, password: jfPass, clearPassword: jfClearPw, passwordConfigured: jfPwConfigured,
     });
-    if (jfError) { alert(jfError); return; }
-    if (seerrEnabled && !seerrServerUrl) { alert(_tt('settings.seerr_url_required', null, 'Seerr server URL is required.')); return; }
-    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) { alert(_tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.')); return; }
+    if (jfError) {
+      const jfFocus = !jfServer ? 'setJfServerUrl' : (jfAuthMode === 'shared_api_key' && !jfApiKey && (!jfApiKeyConfigured || jfClearApiKey) ? 'setJfApiKey' : 'setJfUsername');
+      return failValidation(jfError, jfFocus);
+    }
+    if (seerrEnabled && !seerrServerUrl) {
+      return failValidation(_tt('settings.seerr_url_required', null, 'Seerr server URL is required.'), 'setSeerrServerUrl');
+    }
+    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) {
+      return failValidation(_tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.'), 'setSeerrApiKey');
+    }
+
+    const shouldRestartStream = (typeof _hasStreamRestartChanges === 'function')
+      ? _hasStreamRestartChanges(plexMachineId)
+      : false;
 
     const payload = {
       device_name: deviceName || 'RelayTV',
@@ -4766,7 +5840,7 @@ function bindSettingsUi(){
       audio_device: audioDev,
       quality_mode: (qual ? 'manual' : 'auto_profile'),
       quality_cap: (qual && qual !== 'worst') ? qual : '',
-      ytdlp_format: (qual ? qualityToFormat(qual) : ''),
+      ytdlp_format: (qual && typeof qualityToFormat === 'function' ? qualityToFormat(qual) : ''),
       youtube_use_invidious: ytUseInvidious,
       youtube_invidious_base: ytInvidiousBase,
       ytdlp_auto_update_enabled: ytdlpAutoUpdate,
@@ -4776,7 +5850,7 @@ function bindSettingsUi(){
       idle_notifications_enabled: idleNotificationsEnabled,
       idle_qr_enabled: idleQrEnabled,
       idle_qr_size: idleQrSizeSafe,
-      idle_panels: collectIdlePanelSettings(),
+      idle_panels: (typeof collectIdlePanelSettings === 'function') ? collectIdlePanelSettings() : {},
       weather: {
         forecast_days: [1,3,7].includes(weatherDays) ? weatherDays : 7,
         latitude: Number.isFinite(WEATHER_LOCATION_STATE.latitude) ? WEATHER_LOCATION_STATE.latitude : 40.7128,
@@ -4791,6 +5865,7 @@ function bindSettingsUi(){
       jellyfin_enabled: jfEnabled,
       jellyfin_server_url: jfServer,
       jellyfin_auth_mode: jfAuthMode,
+      jellyfin_cast_watch_attribution: jfCastAttr,
       jellyfin_username: jfUser,
       jellyfin_user_id: jfUserId,
       jellyfin_audio_lang: jfAudioLang,
@@ -4803,7 +5878,7 @@ function bindSettingsUi(){
       seerr_server_url: seerrServerUrl,
       seerr_request_mode: seerrRequestMode,
       seerr_request_user_id: seerrRequestUserRaw ? Number(seerrRequestUserRaw) : null,
-      apply_now: true
+      apply_now: shouldRestartStream,
     };
     const tvControl = {
       cec_enabled: cecEnabled ? '1' : '0',
@@ -4819,30 +5894,51 @@ function bindSettingsUi(){
     if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
     if (seerrApiKey) payload.seerr_api_key = seerrApiKey;
     if (seerrClearApiKey) payload.seerr_api_key_clear = true;
+
+    if (saveBtn) saveBtn.disabled = true;
+    if (applyStayBtn) applyStayBtn.disabled = true;
     try {
-      await selectPlexServerIfChanged(plexMachineId);
-    } catch (error) {
-      alert(error && error.message ? error.message : _tt('settings.plex_select_failed', null, 'Failed to select Plex server'));
-      return;
-    }
-    const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
-    const settingsBody = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      alert(_plexErrorMessage(settingsBody, r.status));
-      return;
-    }
-    __settingsDirty = false;
-    // Server-type detection runs during apply; rebrand right away instead of
-    // waiting for the next status poll.
-    try {
-      const jfRes = await fetch('/integrations/jellyfin/status');
-      if (jfRes && jfRes.ok) {
-        const jf = await jfRes.json();
-        applyJfBranding(jf.server_type, !!jfServer);
+      try {
+        await selectPlexServerIfChanged(plexMachineId);
+      } catch (error) {
+        return failValidation(
+          error && error.message ? error.message : _tt('settings.plex_select_failed', null, 'Failed to select Plex server'),
+          'setPlexServer',
+        );
       }
-    } catch (_e) {}
-    closeSettings();
-  };
+      const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+      const settingsBody = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        return failValidation(_plexErrorMessage(settingsBody, r.status));
+      }
+      __settingsDirty = false;
+      if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
+      // Server-type detection runs during apply; rebrand right away instead of
+      // waiting for the next status poll.
+      try {
+        const jfRes = await fetch('/integrations/jellyfin/status');
+        if (jfRes && jfRes.ok) {
+          const jf = await jfRes.json();
+          if (typeof applyJfBranding === 'function') applyJfBranding(jf.server_type, !!jfServer);
+        }
+      } catch (_e) {}
+      if (closeOnSuccess) {
+        closeSettings();
+      } else {
+        await loadSettingsUi();
+        if (typeof _renderSettingsDirtyStatus === 'function') {
+          _renderSettingsDirtyStatus(_tt('settings.saved_status', null, 'Saved.'), 'isSaved');
+        }
+      }
+      return true;
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+      if (applyStayBtn) applyStayBtn.disabled = false;
+    }
+  }
+
+  if (applyStayBtn) applyStayBtn.onclick = () => _submitSettingsSave({closeOnSuccess: false});
+  if (saveBtn) saveBtn.onclick = () => _submitSettingsSave({closeOnSuccess: true});
 }
 
 
@@ -5069,7 +6165,11 @@ function _rerenderLocalizedUi(){
   const open = (id) => { const el = document.getElementById(id); return !!(el && !el.classList.contains('hidden')); };
   try { if (open('histBackdrop')) renderHistory().catch(() => null); } catch(_e) {}
   try { if (open('aboutBackdrop')) loadAboutInfo(true).catch(() => null); } catch(_e) {}
-  try { if (open('settingsBackdrop') && !__settingsDirty) loadSettingsUi().catch(() => null); } catch(_e) {}
+  try {
+    if (open('settingsBackdrop')) {
+      loadSettingsUi(__settingsDirty ? {preserveDirty: true} : undefined).catch(() => null);
+    }
+  } catch(_e) {}
 }
 
 async function _applyRemoteLocaleChoice(value){

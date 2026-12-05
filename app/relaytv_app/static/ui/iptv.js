@@ -181,9 +181,28 @@
     target?.focus();
   }
 
+  async function openSourcesFromSettings(){
+    if (!state.enabled) {
+      await api('/settings', {method:'POST', body:{iptv_enabled:true, apply_now:false}});
+      state.enabled = true;
+      window.iptvUpdateLaunch({iptv_enabled:true});
+    }
+    if (!state.visible) {
+      const shell = $('iptvShell');
+      const wasHidden = !shell || shell.classList.contains('hidden');
+      state.lastFocus = document.activeElement;
+      showShell(true);
+      if (wasHidden && typeof _uiPushLayer === 'function') _uiPushLayer();
+      $('iptvBackBtn')?.focus();
+    }
+    state.nav = ['channels'];
+    await selectTab('sources');
+  }
+
   window.relaytvIptv = {
     isOpen: () => state.visible,
     close: closeShell,
+    openSources: openSourcesFromSettings,
   };
 
   async function loadSources(){
@@ -922,21 +941,26 @@
     await loadGrid('disc', true);
   }
 
-  async function applySetting(){
-    const enabled = !!$('setIptvEnabled')?.checked;
+  async function openManageSourcesFromSettings(){
     const msg = $('setIptvApplyResult');
+    const btn = $('setIptvManageSourcesBtn');
+    if (btn) btn.disabled = true;
     try {
-      if (msg) msg.textContent = _t('browse.iptv.applying', null, 'Applying…');
-      await api('/settings', {method:'POST', body:{iptv_enabled:enabled, apply_now:true}});
-      state.enabled = enabled;
-      window.iptvUpdateLaunch({iptv_enabled:enabled});
-      const badge = $('setIptvStatus');
-      if (badge) {
-        badge.textContent = enabled ? _t('common.enabled', null, 'Enabled') : _t('common.disabled', null, 'Disabled');
-        badge.className = `sectionStatus ${enabled ? 'up' : 'unknown'}`;
+      const wantEnabled = !!$('setIptvEnabled')?.checked;
+      if (!wantEnabled) {
+        const toggle = $('setIptvEnabled');
+        if (toggle) toggle.checked = true;
       }
-      if (msg) msg.textContent = enabled ? _t('browse.iptv.iptv_enabled_msg', null, 'IPTV enabled.') : _t('browse.iptv.iptv_disabled_msg', null, 'IPTV disabled.');
-    } catch (error) { if (msg) msg.textContent = error.message; }
+      if (typeof closeSettings === 'function') closeSettings({fromNav:true, force:true});
+      await openSourcesFromSettings();
+    } catch (error) {
+      if (msg) {
+        msg.classList.add('err');
+        msg.textContent = error && error.message ? error.message : String(error);
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   async function removeUnavailable(){
@@ -983,7 +1007,7 @@
   function bind(){
     $('iptvOpenBtn')?.addEventListener('click', openShell);
     $('iptvBackBtn')?.addEventListener('click', () => closeShell());
-    $('setIptvApplyBtn')?.addEventListener('click', applySetting);
+    $('setIptvManageSourcesBtn')?.addEventListener('click', openManageSourcesFromSettings);
     document.querySelectorAll('[data-iptv-goto]').forEach((button) => button.addEventListener('click', () => goTo(button.dataset.iptvGoto)));
     document.querySelectorAll('[data-iptv-back]').forEach((button) => button.addEventListener('click', goBack));
     $('iptvDiscoverRefresh')?.addEventListener('click', refreshDiscover);

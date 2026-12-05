@@ -467,6 +467,71 @@ PLEX_SETTING_KEYS = {
     "plex_max_bitrate",
 }
 
+UNIVERSAL_PLAYBACK_RESTART_KEYS = {
+    "video_mode",
+    "drm_connector",
+    "drm_mode",
+    "volume",
+    "audio_device",
+    "audio_lang",
+    "sub_lang",
+    "quality_mode",
+    "quality_cap",
+    "ytdlp_format",
+}
+
+JELLYFIN_PLAYBACK_RESTART_KEYS = {
+    "jellyfin_enabled",
+    "jellyfin_server_url",
+    "jellyfin_api_key",
+    "jellyfin_auth_mode",
+    "jellyfin_username",
+    "jellyfin_password",
+    "jellyfin_playback_mode",
+    "jellyfin_audio_lang",
+    "jellyfin_sub_lang",
+}
+
+DIRECT_STREAM_RESTART_KEYS = {
+    "youtube_use_invidious",
+    "youtube_invidious_base",
+    "youtube_cookies_path",
+}
+
+
+def _should_restart_active_playback(
+    requested_keys: set[str],
+    *,
+    apply_now: bool,
+    sess_state: str,
+    now_playing: object,
+) -> bool:
+    if (
+        not apply_now
+        or sess_state not in ("playing", "paused")
+        or not isinstance(now_playing, dict)
+        or not requested_keys
+    ):
+        return False
+    active_provider = str(now_playing.get("provider") or "").strip().lower()
+    if requested_keys.intersection(UNIVERSAL_PLAYBACK_RESTART_KEYS):
+        return True
+    if active_provider == "plex" and requested_keys.intersection(PLEX_SETTING_KEYS):
+        return True
+    if active_provider in {"jellyfin", "emby"} and requested_keys.intersection(
+        JELLYFIN_PLAYBACK_RESTART_KEYS
+    ):
+        return True
+    if active_provider not in {
+        "jellyfin",
+        "emby",
+        "plex",
+        "iptv",
+        "upload",
+    } and requested_keys.intersection(DIRECT_STREAM_RESTART_KEYS):
+        return True
+    return False
+
 
 @router.post("/settings")
 def update_settings(req: SettingsReq):
@@ -920,10 +985,17 @@ def _update_settings(req: SettingsReq):
         if key not in live_applied
     )
     playing_now = bool(player.is_playing())
+    sess_for_apply = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
+    apply_restart_allowed = _should_restart_active_playback(
+        requested_keys,
+        apply_now=apply_now,
+        sess_state=sess_for_apply,
+        now_playing=getattr(state, "NOW_PLAYING", None),
+    )
     live_runtime_ready = playing_now or bool(
         getattr(player, "can_apply_live_runtime_settings", lambda: False)()
     )
-    if (not apply_now) and live_runtime_ready:
+    if (not apply_restart_allowed) and live_runtime_ready:
         try:
             if "volume" in requested_keys and updated.get("volume") is not None:
                 v = max(0.0, min(200.0, float(updated.get("volume"))))
@@ -951,7 +1023,7 @@ def _update_settings(req: SettingsReq):
                 live_applied.append("audio_device")
         except Exception:
             live_apply_failed.append("audio_device")
-    if (not apply_now) and playing_now:
+    if (not apply_restart_allowed) and playing_now:
         cur_now = getattr(state, "NOW_PLAYING", None)
         is_jf_now = isinstance(cur_now, dict) and str(
             cur_now.get("provider") or ""
@@ -1210,19 +1282,6 @@ def _update_settings(req: SettingsReq):
     ):
         live_applied.append("cec_enabled")
 
-    sess_for_apply = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
-    active_provider = (
-        str(state.NOW_PLAYING.get("provider") or "").strip().lower()
-        if isinstance(state.NOW_PLAYING, dict)
-        else ""
-    )
-    plex_only_apply = bool(requested_keys) and requested_keys.issubset(PLEX_SETTING_KEYS)
-    apply_restart_allowed = bool(
-        apply_now
-        and sess_for_apply in ("playing", "paused")
-        and isinstance(state.NOW_PLAYING, dict)
-        and (not plex_only_apply or active_provider == "plex")
-    )
     now = None
     apply_performed = False
     apply_succeeded = False
@@ -1234,9 +1293,9 @@ def _update_settings(req: SettingsReq):
 
     restart_sensitive_keys = {"video_mode", "drm_connector", "drm_mode"}
     restart_sensitive_pending = (
-        [] if apply_now else sorted(k for k in requested_keys if k in restart_sensitive_keys)
+        [] if apply_performed else sorted(k for k in requested_keys if k in restart_sensitive_keys)
     )
-    restart_recommended = (not apply_now) and playing_now and bool(restart_sensitive_pending)
+    restart_recommended = (not apply_performed) and playing_now and bool(restart_sensitive_pending)
 
     return {
         "ok": True,

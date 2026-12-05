@@ -97,7 +97,13 @@ for (const button of ['setJfApplyBtn', 'settingsSaveBtn']) {
     f.element('setJfPassword').value = '';
     await f.element(button).onclick();
     assert.equal(f.requests.length, 0);
-    const error = button === 'settingsSaveBtn' ? f.alerts[0] : f.element('setJfApplyResult').textContent;
+    assert.equal(f.alerts.length, 0);
+    const error = button === 'settingsSaveBtn'
+      ? f.element('settingsErrorText').textContent
+      : f.element('setJfApplyResult').textContent;
+    if (button === 'settingsSaveBtn') {
+      assert.equal(f.element('settingsErrorBanner').classList.contains('hidden'), false);
+    }
     assert.match(error, /required for client login/);
   });
 
@@ -167,4 +173,23 @@ test('_renderNowSubtitleButton shows for unknown or non-empty subtitle_streams a
   );
   assert.equal(subBtn.classList.contains('hidden'), true);
   assert.equal(subBtn.disabled, true);
+});
+
+test('setJfCastWatchAttribution round-trips and disables when shared cast is off', async() => {
+  const f = fixture();
+  f.element('setJfSharedCastEnabled').checked = false;
+  f.element('setJfSharedCastEnabled').onchange();
+  assert.equal(f.element('setJfCastWatchAttribution').disabled, true);
+
+  f.element('setJfSharedCastEnabled').checked = true;
+  f.element('setJfSharedCastEnabled').onchange();
+  assert.equal(f.element('setJfCastWatchAttribution').disabled, false);
+
+  f.element('setJfCastWatchAttribution').value = 'off';
+  await f.element('setJfApplyBtn').onclick();
+  assert.equal(f.requests.at(-1).body.jellyfin_cast_watch_attribution, 'off');
+
+  f.element('setJfCastWatchAttribution').value = 'initiating_user';
+  await f.element('settingsSaveBtn').onclick();
+  assert.equal(f.requests.at(-1).body.jellyfin_cast_watch_attribution, 'initiating_user');
 });

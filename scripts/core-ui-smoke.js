@@ -351,6 +351,11 @@ async function settingsAndLocale(ctx, label) {
   await page.locator('#setUiLocale').selectOption('en');
   await page.waitForFunction(() => /Remote language/.test(document.querySelector('label[for="setUiLocale"]')?.textContent || ''));
 
+  await page.locator('#settingsSearchInput').fill('clock');
+  await page.locator('#setIdleGroup:not(.hidden)').waitFor();
+  await page.locator('#settingsSearchClearBtn').click();
+
+  await page.locator('#settingsTabTv').click();
   await page.locator('#setClockFormat').selectOption('24h');
   const saved = page.waitForResponse((r) => new URL(r.url()).pathname === '/settings' && r.request().method() === 'POST');
   await page.locator('#settingsSaveBtn').click();
@@ -363,6 +368,7 @@ async function settingsAndLocale(ctx, label) {
   await page.locator('#hdrMenuBtn').click();
   await page.locator('#settingsBtn').click();
   await page.locator('#settingsBackdrop:not(.hidden)').waitFor();
+  await page.locator('#settingsTabTv').click();
   await page.waitForFunction(() => document.querySelector('#setClockFormat')?.value === '24h', null, { timeout: 10000 })
     .catch(() => { throw new Error(`${label}: clock format did not survive reload`); });
   await page.locator('#setClockFormat').selectOption('auto');

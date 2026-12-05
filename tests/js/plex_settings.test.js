@@ -154,5 +154,7 @@ test('main Settings surfaces an active Plex lifecycle conflict', async() => {
 
   await f.element('settingsSaveBtn').onclick();
 
-  assert.deepEqual(f.alerts, ['Stop Plex playback before disabling Plex']);
+  assert.deepEqual(f.alerts, []);
+  assert.equal(f.element('settingsErrorBanner').classList.contains('hidden'), false);
+  assert.equal(f.element('settingsErrorText').textContent, 'Stop Plex playback before disabling Plex');
 });

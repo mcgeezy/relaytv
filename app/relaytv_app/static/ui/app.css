@@ -305,6 +305,9 @@
       border-top-left-radius: 0 !important;
       border-top-right-radius: 0 !important;
     }
+    @media (min-width: 441px){
+      .hdrMenuNotifyDup{ display: none !important; }
+    }
     .hdrMenuItem .miIcon{
       width: 17px;
       height: 17px;
@@ -3223,6 +3226,202 @@ html[dir="rtl"] .settingsBody select.input{
   -webkit-backdrop-filter: blur(12px);
   z-index: 4;
 }
+.settingsFooter{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.settingsDirtyStatus{
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  min-height: 18px;
+  margin-inline-end: auto;
+}
+.settingsDirtyStatus.dirty{
+  color: #fde68a;
+}
+.settingsDirtyStatus.ok{
+  color: #9df6b7;
+}
+.settingsDirtyStatus.warn{
+  color: #fecaca;
+}
+.settingsFooterBtns{
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+.modalBottom .btn.danger{
+  border-color: rgba(248, 113, 113, .55);
+  background: rgba(127, 29, 29, .36);
+  color: #fecaca;
+}
+.settingsSearchWrap{
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-top: 10px;
+}
+.settingsSearchIcon{
+  position: absolute;
+  inset-inline-start: 12px;
+  font-size: 14px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.settingsSearchInput{
+  width: 100%;
+  min-height: 38px;
+  padding: 0 34px;
+  border-radius: 11px;
+  border: 1px solid rgba(148, 180, 255, .24);
+  background: rgba(8, 14, 28, .66);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.settingsSearchInput::placeholder{
+  color: var(--muted);
+}
+.settingsSearchInput:focus{
+  border-color: rgba(56, 189, 248, .72);
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, .15);
+}
+.settingsSearchClear{
+  position: absolute;
+  inset-inline-end: 6px;
+  min-height: 26px !important;
+  width: 26px !important;
+  padding: 0 !important;
+  border-radius: 7px !important;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: none !important;
+}
+.settingsSearchClear:hover{
+  color: var(--text);
+  background: rgba(255, 255, 255, .08);
+  transform: none;
+}
+.settingsSearchEmpty{
+  margin-top: 14px;
+  padding: 18px 14px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--muted);
+  border-radius: 12px;
+  border: 1px dashed rgba(148, 180, 255, .22);
+}
+.settingsErrorBanner{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(248, 113, 113, .55);
+  background: rgba(127, 29, 29, .34);
+  color: #ffd6db;
+  font-size: 13px;
+  font-weight: 600;
+}
+.settingsErrorText{
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settingsErrorDismiss{
+  flex: 0 0 auto;
+}
+.settingsBody .input.inputError{
+  border-color: rgba(248, 113, 113, .85) !important;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, .20) !important;
+}
+.settingsRemoteCard{
+  background: linear-gradient(180deg, rgba(20, 44, 88, .42), rgba(11, 24, 50, .32));
+  border-color: rgba(96, 165, 250, .30);
+}
+.sectionStatus.scopePill{
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, .45);
+  background: rgba(56, 189, 248, .14);
+}
+.settingsThemeSeg{
+  display: flex;
+  width: 100%;
+  min-height: 42px;
+  align-items: stretch;
+  padding: 4px;
+  border-radius: 12px;
+}
+.settingsThemeSeg .mtBtn{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  padding: 6px 10px !important;
+}
+.settingsIntegrationBody.hidden{
+  display: none;
+}
+.settingsDependentGroup.isDisabled,
+.settingsSubSection.isDisabled,
+.fieldRow.isDisabled{
+  opacity: .52;
+}
+.settingsRowMatch{
+  border-radius: 10px;
+  background: rgba(56, 189, 248, .08);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, .24);
+  padding-inline: 8px;
+}
+.weatherCandidates{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.weatherCandidateBtn{
+  min-height: 30px !important;
+  padding: 4px 10px !important;
+  border-radius: 999px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+}
+.weatherLocMeta.err{
+  color: #ffb0b9;
+  opacity: 1;
+}
+.settingsDiagGrid{
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.settingsDiagRow{
+  display: grid;
+  grid-template-columns: minmax(105px, 140px) minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12px;
+}
+.settingsDiagKey{
+  font-weight: 700;
+  color: var(--muted2);
+}
+.settingsDiagVal{
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 600px){
   #settingsBackdrop.modalBackdrop{
     padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom));
@@ -3272,11 +3471,18 @@ html[dir="rtl"] .settingsBody select.input{
     margin: 12px -12px -12px;
     padding: 10px 12px max(10px, env(safe-area-inset-bottom));
   }
-  .settingsModal .modalBottom .btn{
+  .settingsFooterBtns{
+    width: 100%;
+  }
+  .settingsFooterBtns .btn{
     flex: 1 1 0;
   }
+  .settingsDiagRow{
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
 }
-@media (max-width: 380px){
+@media (max-width: 480px){
   .settingsTabs{
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -3358,4 +3564,32 @@ html[dir="rtl"] .hdrMenuPanel{
     border-top-color: rgba(37, 99, 235, .14);
     background: linear-gradient(180deg, rgba(235, 243, 255, .90), rgba(235, 243, 255, .98));
   }
+  .settingsSearchInput{
+    background: rgba(255, 255, 255, .92);
+    border-color: rgba(37, 99, 235, .22);
+    color: #0c1324;
+  }
+  .settingsErrorBanner{
+    background: rgba(254, 226, 226, .95);
+    border-color: rgba(239, 68, 68, .48);
+    color: #991b1b;
+  }
+  .modalBottom .btn.danger{
+    color: #991b1b;
+    background: rgba(254, 226, 226, .92);
+    border-color: rgba(239, 68, 68, .45);
+  }
+  .settingsRemoteCard{
+    background: linear-gradient(180deg, rgba(214, 236, 255, .74), rgba(235, 245, 255, .68));
+    border-color: rgba(37, 99, 235, .24);
+  }
+  .sectionStatus.scopePill{
+    color: #0369a1;
+    border-color: rgba(14, 165, 233, .40);
+    background: rgba(224, 242, 254, .90);
+  }
+  .settingsDirtyStatus.dirty{ color: #92400e; }
+  .settingsDirtyStatus.ok{ color: #065f46; }
+  .settingsDirtyStatus.warn{ color: #991b1b; }
+  .weatherLocMeta.err{ color: #991b1b; }
 }
