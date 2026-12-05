@@ -252,31 +252,102 @@ def _yt_dlp_version(env: dict[str, str], *, path: str | None = None, user_site: 
     return (p.stdout or "").strip().splitlines()[0] if (p.stdout or "").strip() else ""
 
 
+# Slot layout for the persisted yt-dlp (dedicated update dir):
+#
+#   <update_dir>/.ytdlp-slots/slot-<ms>-<pid>-<attempt>/{bin,lib,share}
+#   <update_dir>/.ytdlp-current -> .ytdlp-slots/<active slot>
+#   <update_dir>/bin -> .ytdlp-current/bin
+#   <update_dir>/lib -> .ytdlp-current/lib
+#
+# pip installs each upgrade into a fresh slot, and promotion is one
+# os.replace of .ytdlp-current, which switches bin and lib together. The old
+# in-place `pip install --upgrade` uninstalled the live package before
+# unpacking the new one, so every yt-dlp started during that window — a
+# resolve, mpv's ytdl hook, a post-live relay — failed on a half-written tree.
+_SLOTS_DIRNAME = ".ytdlp-slots"
+_CURRENT_NAME = ".ytdlp-current"
+_LEGACY_SLOT_NAME = "slot-legacy"
+_SITE_PACKAGE_PATTERNS = (
+    "yt_dlp",
+    "yt_dlp-*.dist-info",
+    "yt_dlp-*.egg-info",
+    "yt_dlp_ejs",
+    "yt_dlp_ejs-*.dist-info",
+    "yt_dlp_ejs-*.egg-info",
+    "curl_cffi",
+    "curl_cffi-*.dist-info",
+    "curl_cffi-*.egg-info",
+    "curl_cffi.libs",
+)
+# Marker for the import pin written into each slot's console scripts.
+_SLOT_PIN_MARKER = "# relaytv-ytdlp-slot-pin"
+
+
+def _is_slot_link(path: Path) -> bool:
+    """True for a top-level bin/lib symlink that routes through .ytdlp-current."""
+    try:
+        if not path.is_symlink():
+            return False
+        target = os.readlink(path)
+    except OSError:
+        return False
+    return target == _CURRENT_NAME or target.startswith(f"{_CURRENT_NAME}/")
+
+
+def _active_slot_name(update_dir: Path) -> str:
+    """Name of the slot .ytdlp-current points at, or "" when not slot-managed."""
+    current = update_dir / _CURRENT_NAME
+    try:
+        if not current.is_symlink():
+            return ""
+        target = os.readlink(current)
+    except OSError:
+        return ""
+    prefix = f"{_SLOTS_DIRNAME}/"
+    if not target.startswith(prefix):
+        return ""
+    name = target[len(prefix) :].strip("/")
+    if not name or "/" in name:
+        return ""
+    return name if (update_dir / _SLOTS_DIRNAME / name).is_dir() else ""
+
+
 def _persisted_ytdlp_paths(update_dir: Path) -> list[Path]:
-    """Exactly what pip put there for yt-dlp[default,curl-cffi], and nothing else."""
+    """Exactly what pip (and slot promotion) put there for yt-dlp, and nothing else.
+
+    Ordered for removal: entry points first, so a concurrent caller stops
+    finding the persisted copy before the slot trees behind it disappear.
+    """
     found: list[Path] = []
+    slot_links: list[Path] = []
+    for name in ("bin", "lib"):
+        link = update_dir / name
+        if _is_slot_link(link):
+            # Remove the link itself, never glob through it: that would
+            # delete files inside a slot that may still be executing.
+            slot_links.append(link)
+    found.extend(slot_links)
     bin_dir = update_dir / "bin"
+    if not _is_slot_link(bin_dir):
+        try:
+            found.extend(sorted(bin_dir.glob("yt-dlp*")))
+        except Exception:
+            pass
+    if not _is_slot_link(update_dir / "lib"):
+        try:
+            for site in update_dir.glob("lib/python*/site-packages"):
+                for pattern in _SITE_PACKAGE_PATTERNS:
+                    found.extend(sorted(site.glob(pattern)))
+        except Exception:
+            pass
     try:
-        found.extend(sorted(bin_dir.glob("yt-dlp*")))
+        found.extend(sorted(update_dir.glob(f"{_CURRENT_NAME}.tmp.*")))
     except Exception:
         pass
-    try:
-        for site in update_dir.glob("lib/python*/site-packages"):
-            for pattern in (
-                "yt_dlp",
-                "yt_dlp-*.dist-info",
-                "yt_dlp-*.egg-info",
-                "yt_dlp_ejs",
-                "yt_dlp_ejs-*.dist-info",
-                "yt_dlp_ejs-*.egg-info",
-                "curl_cffi",
-                "curl_cffi-*.dist-info",
-                "curl_cffi-*.egg-info",
-                "curl_cffi.libs",
-            ):
-                found.extend(sorted(site.glob(pattern)))
-    except Exception:
-        pass
+    for name in (_CURRENT_NAME, _SLOTS_DIRNAME):
+        path = update_dir / name
+        if os.path.lexists(path):
+            found.append(path)
     return found
 
 
@@ -304,6 +375,271 @@ def _discard_persisted_ytdlp(update_dir: Path, reason: str) -> None:
             return
     if removed:
         _eprint(f"entrypoint: yt-dlp persisted copy discarded ({reason})")
+
+
+def _atomic_symlink(target: str, link: Path) -> None:
+    """Point ``link`` at ``target`` with a single rename (never a missing link)."""
+    tmp = link.with_name(f"{link.name}.tmp.{os.getpid()}")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    os.symlink(target, tmp)
+    try:
+        os.replace(tmp, link)
+    except Exception:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _dir_holds_only_ytdlp(update_dir: Path, name: str) -> bool:
+    """True when ``update_dir/name`` contains nothing but yt-dlp's own files."""
+    root = update_dir / name
+    owned = set(_persisted_ytdlp_paths(update_dir))
+    try:
+        if name == "bin":
+            return all(child in owned for child in root.iterdir())
+        for pydir in root.iterdir():
+            if not (pydir.is_dir() and not pydir.is_symlink() and pydir.name.startswith("python")):
+                return False
+            for sub in pydir.iterdir():
+                if sub.name != "site-packages" or sub.is_symlink() or not sub.is_dir():
+                    return False
+                if not all(child in owned for child in sub.iterdir()):
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _can_use_top_level_slot_symlinks(update_dir: Path) -> bool:
+    """May bin/ and lib/ become symlinks into .ytdlp-current?
+
+    Only when doing so cannot hide anything but yt-dlp: each is absent,
+    already a slot link, or a real directory holding only yt-dlp's files. A
+    shared directory (``RELAYTV_YTDLP_UPDATE_DIR=/data`` next to other
+    packages) keeps its real directories and gets per-entry links instead.
+    """
+    for name in ("bin", "lib"):
+        path = update_dir / name
+        if not os.path.lexists(path) or _is_slot_link(path):
+            continue
+        if path.is_symlink() or not path.is_dir():
+            return False
+        if not _dir_holds_only_ytdlp(update_dir, name):
+            return False
+    return True
+
+
+def _migrate_legacy_flat_install(update_dir: Path) -> str:
+    """Move a pre-slot flat install into ``slot-legacy``; return its name or ""."""
+    real = [
+        name
+        for name in ("bin", "lib")
+        if (update_dir / name).is_dir() and not (update_dir / name).is_symlink()
+    ]
+    if not real:
+        return ""
+    legacy = update_dir / _SLOTS_DIRNAME / _LEGACY_SLOT_NAME
+    if os.path.lexists(legacy):
+        shutil.rmtree(legacy, ignore_errors=True)
+    legacy.mkdir(parents=True)
+    _atomic_symlink(f"{_SLOTS_DIRNAME}/{_LEGACY_SLOT_NAME}", update_dir / _CURRENT_NAME)
+    for name in real:
+        # A directory cannot be renamed over, so this is the only non-atomic
+        # step: one rename-out, one rename-in, once per device lifetime.
+        os.rename(update_dir / name, legacy / name)
+        _atomic_symlink(f"{_CURRENT_NAME}/{name}", update_dir / name)
+    return _LEGACY_SLOT_NAME
+
+
+def _site_package_dirs(root: Path) -> list[Path]:
+    try:
+        return sorted(p for p in root.glob("lib/python*/site-packages") if p.is_dir())
+    except Exception:
+        return []
+
+
+def _link_shared_slot_entries(update_dir: Path, stage_dir: Path) -> None:
+    """Shared update dir: link yt-dlp's own entries into ``stage_dir`` one by one."""
+    wanted: set[Path] = set()
+    links: list[tuple[str, Path]] = []
+    stage_bin = stage_dir / "bin"
+    if stage_bin.is_dir():
+        for entry in sorted(stage_bin.glob("yt-dlp*")):
+            links.append((str(entry), update_dir / "bin" / entry.name))
+    for stage_site in _site_package_dirs(stage_dir):
+        rel = stage_site.relative_to(stage_dir)
+        for pattern in _SITE_PACKAGE_PATTERNS:
+            for entry in sorted(stage_site.glob(pattern)):
+                links.append((str(entry), update_dir / rel / entry.name))
+    for target, link in links:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        wanted.add(link)
+        if link.is_dir() and not link.is_symlink():
+            # A flat pre-slot package directory cannot be renamed over.
+            trash = link.with_name(f".{link.name}.old.{os.getpid()}")
+            os.rename(link, trash)
+            _atomic_symlink(target, link)
+            shutil.rmtree(trash, ignore_errors=True)
+        else:
+            _atomic_symlink(target, link)
+    # Drop entries the new slot does not carry (an old dist-info would leave
+    # two versions visible to importlib.metadata).
+    for stale in _persisted_ytdlp_paths(update_dir):
+        if stale in wanted or stale.name in (_CURRENT_NAME, _SLOTS_DIRNAME):
+            continue
+        if stale.parent == update_dir:
+            continue
+        try:
+            if stale.is_dir() and not stale.is_symlink():
+                shutil.rmtree(stale)
+            else:
+                stale.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _gc_ytdlp_slots(update_dir: Path, keep: set[str]) -> None:
+    """Remove every slot except ``keep`` (the active one and its predecessor).
+
+    The predecessor survives one generation so a yt-dlp that resolved its
+    paths just before the switch can finish importing from them.
+    """
+    slots_root = update_dir / _SLOTS_DIRNAME
+    try:
+        children = list(slots_root.iterdir())
+    except Exception:
+        return
+    for child in children:
+        if child.name in keep:
+            continue
+        try:
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            _eprint(f"entrypoint: yt-dlp slot {child.name} could not be removed: {exc}")
+
+
+def _promote_staged_ytdlp_slot(update_dir: Path, stage_dir: Path) -> str:
+    """Make ``stage_dir`` the live yt-dlp; returns "slot" or "shared"."""
+    slots_root = update_dir / _SLOTS_DIRNAME
+    if stage_dir.parent != slots_root:
+        raise ValueError(f"{stage_dir} is not a slot under {slots_root}")
+    previous = _active_slot_name(update_dir)
+    if _can_use_top_level_slot_symlinks(update_dir):
+        mode = "slot"
+        legacy = _migrate_legacy_flat_install(update_dir)
+        previous = legacy or previous
+        _atomic_symlink(f"{_SLOTS_DIRNAME}/{stage_dir.name}", update_dir / _CURRENT_NAME)
+        for name in ("bin", "lib"):
+            link = update_dir / name
+            if not _is_slot_link(link):
+                _atomic_symlink(f"{_CURRENT_NAME}/{name}", link)
+    else:
+        mode = "shared"
+        _link_shared_slot_entries(update_dir, stage_dir)
+        # Still recorded, so retention knows which slot is live.
+        _atomic_symlink(f"{_SLOTS_DIRNAME}/{stage_dir.name}", update_dir / _CURRENT_NAME)
+    keep = {stage_dir.name}
+    if previous and previous != stage_dir.name:
+        keep.add(previous)
+    _gc_ytdlp_slots(update_dir, keep)
+    return mode
+
+
+def _pin_slot_console_scripts(stage_dir: Path) -> None:
+    """Make a slot's console scripts import from their own slot.
+
+    Promotion switches the path atomically, but Python resolves every module
+    file through it separately, so a yt-dlp mid-import during a switch could
+    otherwise mix modules from two versions. Pinning the user-site entry to
+    the slot the script really lives in (realpath through the links) keeps
+    every process on one version. The user-site entry is replaced in place,
+    so import precedence is unchanged; a script pip did not generate in the
+    expected shape is left alone.
+    """
+    bin_dir = stage_dir / "bin"
+    try:
+        scripts = sorted(bin_dir.glob("yt-dlp*"))
+    except Exception:
+        return
+    pin = (
+        f"{_SLOT_PIN_MARKER}\n"
+        "import os as _rtv_os, site as _rtv_site, sys as _rtv_sys\n"
+        "_rtv_pin = _rtv_os.path.join(\n"
+        "    _rtv_os.path.dirname(_rtv_os.path.dirname(_rtv_os.path.realpath(__file__))),\n"
+        '    "lib", "python%d.%d" % _rtv_sys.version_info[:2], "site-packages")\n'
+        "try:\n"
+        "    _rtv_user = _rtv_site.getusersitepackages()\n"
+        "except Exception:\n"
+        "    _rtv_user = None\n"
+        "if _rtv_user in _rtv_sys.path and _rtv_os.path.isdir(_rtv_pin):\n"
+        "    _rtv_sys.path[_rtv_sys.path.index(_rtv_user)] = _rtv_pin\n"
+    )
+    for script in scripts:
+        try:
+            if script.is_symlink() or not script.is_file():
+                continue
+            text = script.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        if (
+            _SLOT_PIN_MARKER in text
+            or not text.startswith("#!")
+            or "python" not in text.split("\n", 1)[0]
+        ):
+            continue
+        if "from yt_dlp import main" not in text:
+            continue
+        lines = text.splitlines(keepends=True)
+        insert_at = 1
+        if len(lines) > 1 and lines[1].lstrip().startswith("#") and "coding" in lines[1]:
+            insert_at = 2
+        lines.insert(insert_at, pin)
+        try:
+            mode = script.stat().st_mode
+            tmp = script.with_name(f".{script.name}.pin.{os.getpid()}")
+            tmp.write_text("".join(lines), encoding="utf-8")
+            os.chmod(tmp, mode)
+            os.replace(tmp, script)
+        except Exception as exc:
+            _eprint(f"entrypoint: yt-dlp console script pin skipped ({script.name}): {exc}")
+
+
+def _new_stage_dir(update_dir: Path, now: float, attempt: str) -> Path:
+    base = f"slot-{int(now * 1000)}-{os.getpid()}-{attempt}"
+    slots_root = update_dir / _SLOTS_DIRNAME
+    stage_dir = slots_root / base
+    n = 1
+    while os.path.lexists(stage_dir):
+        stage_dir = slots_root / f"{base}.{n}"
+        n += 1
+    stage_dir.mkdir(parents=True)
+    return stage_dir
+
+
+def _remove_stage_dir(update_dir: Path, stage_dir: Path | None) -> None:
+    if stage_dir is None:
+        return
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    slots_root = update_dir / _SLOTS_DIRNAME
+    if not _active_slot_name(update_dir):
+        try:
+            slots_root.rmdir()  # only when empty; never a populated tree
+        except OSError:
+            pass
+
+
+def _stage_has_install(stage_dir: Path) -> bool:
+    return (stage_dir / "bin").exists() or (stage_dir / "lib").exists()
 
 
 def _prune_persisted_ytdlp(env: dict[str, str]) -> None:
@@ -344,6 +680,10 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
     worker (relaytv_app.ytdlp_update); the interval gate lives in the state
     file so both callers share one schedule. ``force`` bypasses the interval
     (used when the settings toggle is switched on).
+
+    pip installs into a fresh slot directory, never over the live copy; the
+    slot is probed and only then promoted with one atomic rename, so callers
+    running yt-dlp concurrently see either the old version or the new one.
     """
     interval_hours = max(
         0.0, _parse_float_env(env, "RELAYTV_YTDLP_AUTO_UPDATE_INTERVAL_HOURS", 6.0)
@@ -395,7 +735,19 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
 
     _eprint(f"entrypoint: yt-dlp auto-update check start (current={before or 'unknown'})")
 
-    def _pip_install(pre: bool) -> tuple[int, str]:
+    update_dir = _ytdlp_update_dir(env)
+
+    def _stage_env(stage_dir: Path) -> dict[str, str]:
+        stage_env = dict(env)
+        # An empty user base: pip installs a complete copy from scratch and
+        # never uninstalls anything from the live directory.
+        stage_env["PYTHONUSERBASE"] = str(stage_dir)
+        rest = _path_without(env, str(update_dir / "bin"))
+        stage_bin = str(stage_dir / "bin")
+        stage_env["PATH"] = f"{stage_bin}:{rest}" if rest else stage_bin
+        return stage_env
+
+    def _pip_install(pre: bool, stage_env: dict[str, str]) -> tuple[int, str]:
         cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "--no-cache-dir"]
         if pre:
             cmd.append("--pre")
@@ -404,7 +756,7 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
         cmd.append("yt-dlp[default,curl-cffi]")
         try:
             proc = subprocess.run(
-                cmd, check=False, capture_output=True, text=True, timeout=timeout_sec, env=env
+                cmd, check=False, capture_output=True, text=True, timeout=timeout_sec, env=stage_env
             )
         except Exception as exc:
             return -1, str(exc)
@@ -412,23 +764,64 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
             return int(proc.returncode), (proc.stderr or proc.stdout or "").strip()[:600]
         return 0, ""
 
+    def _attempt(pre: bool, attempt: str) -> tuple[int, str, Path | None, dict[str, str]]:
+        try:
+            stage_dir = _new_stage_dir(update_dir, now, attempt)
+        except Exception as exc:
+            return -1, f"could not create yt-dlp staging dir: {exc}", None, dict(env)
+        stage_env = _stage_env(stage_dir)
+        rc_, err_ = _pip_install(pre, stage_env)
+        if rc_ != 0:
+            _remove_stage_dir(update_dir, stage_dir)
+            return rc_, err_, None, stage_env
+        return rc_, err_, stage_dir, stage_env
+
     used_channel = channel
-    rc, err = _pip_install(pre=(channel == "nightly"))
+    rc, err, stage_dir, stage_env = _attempt(channel == "nightly", channel)
     if rc != 0 and channel == "nightly":
         # A broken nightly must not leave the device worse off than the stable
         # channel it would otherwise have been running.
         _eprint(f"entrypoint: yt-dlp nightly install failed (rc={rc}); falling back to stable")
         used_channel = "stable"
-        rc, err = _pip_install(pre=False)
+        rc, err, stage_dir, stage_env = _attempt(False, "stable")
 
-    after = _yt_dlp_version(env)
-    if rc == 0 and not after:
-        # Installed but not runnable: almost always a console-script shebang
-        # pointing at an interpreter this image no longer ships.
-        _discard_persisted_ytdlp(_ytdlp_update_dir(env), "installed copy did not run")
+    if rc == 0 and stage_dir is not None:
+        has_install = _stage_has_install(stage_dir)
+        if has_install:
+            _pin_slot_console_scripts(stage_dir)
+        after = _yt_dlp_version(stage_env)
+        if not after:
+            # Installed but not runnable: almost always a console-script
+            # shebang pointing at an interpreter this image no longer ships.
+            # The staged copy never went live, so the live copy is untouched;
+            # it is only discarded if it cannot run either.
+            _remove_stage_dir(update_dir, stage_dir)
+            after = _yt_dlp_version(env)
+            if not after and (update_dir / "bin" / "yt-dlp").exists():
+                _discard_persisted_ytdlp(update_dir, "installed copy did not run")
+                after = _yt_dlp_version(env)
+            rc = 1
+            if _active_slot_name(update_dir):
+                err = err or "installed yt-dlp did not execute; kept the active copy"
+            else:
+                err = err or "installed yt-dlp did not execute; reverted to the image copy"
+        elif not has_install or after == before:
+            # pip found nothing newer than what is visible (nothing staged),
+            # or staged the version already live: no promotion, no churn.
+            _remove_stage_dir(update_dir, stage_dir)
+            if has_install:
+                after = before
+        else:
+            try:
+                mode = _promote_staged_ytdlp_slot(update_dir, stage_dir)
+                _eprint(f"entrypoint: yt-dlp {after} promoted ({mode} slot {stage_dir.name})")
+            except Exception as exc:
+                _remove_stage_dir(update_dir, stage_dir)
+                rc = 1
+                err = f"yt-dlp slot promotion failed: {exc}"
+                after = _yt_dlp_version(env)
+    else:
         after = _yt_dlp_version(env)
-        rc = 1
-        err = err or "installed yt-dlp did not execute; reverted to the image copy"
 
     changed = bool(before and after and before != after)
     ok = rc == 0
@@ -447,7 +840,7 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
             # poll instead of once per interval.
             "channel": channel,
             "installed_channel": used_channel,
-            "install_dir": str(_ytdlp_update_dir(env)),
+            "install_dir": str(update_dir),
             "error": err,
         },
     )

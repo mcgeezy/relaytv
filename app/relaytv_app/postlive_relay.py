@@ -28,8 +28,11 @@ attached or has detached. A completed spool (ffmpeg exit 0) outlives its
 session so the in-place upgrade can attach to it; completed spools are
 pruned to the most recent one, expired by the reaper, swept at startup,
 and removed on shutdown. Disk, not pipe backpressure, buffers the
-download; a full disk fails the mux, which degrades to EOF + queue
-advance.
+download, so disk is bounded explicitly: creation refuses to start (after
+evicting kept spools) while free space is under a floor, and the reaper
+tears down a session whose spool outgrows its cap or drives free space
+under that floor — before a full /data can take settings writes down
+with it.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from dataclasses import dataclass, field
 
 from . import config, state
 from .debug import get_logger
+from .resolver import scrub_resolver_error
 
 logger = get_logger("postlive_relay")
 
@@ -61,6 +65,13 @@ _STDERR_TAIL_LINES = 30
 # YouTube's own processing finishes well inside this window anyway.
 _SPOOL_TTL_SEC = 6 * 3600.0
 _SPOOL_POLL_SEC = 0.05
+# Spool disk bounds. Module constants, not env knobs: RELAYTV_POSTLIVE_RELAY
+# is the relay's only operator setting (docs/POSTLIVE_REPLAY.md). The spool
+# shares the state volume with settings, history, and uploads, so the floor
+# keeps headroom for those; the cap stops one replay from eating the disk.
+_MIN_FREE_DISK_BYTES = 1 * 1024 * 1024 * 1024
+_MAX_SPOOL_BYTES = 12 * 1024 * 1024 * 1024
+_SPOOL_LIMIT_REASON = "spool_disk_limit_exceeded"
 
 _LOCK = threading.Lock()
 # Serializes session creation. Distinct from _LOCK, which guards _SESSIONS for
@@ -137,6 +148,36 @@ def split_format_expression(fmt: str) -> tuple[str, str | None]:
                 return video, audio
             break
     return text, None
+
+
+def _disk_free_bytes(path: str) -> int | None:
+    """Free bytes on the filesystem holding ``path``; None when unknown."""
+    try:
+        return int(shutil.disk_usage(path).free)
+    except Exception:
+        return None
+
+
+def _ensure_spool_headroom(root: str) -> None:
+    """Refuse to start a spool on a nearly full disk.
+
+    Kept completed spools are evicted first — a new play supersedes them
+    anyway — so a disk that only looks full because of the last replay does
+    not block the next one. An unknown free-space reading does not block.
+    """
+    free = _disk_free_bytes(root)
+    if free is None or free >= _MIN_FREE_DISK_BYTES:
+        return
+    _prune_completed_spools(keep=0)
+    free = _disk_free_bytes(root)
+    if free is None or free >= _MIN_FREE_DISK_BYTES:
+        return
+    logger.warning(
+        "postlive_relay_disk_low free_bytes=%d min_free_bytes=%d", free, _MIN_FREE_DISK_BYTES
+    )
+    raise RelayError(
+        f"post-live relay needs {_MIN_FREE_DISK_BYTES} free bytes for its spool; {free} available"
+    )
 
 
 def _ytdlp_base_args(ytdlp_args) -> list[str]:
@@ -247,6 +288,12 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
     workdirs: list[str] = []
     try:
         os.makedirs(_spool_root(), exist_ok=True)
+    except Exception as exc:
+        raise RelayError(f"post-live relay spool dir is unavailable: {exc}") from exc
+    # Before anything is spawned or any workdir created: a refusal here has
+    # nothing to tear down and leaves current playback untouched.
+    _ensure_spool_headroom(_spool_root())
+    try:
         spool_path = os.path.join(_spool_root(), f"{token}.mkv")
         for fmt in [video_fmt] + ([audio_fmt] if audio_fmt else []):
             # Post-live formats are dash fragments; yt-dlp stages each
@@ -326,7 +373,7 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
         token,
         video_fmt,
         audio_fmt or "",
-        url,
+        scrub_resolver_error(url),
     )
     return session
 
@@ -479,8 +526,11 @@ def _finalize_session_spool(session: RelaySession) -> bool:
 
 
 def _log_session_closure(session: RelaySession, reason: str, spool_kept: bool) -> None:
+    # yt-dlp's stderr echoes signed media URLs and cookie paths.
     tails = {
-        name: " | ".join(list(tail)[-3:]) for name, tail in session.stderr_tails.items() if tail
+        name: scrub_resolver_error(" | ".join(list(tail)[-3:]))
+        for name, tail in session.stderr_tails.items()
+        if tail
     }
     logger.info(
         "postlive_relay_session_closed token=%s reason=%s spool_kept=%s stderr_tails=%s",
@@ -570,19 +620,49 @@ def _session_expired(session: RelaySession, now: float) -> str:
     return ""
 
 
+def _spool_over_limit(session: RelaySession) -> bool:
+    """True when a still-muxing session's spool breaks the disk bounds."""
+    try:
+        if session.ffmpeg_proc.poll() is not None:
+            return False  # finished or dead: nothing is growing any more
+    except Exception:
+        return False
+    try:
+        size = os.stat(session.spool_path).st_size
+    except OSError:
+        size = 0
+    if size > _MAX_SPOOL_BYTES:
+        return True
+    free = _disk_free_bytes(os.path.dirname(session.spool_path) or _spool_root())
+    return free is not None and free < _MIN_FREE_DISK_BYTES
+
+
+def _reap_once(now: float, stop_event: threading.Event | None = None) -> None:
+    """One reaper pass over the live sessions."""
+    with _LOCK:
+        sessions = list(_SESSIONS.values())
+    for session in sessions:
+        if stop_event is not None and stop_event.is_set():
+            return
+        reason = _session_expired(session, now)
+        if not reason and _spool_over_limit(session):
+            reason = _SPOOL_LIMIT_REASON
+            logger.warning(
+                "postlive_relay_spool_limit token=%s max_spool_bytes=%d min_free_bytes=%d",
+                session.token,
+                _MAX_SPOOL_BYTES,
+                _MIN_FREE_DISK_BYTES,
+            )
+        if reason:
+            # A terminated mux never exits 0, so close discards the spool.
+            close_session(session.token, reason=reason)
+
+
 def _reaper_loop(stop_event: threading.Event) -> None:
     global _REAPER_THREAD, _REAPER_STOP
     while not stop_event.wait(_REAPER_INTERVAL_SEC):
         try:
-            now = time.time()
-            with _LOCK:
-                sessions = list(_SESSIONS.values())
-            for session in sessions:
-                if stop_event.is_set():
-                    return
-                reason = _session_expired(session, now)
-                if reason:
-                    close_session(session.token, reason=reason)
+            _reap_once(time.time(), stop_event)
             if stop_event.is_set():
                 return
             _prune_completed_spools(keep=1, max_age_sec=_SPOOL_TTL_SEC)
