@@ -85,8 +85,10 @@ through the normal VOD path with no relay involved.
   whole spool dir is swept at startup. Deleting a spool mpv still has
   open is safe (the fd keeps the data alive).
 - **Mid-stream death** (a downloader or ffmpeg dies): mpv sees EOF and
-  the queue advances — the same behavior as a normal end. A full disk
-  fails the mux the same way.
+  the queue advances — the same behavior as a normal end. If the spool
+  exceeds the `12 GiB` per-session cap or free space on `STATE_DIR` drops
+  below `1 GiB`, the reaper closes the session (`spool_disk_limit_exceeded`)
+  and deletes the incomplete spool so `/data` cannot fill up.
 
 ## Operating notes
 
@@ -101,8 +103,11 @@ through the normal VOD path with no relay involved.
   It is excluded from slow-request logging (a long-lived stream is the
   feature working).
 - **Disk**: a long replay spools multiple GB under
-  `STATE_DIR/cache/postlive`. Retention rules above bound the total to
-  roughly one replay's worth plus the active download.
+  `STATE_DIR/cache/postlive`. Session startup requires at least `1 GiB`
+  free (evicting kept completed spools first when tight), and active muxes
+  are capped at `12 GiB` with the same `1 GiB` free-space floor enforced by
+  the reaper. Retention rules above bound normal usage to roughly one
+  replay's worth plus the active download.
 - Relay playbacks are never cached as resolved streams and never
   prefetched: a session spawns processes and must not start until the
   item actually plays. Resume positions are ignored (replays start from
