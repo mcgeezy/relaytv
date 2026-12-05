@@ -1082,9 +1082,17 @@ def _mpv_cache_update(values: dict[str, Any]) -> None:
     if not isinstance(values, dict) or not values:
         return
     now = time.time()
+    incoming_path = values.get("path")
+    incoming_path_text = incoming_path.strip() if isinstance(incoming_path, str) else ""
     with _MPV_PROP_CACHE_LOCK:
         merged = dict(_MPV_PROP_CACHE)
         merged_ts = dict(_MPV_PROP_KEY_TS)
+        cached_path = merged.get("path")
+        cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
+        if incoming_path_text and cached_path_text and incoming_path_text != cached_path_text:
+            for media_key in _MPV_MEDIA_PROP_KEYS:
+                merged.pop(media_key, None)
+                merged_ts.pop(media_key, None)
         for k, v in values.items():
             key = str(k or "").strip()
             if not key:
@@ -4901,13 +4909,25 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
             max_age_sec=_mpv_poll_cache_stale_sec(),
             project_playback=True,
         )
+        host_path = host.get("path")
+        host_path_text = host_path.strip() if isinstance(host_path, str) else ""
+        with _MPV_PROP_CACHE_LOCK:
+            cached_path = _MPV_PROP_CACHE.get("path")
+        cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
+        cross_item_host = bool(
+            host_path_text and cached_path_text and host_path_text != cached_path_text
+        )
+        fresh_host = {k: v for k, v in host.items() if v is not None}
+        if cross_item_host and fresh_host:
+            _mpv_cache_update(fresh_host)
         out: dict[str, Any] = dict(host)
         for p in normalized:
+            if cross_item_host and p in _MPV_MEDIA_PROP_KEYS:
+                continue
             if out.get(p) is None and stale.get(p) is not None:
                 out[p] = stale.get(p)
         if all(out.get(p) is not None for p in normalized):
-            fresh_host = {k: v for k, v in host.items() if v is not None}
-            if fresh_host:
+            if fresh_host and not cross_item_host:
                 _mpv_cache_update(fresh_host)
             return _project_plex_conversion_properties(out)
     if not fresh and not prefer_host and (not live_ipc_required):
@@ -6178,6 +6198,19 @@ def _post_live_upgrade_step(token: str, expected_url: str, path_misses: int) -> 
     except Exception:
         pos = None
     with MPV_LOCK:
+        now_item = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if isinstance(now_item, dict):
+            now_stream = str(now_item.get("stream") or "").strip()
+            if now_item.get("closed") is True or (
+                now_stream and _relay_token_from_url(now_stream) != token
+            ):
+                return "stop", 0
+        try:
+            locked_current = str(mpv_get("path") or "").strip()
+        except Exception:
+            locked_current = ""
+        if locked_current != expected_url:
+            return "stop", 0
         swapped = _load_stream_in_existing_mpv(spool, start_pos=pos)
     if not swapped:
         # Seamless replace declined; the progressive stream keeps playing
@@ -6365,14 +6398,14 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             if label
             else _player_tv_t("tv.toast.cant_start_stream")
         )
-        close_postlive_relay_for_item(
-            state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else now_item,
-            reason="playback start timeout",
-        )
         try:
             mpv_command(["stop"])
         except Exception:
             pass
+        close_postlive_relay_for_item(
+            now_item,
+            reason="playback start timeout",
+        )
         try:
             from . import playback_service
 

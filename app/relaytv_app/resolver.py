@@ -1310,7 +1310,7 @@ def resolve_streams_ytdlp(url: str):
         split_fallbacks: list[str] = []
         if "vcodec^=avc1" in low_fmt and not av1_allowed:
             split_fallbacks.append(f"bestvideo[vcodec^=avc1][height<={cap}][fps<=30]+bestaudio")
-        if not av1_allowed:
+        elif not av1_allowed:
             split_fallbacks.append(f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio")
         else:
             split_fallbacks.append(f"bestvideo[height<={cap}][fps<=60]+bestaudio")
@@ -1624,6 +1624,17 @@ def resolve_streams_ytdlp(url: str):
         effective_args = list(selected_args)
         if not _args_specify_ip_family(effective_args) and _segment_host_prefers_ipv4(lines):
             effective_args.append("--force-ipv4")
+        if _has_opt(effective_args, "--socket-timeout"):
+            hook_args = list(effective_args)
+        elif effective_args and not str(effective_args[0]).startswith("-"):
+            hook_args = [
+                effective_args[0],
+                "--socket-timeout",
+                str(_YTDLP_SOCKET_TIMEOUT_SEC),
+                *effective_args[1:],
+            ]
+        else:
+            hook_args = ["--socket-timeout", str(_YTDLP_SOCKET_TIMEOUT_SEC), *effective_args]
         # Live/post-live formats are segment feeds; their printed URLs serve
         # no data without per-segment parameters. Hand mpv the page URL so
         # its yt-dlp hook drives the manifest instead.
@@ -1636,7 +1647,7 @@ def resolve_streams_ytdlp(url: str):
             stream=u,
             transport="mpv_ytdl",
             ytdl_format=selected_candidate,
-            ytdl_raw_options=_mpv_ytdl_raw_options(effective_args),
+            ytdl_raw_options=_mpv_ytdl_raw_options(hook_args),
             live_status=live_status,
             available_at=available_at,
             ytdlp_args=tuple(effective_args),

@@ -22,17 +22,18 @@ seeking is unavailable and duration unknown; an info toast sets the
 expectation. See docs/POSTLIVE_REPLAY.md.
 
 Sessions are capped at one (single-player appliance): creating a session
-supersedes any existing one. Teardown triggers are the route reader
-disconnecting, supersession, and a reaper for sessions whose reader never
-attached or has detached. A completed spool (ffmpeg exit 0) outlives its
-session so the in-place upgrade can attach to it; completed spools are
-pruned to the most recent one, expired by the reaper, swept at startup,
-and removed on shutdown. Disk, not pipe backpressure, buffers the
-download, so disk is bounded explicitly: creation refuses to start (after
-evicting kept spools) while free space is under a floor, and the reaper
-tears down a session whose spool outgrows its cap or drives free space
-under that floor — before a full /data can take settings writes down
-with it.
+supersedes any existing one. Teardown triggers are the async route reader
+finishing or disconnecting, explicit playback transitions (stop, close,
+clear, replacement, natural end, peer handoff, start-timeout), supersession,
+and a reaper for sessions whose reader never attached or has detached. A
+completed spool (ffmpeg exit 0) outlives its session so the in-place
+upgrade can attach to it; completed spools are pruned to the most recent
+one, expired by the reaper, swept at startup, and removed on shutdown. Disk,
+not pipe backpressure, buffers the download, so disk is bounded explicitly:
+creation refuses to start (after evicting kept spools) while free space is
+under a floor, and the reaper tears down a session whose spool outgrows its
+cap or drives free space under that floor — before a full /data can take
+settings writes down with it.
 """
 
 from __future__ import annotations
@@ -47,7 +48,6 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
 
 from . import config, state
 from .debug import get_logger
@@ -67,7 +67,6 @@ _STDERR_TAIL_LINES = 30
 # YouTube's own processing finishes well inside this window anyway.
 _SPOOL_TTL_SEC = 6 * 3600.0
 _SPOOL_POLL_SEC = 0.05
-_DISCONNECT_POLL_INTERVAL_SEC = 0.25
 # Bound per-socket stalls inside relay yt-dlp children (for example unrouted
 # dual-stack CDN edges) so fallback/recovery happens well inside the player's
 # 45s playback-start watchdog.
@@ -434,13 +433,14 @@ def spool_ready_path(token: str) -> str | None:
     return None
 
 
-def iter_stream(token: str, chunk_size: int = 65536):
-    """Yield muxed output for the route; exactly one reader per session.
+def aiter_stream(token: str, chunk_size: int = 65536):
+    """Yield muxed output asynchronously for the route; one reader per session.
 
-    Tail-follows the growing spool file: yields what exists, waits for more
-    while the mux is running, and drains the remainder once it exits. One
-    reader per session — the token is single-use and a reconnect closes the
-    session rather than replaying it.
+    Tail-follows the growing spool file using ``asyncio.sleep`` so waiting on
+    ffmpeg headers or segment bursts never pins a threadpool worker, and task
+    cancellation on client disconnect tears the pipeline down immediately even
+    before byte 1 is muxed. One reader per session — the token is single-use
+    and a reconnect returns None (404) rather than replaying it.
     """
     with _LOCK:
         session = _SESSIONS.get(str(token or ""))
@@ -448,76 +448,14 @@ def iter_stream(token: str, chunk_size: int = 65536):
             return None
         session.reader_attached = True
 
-    def gen():
+    async def gen():
+        close_reason = "reader closed"
         try:
             # ffmpeg creates the spool only after both input headers parse,
             # so the file can lag the reader by a moment.
             while not os.path.exists(session.spool_path):
                 if session.closed or session.ffmpeg_proc.poll() is not None:
                     return
-                time.sleep(_SPOOL_POLL_SEC)
-            with open(session.spool_path, "rb") as spool:
-                while True:
-                    if chunk := spool.read(chunk_size):
-                        yield chunk
-                    elif session.closed:
-                        return
-                    elif session.ffmpeg_proc.poll() is not None:
-                        # The mux exited; drain whatever it flushed last.
-                        while tail := spool.read(chunk_size):
-                            yield tail
-                        return
-                    else:
-                        time.sleep(_SPOOL_POLL_SEC)
-        finally:
-            session.reader_detached = True
-            close_session(session.token, reason="reader closed")
-
-    return gen()
-
-
-_DEFAULT_ITER_STREAM = iter_stream
-
-
-def aiter_stream(
-    token: str,
-    *,
-    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
-    chunk_size: int = 65536,
-):
-    """Async muxed output stream for the FastAPI route.
-
-    Avoids pinning a threadpool worker while waiting on segment downloads or
-    ffmpeg headers, and checks ``is_disconnected`` while waiting so client
-    aborts tear the relay down immediately even before byte 1 is muxed.
-    """
-    with _LOCK:
-        session = _SESSIONS.get(str(token or ""))
-        if session is None or session.closed or session.reader_attached:
-            return None
-        session.reader_attached = True
-
-    async def _client_gone() -> bool:
-        if is_disconnected is None:
-            return False
-        try:
-            return bool(await is_disconnected())
-        except Exception:
-            return False
-
-    async def gen():
-        last_disconnect_check = 0.0
-        close_reason = "reader closed"
-        try:
-            while not os.path.exists(session.spool_path):
-                if session.closed or session.ffmpeg_proc.poll() is not None:
-                    return
-                now = time.monotonic()
-                if now - last_disconnect_check >= _DISCONNECT_POLL_INTERVAL_SEC:
-                    last_disconnect_check = now
-                    if await _client_gone():
-                        close_reason = "reader disconnected"
-                        return
                 await asyncio.sleep(_SPOOL_POLL_SEC)
             with open(session.spool_path, "rb") as spool:
                 while True:
@@ -528,15 +466,10 @@ def aiter_stream(
                     if session.closed:
                         return
                     if session.ffmpeg_proc.poll() is not None:
+                        # The mux exited; drain whatever it flushed last.
                         while tail := spool.read(chunk_size):
                             yield tail
                         return
-                    now = time.monotonic()
-                    if now - last_disconnect_check >= _DISCONNECT_POLL_INTERVAL_SEC:
-                        last_disconnect_check = now
-                        if await _client_gone():
-                            close_reason = "reader disconnected"
-                            return
                     await asyncio.sleep(_SPOOL_POLL_SEC)
         except (asyncio.CancelledError, GeneratorExit):
             close_reason = "reader disconnected"
@@ -546,11 +479,7 @@ def aiter_stream(
             with _LOCK:
                 still_open = session.token in _SESSIONS and not session.closed
             if still_open:
-                try:
-                    await asyncio.shield(
-                        asyncio.to_thread(close_session, session.token, reason=close_reason)
-                    )
-                except BaseException:
+                if close_reason == "reader disconnected":
                     threading.Thread(
                         target=close_session,
                         args=(session.token,),
@@ -558,6 +487,8 @@ def aiter_stream(
                         name="relaytv-postlive-close",
                         daemon=True,
                     ).start()
+                else:
+                    await asyncio.to_thread(close_session, session.token, reason=close_reason)
 
     return gen()
 
