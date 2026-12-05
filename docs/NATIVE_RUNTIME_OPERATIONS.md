@@ -29,7 +29,7 @@ cd /path/to/relaytv
 ./scripts/host-ops.sh acceptance --no-up
 ```
 
-`acceptance` runs `native-ready`, validates native telemetry + control ack contract, verifies overlay API deliverability, and (by default) runs a YouTube pipeline check.
+`acceptance` runs `native-ready`, validates native telemetry + control ack contract (`scripts/validate-native-qt-telemetry.sh`, which resolves `RELAYTV_API_TOKEN` from the environment or `.env` automatically when write auth is enabled), verifies overlay API deliverability, and (by default) runs a YouTube pipeline check.
 
 ## Standard Bring-Up
 
@@ -241,7 +241,16 @@ The supervisor repairs:
 
 - idle Qt shell process missing or stale after the display becomes ready
 - active native Qt playback with audio output but no video output after startup
-  grace
+  grace (both x86_64 `libmpv` OpenGL and ARM/Raspberry Pi `mpv --idle=yes`
+  subprocess engines emit the same canonical `mpv_runtime_*` output/track
+  fields and stage idle volume/mute/language/header options in memory under
+  `subprocess_runtime_idle`)
+
+During embedded WebEngine renderer recycles (`qt_overlay_last_recycle_ts`) or
+transient initial load retries (`qt_overlay_load_failures < 4`), the supervisor
+grants a 12-second in-process recovery grace window before escalating to a full
+Qt shell restart, and skips idle/orphan repairs whenever a cold-start or
+seamless `MPV_LOCK` playback load is in flight.
 
 If Qt reports a loaded video output but the TV is still black, check for a
 separate X11 notification overlay covering the Qt shell:

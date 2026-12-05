@@ -119,7 +119,7 @@ say " - telemetry_wait_sec=$TELEMETRY_WAIT_SEC"
 say " - telemetry_poll_sec=$TELEMETRY_POLL_SEC"
 
 shopt -s nullglob
-compile_files=(app/relaytv_app/player.py app/relaytv_app/qt_shell_app.py)
+compile_files=(app/relaytv_app/player.py)
 compile_files+=(app/relaytv_app/qt_shell_*.py app/relaytv_app/routes/*.py tests/test_qt_shell_*.py)
 shopt -u nullglob
 run_cmd "$PYTHON_BIN" -m py_compile "${compile_files[@]}"

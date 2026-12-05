@@ -433,6 +433,10 @@ def _ensure_idle_dashboard_surface() -> None:
         return
     try:
         if bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)()):
+            try:
+                x11_overlay.stop_overlay()
+            except Exception:
+                pass
             player.ensure_qt_shell_idle(force=True)
             return
     except Exception:
@@ -443,12 +447,31 @@ def _ensure_idle_dashboard_surface() -> None:
         pass
 
 
+def _playback_busy_for_idle_sync() -> bool:
+    for attr in ("is_playing", "playback_transitioning", "playback_any_intent_loading"):
+        try:
+            if bool(getattr(player, attr, lambda: False)()):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _stop_idle_surfaces_locked() -> None:
+    lock = getattr(player, "MPV_LOCK", None)
+    if lock is not None:
+        with lock:
+            if _playback_busy_for_idle_sync():
+                return
+            playback_service.stop_all(restart_splash=False)
+        return
+    if _playback_busy_for_idle_sync():
+        return
+    playback_service.stop_all(restart_splash=False)
+
+
 def _sync_idle_visual_surfaces_after_settings() -> None:
-    try:
-        playing = bool(player.is_playing())
-    except Exception:
-        playing = False
-    if playing:
+    if _playback_busy_for_idle_sync():
         return
     notifications_enabled_fn = _routes_seam(
         "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
@@ -472,7 +495,7 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
                 and x11_overlay.overlay_enabled()
                 and x11_overlay.x11_session()
             ):
-                playback_service.stop_all(restart_splash=False)
+                _stop_idle_surfaces_locked()
         except Exception:
             pass
         _routes_seam("_ensure_idle_dashboard_surface", _ensure_idle_dashboard_surface)()
@@ -481,7 +504,7 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
         )
     else:
         try:
-            playback_service.stop_all(restart_splash=False)
+            _stop_idle_surfaces_locked()
         except Exception:
             pass
 
