@@ -44,6 +44,17 @@ def extract_quality_cap_from_format(fmt: object) -> int | None:
         return None
 
 
+def expand_height_shorthand(raw: object) -> str | None:
+    """Expand a UI height shorthand ('360', '480', '720', '1080') into a format selector."""
+    s = str(raw or "").strip().lower()
+    if s in {"360", "480", "720", "1080"}:
+        return (
+            f"bestvideo[vcodec!*=av01][height<={s}][fps<=60]+bestaudio"
+            f"/best[height<={s}][fps<=60]/best"
+        )
+    return None
+
+
 def _display_cap_height(profile: dict[str, Any] | None) -> int | None:
     if isinstance(profile, dict):
         cap = _parse_cap(profile.get("display_cap_height"))

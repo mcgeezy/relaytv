@@ -82,13 +82,15 @@ git history.
 - `app/relaytv_app/video_profile.py`, `app/relaytv_app/ytdlp_format_policy.py`,
   and `app/relaytv_app/ytdlp_update.py`: host GPU/Pi generation hardware decode
   profiles, provider- and profile-aware `yt-dlp` format selection and fallback
-  policy, and the managed persistent-volume `yt-dlp` update worker coordinated
-  with `container_entrypoint.py`.
+  policy, and the wake-coalesced, generation-stoppable persistent-volume
+  `yt-dlp` update worker coordinated with `container_entrypoint.py`'s atomic
+  `.ytdlp-current` / `.ytdlp-slots` slot promotion.
 - `app/relaytv_app/upload_store.py` and `app/relaytv_app/routes/uploads.py`:
   bounded local media upload storage, `schema_version`-stamped upload and
   progressive-ingest session metadata, range-capable playback serving, and
   coordinated active-upload vs retention cleanup.
-- `app/relaytv_app/postlive_relay.py`: local relay for still-processing
+- `app/relaytv_app/postlive_relay.py`: disk-bounded local relay (`1 GiB`
+  free-space floor and `12 GiB` per-session spool cap) for still-processing
   YouTube replays (see `POSTLIVE_REPLAY.md`).
 - `app/relaytv_app/youtube_stream.py` and `app/relaytv_app/routes/youtube_stream.py`:
   process-local, loopback-only bounded-range media proxy for finite YouTube
@@ -120,8 +122,11 @@ git history.
   rebuilds playable items from the URL, so resolved streams and provider
   tokens never cross devices. A peer's API token is stored only in the
   mode-0600 peer file, never returned by an endpoint, and never logged.
-- `app/relaytv_app/resolver.py`: URL validation, provider
-  classification re-exports, and `yt-dlp`/provider stream resolution.
+- `app/relaytv_app/resolver.py`: URL validation, provider classification
+  re-exports, strategy-finality-aware `yt-dlp`/Invidious stream resolution with
+  multi-subscriber in-flight coalescing (`_RESOLVE_INFLIGHT`), pollable
+  subprocess cancellation (`resolve_cancel_scope`), and bounded `ytdlp_info`
+  metadata projection.
 - `app/relaytv_app/youtube_playlist.py`: finite YouTube playlist enumeration
   and bounded, process-local queue import jobs. Flat metadata creates ordinary
   video entries; imports append through the playback service in one batch.
