@@ -44,15 +44,19 @@ from . import (
 from .integrations import jellyfin_receiver
 from .debug import debug_log, get_logger
 from .resolver import (
+    ResolverCancelledError,
     YouTubeBotCheckError,
     YouTubePostLiveProcessingError,
     YouTubeUpcomingError,
     YouTubeUnavailableError,
     _fallback_item_title,
     enrich_item_metadata,
+    extract_first_url,
     is_youtube_url,
     make_item,
+    normalize_shared_url,
     provider_from_url,
+    resolve_cancel_scope,
     resolve_streams,
     validate_user_url,
     ytdlp_info,
@@ -753,7 +757,17 @@ _PLAYBACK_INTENT = 0
 _PLAYBACK_LOAD_STARTED_INTENT: int | None = None
 _PLAYBACK_INFLIGHT_LOAD_INTENT: int = 0
 _PLAYBACK_ACTIVE_INTENTS: set[int] = set()
+_ACTIVE_PLAY_TARGET_URLS: dict[int, str] = {}
 _PLAYBACK_PUBLISHED_INTENT: int | None = None
+
+
+def _canonical_play_target_url(item_or_text: object) -> str:
+    raw = ""
+    if isinstance(item_or_text, dict):
+        raw = str(item_or_text.get("url") or "").strip()
+    elif item_or_text is not None:
+        raw = extract_first_url(str(item_or_text)) or str(item_or_text).strip()
+    return normalize_shared_url(raw) if raw else ""
 
 
 def _mpv_format_loadfile_opt(name: str, value: object) -> str:
@@ -5037,17 +5051,53 @@ def _resolved_playback_source(
     return str(stream), (str(audio) if audio else None), None, None
 
 
+def _queue_prefetch_should_cancel(url: str, last_queued_state: list[float]) -> bool:
+    target = normalize_shared_url(str(url or "").strip())
+    if not target:
+        return True
+    now_mono = time.monotonic()
+    with state.QUEUE_LOCK:
+        in_queue = any(
+            isinstance(q, dict)
+            and normalize_shared_url(str(q.get("url") or "").strip()) == target
+            for q in (state.QUEUE or [])
+        )
+    if in_queue:
+        last_queued_state[0] = now_mono
+        return False
+    with _INTENT_LOCK:
+        current_active = _PLAYBACK_INTENT in _PLAYBACK_ACTIVE_INTENTS
+        current_target = _ACTIVE_PLAY_TARGET_URLS.get(_PLAYBACK_INTENT, "")
+    if current_active and current_target == target:
+        return False
+    # If an unrelated play explicitly claimed the current intent, cancel immediately.
+    if current_active and current_target and current_target != target:
+        return True
+    # Preserve a short handoff grace only while queue-advance / active intent
+    # transition is popping the head item and entering play_item(item).
+    if (current_active or auto_next_transitioning()) and (now_mono - last_queued_state[0]) < 1.5:
+        return False
+    return True
+
+
 def _prefetch_queue_item_worker(item: dict[str, Any], url: str) -> None:
+    safe_url = public_media.sanitize_public_url(url) or "<media-url>"
+    last_queued_state = [time.monotonic()]
     try:
-        result = resolve_streams(url)
+        with resolve_cancel_scope(
+            lambda: _queue_prefetch_should_cancel(url, last_queued_state)
+        ):
+            result = resolve_streams(url)
         _resolved_playback_source(item, url, result)
         debug_log(
             "player",
-            f"queue prefetch resolved provider={item.get('provider') or provider_from_url(url)} url={url!r}",
+            f"queue prefetch resolved provider={item.get('provider') or provider_from_url(url)} url={safe_url!r}",
         )
+    except ResolverCancelledError:
+        debug_log("player", f"queue prefetch cancelled url={safe_url!r}")
     except Exception as exc:
         item["_prefetch_skip_until"] = float(time.time()) + _QUEUE_PREFETCH_ERROR_COOLDOWN_SEC
-        debug_log("player", f"queue prefetch failed url={url!r} err={exc}")
+        debug_log("player", f"queue prefetch failed url={safe_url!r} err={exc}")
     finally:
         with _QUEUE_PREFETCH_LOCK:
             _QUEUE_PREFETCH_INFLIGHT.discard(url)
@@ -7094,8 +7144,11 @@ def play_item(
     # superseded itself.
     clear_last_play_superseded()
     intent = claim_playback_intent() if playback_intent is None else playback_intent
+    target_url = _canonical_play_target_url(item_or_text)
     with _INTENT_LOCK:
         _PLAYBACK_ACTIVE_INTENTS.add(intent)
+        if target_url:
+            _ACTIVE_PLAY_TARGET_URLS[intent] = target_url
     try:
         if (
             isinstance(item_or_text, dict)
@@ -7168,6 +7221,7 @@ def play_item(
     finally:
         with _INTENT_LOCK:
             _PLAYBACK_ACTIVE_INTENTS.discard(intent)
+            _ACTIVE_PLAY_TARGET_URLS.pop(intent, None)
 
 
 def _play_item_owned(
@@ -7229,7 +7283,12 @@ def _play_item_owned(
     if isinstance(item_or_text, dict):
         item = dict(item_or_text)
     else:
-        item = make_item(str(item_or_text), lightweight=False)
+        try:
+            with resolve_cancel_scope(lambda: not playback_intent_current(intent)):
+                item = make_item(str(item_or_text), lightweight=False)
+        except ResolverCancelledError:
+            _require_owned("item_prepare")
+            raise _PlaybackSuperseded("item_prepare") from None
 
     if str(item.get("provider") or "").strip().lower() == "iptv" and item.get("iptv_source_id"):
         from .integrations import iptv_service
@@ -7389,7 +7448,11 @@ def _play_item_owned(
         else:
             t_resolve = time.monotonic()
             try:
-                result = resolve_streams(raw)
+                with resolve_cancel_scope(lambda: not playback_intent_current(intent)):
+                    result = resolve_streams(raw)
+            except ResolverCancelledError:
+                _require_owned("resolve_streams", plex_stream=prepared_plex_stream)
+                raise _PlaybackSuperseded("resolve_streams") from None
             except YouTubePostLiveProcessingError:
                 _clear_prefetched_stream(item)
                 _notify_post_live_processing(item)

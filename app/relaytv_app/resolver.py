@@ -1705,7 +1705,7 @@ def resolve_streams(url: str):
                                 _RESOLVE_INFLIGHT.pop(key, None)
                             no_active_left = True
                 if no_active_left:
-                    entry.done.wait(timeout=0.5)
+                    entry.done.wait(timeout=2.5)
                 raise ResolverCancelledError("resolver cancelled")
     finally:
         with _RESOLVE_INFLIGHT_LOCK:
