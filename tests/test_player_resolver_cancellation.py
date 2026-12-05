@@ -221,3 +221,30 @@ def test_play_item_coalesces_with_inflight_queue_prefetch_when_item_popped(
     now = play_result.get("now")
     assert isinstance(now, dict)
     assert now.get("stream") == "https://cdn.example/coalesced.mp4"
+
+
+def test_app_lifespan_shutdown_stops_ytdlp_update_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """FastAPI lifespan teardown must stop the yt-dlp update worker cleanly."""
+    from fastapi.testclient import TestClient
+
+    from relaytv_app import main, upload_store, ytdlp_update
+
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(main, "load_state_from_disk", lambda: None)
+    monkeypatch.setattr(upload_store, "_UPLOADS_ROOT", str(tmp_path / "uploads"))
+
+    stop_calls: list[int] = []
+    orig_stop = ytdlp_update.stop_worker
+
+    def _spy_stop(*args, **kwargs):
+        stop_calls.append(1)
+        return orig_stop(*args, **kwargs)
+
+    monkeypatch.setattr(ytdlp_update, "stop_worker", _spy_stop)
+    app = main.create_app(testing=True)
+    with TestClient(app):
+        assert stop_calls == []
+    assert len(stop_calls) == 1

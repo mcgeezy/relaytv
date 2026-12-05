@@ -290,6 +290,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
             await stop_realtime_runtime()
             jellyfin_receiver.stop()
             iptv_service.stop_worker()
+            ytdlp_update.stop_worker()
             discovery_mdns.stop()
             stop_x11_overlay()
             stop_splash_screen()
