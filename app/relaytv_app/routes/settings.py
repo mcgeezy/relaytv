@@ -733,14 +733,17 @@ def _update_settings(req: SettingsReq):
             "RELAYTV_DRM_MODE",
             normalize_drm_mode(updated.get("drm_mode"), strict=False),
         )
-    if "drm_connector" in requested_keys:
-        inv = getattr(video_profile, "invalidate_cache", None)
-        if callable(inv):
-            try:
-                inv()
-            except Exception:
-                pass
-        elif hasattr(video_profile, "_CACHE_LOCK"):
+    if "drm_connector" in requested_keys or "drm_mode" in requested_keys:
+        for mod in (video_profile, devices):
+            inv = getattr(mod, "invalidate_cache", None)
+            if callable(inv):
+                try:
+                    inv()
+                except Exception:
+                    pass
+        if not callable(getattr(video_profile, "invalidate_cache", None)) and hasattr(
+            video_profile, "_CACHE_LOCK"
+        ):
             try:
                 with video_profile._CACHE_LOCK:
                     video_profile._CACHE_PROFILE = None
@@ -925,6 +928,7 @@ def _update_settings(req: SettingsReq):
             if "volume" in requested_keys and updated.get("volume") is not None:
                 v = max(0.0, min(200.0, float(updated.get("volume"))))
                 player.mpv_set("volume", v)
+                getattr(player, "note_settings_volume_synced", lambda _v: None)(v)
                 live_applied.append("volume")
         except Exception:
             live_apply_failed.append("volume")
@@ -941,6 +945,9 @@ def _update_settings(req: SettingsReq):
                     except Exception:
                         cur_audio = ""
                 player.mpv_set("audio-device", (cur_audio or "auto"))
+                getattr(player, "note_settings_audio_synced", lambda _s=None, _d="": None)(
+                    updated, (cur_audio or "auto")
+                )
                 live_applied.append("audio_device")
         except Exception:
             live_apply_failed.append("audio_device")

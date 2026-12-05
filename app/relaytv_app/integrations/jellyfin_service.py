@@ -1254,6 +1254,11 @@ def native_auto_transcode_guard_active(*, profile: dict | None = None) -> bool:
     decode_profile = str(vp.get("decode_profile") or "").strip().lower()
     if decode_profile in ("intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"):
         return False
+    if decode_profile == "vaapi_generic" and (
+        bool(vp.get("vaapi_hevc_10bit"))
+        or str(vp.get("gpu_vendor") or "").strip().lower() == "amd"
+    ):
+        return False
     if decode_profile in ("software", "arm_safe", "vaapi_generic", "vulkan_generic"):
         return True
     # Unknown native profile stays conservative.

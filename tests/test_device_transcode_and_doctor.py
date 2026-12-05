@@ -366,9 +366,18 @@ def test_doctor_script_with_mocked_tools_and_token_redaction(tmp_path: Path) -> 
         f"""#!/usr/bin/env bash
 set -euo pipefail
 args="$*"
+if [[ "$args" == *"{secret_token}"* ]]; then
+  echo "token leaked onto curl CLI argv!" >&2
+  exit 99
+fi
 if [[ "$args" == *"/runtime/capabilities"* ]]; then
-  if [[ "$args" != *"Authorization: Bearer {secret_token}"* ]]; then
-    echo "missing auth header" >&2
+  if [[ "$args" != *"-K -"* ]]; then
+    echo "expected -K - stdin config" >&2
+    exit 21
+  fi
+  stdin_cfg="$(cat)"
+  if [[ "$stdin_cfg" != *"Authorization: Bearer {secret_token}"* ]]; then
+    echo "missing auth header on stdin" >&2
     exit 22
   fi
   printf '%s\\n' '{{"decode_profile":"intel_amd64_qsv","av1_allowed":true,"video_profile":{{"av1_hwdec":false}},"hwdec_current":"qsv"}}'
@@ -429,3 +438,25 @@ esac
     assert "av1_allowed:             True" in proc.stdout
     assert "av1_hwdec:               False" in proc.stdout
     assert "hwdec_current:           qsv" in proc.stdout
+
+
+def test_amd_vaapi_bypasses_jellyfin_native_auto_transcode_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app.integrations import jellyfin_service
+
+    monkeypatch.delenv("RELAYTV_JELLYFIN_NATIVE_AUTO_TRANSCODE", raising=False)
+    monkeypatch.setattr(jellyfin_service.player, "native_qt_runtime_active", lambda: True)
+
+    amd_profile = {
+        "decode_profile": "vaapi_generic",
+        "gpu_vendor": "amd",
+        "vaapi_hevc_10bit": True,
+        "av1_allowed": True,
+        "av1_hwdec": True,
+    }
+    assert jellyfin_service.native_auto_transcode_guard_active(profile=amd_profile) is False
+
+    # Unverified generic vaapi_generic (non-AMD, no verified 10-bit HEVC) stays conservative.
+    unverified_vaapi = {"decode_profile": "vaapi_generic"}
+    assert jellyfin_service.native_auto_transcode_guard_active(profile=unverified_vaapi) is True

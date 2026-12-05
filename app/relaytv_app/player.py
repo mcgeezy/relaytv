@@ -2167,6 +2167,8 @@ _ACTIVE_YTDL_OVERRIDES: dict[str, str] = {}
 _ACTIVE_LANG_OVERRIDES: dict[str, str] = {}
 _ACTIVE_AUDIO_DEVICE: str | None = None
 _ACTIVE_VOLUME: float | None = None
+_LAST_SYNCED_SETTINGS_VOLUME: float | None = None
+_LAST_SYNCED_AUDIO_SETTINGS_KEY: tuple[str, str] | None = None
 _ACTIVE_RUNTIME_OWNER: tuple[object, ...] | None = None
 _PENDING_LOAD_PROVIDER: str | None = None
 _LAST_MPV_SUB_FORCED_OFF: bool = False
@@ -2189,32 +2191,83 @@ def _current_runtime_owner() -> tuple[object, ...]:
     return ("mpv_proc", id(mproc) if mproc is not None else None, str(IPC_PATH or ""))
 
 
+def _audio_settings_key(settings: dict[str, Any] | None = None) -> tuple[str, str]:
+    s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
+    explicit_audio = _configured_explicit_audio_device(s)
+    connector = str(
+        (s or {}).get("drm_connector")
+        or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
+        or ""
+    ).strip()
+    return (explicit_audio, connector)
+
+
 def _clear_active_audio_volume_state() -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
+    global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
     _ACTIVE_AUDIO_DEVICE = None
     _ACTIVE_VOLUME = None
+    _LAST_SYNCED_SETTINGS_VOLUME = None
+    _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
     _ACTIVE_RUNTIME_OWNER = None
 
 
 def _sync_active_runtime_owner() -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
+    global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
     owner = _current_runtime_owner()
     if _ACTIVE_RUNTIME_OWNER is not None and _ACTIVE_RUNTIME_OWNER != owner:
         _ACTIVE_AUDIO_DEVICE = None
         _ACTIVE_VOLUME = None
+        _LAST_SYNCED_SETTINGS_VOLUME = None
+        _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
     _ACTIVE_RUNTIME_OWNER = owner
 
 
 def _record_startup_audio_volume_state(audio_dev: str | None, volume: float | None) -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
+    global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
     _ACTIVE_RUNTIME_OWNER = _current_runtime_owner()
     cleaned_audio = str(audio_dev or "").strip()
     _ACTIVE_AUDIO_DEVICE = cleaned_audio if cleaned_audio else "auto"
+    settings = getattr(state, "get_settings", lambda: {})()
+    conn = str(
+        (settings or {}).get("drm_connector")
+        or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
+        or ""
+    ).strip()
+    explicit_startup = "" if cleaned_audio.lower() == "auto" else cleaned_audio
+    _LAST_SYNCED_AUDIO_SETTINGS_KEY = (explicit_startup, conn)
     if volume is not None:
         try:
-            _ACTIVE_VOLUME = max(0.0, min(200.0, float(volume)))
+            clamped = max(0.0, min(200.0, float(volume)))
+            _ACTIVE_VOLUME = clamped
+            _LAST_SYNCED_SETTINGS_VOLUME = clamped
         except Exception:
             _ACTIVE_VOLUME = None
+            _LAST_SYNCED_SETTINGS_VOLUME = None
+
+
+def note_settings_volume_synced(volume: float | None) -> None:
+    global _LAST_SYNCED_SETTINGS_VOLUME
+    if volume is None:
+        return
+    try:
+        _sync_active_runtime_owner()
+        _LAST_SYNCED_SETTINGS_VOLUME = max(0.0, min(200.0, float(volume)))
+    except Exception:
+        pass
+
+
+def note_settings_audio_synced(
+    settings: dict[str, Any] | None = None, desired_audio: str = ""
+) -> None:
+    global _ACTIVE_AUDIO_DEVICE, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    _sync_active_runtime_owner()
+    cleaned = str(desired_audio or "").strip()
+    if cleaned:
+        _ACTIVE_AUDIO_DEVICE = cleaned
+    _LAST_SYNCED_AUDIO_SETTINGS_KEY = _audio_settings_key(settings)
 
 
 def _redacted_mpv_args(args: list[str]) -> str:
@@ -3441,10 +3494,13 @@ def _build_mpv_args(
     # Safe hardware decode default across Intel VAAPI/QSV and Pi V4L2 M2M;
     # MPV_ARGS and RELAYTV_MPV_HWDEC retain override priority.
     mode_norm = (mode or "auto").strip().lower()
+    env_mode_norm = (os.getenv("RELAYTV_MODE") or "").strip().lower()
     raw_hwdec = (os.getenv("RELAYTV_MPV_HWDEC") or "").strip()
     eff_hwdec = raw_hwdec or DEFAULT_SAFE_HWDEC
     headless_without_gpu = (
-        mode_norm == "headless" and not raw_hwdec and not os.path.exists("/dev/dri")
+        (mode_norm == "headless" or env_mode_norm == "headless")
+        and not raw_hwdec
+        and not os.path.exists("/dev/dri")
     )
     if eff_hwdec and not headless_without_gpu and not _has_opt(mpv_args + extra, "--hwdec"):
         mpv_args.append(f"--hwdec={eff_hwdec}")
@@ -3871,6 +3927,7 @@ def _load_stream_in_existing_mpv(
     """Try seamless in-process stream replacement on an already-running mpv."""
     global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES, _LAST_MPV_SUB_FORCED_OFF
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
+    global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
     if not _env_bool("RELAYTV_MPV_SEAMLESS_REPLACE", True):
         return False
     if (
@@ -4035,20 +4092,23 @@ def _load_stream_in_existing_mpv(
             load_options["sub_lang"] = formatted_sub
             load_options["sub_off"] = sub_off
 
-        effective_audio = (_effective_audio_device(lang_settings) or "").strip()
-        desired_audio = effective_audio or "auto"
-        explicit_audio = _configured_explicit_audio_device(lang_settings)
-        need_audio_device_sync = (
-            (_ACTIVE_AUDIO_DEVICE != desired_audio)
-            if _ACTIVE_AUDIO_DEVICE is not None
-            else bool(explicit_audio)
-        )
+        current_audio_key = _audio_settings_key(lang_settings)
+        explicit_audio = current_audio_key[0]
+        if _LAST_SYNCED_AUDIO_SETTINGS_KEY is not None:
+            need_audio_device_sync = current_audio_key != _LAST_SYNCED_AUDIO_SETTINGS_KEY
+        elif _ACTIVE_AUDIO_DEVICE is not None:
+            need_audio_device_sync = _ACTIVE_AUDIO_DEVICE != (explicit_audio or "auto")
+        else:
+            need_audio_device_sync = bool(explicit_audio)
+        desired_audio = "auto"
         if need_audio_device_sync:
+            effective_audio = (_effective_audio_device(lang_settings) or "").strip()
+            desired_audio = effective_audio or "auto"
             load_options["audio_device"] = desired_audio
 
         target_volume = _configured_start_volume()
-        need_volume_sync = (_ACTIVE_VOLUME is not None) and (
-            abs(float(_ACTIVE_VOLUME) - float(target_volume)) > 1e-6
+        need_volume_sync = (_LAST_SYNCED_SETTINGS_VOLUME is not None) and (
+            abs(float(_LAST_SYNCED_SETTINGS_VOLUME) - float(target_volume)) > 1e-6
         )
         if need_volume_sync:
             load_options["volume"] = target_volume
@@ -4103,8 +4163,10 @@ def _load_stream_in_existing_mpv(
                 _LAST_MPV_SUB_FORCED_OFF = False
         if need_audio_device_sync:
             _ACTIVE_AUDIO_DEVICE = desired_audio
+            _LAST_SYNCED_AUDIO_SETTINGS_KEY = current_audio_key
         if need_volume_sync:
             _ACTIVE_VOLUME = target_volume
+            _LAST_SYNCED_SETTINGS_VOLUME = target_volume
     else:
         if ytdl_format_override is not None or ytdl_raw_options_override is not None:
             next_ytdl_overrides = {
@@ -4156,15 +4218,17 @@ def _load_stream_in_existing_mpv(
             stream_url, fallback_now_playing=False
         )
         lang_settings = getattr(state, "get_settings", lambda: {})()
-        effective_audio = (_effective_audio_device(lang_settings) or "").strip()
-        desired_audio = effective_audio or "auto"
-        explicit_audio = _configured_explicit_audio_device(lang_settings)
-        need_audio_device_sync = (
-            (_ACTIVE_AUDIO_DEVICE != desired_audio)
-            if _ACTIVE_AUDIO_DEVICE is not None
-            else bool(explicit_audio)
-        )
+        current_audio_key = _audio_settings_key(lang_settings)
+        explicit_audio = current_audio_key[0]
+        if _LAST_SYNCED_AUDIO_SETTINGS_KEY is not None:
+            need_audio_device_sync = current_audio_key != _LAST_SYNCED_AUDIO_SETTINGS_KEY
+        elif _ACTIVE_AUDIO_DEVICE is not None:
+            need_audio_device_sync = _ACTIVE_AUDIO_DEVICE != (explicit_audio or "auto")
+        else:
+            need_audio_device_sync = bool(explicit_audio)
         if need_audio_device_sync:
+            effective_audio = (_effective_audio_device(lang_settings) or "").strip()
+            desired_audio = effective_audio or "auto"
             try:
                 response = mpv_command(["set_property", "audio-device", desired_audio])
             except Exception:
@@ -4172,10 +4236,11 @@ def _load_stream_in_existing_mpv(
             if not isinstance(response, dict) or response.get("error") != "success":
                 return False
             _ACTIVE_AUDIO_DEVICE = desired_audio
+            _LAST_SYNCED_AUDIO_SETTINGS_KEY = current_audio_key
 
         target_volume = _configured_start_volume()
-        need_volume_sync = (_ACTIVE_VOLUME is not None) and (
-            abs(float(_ACTIVE_VOLUME) - float(target_volume)) > 1e-6
+        need_volume_sync = (_LAST_SYNCED_SETTINGS_VOLUME is not None) and (
+            abs(float(_LAST_SYNCED_SETTINGS_VOLUME) - float(target_volume)) > 1e-6
         )
         if need_volume_sync:
             try:
@@ -4185,6 +4250,7 @@ def _load_stream_in_existing_mpv(
             if not isinstance(response, dict) or response.get("error") != "success":
                 return False
             _ACTIVE_VOLUME = target_volume
+            _LAST_SYNCED_SETTINGS_VOLUME = target_volume
 
         _sync_mpv_language_preferences(
             lang_settings, provider=load_provider, reset_when_unset=True

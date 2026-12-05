@@ -11,6 +11,33 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import weakref
+
+
+class ObjIdentityToken:
+    """Weak-reference identity token immune to CPython id() address reuse after GC."""
+
+    __slots__ = ("_ref", "_id", "_strong")
+
+    def __init__(self, obj: Any) -> None:
+        self._id = id(obj)
+        try:
+            self._ref = weakref.ref(obj)
+            self._strong = None
+        except TypeError:
+            self._ref = None
+            self._strong = obj
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ObjIdentityToken):
+            return False
+        if self._ref is not None and other._ref is not None:
+            a = self._ref()
+            b = other._ref()
+            return a is not None and a is b
+        if self._ref is None and other._ref is None:
+            return self._strong is other._strong and self._id == other._id
+        return False
 
 _PCI_VENDOR_MAP: dict[str, str] = {
     "0x8086": "intel",
@@ -233,22 +260,22 @@ def probe_gpu_topology(
                 device_id = _read_text_first_line(dev_dir / "device").lower()
                 driver = _read_uevent_driver(dev_dir / "uevent")
                 vendor = _classify_gpu_vendor(vendor_id, driver)
-                gpu_devices.append(
-                    {
-                        "node": name,
-                        "vendor_id": vendor_id,
-                        "device_id": device_id,
-                        "driver": driver,
-                        "vendor": vendor,
-                    }
-                )
+                dev_entry = {
+                    "node": name,
+                    "vendor_id": vendor_id,
+                    "device_id": device_id,
+                    "driver": driver,
+                    "vendor": vendor,
+                }
                 if _RENDER_NODE_RE.match(name):
                     render_path = dev_root / "dri" / name
                     if render_path.exists():
                         path_str = str(render_path)
+                        dev_entry["render_node"] = path_str
                         if path_str not in seen_render_nodes:
                             seen_render_nodes.add(path_str)
                             render_nodes.append(path_str)
+                gpu_devices.append(dev_entry)
     except Exception:
         pass
 
@@ -277,8 +304,13 @@ def probe_gpu_topology(
     vendors = {d["vendor"] for d in gpu_devices if d.get("vendor")}
     is_virtual_only = bool(vendors) and vendors == {"virtual"}
 
-    candidate_vendors = set(vendors)
+    # Only rank NVIDIA above Intel/AMD when NVIDIA container/driver runtime
+    # nodes are actually exposed inside this environment; otherwise a hybrid
+    # iGPU+dGPU host without NVIDIA CDI still uses its Intel/AMD render node.
+    candidate_vendors = {v for v in vendors if v != "nvidia"}
     if has_nvidia_runtime:
+        candidate_vendors.add("nvidia")
+    elif "nvidia" in vendors and not (candidate_vendors - {"virtual"}):
         candidate_vendors.add("nvidia")
     if candidate_vendors:
         gpu_vendor = min(candidate_vendors, key=lambda v: _VENDOR_PRIORITY.get(v, 99))

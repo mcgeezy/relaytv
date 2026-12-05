@@ -15,16 +15,18 @@ reset and is not user-editable. ``RELAYTV_DEVICE_ID`` lets an operator pin it
 
 from __future__ import annotations
 
+import fcntl
 import os
 from pathlib import Path
 import re
 import socket
+import struct
 import tempfile
 import threading
 import time
 import uuid
 
-from . import config, state
+from . import config, host_topology, state
 from .config import env_str, runtime_config
 from .debug import get_logger
 
@@ -36,8 +38,11 @@ _CACHED_ID = ""
 _IPV4_CACHE_TTL_SEC = 15.0
 _CACHED_IPV4 = ""
 _CACHED_IPV4_TS = 0.0
-_CACHED_IPV4_KEY: tuple[int, ...] | None = None
+_CACHED_IPV4_KEY: tuple[object, ...] | None = None
 _FIB_TRIE_PATH = Path("/proc/net/fib_trie")
+_SYS_CLASS_NET_PATH = Path("/sys/class/net")
+_VIRTUAL_IFACE_RE = re.compile(r"^(?:lo|docker\d*|br-|veth|virbr|cni|flannel|podman|cali|tunl)")
+_SIOCGIFADDR = 0x8915
 _FIB_TRIE_IPV4_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})\s*$")
 _UDP_PROBE_TARGETS: tuple[tuple[str, int], ...] = (
     ("8.8.8.8", 80),
@@ -158,6 +163,40 @@ def _is_usable_ipv4(ip: str, *, allow_link_local: bool = False) -> bool:
     return "." in addr
 
 
+def _ipv4_from_net_interfaces(net_dir: Path | None = None) -> list[str]:
+    target = net_dir if net_dir is not None else _SYS_CLASS_NET_PATH
+    out: list[str] = []
+    try:
+        if not target.is_dir():
+            return out
+        names = sorted(os.listdir(target))
+    except Exception:
+        return out
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for name in names:
+            if not name or _VIRTUAL_IFACE_RE.match(name):
+                continue
+            try:
+                ifreq = struct.pack("256s", name[:15].encode("utf-8", errors="ignore"))
+                res = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, ifreq)
+                ip = socket.inet_ntoa(res[20:24])
+                if ip and ip not in out:
+                    out.append(ip)
+            except Exception:
+                continue
+    except Exception:
+        return out
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return out
+
+
 def _ipv4_from_fib_trie(path: Path | None = None) -> list[str]:
     target = path if path is not None else _FIB_TRIE_PATH
     out: list[str] = []
@@ -176,6 +215,8 @@ def _ipv4_from_fib_trie(path: Path | None = None) -> list[str]:
             prev_ip = match.group(1) if match else ""
     except Exception:
         return out
+    # Deprioritize default Docker bridge subnet (172.17.0.0/16) behind LAN subnets.
+    out.sort(key=lambda ip: 1 if ip.startswith("172.17.") else 0)
     return out
 
 
@@ -215,6 +256,12 @@ def _resolve_local_ipv4() -> str:
     except Exception:
         pass
 
+    for ip in _ipv4_from_net_interfaces():
+        if _is_usable_ipv4(ip):
+            return ip
+        if not link_local_fallback and _is_usable_ipv4(ip, allow_link_local=True):
+            link_local_fallback = ip
+
     for ip in _ipv4_from_fib_trie():
         if _is_usable_ipv4(ip):
             return ip
@@ -230,7 +277,13 @@ def local_ipv4() -> str:
     if host_override:
         return host_override
     global _CACHED_IPV4, _CACHED_IPV4_TS, _CACHED_IPV4_KEY
-    key = (id(socket.socket), id(socket.getaddrinfo), id(socket.gethostname), id(_FIB_TRIE_PATH))
+    key = (
+        host_topology.ObjIdentityToken(socket.socket),
+        host_topology.ObjIdentityToken(socket.getaddrinfo),
+        host_topology.ObjIdentityToken(socket.gethostname),
+        host_topology.ObjIdentityToken(_SYS_CLASS_NET_PATH),
+        host_topology.ObjIdentityToken(_FIB_TRIE_PATH),
+    )
     now = time.monotonic()
     with _LOCK:
         if (

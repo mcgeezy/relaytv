@@ -292,12 +292,22 @@ say "Runtime capabilities"
 if command -v curl >/dev/null 2>&1; then
   base="${RELAYTV_BASE:-http://127.0.0.1:${port}}"
   api_token="$(read_env_scalar RELAYTV_API_TOKEN)"
-  curl_auth_args=()
-  if [[ -n "$api_token" ]]; then
-    curl_auth_args=(-H "Authorization: Bearer ${api_token}")
-  fi
   caps_json=""
-  if caps_json="$(curl -fsS --max-time 3 "${curl_auth_args[@]}" "${base}/runtime/capabilities" 2>/dev/null)"; then
+  caps_rc=0
+  if [[ -n "$api_token" ]]; then
+    caps_token_clean="${api_token//$'\r'/}"
+    caps_token_clean="${caps_token_clean//$'\n'/}"
+    caps_token_escaped="${caps_token_clean//\\/\\\\}"
+    caps_token_escaped="${caps_token_escaped//\"/\\\"}"
+    caps_json="$(
+      printf 'header = "Authorization: Bearer %s"\n' "$caps_token_escaped" \
+        | curl -fsS --max-time 3 -K - "${base}/runtime/capabilities" 2>/dev/null
+    )" || caps_rc=$?
+    unset caps_token_clean caps_token_escaped
+  else
+    caps_json="$(curl -fsS --max-time 3 "${base}/runtime/capabilities" 2>/dev/null)" || caps_rc=$?
+  fi
+  if (( caps_rc == 0 )) && [[ -n "$caps_json" ]]; then
     if command -v python3 >/dev/null 2>&1; then
       caps_summary="$(
         CAPS_JSON="$caps_json" python3 - <<'PYEOF' 2>/dev/null || true

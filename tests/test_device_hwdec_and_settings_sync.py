@@ -753,3 +753,70 @@ def test_idle_qt_shell_audio_and_volume_live_sync_and_seamless_load(
         assert set_idx < load_idx
     finally:
         srv.close()
+
+
+def test_play_temporary_volume_override_not_clobbered_and_seamless_skips_audio_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json", raising=False)
+    state.reset_persistence_health_for_tests()
+    state.load_settings()
+    state.update_settings({"volume": 100, "audio_device": ""})
+
+    audio_probe_calls = 0
+
+    def _counting_effective_audio(_settings=None) -> str:
+        nonlocal audio_probe_calls
+        audio_probe_calls += 1
+        return ""
+
+    monkeypatch.setattr(player, "_effective_audio_device", _counting_effective_audio)
+    monkeypatch.setattr(player.youtube_stream, "proxy_url", lambda u: u)
+    monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+
+    # Classic mpv IPC path: shell launched with volume=100, audio_device="" (Auto)
+    ipc_sock = tmp_path / "mpv-temp-vol.sock"
+    srv = _MiniMpvUnixServer(ipc_sock, {"volume": 100.0, "audio-device": "auto"})
+    try:
+        dummy_proc = type("_RunningProc", (), {"poll": staticmethod(lambda: None)})()
+        monkeypatch.setattr(player, "IPC_PATH", str(ipc_sock))
+        monkeypatch.setattr(player, "MPV_PROC", dummy_proc)
+        monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+        monkeypatch.setattr(player, "_is_playing", lambda: True)
+        player._record_startup_audio_volume_state("", 100.0)
+
+        # Simulate POST /play_temporary volume_override=0.2 -> mpv_set("volume", 20.0) without persisting
+        player.mpv_set("volume", 20.0)
+        assert srv.props["volume"] == 20.0
+        srv.received_commands.clear()
+
+        assert player._load_stream_in_existing_mpv("https://cdn.example/alert.mp4") is True
+        # Volume override MUST remain 20.0 (no set_property volume=100.0!) and 0 audio probes ran!
+        assert srv.props["volume"] == 20.0
+        assert not any(
+            cmd[:2] == ["set_property", "volume"] for cmd in srv.received_commands
+        )
+        assert audio_probe_calls == 0
+    finally:
+        srv.close()
+
+    # Also pin player._build_mpv_args --no-hwdec, RELAYTV_MODE=headless, and drm_mode highest/index.
+    monkeypatch.setenv("MPV_ARGS", "--no-hwdec")
+    args_no_hwdec = player._build_mpv_args("https://example.com/v.mp4", None, "x11")
+    assert [a for a in args_no_hwdec if "hwdec" in a] == ["--no-hwdec"]
+
+    monkeypatch.delenv("MPV_ARGS", raising=False)
+    monkeypatch.delenv("RELAYTV_MPV_HWDEC", raising=False)
+    monkeypatch.setenv("RELAYTV_MODE", "headless")
+    _orig_exists = os.path.exists
+    monkeypatch.setattr(
+        player.os.path, "exists", lambda p: False if p == "/dev/dri" else _orig_exists(p)
+    )
+    args_headless = player._build_mpv_args("https://example.com/v.mp4", None, "auto")
+    assert not any("hwdec" in a for a in args_headless)
+
+    from relaytv_app.config import normalize_drm_mode
+
+    assert normalize_drm_mode("highest", strict=True) == "highest"
+    assert normalize_drm_mode("0", strict=True) == "0"

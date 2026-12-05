@@ -98,6 +98,20 @@ def _configured_drm_connector() -> str:
     return ""
 
 
+def _configured_drm_mode() -> str:
+    try:
+        from . import state
+
+        settings = state.get_settings()
+        if isinstance(settings, dict):
+            val = str(settings.get("drm_mode") or "").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return ""
+
+
 def _display_active_mode_from_sysfs(
     candidates: tuple[str, ...] | None = None,
 ) -> tuple[str, int | None]:
@@ -491,13 +505,13 @@ def _decode_profile(
     vendor = (gpu_vendor or "").strip().lower()
     if machine in ("aarch64", "arm64"):
         return "arm_safe"
+    if vendor == "nvidia" and "cuda" in accel:
+        return "nvidia_cuda"
     if not has_dri:
         return "software"
     if vendor == "virtual":
         return "software"
     if vendor == "nvidia":
-        if "cuda" in accel:
-            return "nvidia_cuda"
         if "vulkan" in accel:
             return "vulkan_generic"
         return "software"
@@ -564,18 +578,36 @@ def _runtime_av1_decode_paths(
 def _cache_key() -> tuple[Any, ...]:
     return (
         _configured_drm_connector(),
+        _configured_drm_mode(),
         (os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT") or "").strip(),
         (os.getenv("RELAYTV_VIDEO_PROFILE_ALLOW_AV1") or "").strip(),
         (os.getenv("RELAYTV_PI_GENERATION") or "").strip(),
         host_topology.hardware_hotplug_fingerprint(),
-        id(_run),
-        id(devices.list_drm_connectors),
-        id(host_topology.probe_gpu_topology),
-        id(host_topology.host_model),
-        id(_display_active_mode_from_sysfs),
-        id(_probe_vainfo),
-        id(_build_profile),
+        host_topology.ObjIdentityToken(_run),
+        host_topology.ObjIdentityToken(devices.list_drm_connectors),
+        host_topology.ObjIdentityToken(host_topology.probe_gpu_topology),
+        host_topology.ObjIdentityToken(host_topology.host_model),
+        host_topology.ObjIdentityToken(_display_active_mode_from_sysfs),
+        host_topology.ObjIdentityToken(_probe_vainfo),
+        host_topology.ObjIdentityToken(_build_profile),
     )
+
+
+def _select_vainfo_render_node(
+    gpu_devices: list[dict[str, Any]],
+    render_nodes: list[str],
+    gpu_vendor: str,
+) -> str:
+    if gpu_vendor in ("intel", "amd"):
+        for dev in gpu_devices:
+            rn = str(dev.get("render_node") or "").strip()
+            if rn and str(dev.get("vendor") or "").strip().lower() == gpu_vendor:
+                return rn
+    for dev in gpu_devices:
+        rn = str(dev.get("render_node") or "").strip()
+        if rn and str(dev.get("vendor") or "").strip().lower() not in ("virtual", ""):
+            return rn
+    return render_nodes[0] if render_nodes else ""
 
 
 def _build_profile() -> dict[str, Any]:
@@ -583,13 +615,15 @@ def _build_profile() -> dict[str, Any]:
     topology = host_topology.probe_gpu_topology()
     gpu_vendor = str(topology.get("gpu_vendor") or "").strip().lower()
     is_virtual_only = bool(topology.get("is_virtual_only"))
+    gpu_devices = list(topology.get("gpu_devices") or [])
     render_nodes = list(topology.get("render_nodes") or [])
     has_render_node = bool(render_nodes)
     has_dri = os.path.exists("/dev/dri") or has_render_node
-    render_node = render_nodes[0] if render_nodes else ""
+    render_node = _select_vainfo_render_node(gpu_devices, render_nodes, gpu_vendor)
 
     connectors = devices.list_drm_connectors()
     configured_connector = _configured_drm_connector()
+    configured_drm_mode = _configured_drm_mode()
     conn_name, preferred_mode, detected_cap = _display_cap_from_drm(
         connectors, preferred_connector=configured_connector
     )
@@ -608,6 +642,13 @@ def _build_profile() -> dict[str, Any]:
         display_cap_height = None
         display_cap_source = "unknown"
 
+    if configured_drm_mode:
+        parsed_drm_mode = _parse_mode_dims(configured_drm_mode)
+        if parsed_drm_mode:
+            conn_mode = f"{parsed_drm_mode[0]}x{parsed_drm_mode[1]}"
+            display_cap_height = max(1, int(parsed_drm_mode[1]))
+            display_cap_source = "drm_mode"
+
     if env_cap:
         try:
             display_cap_height = max(1, int(env_cap))
@@ -617,7 +658,15 @@ def _build_profile() -> dict[str, Any]:
 
     raw_hwaccels = _ffmpeg_hwaccels()
     decoders = _ffmpeg_decoders()
-    if render_node and not is_virtual_only and gpu_vendor in ("intel", "amd", ""):
+    probe_vaapi = bool(
+        render_node
+        and not is_virtual_only
+        and (
+            gpu_vendor in ("intel", "amd", "")
+            or (gpu_vendor == "nvidia" and not bool(topology.get("has_nvidia_runtime")))
+        )
+    )
+    if probe_vaapi:
         vainfo = _probe_vainfo(render_node, gpu_vendor=gpu_vendor)
     else:
         vainfo = {
@@ -696,23 +745,20 @@ def _get_or_refresh(*, force_refresh: bool) -> dict[str, Any]:
             _REFRESH_COND.wait()
         _REFRESH_IN_PROGRESS = True
 
+    computed = False
     try:
         build_key = _cache_key()
         profile = _build_profile()
-    except Exception:
+        computed = True
+    finally:
         with _REFRESH_COND:
+            if computed:
+                _CACHE_PROFILE = copy.deepcopy(profile)
+                _CACHE_KEY = build_key
+                _CACHE_TS = time.monotonic()
             _REFRESH_IN_PROGRESS = False
             _REFRESH_GENERATION += 1
             _REFRESH_COND.notify_all()
-        raise
-
-    with _REFRESH_COND:
-        _CACHE_PROFILE = copy.deepcopy(profile)
-        _CACHE_KEY = build_key
-        _CACHE_TS = time.monotonic()
-        _REFRESH_IN_PROGRESS = False
-        _REFRESH_GENERATION += 1
-        _REFRESH_COND.notify_all()
     return copy.deepcopy(profile)
 
 

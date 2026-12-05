@@ -60,24 +60,21 @@ class _SingleFlightCache:
                 self._cond.wait()
             self._in_flight = True
 
+        computed = False
         try:
             build_key = key_fn()
             value = compute_fn()
-        except Exception:
+            computed = True
+        finally:
             with self._cond:
+                if computed:
+                    self._value = copy.deepcopy(value)
+                    self._key = build_key
+                    self._ts = time.monotonic()
+                    self._has_value = True
                 self._in_flight = False
                 self._generation += 1
                 self._cond.notify_all()
-            raise
-
-        with self._cond:
-            self._value = copy.deepcopy(value)
-            self._key = build_key
-            self._ts = time.monotonic()
-            self._has_value = True
-            self._in_flight = False
-            self._generation += 1
-            self._cond.notify_all()
         return copy.deepcopy(value)
 
 
@@ -187,9 +184,9 @@ def _cec_client_probe_uncached() -> dict[str, Any]:
 def cec_client_probe(*, force_refresh: bool = False) -> dict[str, Any]:
     return _CEC_CACHE.get_or_compute(
         lambda: (
-            id(subprocess.run),
-            id(list_cec_devices),
-            id(shutil.which),
+            host_topology.ObjIdentityToken(subprocess.run),
+            host_topology.ObjIdentityToken(list_cec_devices),
+            host_topology.ObjIdentityToken(shutil.which),
             tuple(list_cec_devices()),
         ),
         _cec_client_probe_uncached,
@@ -742,8 +739,8 @@ def _disambiguate_labels(devices: list[dict[str, str]]) -> list[dict[str, str]]:
 def _cached_mpv_audio_devices(*, force_refresh: bool = False) -> list[tuple[str, str]]:
     return _MPV_AUDIO_CACHE.get_or_compute(
         lambda: (
-            id(_probe_mpv_audio_devices),
-            id(subprocess.run),
+            host_topology.ObjIdentityToken(_probe_mpv_audio_devices),
+            host_topology.ObjIdentityToken(subprocess.run),
             host_topology.hardware_hotplug_fingerprint(),
         ),
         _probe_mpv_audio_devices,
@@ -904,24 +901,24 @@ def detect_audio_device(
     return ""
 
 
-def _video_profile_fn_id() -> int:
+def _video_profile_fn_token() -> Any:
     try:
         from . import video_profile
 
-        return id(video_profile.get_profile)
+        return host_topology.ObjIdentityToken(video_profile.get_profile)
     except Exception:
-        return 0
+        return None
 
 
 def _discover_cache_key() -> tuple[Any, ...]:
     return (
-        id(_probe_mpv_audio_devices),
-        id(list_alsa_devices),
-        id(list_drm_connectors),
-        id(cec_client_probe),
-        id(list_cec_devices),
-        id(subprocess.run),
-        _video_profile_fn_id(),
+        host_topology.ObjIdentityToken(_probe_mpv_audio_devices),
+        host_topology.ObjIdentityToken(list_alsa_devices),
+        host_topology.ObjIdentityToken(list_drm_connectors),
+        host_topology.ObjIdentityToken(cec_client_probe),
+        host_topology.ObjIdentityToken(list_cec_devices),
+        host_topology.ObjIdentityToken(subprocess.run),
+        _video_profile_fn_token(),
         os.getenv("DISPLAY") or "",
         host_topology.hardware_hotplug_fingerprint(),
     )

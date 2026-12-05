@@ -998,6 +998,174 @@ def test_device_identity_fib_trie_fallback_when_udp_and_getaddrinfo_fail(
 
     monkeypatch.setattr(device_identity.socket, "socket", _FailingSocket)
     monkeypatch.setattr(device_identity.socket, "getaddrinfo", lambda *a, **k: [])
+    monkeypatch.setattr(device_identity, "_SYS_CLASS_NET_PATH", tmp_path / "no_sys_net")
     monkeypatch.setattr(device_identity, "_FIB_TRIE_PATH", fib_trie)
 
     assert device_identity.local_ipv4() == "10.42.0.15"
+
+
+def test_hybrid_intel_nvidia_without_cdi_and_virtio_secondary_render_node(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    drm_root = tmp_path / "drm"
+    dev_root = tmp_path / "dev"
+    (dev_root / "dri").mkdir(parents=True)
+
+    # Hybrid laptop/mini-PC: card0/renderD128 Intel i915 + card1 NVIDIA nouveau without /dev/nvidia*
+    _write(drm_root / "card0" / "device" / "vendor", "0x8086")
+    _write(drm_root / "card0" / "device" / "device", "0x5917")
+    _write(drm_root / "card0" / "device" / "uevent", "DRIVER=i915\n")
+    _write(drm_root / "renderD128" / "device" / "vendor", "0x8086")
+    _write(drm_root / "renderD128" / "device" / "device", "0x5917")
+    _write(drm_root / "renderD128" / "device" / "uevent", "DRIVER=i915\n")
+    _write(dev_root / "dri" / "renderD128", "")
+
+    _write(drm_root / "card1" / "device" / "vendor", "0x10de")
+    _write(drm_root / "card1" / "device" / "device", "0x1d10")
+    _write(drm_root / "card1" / "device" / "uevent", "DRIVER=nouveau\n")
+
+    topo = host_topology.probe_gpu_topology(
+        drm_root=drm_root,
+        v4l2_root=tmp_path / "v4l2",
+        dev_root=dev_root,
+        proc_nvidia=tmp_path / "no_nvidia_proc",
+    )
+    assert topo["has_nvidia_runtime"] is False
+    assert topo["gpu_vendor"] == "intel"
+
+    probed_nodes: list[str] = []
+
+    def _fake_probe_vainfo(node: str, *, gpu_vendor: str = "", **_kw: object) -> dict[str, object]:
+        probed_nodes.append(node)
+        return {"usable": True, "driver": "iHD", "av1": False, "hevc_10bit": True, "vp9": True}
+
+    video_profile.reset_cache_for_tests()
+    monkeypatch.setattr(video_profile.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(video_profile.host_topology, "probe_gpu_topology", lambda: topo)
+    monkeypatch.setattr(video_profile, "_probe_vainfo", _fake_probe_vainfo)
+    monkeypatch.setattr(video_profile, "_ffmpeg_hwaccels", lambda: ["cuda", "vaapi", "qsv", "drm", "vulkan"])
+    monkeypatch.setattr(video_profile, "_ffmpeg_decoders", lambda: {"libdav1d"})
+    monkeypatch.setattr(video_profile.devices, "list_drm_connectors", lambda: [])
+    monkeypatch.setattr(video_profile, "_display_active_mode_from_sysfs", lambda: ("", None))
+
+    prof = video_profile.get_profile(force_refresh=True)
+    assert prof["gpu_vendor"] == "intel"
+    assert prof["decode_profile"] == "intel_amd64_qsv"
+    assert probed_nodes == [str(dev_root / "dri" / "renderD128")]
+
+    # VM with virtio_gpu on renderD128 + passed-through Intel iGPU on renderD129 selects renderD129!
+    probed_nodes.clear()
+    vm_topo = {
+        "gpu_vendor": "intel",
+        "gpu_devices": [
+            {"node": "renderD128", "vendor": "virtual", "render_node": "/dev/dri/renderD128"},
+            {"node": "renderD129", "vendor": "intel", "render_node": "/dev/dri/renderD129"},
+        ],
+        "is_virtual_only": False,
+        "has_nvidia_runtime": False,
+        "v4l2_decoders": [],
+        "has_v4l2m2m_decode": False,
+        "render_nodes": ["/dev/dri/renderD128", "/dev/dri/renderD129"],
+    }
+    monkeypatch.setattr(video_profile.host_topology, "probe_gpu_topology", lambda: vm_topo)
+    prof_vm = video_profile.get_profile(force_refresh=True)
+    assert prof_vm["decode_profile"] == "intel_amd64_qsv"
+    assert probed_nodes == ["/dev/dri/renderD129"]
+
+    # NVIDIA CDI container without /dev/dri still resolves nvidia_cuda when gpu_vendor == "nvidia".
+    assert video_profile._decode_profile("x86_64", False, ["cuda"], gpu_vendor="nvidia") == "nvidia_cuda"
+    assert video_profile._decode_profile("x86_64", False, ["qsv"]) == "software"
+
+
+def test_single_flight_base_exception_does_not_wedge_caches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video_profile.reset_cache_for_tests()
+    devices.reset_cache_for_tests()
+
+    calls = {"vp": 0, "dev": 0}
+
+    def _boom_vp() -> dict[str, object]:
+        calls["vp"] += 1
+        if calls["vp"] == 1:
+            raise SystemExit("simulated fatal exit in leader")
+        return {"decode_profile": "software", "av1_allowed": False}
+
+    monkeypatch.setattr(video_profile, "_build_profile", _boom_vp)
+    with pytest.raises(SystemExit):
+        video_profile.get_profile(force_refresh=True)
+    assert video_profile._REFRESH_IN_PROGRESS is False
+    recovered = video_profile.get_profile(force_refresh=True)
+    assert recovered["decode_profile"] == "software"
+
+    def _boom_mpv() -> list[tuple[str, str]]:
+        calls["dev"] += 1
+        if calls["dev"] == 1:
+            raise SystemExit("simulated fatal exit in audio probe")
+        return [("pulse/alsa_output.hdmi", "HDMI")]
+
+    monkeypatch.setattr(devices, "_probe_mpv_audio_devices", _boom_mpv)
+    monkeypatch.setattr(devices, "list_alsa_devices", lambda: [])
+    monkeypatch.setattr(devices, "list_drm_connectors", lambda: [])
+    monkeypatch.setattr(devices, "list_cec_devices", lambda: [])
+    monkeypatch.setattr(
+        devices,
+        "cec_client_probe",
+        lambda: {"cec_client_available": False, "adapters_reported": [], "raw": ""},
+    )
+    with pytest.raises(SystemExit):
+        devices.discover(force_refresh=True)
+    info = devices.discover(force_refresh=True)
+    assert len(info["audio_devices"]) == 1
+
+
+def test_drm_mode_updates_display_cap_and_fib_trie_deprioritizes_docker0(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    video_profile.reset_cache_for_tests()
+    monkeypatch.delenv("RELAYTV_DISPLAY_CAP_HEIGHT", raising=False)
+    monkeypatch.setattr(
+        video_profile.devices,
+        "list_drm_connectors",
+        lambda: [{"connector": "HDMI-A-1", "status": "connected", "modes": ["3840x2160", "1920x1080"]}],
+    )
+    monkeypatch.setattr(video_profile, "_configured_drm_mode", lambda: "1920x1080@60")
+    monkeypatch.setattr(video_profile, "_ffmpeg_hwaccels", lambda: [])
+    monkeypatch.setattr(video_profile, "_ffmpeg_decoders", lambda: set())
+    prof = video_profile.get_profile(force_refresh=True)
+    assert prof["display_cap_height"] == 1080
+    assert prof["display_cap_source"] == "drm_mode"
+    assert prof["display_connected_mode"] == "1920x1080"
+
+    fib_trie = tmp_path / "fib_trie_docker"
+    _write(
+        fib_trie,
+        "Local:\n"
+        "  |-- 172.17.0.1\n"
+        "     /32 host LOCAL\n"
+        "  |-- 192.168.1.44\n"
+        "     /32 host LOCAL\n",
+    )
+    assert device_identity._ipv4_from_fib_trie(fib_trie) == ["192.168.1.44", "172.17.0.1"]
+
+
+def test_obj_identity_token_prevents_aba_gc_lambda_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+
+    devices.reset_cache_for_tests()
+    connected = [{"connector": "HDMI-A-1", "status": "connected"}]
+
+    def _run_with_ephemeral_lambda(card: str) -> str:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                devices,
+                "_probe_mpv_audio_devices",
+                lambda: [(f"alsa/hdmi:CARD={card},DEV=0", f"HDMI {card}")],
+            )
+            return devices.detect_audio_device(drm_connectors=connected)
+
+    assert _run_with_ephemeral_lambda("NVidia") == "alsa/hdmi:CARD=NVidia,DEV=0"
+    gc.collect()
+    assert _run_with_ephemeral_lambda("vc4hdmi") == "alsa/hdmi:CARD=vc4hdmi,DEV=0"

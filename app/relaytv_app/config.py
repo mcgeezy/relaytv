@@ -39,7 +39,7 @@ JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES = frozenset({"initiating_user", "off"})
 RTSP_TRANSPORTS = frozenset({"tcp", "udp", "udp_multicast", "http"})
 ALLOWED_VIDEO_MODES = frozenset({"auto", "drm", "x11", "wayland", "headless"})
 _DRM_CONNECTOR_RE = re.compile(r"\A(?:card\d+-)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_DRM_MODE_RE = re.compile(r"\A\d{3,5}x\d{3,5}(?:@\d{1,3}(?:\.\d{1,3})?)?[ip]?\Z")
+_DRM_MODE_RE = re.compile(r"\A(?:\d{1,3}|\d{3,5}x\d{3,5}(?:@\d{1,3}(?:\.\d{1,3})?)?[ip]?)\Z")
 _MEDIA_LANG_OFF_SPELLINGS = frozenset({"off", "none", "disabled", "false", "0"})
 _MEDIA_LANG_TAG_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
 _MEDIA_LANG_MAX_TAGS = 8
@@ -328,8 +328,9 @@ def normalize_drm_mode(val: object, *, strict: bool = False) -> str:
     text = str(val).strip()
     if not text:
         return ""
-    if text.lower() == "preferred":
-        return "preferred"
+    low = text.lower()
+    if low in ("preferred", "highest"):
+        return low
     if _DRM_MODE_RE.fullmatch(text):
         return text
     if strict:
