@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import os
 from contextlib import nullcontext
+import inspect
 import math
 import importlib.util
 from .config import (
@@ -751,6 +752,7 @@ _INTENT_LOCK = threading.Lock()
 _PLAYBACK_INTENT = 0
 _PLAYBACK_LOAD_STARTED_INTENT: int | None = None
 _PLAYBACK_INFLIGHT_LOAD_INTENT: int = 0
+_PLAYBACK_ACTIVE_INTENTS: set[int] = set()
 _PLAYBACK_PUBLISHED_INTENT: int | None = None
 
 
@@ -860,6 +862,11 @@ def playback_any_intent_loading() -> bool:
             _PLAYBACK_INFLIGHT_LOAD_INTENT != 0
             and _PLAYBACK_INFLIGHT_LOAD_INTENT == _PLAYBACK_INTENT
         )
+
+
+def playback_any_intent_active() -> bool:
+    with _INTENT_LOCK:
+        return _PLAYBACK_INTENT in _PLAYBACK_ACTIVE_INTENTS
 
 
 def _begin_playback_load(intent: int) -> bool:
@@ -3909,16 +3916,23 @@ def _load_stream_in_existing_mpv(
         if _normalize_start_pos(start_pos) is not None:
             load_kwargs["start_pos"] = start_pos
         try:
+            accepts_options = False
             if load_options:
                 try:
-                    resp = _qt_shell_runtime_load_stream(
-                        stream_url,
-                        audio_url,
-                        options=load_options,
-                        **load_kwargs,
+                    sig = inspect.signature(_qt_shell_runtime_load_stream)
+                    accepts_options = any(
+                        param.name == "options" or param.kind == inspect.Parameter.VAR_KEYWORD
+                        for param in sig.parameters.values()
                     )
-                except TypeError:
-                    resp = _qt_shell_runtime_load_stream(stream_url, audio_url, **load_kwargs)
+                except (TypeError, ValueError):
+                    accepts_options = True
+            if load_options and accepts_options:
+                resp = _qt_shell_runtime_load_stream(
+                    stream_url,
+                    audio_url,
+                    options=load_options,
+                    **load_kwargs,
+                )
             else:
                 resp = _qt_shell_runtime_load_stream(stream_url, audio_url, **load_kwargs)
         except Exception:
@@ -4584,8 +4598,21 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
         return {}
     prefer_host = _qt_shell_runtime_preferred()
     live_ipc_required = _qt_shell_runtime_requires_live_mpv_ipc(normalized)
+    subprocess_live_ipc = False
+    if fresh and prefer_host and not live_ipc_required:
+        snap = _qt_shell_runtime_snapshot()
+        if isinstance(snap, dict):
+            detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+            subprocess_live_ipc = detail.startswith("subprocess_runtime") and (
+                snap.get("mpv_runtime_initialized") is True
+            )
     host = _host_runtime_mpv_properties(normalized) if prefer_host else {}
-    if prefer_host and (not live_ipc_required) and all(host.get(p) is not None for p in normalized):
+    if (
+        prefer_host
+        and (not live_ipc_required)
+        and (not subprocess_live_ipc)
+        and all(host.get(p) is not None for p in normalized)
+    ):
         _mpv_cache_update(host)
         return _project_plex_conversion_properties(host)
     if (
@@ -4641,7 +4668,7 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
             out[p] = None
     if prefer_host:
         for p in normalized:
-            if host.get(p) is not None:
+            if host.get(p) is not None and (not subprocess_live_ipc or out.get(p) is None):
                 out[p] = host.get(p)
         _mpv_cache_update(out)
         return _project_plex_conversion_properties(out)
@@ -7067,6 +7094,8 @@ def play_item(
     # superseded itself.
     clear_last_play_superseded()
     intent = claim_playback_intent() if playback_intent is None else playback_intent
+    with _INTENT_LOCK:
+        _PLAYBACK_ACTIVE_INTENTS.add(intent)
     try:
         if (
             isinstance(item_or_text, dict)
@@ -7136,6 +7165,9 @@ def play_item(
         except Exception:
             pass
         raise
+    finally:
+        with _INTENT_LOCK:
+            _PLAYBACK_ACTIVE_INTENTS.discard(intent)
 
 
 def _play_item_owned(

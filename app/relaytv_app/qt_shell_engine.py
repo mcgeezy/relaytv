@@ -1931,6 +1931,9 @@ class SubprocessMpvEngine:
         ]
         batch_cmds.append(command)
         responses = self.ipc_batch_commands(batch_cmds)
+        for res in responses[:-1]:
+            if res.get("error") != "success":
+                raise RuntimeError(str(res.get("error") or "mpv_set_property_failed"))
         load_res = responses[-1] if responses else {}
         if load_res.get("error") != "success":
             raise RuntimeError(str(load_res.get("error") or "mpv_loadfile_failed"))
@@ -1970,6 +1973,8 @@ class QtRuntimeController:
         self.engine = engine
         self._on_overlay_toast = on_overlay_toast
         self._on_stream_loaded = on_stream_loaded
+        self._handling = False
+        self._last_file_stat: tuple[int, int, int] | None = None
         self.control_state: dict[str, object] = {
             "last_ts": 0.0,
             "last_action": "",
@@ -1980,7 +1985,7 @@ class QtRuntimeController:
         }
 
     def handle_control_payload(self, payload: dict[str, object]) -> bool:
-        if not isinstance(payload, dict):
+        if self._handling or not isinstance(payload, dict):
             return False
 
         request_id = str(payload.get("request_id") or "").strip()
@@ -1992,52 +1997,65 @@ class QtRuntimeController:
             if action_ts <= float(self.control_state.get("last_ts") or 0.0):
                 return False
 
-        action = str(payload.get("action") or "").strip().lower()
-        err = ""
-        ok = True
+        self._handling = True
         try:
-            if action == "overlay_toast":
-                if not callable(self._on_overlay_toast):
-                    raise RuntimeError("native_toast_unavailable")
-                self._on_overlay_toast(payload)
-            elif action == "set_property":
-                self.engine.set_property(str(payload.get("name") or ""), payload.get("value"))
-            elif action == "load_stream":
-                stream_url = str(payload.get("stream") or "").strip()
-                audio_url = str(payload.get("audio") or "").strip() or None
-                start_pos = optional_float(payload.get("start_pos"))
-                raw_options = payload.get("options")
-                options = raw_options if isinstance(raw_options, dict) else None
-                self.engine.load_stream(stream_url, audio_url, start_pos, options=options)
-                if callable(self._on_stream_loaded):
-                    self._on_stream_loaded()
-            elif action == "command":
-                command = payload.get("command")
-                if not isinstance(command, list) or not command:
-                    raise RuntimeError("command_empty")
-                self.engine.command_list(command)
-            else:
-                raise RuntimeError("invalid_action")
-        except Exception as exc:
-            ok = False
-            err = f"{type(exc).__name__}: {exc}"
+            action = str(payload.get("action") or "").strip().lower()
+            err = ""
+            ok = True
+            try:
+                if action == "overlay_toast":
+                    if not callable(self._on_overlay_toast):
+                        raise RuntimeError("native_toast_unavailable")
+                    self._on_overlay_toast(payload)
+                elif action == "set_property":
+                    self.engine.set_property(str(payload.get("name") or ""), payload.get("value"))
+                elif action == "load_stream":
+                    stream_url = str(payload.get("stream") or "").strip()
+                    audio_url = str(payload.get("audio") or "").strip() or None
+                    start_pos = optional_float(payload.get("start_pos"))
+                    raw_options = payload.get("options")
+                    options = raw_options if isinstance(raw_options, dict) else None
+                    self.engine.load_stream(stream_url, audio_url, start_pos, options=options)
+                    if callable(self._on_stream_loaded):
+                        self._on_stream_loaded()
+                elif action == "command":
+                    command = payload.get("command")
+                    if not isinstance(command, list) or not command:
+                        raise RuntimeError("command_empty")
+                    self.engine.command_list(command)
+                else:
+                    raise RuntimeError("invalid_action")
+            except Exception as exc:
+                ok = False
+                err = f"{type(exc).__name__}: {exc}"
 
-        self.control_state["last_ts"] = action_ts
-        self.control_state["last_action"] = action
-        self.control_state["last_request_id"] = request_id
-        self.control_state["last_handled"] = time.time()
-        self.control_state["last_ok"] = ok
-        self.control_state["last_error"] = err
-        return True
+            self.control_state["last_ts"] = action_ts
+            self.control_state["last_action"] = action
+            self.control_state["last_request_id"] = request_id
+            self.control_state["last_handled"] = time.time()
+            self.control_state["last_ok"] = ok
+            self.control_state["last_error"] = err
+            return True
+        finally:
+            self._handling = False
 
     def handle_control_file(self) -> bool:
-        if not self.control_file:
+        if self._handling or not self.control_file:
             return False
         try:
+            st = os.stat(self.control_file)
+            file_sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+            if file_sig == self._last_file_stat:
+                return False
             with open(self.control_file, "r", encoding="utf-8") as fh:
                 payload = json.load(fh)
         except FileNotFoundError:
+            self._last_file_stat = None
             return False
         except Exception:
             return False
-        return self.handle_control_payload(payload)
+        if not isinstance(payload, dict):
+            return False
+        handled = self.handle_control_payload(payload)
+        self._last_file_stat = file_sig
+        return handled

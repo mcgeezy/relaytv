@@ -124,7 +124,7 @@ compile_files+=(app/relaytv_app/qt_shell_*.py app/relaytv_app/routes/*.py tests/
 shopt -u nullglob
 run_cmd "$PYTHON_BIN" -m py_compile "${compile_files[@]}"
 
-run_shell "env PYTHONPATH='$PYTHONPATH' $PYTEST_BIN -q tests/test_qt_shell_*.py"
+run_shell "env PYTHONPATH='$PYTHONPATH' $PYTEST_BIN -q tests/test_qt_shell_*.py tests/test_qt_window_mapping.py tests/test_player_lifecycle_and_status.py"
 
 if [[ "$REBUILD_APP" == "1" ]]; then
   run_cmd docker compose up -d --build relaytv

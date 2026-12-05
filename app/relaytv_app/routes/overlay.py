@@ -6,6 +6,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import socket
 import threading
 import time
 
@@ -110,19 +111,44 @@ def _overlay_allow_images() -> bool:
     return True
 
 
+def _ip_is_loopback(raw_addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(raw_addr or "").split("%", 1)[0])
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return bool(ip.is_loopback or (mapped is not None and mapped.is_loopback))
+    except ValueError:
+        return False
+
+
 def _toast_image_host_blocked(parsed: "url_boundary.ParsedUrl") -> bool:
     host = parsed.hostname
     if host in {"metadata.google.internal", "metadata"}:
         return True
     if url_boundary.is_forbidden_ip_literal(host):
         return True
+    if url_boundary.has_forbidden_resolved_address(host):
+        return True
+    is_ip_literal = False
     loopback = host == "localhost" or host.endswith(".localhost")
     if not loopback:
         try:
-            ip = ipaddress.ip_address(host.split("%", 1)[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            loopback = bool(ip.is_loopback or (mapped is not None and mapped.is_loopback))
+            ipaddress.ip_address(host.split("%", 1)[0])
+            is_ip_literal = True
+            loopback = _ip_is_loopback(host)
         except ValueError:
+            loopback = False
+    if (
+        not loopback
+        and not is_ip_literal
+        and not url_boundary.host_matches_any(host, url_boundary._RFC2606_TEST_DOMAINS)
+    ):
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            loopback = any(
+                bool(sockaddr) and _ip_is_loopback(str(sockaddr[0]))
+                for _fam, _stype, _proto, _canon, sockaddr in infos
+            )
+        except OSError:
             loopback = False
     if loopback:
         try:
@@ -444,7 +470,7 @@ def _ensure_idle_dashboard_surface() -> None:
 
 
 def _playback_busy_for_idle_sync() -> bool:
-    for attr in ("is_playing", "playback_any_intent_loading"):
+    for attr in ("is_playing", "playback_any_intent_loading", "playback_any_intent_active"):
         try:
             if bool(getattr(player, attr, lambda: False)()):
                 return True

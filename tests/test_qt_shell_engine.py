@@ -1181,3 +1181,99 @@ def test_qt_shell_app_wires_qfilesystemwatcher_and_last_recycle_ts() -> None:
             mod != forbidden and not mod.startswith(f"{forbidden}.") for mod in imported_modules
         ), f"forbidden import {forbidden} in qt_shell_engine.py: {imported_modules}"
     assert "os.getenv" not in engine_src
+
+
+def test_qt_runtime_controller_blocks_reentrant_cold_start_and_skips_unchanged_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ipc_sock = tmp_path / "mpv-reentrant.sock"
+    control_file = tmp_path / "control.json"
+    popen_cmds: list[list[str]] = []
+    reentrant_results: list[tuple[bool, str]] = []
+    server_holder: list[_MockMpvUnixServer] = []
+    event_ticks = {"n": 0}
+
+    controller_ref: list[QtRuntimeController] = []
+
+    def _on_process_events() -> None:
+        event_ticks["n"] += 1
+        # Simulate Qt heartbeat / QFileSystemWatcher firing during wait_for_ipc()
+        # before the outer load_stream has finished.
+        nested_ok = controller_ref[0].handle_control_file()
+        reentrant_results.append(
+            (nested_ok, str(controller_ref[0].control_state.get("last_request_id") or ""))
+        )
+        if event_ticks["n"] == 2 and not server_holder:
+            server_holder.append(_MockMpvUnixServer(ipc_sock, {"pause": False}))
+
+    engine = SubprocessMpvEngine(
+        wid=77,
+        ipc_path=str(ipc_sock),
+        popen_factory=lambda cmd, env=None: (popen_cmds.append(list(cmd)) or _FakeRunningProc(5150)),
+        spawn_settle_sec=0.0,
+        on_process_events=_on_process_events,
+    )
+    controller = QtRuntimeController(control_file=str(control_file), engine=engine)
+    controller_ref.append(controller)
+
+    try:
+        atomic_write_json(
+            str(control_file),
+            {
+                "action": "load_stream",
+                "stream": "https://example.com/live.m3u8",
+                "request_id": "req-cold-1",
+                "ts": 100.0,
+            },
+        )
+        assert controller.handle_control_file() is True
+        assert controller.control_state["last_ok"] is True
+        assert controller.control_state["last_request_id"] == "req-cold-1"
+        assert len(popen_cmds) == 1
+        assert server_holder, "expected delayed IPC server creation during wait_for_ipc"
+        # Nested re-entrant calls must be suppressed and must not publish last_request_id early.
+        assert reentrant_results and all(res == (False, "") for res in reentrant_results)
+        assert server_holder[0].received_commands == []
+
+        # Subsequent directoryChanged / heartbeat ticks on an unchanged control file skip open().
+        open_calls: list[str] = []
+        real_open = open
+
+        def _counting_open(file, *args, **kwargs):
+            open_calls.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", _counting_open)
+        assert controller.handle_control_file() is False
+        assert open_calls == []
+    finally:
+        for srv in server_holder:
+            srv.close()
+
+
+def test_subprocess_engine_load_stream_fails_when_batched_set_property_fails(
+    tmp_path: Path,
+) -> None:
+    ipc_sock = tmp_path / "mpv-batch-err.sock"
+    server = _MockMpvUnixServer(ipc_sock, {"pause": False})
+    orig_serve = server._serve
+    assert callable(orig_serve)
+
+    engine = SubprocessMpvEngine(
+        wid=88,
+        ipc_path=str(ipc_sock),
+        proc=_FakeRunningProc(6161),
+        spawn_settle_sec=0.0,
+    )
+    try:
+        engine.ipc_batch_commands = lambda cmds, **kw: [  # type: ignore[method-assign]
+            {"error": "property unavailable", "request_id": 0},
+            {"error": "success", "request_id": 1},
+        ]
+        with pytest.raises(RuntimeError, match="property unavailable"):
+            engine.load_stream(
+                "https://example.com/v.mp4",
+                options={"ytdl_format": "bestvideo+bestaudio"},
+            )
+    finally:
+        server.close()

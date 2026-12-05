@@ -1335,23 +1335,37 @@ def main(argv: list[str] | None = None) -> int:
                         or "/data/thumbs"
                     ).strip()
                     thumb_name = os.path.basename(raw_text)
-                    thumb_path = os.path.join(thumb_dir, thumb_name)
-                    with open(thumb_path, "rb") as fh:
-                        self._apply_image_bytes(label, fh.read())
-                    return
+                    if thumb_name and thumb_name not in (".", ".."):
+                        thumb_path = os.path.join(thumb_dir, thumb_name)
+                        if os.path.isfile(thumb_path):
+                            with open(thumb_path, "rb") as fh:
+                                self._apply_image_bytes(label, fh.read())
+                            return
                 except Exception:
                     pass
             safe_url = self._sanitize_image_url(raw_url)
             if not safe_url:
                 return
             if safe_url.lower().startswith("data:image/"):
+                if len(safe_url) > 2 * 1024 * 1024:
+                    return
                 try:
                     _, payload = safe_url.split(",", 1)
                     self._apply_image_bytes(label, base64.b64decode(payload))
                 except Exception:
                     pass
                 return
-            reply = self._net.get(QNetworkRequest(QUrl(safe_url)))
+            req = QNetworkRequest(QUrl(safe_url))
+            try:
+                redirect_attr = getattr(QNetworkRequest.Attribute, "RedirectPolicyAttribute", None)
+                manual_policy = getattr(
+                    QNetworkRequest.RedirectPolicy, "ManualRedirectPolicy", None
+                )
+                if redirect_attr is not None and manual_policy is not None:
+                    req.setAttribute(redirect_attr, manual_policy)
+            except Exception:
+                pass
+            reply = self._net.get(req)
             timer = QTimer(reply)
             timer.setSingleShot(True)
             timer.timeout.connect(
@@ -2472,6 +2486,7 @@ def main(argv: list[str] | None = None) -> int:
             # loading the overlay page with bounded exponential backoff.
             if ok:
                 _overlay_failures["n"] = 0
+                overlay_health["load_failures"] = 0
                 overlay_health["load_ok"] = True
                 overlay_health["last_load_ts"] = time.time()
                 try:
@@ -2524,8 +2539,11 @@ def main(argv: list[str] | None = None) -> int:
             _eprint(
                 f"qt-shell: web overlay renderer terminated status={status} code={exit_code}; reloading"
             )
+            now_err = time.time()
             overlay_health["load_ok"] = False
-            overlay_health["last_error_ts"] = time.time()
+            overlay_health["last_error_ts"] = now_err
+            overlay_health["last_recycle_ts"] = now_err
+            overlay_health["last_recycle_reason"] = f"renderer_terminated:{status}:{exit_code}"
             _show_overlay_placeholder()
             QTimer.singleShot(1000, _load_overlay)
 

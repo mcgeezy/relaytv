@@ -202,3 +202,35 @@ def test_fast_snapshot_without_qt_values_reports_mpv_ipc(monkeypatch):
     }
     snap = _fast_snapshot(monkeypatch, runtime, {"volume": 7, "mute": False, "time-pos": 1.0})
     assert snap["playback_telemetry_source"] == "mpv_ipc"
+
+
+def test_toast_image_blocks_dns_resolved_loopback_on_foreign_port(monkeypatch):
+    monkeypatch.setattr(routes, "_overlay_prefers_native_qt_toast", lambda _u=None: False)
+    monkeypatch.setattr(routes.config, "server_port", lambda: 8787)
+    monkeypatch.setattr(
+        overlay_mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: (
+            [(overlay_mod.socket.AF_INET, overlay_mod.socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+            if host == "loopback-alias.lan"
+            else []
+        ),
+    )
+    assert overlay_mod._native_qt_toast_image_url("http://loopback-alias.lan:631/admin.png") is None
+    assert (
+        overlay_mod._native_qt_toast_image_url("http://loopback-alias.lan:8787/thumbs/ok.png")
+        == "http://loopback-alias.lan:8787/thumbs/ok.png"
+    )
+
+
+def test_idle_settings_sync_skips_stop_all_when_playback_intent_resolving(monkeypatch):
+    stops: list[dict] = []
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.player, "playback_any_intent_loading", lambda: False, raising=False)
+    monkeypatch.setattr(routes.player, "playback_any_intent_active", lambda: True, raising=False)
+    monkeypatch.setattr(routes, "_idle_visual_surface_enabled_for_player", lambda: False)
+    monkeypatch.setattr(
+        routes.playback_service, "stop_all", lambda **kw: stops.append(dict(kw))
+    )
+    routes._sync_idle_visual_surfaces_after_settings()
+    assert stops == []

@@ -1827,3 +1827,121 @@ def test_mpv_loadfile_byte_length_unwrap_and_qt_runtime_command_parsing(
     assert len(published_controls) == 1
     assert published_controls[0]["action"] == "command"
     assert published_controls[0]["command"] == cmd_with_ytdl_no
+
+
+def test_mpv_lock_alone_blocks_idle_and_orphan_repairs_without_inflight_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actions: list[str] = []
+    monkeypatch.setattr(player, "_PLAYBACK_TRANSITION_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(player, "_AUTO_NEXT_TRANSITION_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(player, "_PLAYBACK_INFLIGHT_LOAD_INTENT", 0, raising=False)
+    monkeypatch.setattr(player, "_is_playing", lambda: False)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda **_: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(player, "_stop_qt_shell", lambda: actions.append("stop_qt_shell"))
+    monkeypatch.setattr(
+        player, "ensure_qt_shell_idle", lambda **_: actions.append("ensure_qt_shell_idle")
+    )
+    monkeypatch.setattr(player, "stop_mpv", lambda **_: actions.append("stop_mpv"))
+    monkeypatch.setattr(player, "natural_idle_reset_holding", lambda: False)
+    monkeypatch.setattr(player, "_startup_session_restore_waiting_for_qt_runtime", lambda: False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", None, raising=False)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "idle", raising=False)
+    monkeypatch.setattr(player.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+
+    assert player.playback_transitioning() is False
+    assert player.playback_any_intent_loading() is False
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_mpv_lock() -> None:
+        with player.MPV_LOCK:
+            lock_acquired.set()
+            release_lock.wait(timeout=3.0)
+
+    holder = threading.Thread(target=_hold_mpv_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=1.0)
+
+    repair_outcomes: list[tuple[bool, bool]] = []
+
+    def _run_repairs() -> None:
+        idle_res = player._repair_idle_qt_shell("idle_runtime_not_alive")
+        orphan_res = player._repair_orphan_runtime_playback(
+            {"path": "https://example.com/orphan.mp4", "core-idle": False, "eof-reached": False}
+        )
+        repair_outcomes.append((idle_res, orphan_res))
+
+    try:
+        worker = threading.Thread(target=_run_repairs, daemon=True)
+        worker.start()
+        worker.join(timeout=0.5)
+        assert not worker.is_alive(), "repairs blocked on MPV_LOCK instead of skipping non-blocking"
+        assert repair_outcomes == [(False, False)]
+        assert actions == []
+    finally:
+        release_lock.set()
+        holder.join(timeout=1.0)
+
+
+def test_mpv_get_many_fresh_bypasses_subprocess_snapshot_and_active_intent_tracks_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE", {})
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE_TS", 0.0)
+    snap = {
+        "alive": True,
+        "mpv_runtime_initialized": True,
+        "mpv_runtime_sample_detail": "subprocess_runtime_ipc",
+        "mpv_runtime_time_pos": 10.0,
+        "mpv_runtime_paused": False,
+    }
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_snapshot", lambda max_age_sec=3.0: dict(snap))
+    ipc_calls: list[list[dict[str, object]]] = []
+
+    def _fake_ipc_many(payloads, timeout=0.5):
+        ipc_calls.append(list(payloads))
+        return [{"error": "success", "data": 42.5}, {"error": "success", "data": True}]
+
+    monkeypatch.setattr(player, "_mpv_ipc_request_many", _fake_ipc_many)
+
+    cached_vals = player.mpv_get_many(["time-pos", "pause"], fresh=False)
+    assert cached_vals == {"time-pos": 10.0, "pause": False}
+    assert ipc_calls == []
+
+    fresh_vals = player.mpv_get_many(["time-pos", "pause"], fresh=True)
+    assert fresh_vals == {"time-pos": 42.5, "pause": True}
+    assert len(ipc_calls) == 1
+
+    # Verify playback_any_intent_active() tracks mid-resolution play_item before MPV_LOCK load.
+    resolving_entered = threading.Event()
+    allow_finish = threading.Event()
+    active_during_resolve: list[bool] = []
+
+    def _slow_owned(*_a, **_kw):
+        active_during_resolve.append(player.playback_any_intent_active())
+        resolving_entered.set()
+        allow_finish.wait(timeout=2.0)
+        return {"url": "https://example.com/v.mp4"}
+
+    monkeypatch.setattr(player, "_play_item_owned", _slow_owned)
+    t = threading.Thread(
+        target=lambda: player.play_item(
+            "https://example.com/v.mp4",
+            use_resolver=True,
+            cec=False,
+            clear_queue=False,
+            mode="play_now",
+        ),
+        daemon=True,
+    )
+    t.start()
+    assert resolving_entered.wait(timeout=1.0)
+    assert active_during_resolve == [True]
+    assert player.playback_any_intent_active() is True
+    allow_finish.set()
+    t.join(timeout=1.0)
+    assert player.playback_any_intent_active() is False
