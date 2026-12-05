@@ -7,11 +7,15 @@ import importlib.util
 from .config import (
     MEDIA_LANG_ISO_MAP,
     env_bool as _env_bool,
+    normalize_drm_connector,
+    normalize_drm_mode,
     normalize_media_lang_list,
     normalize_rtsp_transport as _normalize_rtsp_transport,
+    normalize_video_mode,
     runtime_config,
 )
 from .display_credentials import refresh_display_credentials
+from .qt_shell_engine import DEFAULT_SAFE_HWDEC
 import shlex
 import subprocess
 import json
@@ -1331,6 +1335,7 @@ def _stop_qt_shell() -> None:
     _ACTIVE_HTTP_HEADERS.clear()
     _ACTIVE_YTDL_OVERRIDES.clear()
     _ACTIVE_LANG_OVERRIDES.clear()
+    _clear_active_audio_volume_state()
 
 
 def _start_qt_shell(
@@ -1433,6 +1438,7 @@ def _start_qt_shell(
     _stop_qt_shell()
     with QT_SHELL_LOCK:
         QT_SHELL_PROC = subprocess.Popen(args, env=refresh_display_credentials(os.environ))
+    _record_startup_audio_volume_state(audio_dev, startup_volume)
     return False
 
 
@@ -1613,6 +1619,8 @@ def _build_qt_external_mpv_args(
     extra = _qt_external_mpv_mode_args(fallback_to_x11=fallback_to_x11)
     if _has_opt(extra, "--rtsp-transport"):
         base = _strip_mpv_opt(base, "--rtsp-transport")
+    if _has_opt(extra, "--hwdec"):
+        base = _strip_mpv_opt(base, "--hwdec")
     return _first_wins_dedupe(base + extra) + file_spec
 
 
@@ -1899,13 +1907,20 @@ def _build_splash_args(image_path: str, mode: str) -> list[str]:
         args.append("--log-file=/tmp/mpv-splash.log")
     if mode == "drm":
         args += ["--vo=gpu", "--gpu-context=drm"]
-        conn = (
+        conn = normalize_drm_connector(
             settings.get("drm_connector")
             or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
             or ""
-        ).strip()
-        if conn:
+        )
+        if conn and not _has_opt(args + extra, "--drm-connector"):
             args.append(f"--drm-connector={conn}")
+        drm_mode = normalize_drm_mode(
+            settings.get("drm_mode")
+            or runtime_config.snapshot().raw("RELAYTV_DRM_MODE")
+            or ""
+        )
+        if drm_mode and not _has_opt(args + extra, "--drm-mode"):
+            args.append(f"--drm-mode={drm_mode}")
     args += extra
     args.append(image_path)
     return _first_wins_dedupe(args)
@@ -2020,7 +2035,8 @@ def _split_env_args(name: str) -> list[str]:
 
 
 def _has_opt(args: list[str], opt: str) -> bool:
-    return any(a == opt or a.startswith(opt + "=") for a in args)
+    neg = f"--no-{opt[2:]}" if opt.startswith("--") and len(opt) > 2 else ""
+    return any(a == opt or a.startswith(opt + "=") or (neg and a == neg) for a in args)
 
 
 def _first_wins_dedupe(args: list[str]) -> list[str]:
@@ -2035,6 +2051,7 @@ def _first_wins_dedupe(args: list[str]) -> list[str]:
         "--gpu-context",
         "--drm-device",
         "--drm-connector",
+        "--drm-mode",
         "--hwdec",
         "--hwdec-codecs",
         "--video-sync",
@@ -2148,8 +2165,56 @@ def _item_http_headers(item: object) -> dict[str, str]:
 _ACTIVE_HTTP_HEADERS: dict[str, str] = {}
 _ACTIVE_YTDL_OVERRIDES: dict[str, str] = {}
 _ACTIVE_LANG_OVERRIDES: dict[str, str] = {}
+_ACTIVE_AUDIO_DEVICE: str | None = None
+_ACTIVE_VOLUME: float | None = None
+_ACTIVE_RUNTIME_OWNER: tuple[object, ...] | None = None
 _PENDING_LOAD_PROVIDER: str | None = None
 _LAST_MPV_SUB_FORCED_OFF: bool = False
+
+
+def _current_runtime_owner() -> tuple[object, ...]:
+    if _qt_shell_backend_enabled() and not _qt_runtime_uses_external_mpv():
+        qproc = QT_SHELL_PROC
+        if qproc is not None:
+            return ("qt_shell_proc", id(qproc))
+        snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
+        snap_pid = (snap or {}).get("qt_shell_pid") if isinstance(snap, dict) else None
+        ctrl = (
+            str((snap or {}).get("control_file") or "").strip()
+            if isinstance(snap, dict)
+            else ""
+        ) or str(_qt_shell_runtime_control_file() or "").strip()
+        return ("qt_shell_ctrl", snap_pid, ctrl)
+    mproc = MPV_PROC
+    return ("mpv_proc", id(mproc) if mproc is not None else None, str(IPC_PATH or ""))
+
+
+def _clear_active_audio_volume_state() -> None:
+    global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
+    _ACTIVE_AUDIO_DEVICE = None
+    _ACTIVE_VOLUME = None
+    _ACTIVE_RUNTIME_OWNER = None
+
+
+def _sync_active_runtime_owner() -> None:
+    global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
+    owner = _current_runtime_owner()
+    if _ACTIVE_RUNTIME_OWNER is not None and _ACTIVE_RUNTIME_OWNER != owner:
+        _ACTIVE_AUDIO_DEVICE = None
+        _ACTIVE_VOLUME = None
+    _ACTIVE_RUNTIME_OWNER = owner
+
+
+def _record_startup_audio_volume_state(audio_dev: str | None, volume: float | None) -> None:
+    global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
+    _ACTIVE_RUNTIME_OWNER = _current_runtime_owner()
+    cleaned_audio = str(audio_dev or "").strip()
+    _ACTIVE_AUDIO_DEVICE = cleaned_audio if cleaned_audio else "auto"
+    if volume is not None:
+        try:
+            _ACTIVE_VOLUME = max(0.0, min(200.0, float(volume)))
+        except Exception:
+            _ACTIVE_VOLUME = None
 
 
 def _redacted_mpv_args(args: list[str]) -> str:
@@ -2348,6 +2413,9 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "mpv_runtime_path": str((data or {}).get("mpv_runtime_path") or ""),
         "mpv_runtime_current_vo": str((data or {}).get("mpv_runtime_current_vo") or ""),
         "mpv_runtime_current_ao": str((data or {}).get("mpv_runtime_current_ao") or ""),
+        "mpv_runtime_hwdec_current": str(
+            (data or {}).get("mpv_runtime_hwdec_current") or ""
+        ).strip(),
         "mpv_runtime_aid": (data or {}).get("mpv_runtime_aid"),
         "mpv_runtime_playlist_pos": (data or {}).get("mpv_runtime_playlist_pos"),
         "mpv_runtime_playlist_count": (data or {}).get("mpv_runtime_playlist_count"),
@@ -2375,6 +2443,7 @@ def _qt_shell_runtime_mpv_property(prop: str):
         "aid": "mpv_runtime_aid",
         "current-vo": "mpv_runtime_current_vo",
         "current-ao": "mpv_runtime_current_ao",
+        "hwdec-current": "mpv_runtime_hwdec_current",
         "playlist-pos": "mpv_runtime_playlist_pos",
         "playlist-count": "mpv_runtime_playlist_count",
         "track-list": "mpv_runtime_track_list",
@@ -2400,6 +2469,7 @@ def _qt_shell_runtime_supports_mpv_property(prop: str) -> bool:
         "aid",
         "current-vo",
         "current-ao",
+        "hwdec-current",
         "playlist-pos",
         "playlist-count",
         "track-list",
@@ -2509,6 +2579,33 @@ def _qt_shell_runtime_accepts_mpv_commands() -> bool:
     ):
         return bool(str(_qt_shell_runtime_control_file() or "").strip())
     return False
+
+
+def current_hwdec() -> str:
+    """Return live mpv ``hwdec-current`` from active Qt shell or mpv IPC."""
+    snap = _qt_shell_runtime_snapshot()
+    if isinstance(snap, dict):
+        qt_val = str(snap.get("mpv_runtime_hwdec_current") or "").strip()
+        if qt_val:
+            return qt_val
+        if not _qt_runtime_uses_external_mpv():
+            return ""
+    if not is_playing():
+        return ""
+    try:
+        raw = mpv_get("hwdec-current")
+    except Exception:
+        return ""
+    return str(raw or "").strip() if raw is not None else ""
+
+
+def can_apply_live_runtime_settings() -> bool:
+    """Return whether an active player or idle Qt shell accepts live property updates."""
+    if is_playing():
+        return True
+    if _qt_shell_runtime_accepts_mpv_commands():
+        return True
+    return bool(IPC_PATH and os.path.exists(IPC_PATH))
 
 
 def _qt_shell_runtime_write_control(payload: dict[str, Any]) -> dict[str, Any]:
@@ -3000,6 +3097,7 @@ def stop_mpv(*, restart_splash: bool = True):
     _ACTIVE_HTTP_HEADERS.clear()
     _ACTIVE_YTDL_OVERRIDES.clear()
     _ACTIVE_LANG_OVERRIDES.clear()
+    _clear_active_audio_volume_state()
     _set_mpv_process_start_option_active(False)
     if MPV_PROC and MPV_PROC.poll() is None:
         try:
@@ -3340,15 +3438,16 @@ def _build_mpv_args(
     if rtsp_mode and not _has_opt(mpv_args + extra, "--rtsp-transport"):
         mpv_args.append(f"--rtsp-transport={rtsp_mode}")
 
-    # Conservative decode defaults by runtime profile.
-    # MPV_ARGS retains override priority by short-circuiting when explicit opts
-    # are already present.
-    if (
-        tune_enabled
-        and decode_profile.startswith("intel_amd64_")
-        and not _has_opt(mpv_args + extra, "--hwdec")
-    ):
-        mpv_args.append("--hwdec=auto-safe")
+    # Safe hardware decode default across Intel VAAPI/QSV and Pi V4L2 M2M;
+    # MPV_ARGS and RELAYTV_MPV_HWDEC retain override priority.
+    mode_norm = (mode or "auto").strip().lower()
+    raw_hwdec = (os.getenv("RELAYTV_MPV_HWDEC") or "").strip()
+    eff_hwdec = raw_hwdec or DEFAULT_SAFE_HWDEC
+    headless_without_gpu = (
+        mode_norm == "headless" and not raw_hwdec and not os.path.exists("/dev/dri")
+    )
+    if eff_hwdec and not headless_without_gpu and not _has_opt(mpv_args + extra, "--hwdec"):
+        mpv_args.append(f"--hwdec={eff_hwdec}")
 
     # Keep defaults mostly mpv-driven, but allow a lightweight ARM safety net
     # for sync stability when users do not provide an explicit profile.
@@ -3443,13 +3542,20 @@ def _build_mpv_args(
             "--vo=gpu",
             "--gpu-context=drm",
         ]
-        conn = (
+        conn = normalize_drm_connector(
             settings.get("drm_connector")
             or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
             or ""
-        ).strip()
-        if conn:
+        )
+        if conn and not _has_opt(mpv_args + extra, "--drm-connector"):
             mpv_args.append(f"--drm-connector={conn}")
+        drm_mode = normalize_drm_mode(
+            settings.get("drm_mode")
+            or runtime_config.snapshot().raw("RELAYTV_DRM_MODE")
+            or ""
+        )
+        if drm_mode and not _has_opt(mpv_args + extra, "--drm-mode"):
+            mpv_args.append(f"--drm-mode={drm_mode}")
 
     sub_lang = _effective_sub_lang(settings, provider=provider_hint)
     if sub_lang:
@@ -3559,9 +3665,9 @@ def _effective_audio_device(settings: dict[str, Any] | None = None) -> str:
     if explicit:
         return devices.normalize_audio_device_for_mpv(explicit)
 
-    connector = (
+    connector = normalize_drm_connector(
         s.get("drm_connector") or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR") or ""
-    ).strip()
+    )
     try:
         detected = (devices.detect_audio_device(connector) or "").strip()
     except Exception:
@@ -3764,6 +3870,7 @@ def _load_stream_in_existing_mpv(
 ) -> bool:
     """Try seamless in-process stream replacement on an already-running mpv."""
     global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES, _LAST_MPV_SUB_FORCED_OFF
+    global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
     if not _env_bool("RELAYTV_MPV_SEAMLESS_REPLACE", True):
         return False
     if (
@@ -3848,6 +3955,7 @@ def _load_stream_in_existing_mpv(
 
     raw_stream_url = stream_url
     headers = http_headers or {}
+    _sync_active_runtime_owner()
     use_qt_control = _qt_shell_runtime_accepts_mpv_commands()
     if use_qt_control:
         if (
@@ -3866,6 +3974,7 @@ def _load_stream_in_existing_mpv(
             ):
                 _ACTIVE_YTDL_OVERRIDES.clear()
                 _ACTIVE_LANG_OVERRIDES.clear()
+                _clear_active_audio_volume_state()
                 return False
 
         load_options: dict[str, Any] = {}
@@ -3926,6 +4035,24 @@ def _load_stream_in_existing_mpv(
             load_options["sub_lang"] = formatted_sub
             load_options["sub_off"] = sub_off
 
+        effective_audio = (_effective_audio_device(lang_settings) or "").strip()
+        desired_audio = effective_audio or "auto"
+        explicit_audio = _configured_explicit_audio_device(lang_settings)
+        need_audio_device_sync = (
+            (_ACTIVE_AUDIO_DEVICE != desired_audio)
+            if _ACTIVE_AUDIO_DEVICE is not None
+            else bool(explicit_audio)
+        )
+        if need_audio_device_sync:
+            load_options["audio_device"] = desired_audio
+
+        target_volume = _configured_start_volume()
+        need_volume_sync = (_ACTIVE_VOLUME is not None) and (
+            abs(float(_ACTIVE_VOLUME) - float(target_volume)) > 1e-6
+        )
+        if need_volume_sync:
+            load_options["volume"] = target_volume
+
         load_kwargs: dict[str, Any] = {}
         if _normalize_start_pos(start_pos) is not None:
             load_kwargs["start_pos"] = start_pos
@@ -3974,6 +4101,10 @@ def _load_stream_in_existing_mpv(
             else:
                 _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
                 _LAST_MPV_SUB_FORCED_OFF = False
+        if need_audio_device_sync:
+            _ACTIVE_AUDIO_DEVICE = desired_audio
+        if need_volume_sync:
+            _ACTIVE_VOLUME = target_volume
     else:
         if ytdl_format_override is not None or ytdl_raw_options_override is not None:
             next_ytdl_overrides = {
@@ -4024,7 +4155,40 @@ def _load_stream_in_existing_mpv(
         load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
             stream_url, fallback_now_playing=False
         )
-        _sync_mpv_language_preferences(provider=load_provider, reset_when_unset=True)
+        lang_settings = getattr(state, "get_settings", lambda: {})()
+        effective_audio = (_effective_audio_device(lang_settings) or "").strip()
+        desired_audio = effective_audio or "auto"
+        explicit_audio = _configured_explicit_audio_device(lang_settings)
+        need_audio_device_sync = (
+            (_ACTIVE_AUDIO_DEVICE != desired_audio)
+            if _ACTIVE_AUDIO_DEVICE is not None
+            else bool(explicit_audio)
+        )
+        if need_audio_device_sync:
+            try:
+                response = mpv_command(["set_property", "audio-device", desired_audio])
+            except Exception:
+                return False
+            if not isinstance(response, dict) or response.get("error") != "success":
+                return False
+            _ACTIVE_AUDIO_DEVICE = desired_audio
+
+        target_volume = _configured_start_volume()
+        need_volume_sync = (_ACTIVE_VOLUME is not None) and (
+            abs(float(_ACTIVE_VOLUME) - float(target_volume)) > 1e-6
+        )
+        if need_volume_sync:
+            try:
+                response = mpv_command(["set_property", "volume", target_volume])
+            except Exception:
+                return False
+            if not isinstance(response, dict) or response.get("error") != "success":
+                return False
+            _ACTIVE_VOLUME = target_volume
+
+        _sync_mpv_language_preferences(
+            lang_settings, provider=load_provider, reset_when_unset=True
+        )
         cmd: list[object] = ["loadfile", str(stream_url), "replace"]
         start_value = _mpv_start_option_value(start_pos)
         loadfile_opts: list[str] = []
@@ -4096,19 +4260,19 @@ def start_mpv(
             }
         else:
             _ACTIVE_YTDL_OVERRIDES = {}
+        _record_startup_audio_volume_state(
+            _effective_audio_device(settings), _configured_start_volume()
+        )
 
     # Remove stale socket
     _cleanup_ipc_socket()
 
     settings = getattr(state, "get_settings", lambda: {})()
-    mode = (
-        (
-            (settings.get("video_mode"))
-            or runtime_config.snapshot().raw("RELAYTV_VIDEO_MODE", "auto")
-            or "auto"
-        )
-        .strip()
-        .lower()
+    mode = normalize_video_mode(
+        settings.get("video_mode")
+        or runtime_config.snapshot().raw("RELAYTV_VIDEO_MODE", "auto")
+        or "auto",
+        strict=False,
     )
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
     if _overlay_osd_debug_enabled():
@@ -4700,6 +4864,7 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
 
 
 def mpv_set_result(prop: str, value) -> dict[str, Any]:
+    global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
     key = str(prop or "").strip()
     r = mpv_command(["set_property", prop, value])
     if key == "pause" and _qt_shell_runtime_pause_timeout_tolerable(r):
@@ -4713,6 +4878,19 @@ def mpv_set_result(prop: str, value) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"mpv set_property failed: {r}")
     if key:
         _mpv_cache_update({key: value})
+        key_lower = key.lower()
+        if key_lower == "audio-device":
+            _sync_active_runtime_owner()
+            cleaned_audio = str(value or "").strip()
+            _ACTIVE_AUDIO_DEVICE = cleaned_audio if cleaned_audio else "auto"
+        elif key_lower == "volume":
+            try:
+                vol_val = max(0.0, min(200.0, float(value)))
+            except Exception:
+                vol_val = None
+            if vol_val is not None:
+                _sync_active_runtime_owner()
+                _ACTIVE_VOLUME = vol_val
     return dict(r)
 
 

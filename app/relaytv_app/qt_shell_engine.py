@@ -17,7 +17,7 @@ import socket
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .debug import get_logger
 
@@ -25,6 +25,7 @@ logger = get_logger("qt_shell_engine")
 
 MPV_LOG_MAX_BYTES = 2_000_000
 MPV_RENDER_UPDATE_FRAME = 1
+DEFAULT_SAFE_HWDEC = "auto-safe,v4l2m2m-copy"
 
 CANONICAL_SNAPSHOT_KEYS: tuple[str, ...] = (
     "mpv_runtime_initialized",
@@ -39,6 +40,7 @@ CANONICAL_SNAPSHOT_KEYS: tuple[str, ...] = (
     "mpv_runtime_path",
     "mpv_runtime_current_vo",
     "mpv_runtime_current_ao",
+    "mpv_runtime_hwdec_current",
     "mpv_runtime_aid",
     "mpv_runtime_playlist_pos",
     "mpv_runtime_playlist_count",
@@ -61,6 +63,7 @@ SUBPROCESS_SNAPSHOT_PROPS: tuple[str, ...] = (
     "path",
     "current-vo",
     "current-ao",
+    "hwdec-current",
     "aid",
     "playlist-pos",
     "playlist-count",
@@ -107,10 +110,26 @@ SINGLETON_MPV_OPTIONS: tuple[str, ...] = (
     "--user-agent",
     "--referrer",
     "--rtsp-transport",
+    "--hwdec",
+    "--hwdec-codecs",
     "--start",
     "--alang",
     "--sid",
 )
+
+
+def effective_mpv_hwdec(
+    hwdec: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    if hwdec is not None:
+        cleaned = str(hwdec).strip()
+        if cleaned:
+            return cleaned
+    source_env = os.environ if env is None else env
+    env_val = str(source_env.get("RELAYTV_MPV_HWDEC") or "").strip()
+    return env_val or DEFAULT_SAFE_HWDEC
 
 
 def optional_float(value: object) -> float | None:
@@ -288,6 +307,7 @@ def build_mpv_args(
     machine: str | None = None,
     demuxer_max_back_bytes: str | None = None,
     rtsp_transport: str = "",
+    hwdec: str | None = None,
     log_file: str = "/tmp/mpv.log",
 ) -> list[str]:
     extra_tokens = list(extra or [])
@@ -334,6 +354,9 @@ def build_mpv_args(
     rtsp_mode = str(rtsp_transport or "").strip()
     if rtsp_mode and not has_opt(args + extra_tokens, "--rtsp-transport"):
         args.append(f"--rtsp-transport={rtsp_mode}")
+    eff_hwdec = effective_mpv_hwdec(hwdec)
+    if eff_hwdec and not has_opt(args + extra_tokens, "--hwdec"):
+        args.append(f"--hwdec={eff_hwdec}")
     if ipc_path:
         args.append(f"--input-ipc-server={ipc_path}")
 
@@ -502,6 +525,7 @@ def build_runtime_snapshot(
     path: str = "",
     current_vo: str = "",
     current_ao: str = "",
+    hwdec_current: str = "",
     aid: int | None = None,
     playlist_pos: int | None = None,
     playlist_count: int | None = None,
@@ -532,6 +556,7 @@ def build_runtime_snapshot(
         "mpv_runtime_path": path_norm,
         "mpv_runtime_current_vo": str(current_vo or "").strip(),
         "mpv_runtime_current_ao": str(current_ao or "").strip(),
+        "mpv_runtime_hwdec_current": str(hwdec_current or "").strip(),
         "mpv_runtime_aid": aid,
         "mpv_runtime_playlist_pos": playlist_pos,
         "mpv_runtime_playlist_count": playlist_count,
@@ -608,8 +633,7 @@ def compute_load_stream_property_updates(
 
     if "audio_device" in options and options["audio_device"] is not None:
         audio_dev = str(options["audio_device"]).strip()
-        if audio_dev:
-            updates.append(("audio-device", audio_dev))
+        updates.append(("audio-device", audio_dev if audio_dev else "auto"))
     if "volume" in options and options["volume"] is not None:
         vol = optional_float(options["volume"])
         if vol is not None:
@@ -653,7 +677,8 @@ class StagedMpvOptions:
             if bval is not None:
                 self.mute = bval
         elif key == "audio-device":
-            self.audio_device = str(value or "").strip() or None
+            cleaned = str(value or "").strip()
+            self.audio_device = None if (not cleaned or cleaned.lower() == "auto") else cleaned
         elif key == "alang":
             self.audio_lang = str(value or "").strip() or None
         elif key == "slang":
@@ -693,7 +718,8 @@ class StagedMpvOptions:
         if "audio_lang" in options and options["audio_lang"] is not None:
             self.audio_lang = str(options["audio_lang"]).strip() or None
         if "audio_device" in options and options["audio_device"] is not None:
-            self.audio_device = str(options["audio_device"]).strip() or None
+            cleaned = str(options["audio_device"]).strip()
+            self.audio_device = None if (not cleaned or cleaned.lower() == "auto") else cleaned
         if "volume" in options and options["volume"] is not None:
             val = optional_float(options["volume"])
             if val is not None:
@@ -815,6 +841,7 @@ class LibMpvEngine:
         extra_args: list[str] | None = None,
         demuxer_max_back_bytes: str | None = None,
         rtsp_transport: str = "",
+        hwdec: str | None = None,
         arm_fast_profile: bool = False,
         track_list_refresh_sec: float = 5.0,
         on_rotate_log: Callable[[Callable[[str], None]], None] | None = None,
@@ -826,6 +853,7 @@ class LibMpvEngine:
             str(demuxer_max_back_bytes).strip() if demuxer_max_back_bytes else None
         )
         self._default_rtsp_transport = str(rtsp_transport or "").strip()
+        self._default_hwdec = str(hwdec).strip() if hwdec is not None and str(hwdec).strip() else None
         self._default_arm_fast_profile = bool(arm_fast_profile)
         self._track_list_refresh_sec = max(1.0, float(track_list_refresh_sec or 5.0))
         self._on_rotate_log = on_rotate_log
@@ -1172,6 +1200,7 @@ class LibMpvEngine:
         path = str(_read("path") or "").strip()
         current_vo = str(_read("current-vo") or "").strip()
         current_ao = str(_read("current-ao") or "").strip()
+        hwdec_current = str(_read("hwdec-current") or "").strip()
         aid = optional_int(_read("aid"))
         playlist_pos = optional_int(_read("playlist-pos"))
         playlist_count = optional_int(_read("playlist-count"))
@@ -1196,6 +1225,7 @@ class LibMpvEngine:
             path=path,
             current_vo=current_vo,
             current_ao=current_ao,
+            hwdec_current=hwdec_current,
             aid=aid,
             playlist_pos=playlist_pos,
             playlist_count=playlist_count,
@@ -1226,6 +1256,7 @@ class LibMpvEngine:
         extra_args: list[str] | None = None,
         demuxer_max_back_bytes: str | None = None,
         rtsp_transport: str | None = None,
+        hwdec: str | None = None,
         arm_fast_profile: bool | None = None,
         machine: str | None = None,
     ) -> None:
@@ -1257,10 +1288,15 @@ class LibMpvEngine:
             else bool(self._default_arm_fast_profile)
         )
         eff_extra = list(self._default_extra_args if extra_args is None else extra_args)
+        eff_hwdec = effective_mpv_hwdec(
+            hwdec if hwdec is not None else getattr(self, "_default_hwdec", None)
+        )
 
         # Ensure libmpv renders into our Qt OpenGL context, not a native window.
         self._set_opt("vo", "libmpv")
         self._set_opt_best_effort("gpu-api", "opengl")
+        if eff_hwdec and not has_opt(eff_extra, "--hwdec"):
+            self._set_opt_best_effort("hwdec", eff_hwdec)
         self._set_opt_best_effort("keep-open", "no")
         self._set_opt_best_effort("idle", "yes")
         self._set_opt_best_effort("osc", "no")
@@ -1499,6 +1535,7 @@ class SubprocessMpvEngine:
         machine: str | None = None,
         demuxer_max_back_bytes: str | None = None,
         rtsp_transport: str = "",
+        hwdec: str | None = None,
         log_file: str = "/tmp/mpv.log",
         track_list_refresh_sec: float = 5.0,
         snapshot_cache_ttl_sec: float = 0.35,
@@ -1519,6 +1556,7 @@ class SubprocessMpvEngine:
         self.machine = machine
         self.demuxer_max_back_bytes = demuxer_max_back_bytes
         self.rtsp_transport = str(rtsp_transport or "").strip()
+        self.hwdec = hwdec
         self.log_file = str(log_file or "/tmp/mpv.log").strip() or "/tmp/mpv.log"
         self.snapshot_cache_ttl_sec = max(0.0, float(snapshot_cache_ttl_sec))
         self._mpv_env = dict(mpv_env) if mpv_env is not None else None
@@ -1751,6 +1789,7 @@ class SubprocessMpvEngine:
         path = str(props.get("path") or "").strip()
         current_vo = str(props.get("current-vo") or "").strip()
         current_ao = str(props.get("current-ao") or "").strip()
+        hwdec_current = str(props.get("hwdec-current") or "").strip()
         aid = optional_int(props.get("aid"))
         playlist_pos = optional_int(props.get("playlist-pos"))
         playlist_count = optional_int(props.get("playlist-count"))
@@ -1781,6 +1820,7 @@ class SubprocessMpvEngine:
             path=path,
             current_vo=current_vo,
             current_ao=current_ao,
+            hwdec_current=hwdec_current,
             aid=aid,
             playlist_pos=playlist_pos,
             playlist_count=playlist_count,
@@ -1874,6 +1914,7 @@ class SubprocessMpvEngine:
             machine=self.machine,
             demuxer_max_back_bytes=self.demuxer_max_back_bytes,
             rtsp_transport=self.rtsp_transport,
+            hwdec=effective_mpv_hwdec(self.hwdec, env=mpv_env),
             log_file=(self.staged.log_file or self.log_file),
         )
         self.proc = self._popen_factory(cmd, env=mpv_env)
