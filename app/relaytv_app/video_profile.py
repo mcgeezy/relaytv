@@ -1,28 +1,60 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import copy
 import os
 from pathlib import Path
 import platform
 import re
-from .config import env_bool as _env_bool
 import subprocess
 import threading
 import time
 from typing import Any
 
-from . import devices
+from . import devices, host_topology
+from .config import env_bool as _env_bool
 
 _CACHE_LOCK = threading.Lock()
+_REFRESH_COND = threading.Condition(_CACHE_LOCK)
 _CACHE_TS = 0.0
+_CACHE_KEY: tuple[Any, ...] | None = None
 _CACHE_PROFILE: dict[str, Any] | None = None
+_REFRESH_IN_PROGRESS = False
+_REFRESH_GENERATION = 0
+
+_DRI_LIB_ROOT = Path("/usr/lib")
+_VULKAN_ICD_DIRS: tuple[Path, ...] = (
+    Path("/usr/share/vulkan/icd.d"),
+    Path("/etc/vulkan/icd.d"),
+)
+_FB_SYSFS_CANDIDATES: tuple[str, ...] = (
+    "/sys/class/graphics/fb0/mode",
+    "/sys/class/graphics/fb1/mode",
+    "/sys/class/graphics/fb0/modes",
+    "/sys/class/graphics/fb1/modes",
+)
+
+_FFMPEG_DECODER_LINE_RE = re.compile(r"^\s*[VAS\.][A-Z\.]{5}\s+([A-Za-z0-9_]+)\b")
+_AV1_HWDEC_METHODS = frozenset({"vaapi", "nvdec", "cuda", "vulkan", "v4l2m2m", "drm"})
 
 
 def _cache_ttl_sec() -> float:
-    raw = (os.getenv("RELAYTV_VIDEO_PROFILE_TTL_SEC") or "30").strip()
+    raw = (os.getenv("RELAYTV_VIDEO_PROFILE_TTL_SEC") or "300").strip()
     try:
         ttl = float(raw)
         return max(0.0, ttl)
     except Exception:
-        return 30.0
+        return 300.0
+
+
+def invalidate_cache() -> None:
+    global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE
+    with _REFRESH_COND:
+        _CACHE_TS = 0.0
+        _CACHE_KEY = None
+        _CACHE_PROFILE = None
+
+
+def reset_cache_for_tests() -> None:
+    invalidate_cache()
 
 
 def _run(argv: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess:
@@ -52,14 +84,24 @@ def _normalize_mode_string(mode: str) -> str:
     return f"{w}x{h}"
 
 
-def _display_active_mode_from_sysfs() -> tuple[str, int | None]:
-    candidates = [
-        "/sys/class/graphics/fb0/modes",
-        "/sys/class/graphics/fb0/mode",
-        "/sys/class/graphics/fb1/modes",
-        "/sys/class/graphics/fb1/mode",
-    ]
-    for candidate in candidates:
+def _configured_drm_connector() -> str:
+    try:
+        from . import state
+
+        settings = state.get_settings()
+        if isinstance(settings, dict):
+            val = str(settings.get("drm_connector") or "").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return ""
+
+
+def _display_active_mode_from_sysfs(
+    candidates: tuple[str, ...] | None = None,
+) -> tuple[str, int | None]:
+    for candidate in candidates or _FB_SYSFS_CANDIDATES:
         try:
             if not os.path.exists(candidate):
                 continue
@@ -80,25 +122,97 @@ def _display_active_mode_from_sysfs() -> tuple[str, int | None]:
     return "", None
 
 
-def _display_cap_from_drm(connectors: list[dict[str, Any]]) -> tuple[str, str, int | None]:
+def _connector_matches_preference(conn: dict[str, Any], preferred_connector: str) -> bool:
+    pref = (preferred_connector or "").strip().lower()
+    if not pref:
+        return False
+    conn_name = str(conn.get("connector") or "").strip().lower()
+    sys_name = str(conn.get("sys_name") or "").strip().lower()
+    if conn_name and conn_name == pref:
+        return True
+    if sys_name and (sys_name == pref or sys_name.endswith(f"-{pref}")):
+        return True
+    return False
+
+
+def _select_connector_mode(modes: list[Any]) -> tuple[str, int, int] | None:
+    parsed_modes: list[tuple[int, int, str, int]] = []
+    for idx, raw_mode in enumerate(modes):
+        mode_str = str(raw_mode or "").strip()
+        parsed = _parse_mode_dims(mode_str)
+        if not parsed:
+            continue
+        w, h = parsed
+        if w > 0 and h > 0:
+            parsed_modes.append((w, h, mode_str, idx))
+    if not parsed_modes:
+        return None
+
+    max_h = max(h for _w, h, _m, _i in parsed_modes)
+    at_max = [entry for entry in parsed_modes if entry[1] == max_h]
+    has_16_9_at_max = any(w * 9 == h * 16 for w, h, _m, _i in at_max)
+
+    # modes[0] is the kernel's EDID preferred mode. Keep it when it reaches the
+    # connector's max height, except prefer 16:9 UHD (3840x2160) over DCI 4096x2160
+    # when both share the same height.
+    first_w, first_h, first_mode, _first_idx = parsed_modes[0]
+    if first_h == max_h and not (first_w == 4096 and first_h == 2160 and has_16_9_at_max):
+        return first_mode, first_w, first_h
+
+    best = max(
+        at_max,
+        key=lambda entry: (
+            1 if (entry[0] * 9 == entry[1] * 16) else 0,
+            -entry[3],
+            entry[0],
+        ),
+    )
+    return best[2], best[0], best[1]
+
+
+def _display_cap_from_drm(
+    connectors: list[dict[str, Any]],
+    preferred_connector: str = "",
+) -> tuple[str, str, int | None]:
+    connected = [
+        conn
+        for conn in connectors
+        if str(conn.get("status") or "").strip().lower() == "connected"
+    ]
+    if not connected:
+        return "", "", None
+
+    candidates = connected
+    if (preferred_connector or "").strip():
+        matched = [
+            conn for conn in connected if _connector_matches_preference(conn, preferred_connector)
+        ]
+        if matched:
+            candidates = matched
+
     best_connector = ""
     best_mode = ""
     best_height = -1
+    best_is_16_9 = -1
     best_width = -1
-    for conn in connectors:
-        if str(conn.get("status") or "").strip().lower() != "connected":
+
+    for conn in candidates:
+        selected = _select_connector_mode(list(conn.get("modes") or []))
+        if not selected:
             continue
-        conn_name = str(conn.get("connector") or conn.get("sys_name") or "").strip()
-        for mode in conn.get("modes") or []:
-            parsed = _parse_mode_dims(str(mode))
-            if not parsed:
-                continue
-            w, h = parsed
-            if (h > best_height) or (h == best_height and w > best_width):
-                best_height = h
-                best_width = w
-                best_mode = str(mode)
-                best_connector = conn_name
+        mode_str, w, h = selected
+        is_16_9 = 1 if (w * 9 == h * 16) else 0
+        if (
+            (h > best_height)
+            or (h == best_height and is_16_9 > best_is_16_9)
+            or (h == best_height and is_16_9 == best_is_16_9 and w > best_width)
+        ):
+            best_height = h
+            best_is_16_9 = is_16_9
+            best_width = w
+            best_mode = mode_str
+            best_connector = str(conn.get("connector") or conn.get("sys_name") or "").strip()
+
     if best_height <= 0:
         return "", "", None
     return best_connector, best_mode, int(best_height)
@@ -129,6 +243,19 @@ def _ffmpeg_hwaccels() -> list[str]:
     return out
 
 
+def _ffmpeg_decoders() -> set[str]:
+    p = _run(["ffmpeg", "-hide_banner", "-decoders"], timeout=2.5)
+    if p.returncode != 0:
+        return set()
+    txt = "\n".join([p.stdout or "", p.stderr or ""])
+    out: set[str] = set()
+    for ln in txt.splitlines():
+        m = _FFMPEG_DECODER_LINE_RE.match(ln)
+        if m:
+            out.add(m.group(1).strip().lower())
+    return out
+
+
 def _mpv_av1_decode_paths() -> list[str]:
     p = _run(["mpv", "--hwdec=help"], timeout=2.5)
     txt = "\n".join([p.stdout or "", p.stderr or ""])
@@ -144,12 +271,241 @@ def _mpv_av1_decode_paths() -> list[str]:
     return out
 
 
-def _decode_profile(arch: str, has_dri: bool, hwaccels: list[str]) -> str:
+def _parse_vainfo_driver(txt: str) -> str:
+    for raw in txt.splitlines():
+        line = raw.strip()
+        low = line.lower()
+        if "driver version:" not in low:
+            continue
+        summary = line.split(":", 1)[1].strip() if ":" in line else line
+        # Handle "vainfo: Driver version: ..." where the first ":" is after "vainfo".
+        idx = low.find("driver version:")
+        if idx >= 0:
+            summary = line[idx + len("driver version:") :].strip()
+        low_summary = summary.lower()
+        if "ihd" in low_summary:
+            return "iHD"
+        if "i965" in low_summary:
+            return "i965"
+        if "radeonsi" in low_summary or "mesa gallium" in low_summary:
+            return "radeonsi"
+        if summary:
+            return summary
+    return ""
+
+
+def _dri_driver_so_names(lib_root: Path | None = None) -> set[str]:
+    root = lib_root if lib_root is not None else _DRI_LIB_ROOT
+    names: set[str] = set()
+    try:
+        if not root.is_dir():
+            return names
+        for pattern in ("*/dri/*.so", "dri/*.so"):
+            for path in root.glob(pattern):
+                names.add(path.name)
+    except Exception:
+        return names
+    return names
+
+
+def _probe_vainfo(
+    render_node: str,
+    *,
+    gpu_vendor: str = "",
+    dri_lib_root: Path | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "usable": False,
+        "driver": "",
+        "av1": False,
+        "hevc_10bit": False,
+        "vp9": False,
+    }
+    if not (render_node or "").strip():
+        return result
+
+    p = _run(["vainfo", "--display", "drm", "--device", render_node], timeout=2.5)
+    txt = "\n".join([p.stdout or "", p.stderr or ""])
+    if p.returncode == 0 and "VAEntrypointVLD" in txt:
+        lines = txt.splitlines()
+        result["usable"] = True
+        result["driver"] = _parse_vainfo_driver(txt)
+        result["av1"] = any("VAProfileAV1" in ln and "VAEntrypointVLD" in ln for ln in lines)
+        result["hevc_10bit"] = any(
+            "VAProfileHEVCMain10" in ln and "VAEntrypointVLD" in ln for ln in lines
+        )
+        result["vp9"] = any("VAProfileVP9" in ln and "VAEntrypointVLD" in ln for ln in lines)
+        return result
+
+    missing = p.returncode == 127 or "not found" in (p.stderr or "").lower()
+    if not missing:
+        return result
+
+    so_names = _dri_driver_so_names(dri_lib_root)
+    vendor = (gpu_vendor or "").strip().lower()
+    if vendor in ("intel", ""):
+        if "iHD_drv_video.so" in so_names:
+            return {
+                "usable": True,
+                "driver": "iHD",
+                "av1": False,
+                "hevc_10bit": True,
+                "vp9": False,
+            }
+        if "i965_drv_video.so" in so_names:
+            return {
+                "usable": True,
+                "driver": "i965",
+                "av1": False,
+                "hevc_10bit": False,
+                "vp9": False,
+            }
+        if vendor == "intel":
+            return result
+    if vendor in ("amd", ""):
+        if "radeonsi_drv_video.so" in so_names:
+            return {
+                "usable": True,
+                "driver": "radeonsi",
+                "av1": False,
+                "hevc_10bit": True,
+                "vp9": False,
+            }
+    return result
+
+
+def _has_libvpl(lib_root: Path | None = None) -> bool:
+    root = lib_root if lib_root is not None else _DRI_LIB_ROOT
+    try:
+        if not root.is_dir():
+            return False
+        for pattern in ("*/libvpl.so*", "libvpl.so*", "*/libmfx*.so*", "libmfx*.so*"):
+            if any(root.glob(pattern)):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _has_vulkan_icd(gpu_vendor: str, icd_dirs: tuple[Path, ...] | None = None) -> bool:
+    vendor = (gpu_vendor or "").strip().lower()
+    if vendor not in ("intel", "amd", "nvidia"):
+        return False
+    tokens = {
+        "intel": ("intel", "anv"),
+        "amd": ("radeon", "amd"),
+        "nvidia": ("nvidia",),
+    }[vendor]
+    for directory in icd_dirs or _VULKAN_ICD_DIRS:
+        try:
+            if not directory.is_dir():
+                continue
+            for entry in directory.glob("*.json"):
+                low = entry.name.lower()
+                if "lvp" in low or "swiftshader" in low:
+                    continue
+                if any(tok in low for tok in tokens):
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _filter_hwaccels(
+    raw_hwaccels: list[str],
+    *,
+    decoders: set[str],
+    topology: dict[str, Any],
+    vainfo: dict[str, Any],
+    has_dri: bool,
+) -> list[str]:
+    is_virtual_only = bool(topology.get("is_virtual_only"))
+    has_nvidia_runtime = bool(topology.get("has_nvidia_runtime"))
+    has_v4l2m2m_decode = bool(topology.get("has_v4l2m2m_decode"))
+    gpu_vendor = str(topology.get("gpu_vendor") or "").strip().lower()
+
+    if is_virtual_only and not has_nvidia_runtime and not has_v4l2m2m_decode:
+        return []
+
+    filtered: list[str] = []
+    for raw in raw_hwaccels:
+        accel = str(raw or "").strip().lower()
+        if not accel or accel in filtered:
+            continue
+        if accel == "opencl":
+            continue
+        if accel in ("cuda", "vdpau"):
+            if has_nvidia_runtime:
+                filtered.append(accel)
+            continue
+        if accel == "qsv":
+            if (
+                gpu_vendor == "intel"
+                and bool(vainfo.get("usable"))
+                and (str(vainfo.get("driver") or "") == "iHD" or _has_libvpl())
+            ):
+                filtered.append(accel)
+            continue
+        if accel == "vaapi":
+            if bool(vainfo.get("usable")):
+                filtered.append(accel)
+            continue
+        if accel == "drm":
+            if has_dri and not is_virtual_only:
+                filtered.append(accel)
+            continue
+        if accel == "vulkan":
+            if (
+                has_dri
+                and not is_virtual_only
+                and gpu_vendor in ("intel", "amd", "nvidia")
+                and _has_vulkan_icd(gpu_vendor)
+            ):
+                filtered.append(accel)
+            continue
+        if accel == "v4l2m2m":
+            if has_v4l2m2m_decode and ("h264_v4l2m2m" in decoders or not decoders):
+                filtered.append(accel)
+            continue
+        filtered.append(accel)
+
+    if (
+        has_v4l2m2m_decode
+        and ("h264_v4l2m2m" in decoders or not decoders)
+        and "v4l2m2m" not in filtered
+    ):
+        filtered.append("v4l2m2m")
+
+    return filtered
+
+
+def _decode_profile(
+    arch: str,
+    has_dri: bool,
+    hwaccels: list[str],
+    *,
+    gpu_vendor: str = "",
+) -> str:
     machine = (arch or "").lower()
     accel = {a.lower() for a in hwaccels}
+    vendor = (gpu_vendor or "").strip().lower()
     if machine in ("aarch64", "arm64"):
         return "arm_safe"
     if not has_dri:
+        return "software"
+    if vendor == "virtual":
+        return "software"
+    if vendor == "nvidia":
+        if "cuda" in accel:
+            return "nvidia_cuda"
+        if "vulkan" in accel:
+            return "vulkan_generic"
+        return "software"
+    if vendor == "amd":
+        if "vaapi" in accel:
+            return "vaapi_generic"
+        if "vulkan" in accel:
+            return "vulkan_generic"
         return "software"
     if machine in ("x86_64", "amd64") and "qsv" in accel:
         return "intel_amd64_qsv"
@@ -165,48 +521,13 @@ def _decode_profile(arch: str, has_dri: bool, hwaccels: list[str]) -> str:
 
 
 def _host_model() -> str:
-    for candidate in (Path("/proc/device-tree/model"), Path("/sys/firmware/devicetree/base/model")):
-        try:
-            if candidate.is_file():
-                txt = (
-                    candidate.read_text(encoding="utf-8", errors="ignore")
-                    .replace("\x00", "")
-                    .strip()
-                )
-                if txt:
-                    return txt
-        except Exception:
-            continue
-    try:
-        cpuinfo = Path("/proc/cpuinfo")
-        if cpuinfo.is_file():
-            for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.lower().startswith("model") and ":" in line:
-                    val = line.split(":", 1)[1].strip()
-                    if val:
-                        return val
-    except Exception:
-        pass
-    return ""
+    return host_topology.host_model()
 
 
 def _pi_generation(model: str | None = None) -> int | None:
     raw = (os.getenv("RELAYTV_PI_GENERATION") or "").strip()
-    if raw in ("3", "4", "5"):
-        try:
-            return int(raw)
-        except Exception:
-            pass
-    text = (model if model is not None else _host_model()).lower()
-    if "raspberry pi 5" in text:
-        return 5
-    if any(k in text for k in ("raspberry pi 4", "compute module 4", "pi 400")):
-        return 4
-    if any(k in text for k in ("raspberry pi 3", "zero 2")):
-        return 3
-    if "raspberry pi" in text:
-        return 4
-    return None
+    target_model = model if model is not None else _host_model()
+    return host_topology.pi_generation(target_model, override=raw or None)
 
 
 def _av1_allowed(arch: str, av1_paths: list[str], *, model: str | None = None) -> bool:
@@ -222,31 +543,104 @@ def _av1_allowed(arch: str, av1_paths: list[str], *, model: str | None = None) -
     return bool(av1_paths)
 
 
+def _runtime_av1_decode_paths(
+    *,
+    topology: dict[str, Any],
+    vainfo: dict[str, Any],
+    decoders: set[str],
+) -> list[str]:
+    out: list[str] = []
+    if bool(topology.get("has_nvidia_runtime")) and "av1_cuvid" in decoders:
+        mpv_av1 = _mpv_av1_decode_paths()
+        if "nvdec" in mpv_av1 or not mpv_av1:
+            out.append("nvdec")
+    if bool(vainfo.get("usable")) and bool(vainfo.get("av1")):
+        out.append("vaapi")
+    if "libdav1d" in decoders:
+        out.append("libdav1d")
+    return out
+
+
+def _cache_key() -> tuple[Any, ...]:
+    return (
+        _configured_drm_connector(),
+        (os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT") or "").strip(),
+        (os.getenv("RELAYTV_VIDEO_PROFILE_ALLOW_AV1") or "").strip(),
+        (os.getenv("RELAYTV_PI_GENERATION") or "").strip(),
+        host_topology.hardware_hotplug_fingerprint(),
+        id(_run),
+        id(devices.list_drm_connectors),
+        id(host_topology.probe_gpu_topology),
+        id(host_topology.host_model),
+        id(_display_active_mode_from_sysfs),
+        id(_probe_vainfo),
+        id(_build_profile),
+    )
+
+
 def _build_profile() -> dict[str, Any]:
     arch = (platform.machine() or "").strip() or "unknown"
-    has_dri = os.path.exists("/dev/dri")
-    has_render_node = os.path.exists("/dev/dri/renderD128")
+    topology = host_topology.probe_gpu_topology()
+    gpu_vendor = str(topology.get("gpu_vendor") or "").strip().lower()
+    is_virtual_only = bool(topology.get("is_virtual_only"))
+    render_nodes = list(topology.get("render_nodes") or [])
+    has_render_node = bool(render_nodes)
+    has_dri = os.path.exists("/dev/dri") or has_render_node
+    render_node = render_nodes[0] if render_nodes else ""
+
     connectors = devices.list_drm_connectors()
-    conn_name, preferred_mode, detected_cap = _display_cap_from_drm(connectors)
+    configured_connector = _configured_drm_connector()
+    conn_name, preferred_mode, detected_cap = _display_cap_from_drm(
+        connectors, preferred_connector=configured_connector
+    )
     active_mode, active_cap = _display_active_mode_from_sysfs()
     conn_mode = preferred_mode
     env_cap = (os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT") or "").strip()
-    display_cap_height = detected_cap
-    display_cap_source = "drm"
-    if active_cap is not None:
+
+    if detected_cap is not None:
+        display_cap_height: int | None = int(detected_cap)
+        display_cap_source = "drm"
+    elif active_cap is not None:
         conn_mode = _normalize_mode_string(active_mode)
         display_cap_height = int(active_cap)
         display_cap_source = "active_mode"
+    else:
+        display_cap_height = None
+        display_cap_source = "unknown"
+
     if env_cap:
         try:
             display_cap_height = max(1, int(env_cap))
             display_cap_source = "env"
         except Exception:
-            display_cap_source = "active_mode" if active_cap is not None else "drm"
-    if display_cap_height is None:
-        display_cap_source = "unknown"
-    hwaccels = _ffmpeg_hwaccels()
-    av1_paths = _mpv_av1_decode_paths()
+            pass
+
+    raw_hwaccels = _ffmpeg_hwaccels()
+    decoders = _ffmpeg_decoders()
+    if render_node and not is_virtual_only and gpu_vendor in ("intel", "amd", ""):
+        vainfo = _probe_vainfo(render_node, gpu_vendor=gpu_vendor)
+    else:
+        vainfo = {
+            "usable": False,
+            "driver": "",
+            "av1": False,
+            "hevc_10bit": False,
+            "vp9": False,
+        }
+
+    hwaccels = _filter_hwaccels(
+        raw_hwaccels,
+        decoders=decoders,
+        topology=topology,
+        vainfo=vainfo,
+        has_dri=has_dri,
+    )
+    av1_paths = _runtime_av1_decode_paths(
+        topology=topology,
+        vainfo=vainfo,
+        decoders=decoders,
+    )
+    av1_hwdec = any(p in _AV1_HWDEC_METHODS for p in av1_paths)
     model = _host_model()
     pi_gen = _pi_generation(model)
     profile = {
@@ -261,32 +655,73 @@ def _build_profile() -> dict[str, Any]:
         "display_active_mode": _normalize_mode_string(active_mode),
         "display_cap_height": display_cap_height,
         "display_cap_source": display_cap_source,
-        "decode_profile": _decode_profile(arch, has_dri, hwaccels),
+        "decode_profile": _decode_profile(arch, has_dri, hwaccels, gpu_vendor=gpu_vendor),
         "av1_decode_paths": av1_paths,
+        "av1_hwdec": bool(av1_hwdec),
         "av1_allowed": _av1_allowed(arch, av1_paths, model=model),
         "pi_generation": pi_gen,
+        "gpu_vendor": gpu_vendor,
+        "gpu_devices": list(topology.get("gpu_devices") or []),
+        "v4l2_decoders": list(topology.get("v4l2_decoders") or []),
+        "vaapi_driver": str(vainfo.get("driver") or ""),
+        "vaapi_hevc_10bit": bool(vainfo.get("hevc_10bit")),
     }
     return profile
 
 
+def _get_or_refresh(*, force_refresh: bool) -> dict[str, Any]:
+    global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE, _REFRESH_IN_PROGRESS, _REFRESH_GENERATION
+    ttl = _cache_ttl_sec()
+    key = _cache_key()
+    now = time.monotonic()
+
+    with _REFRESH_COND:
+        if (
+            not force_refresh
+            and ttl > 0.0
+            and _CACHE_PROFILE is not None
+            and _CACHE_KEY == key
+            and (now - _CACHE_TS) <= ttl
+        ):
+            return copy.deepcopy(_CACHE_PROFILE)
+
+        if _REFRESH_IN_PROGRESS:
+            target_gen = _REFRESH_GENERATION
+            while _REFRESH_IN_PROGRESS and _REFRESH_GENERATION == target_gen:
+                _REFRESH_COND.wait()
+            if not force_refresh and _CACHE_PROFILE is not None and _CACHE_KEY == key:
+                return copy.deepcopy(_CACHE_PROFILE)
+
+        while _REFRESH_IN_PROGRESS:
+            _REFRESH_COND.wait()
+        _REFRESH_IN_PROGRESS = True
+
+    try:
+        build_key = _cache_key()
+        profile = _build_profile()
+    except Exception:
+        with _REFRESH_COND:
+            _REFRESH_IN_PROGRESS = False
+            _REFRESH_GENERATION += 1
+            _REFRESH_COND.notify_all()
+        raise
+
+    with _REFRESH_COND:
+        _CACHE_PROFILE = copy.deepcopy(profile)
+        _CACHE_KEY = build_key
+        _CACHE_TS = time.monotonic()
+        _REFRESH_IN_PROGRESS = False
+        _REFRESH_GENERATION += 1
+        _REFRESH_COND.notify_all()
+    return copy.deepcopy(profile)
+
+
 def refresh_profile() -> dict[str, Any]:
-    global _CACHE_TS, _CACHE_PROFILE
-    profile = _build_profile()
-    with _CACHE_LOCK:
-        _CACHE_PROFILE = dict(profile)
-        _CACHE_TS = time.time()
-    return profile
+    return _get_or_refresh(force_refresh=True)
 
 
 def get_profile(*, force_refresh: bool = False) -> dict[str, Any]:
-    global _CACHE_TS, _CACHE_PROFILE
-    ttl = _cache_ttl_sec()
-    with _CACHE_LOCK:
-        cached = dict(_CACHE_PROFILE) if isinstance(_CACHE_PROFILE, dict) else None
-        cached_ts = float(_CACHE_TS or 0.0)
-    if not force_refresh and cached is not None and (time.time() - cached_ts) <= ttl:
-        return cached
-    return refresh_profile()
+    return _get_or_refresh(force_refresh=force_refresh)
 
 
 def warm_profile() -> None:

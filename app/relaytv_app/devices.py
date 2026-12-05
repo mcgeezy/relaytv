@@ -1,8 +1,99 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import copy
 import os
 import re
+import shutil
 import subprocess
+import threading
+import time
 from typing import Any
+
+from . import host_topology
+
+_DISCOVER_CACHE_TTL_SEC = 60.0
+_MPV_AUDIO_CACHE_TTL_SEC = 60.0
+_CEC_CACHE_TTL_SEC = 300.0
+
+
+class _SingleFlightCache:
+    """Thread-safe TTL + key-aware single-flight cache for hardware probes."""
+
+    def __init__(self, ttl_sec: float) -> None:
+        self._ttl_sec = float(ttl_sec)
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._ts = 0.0
+        self._key: Any = None
+        self._has_value = False
+        self._value: Any = None
+        self._in_flight = False
+        self._generation = 0
+
+    def invalidate(self) -> None:
+        with self._cond:
+            self._ts = 0.0
+            self._key = None
+            self._has_value = False
+            self._value = None
+
+    def get_or_compute(self, key_fn, compute_fn, *, force_refresh: bool = False):
+        key = key_fn()
+        now = time.monotonic()
+        with self._cond:
+            if (
+                not force_refresh
+                and self._ttl_sec > 0.0
+                and self._has_value
+                and self._key == key
+                and (now - self._ts) <= self._ttl_sec
+            ):
+                return copy.deepcopy(self._value)
+
+            if self._in_flight:
+                target_gen = self._generation
+                while self._in_flight and self._generation == target_gen:
+                    self._cond.wait()
+                if not force_refresh and self._has_value and self._key == key:
+                    return copy.deepcopy(self._value)
+
+            while self._in_flight:
+                self._cond.wait()
+            self._in_flight = True
+
+        try:
+            build_key = key_fn()
+            value = compute_fn()
+        except Exception:
+            with self._cond:
+                self._in_flight = False
+                self._generation += 1
+                self._cond.notify_all()
+            raise
+
+        with self._cond:
+            self._value = copy.deepcopy(value)
+            self._key = build_key
+            self._ts = time.monotonic()
+            self._has_value = True
+            self._in_flight = False
+            self._generation += 1
+            self._cond.notify_all()
+        return copy.deepcopy(value)
+
+
+_DISCOVER_CACHE = _SingleFlightCache(_DISCOVER_CACHE_TTL_SEC)
+_MPV_AUDIO_CACHE = _SingleFlightCache(_MPV_AUDIO_CACHE_TTL_SEC)
+_CEC_CACHE = _SingleFlightCache(_CEC_CACHE_TTL_SEC)
+
+
+def invalidate_cache() -> None:
+    _DISCOVER_CACHE.invalidate()
+    _MPV_AUDIO_CACHE.invalidate()
+    _CEC_CACHE.invalidate()
+
+
+def reset_cache_for_tests() -> None:
+    invalidate_cache()
 
 
 def _connector_index(connector: str) -> int | None:
@@ -32,17 +123,16 @@ def _read_modes(path: str) -> list[str]:
         return []
 
 
-def list_drm_connectors() -> list[dict[str, Any]]:
-    """Return HDMI/DP connectors with connection status (best-effort)."""
+def list_drm_connectors(*, base: str = "/sys/class/drm") -> list[dict[str, Any]]:
+    """Return display connectors with connection status (best-effort)."""
     out: list[dict[str, Any]] = []
-    base = "/sys/class/drm"
     try:
         entries = os.listdir(base)
     except Exception:
         return out
 
-    # Typical names: card0-HDMI-A-1, card1-DP-1, card0-eDP-1, etc.
-    pat = re.compile(r"^card\d+-(HDMI|DP|eDP)-.*")
+    # Typical names: card0-HDMI-A-1, card1-DP-1, card0-eDP-1, card0-DSI-1, card0-LVDS-1, card0-DVI-D-1
+    pat = re.compile(r"^card\d+-(HDMI|DP|DisplayPort|eDP|DSI|LVDS|DVI)-.*")
     for name in sorted(entries):
         if not pat.match(name):
             continue
@@ -71,8 +161,10 @@ def list_cec_devices() -> list[str]:
     return devs
 
 
-def cec_client_probe() -> dict[str, Any]:
-    out = {"cec_client_available": False, "adapters_reported": [], "raw": ""}
+def _cec_client_probe_uncached() -> dict[str, Any]:
+    out: dict[str, Any] = {"cec_client_available": False, "adapters_reported": [], "raw": ""}
+    if not list_cec_devices() and shutil.which("cec-client") is None:
+        return out
     try:
         p = subprocess.run(["cec-client", "-l"], text=True, capture_output=True, timeout=3)
     except FileNotFoundError:
@@ -90,6 +182,19 @@ def cec_client_probe() -> dict[str, Any]:
             adapters.append(ln.strip())
     out["adapters_reported"] = adapters[:20]
     return out
+
+
+def cec_client_probe(*, force_refresh: bool = False) -> dict[str, Any]:
+    return _CEC_CACHE.get_or_compute(
+        lambda: (
+            id(subprocess.run),
+            id(list_cec_devices),
+            id(shutil.which),
+            tuple(list_cec_devices()),
+        ),
+        _cec_client_probe_uncached,
+        force_refresh=force_refresh,
+    )
 
 
 def _alsa_device_sort_key(d: dict[str, str]) -> tuple[int, str]:
@@ -634,6 +739,18 @@ def _disambiguate_labels(devices: list[dict[str, str]]) -> list[dict[str, str]]:
     return devices
 
 
+def _cached_mpv_audio_devices(*, force_refresh: bool = False) -> list[tuple[str, str]]:
+    return _MPV_AUDIO_CACHE.get_or_compute(
+        lambda: (
+            id(_probe_mpv_audio_devices),
+            id(subprocess.run),
+            host_topology.hardware_hotplug_fingerprint(),
+        ),
+        _probe_mpv_audio_devices,
+        force_refresh=force_refresh,
+    )
+
+
 def list_audio_devices(
     drm_connectors: list[dict[str, Any]] | None = None,
     *,
@@ -642,7 +759,7 @@ def list_audio_devices(
 ) -> list[dict[str, str]]:
     """Return curated, viable playback outputs with human-readable labels."""
     connectors = drm_connectors if drm_connectors is not None else list_drm_connectors()
-    probed = _probe_mpv_audio_devices() if mpv_entries is None else mpv_entries
+    probed = _cached_mpv_audio_devices() if mpv_entries is None else mpv_entries
     if probed:
         return _curate_audio_devices(probed, drm_connectors=connectors)
     # Fallback to `aplay -L` if mpv probe is unavailable
@@ -671,7 +788,7 @@ def detect_audio_device(
     selected, or "" when PipeWire/PulseAudio is active or no HDMI sink is
     confirmed so mpv uses its system default ('auto').
     """
-    probed = _probe_mpv_audio_devices() if mpv_entries is None else mpv_entries
+    probed = _cached_mpv_audio_devices() if mpv_entries is None else mpv_entries
     connectors = drm_connectors if drm_connectors is not None else list_drm_connectors()
     viable_sound_server = _select_viable_sound_server_sinks(probed)
     if viable_sound_server:
@@ -787,17 +904,48 @@ def detect_audio_device(
     return ""
 
 
-def discover() -> dict:
+def _video_profile_fn_id() -> int:
+    try:
+        from . import video_profile
+
+        return id(video_profile.get_profile)
+    except Exception:
+        return 0
+
+
+def _discover_cache_key() -> tuple[Any, ...]:
+    return (
+        id(_probe_mpv_audio_devices),
+        id(list_alsa_devices),
+        id(list_drm_connectors),
+        id(cec_client_probe),
+        id(list_cec_devices),
+        id(subprocess.run),
+        _video_profile_fn_id(),
+        os.getenv("DISPLAY") or "",
+        host_topology.hardware_hotplug_fingerprint(),
+    )
+
+
+def _discover_uncached(*, force_refresh: bool = False) -> dict[str, Any]:
+    if force_refresh:
+        _CEC_CACHE.invalidate()
     cec_probe = cec_client_probe()
     profile: dict[str, Any] = {}
     try:
         from . import video_profile
 
-        profile = video_profile.get_profile()
+        if force_refresh:
+            try:
+                profile = video_profile.get_profile(force_refresh=True)
+            except TypeError:
+                profile = video_profile.get_profile()
+        else:
+            profile = video_profile.get_profile()
     except Exception:
         profile = {}
     drm_connectors = list_drm_connectors()
-    mpv_entries = _probe_mpv_audio_devices()
+    mpv_entries = _cached_mpv_audio_devices(force_refresh=force_refresh)
     alsa_devices = list_alsa_devices()
     return {
         "drm_connectors": drm_connectors,
@@ -820,3 +968,11 @@ def discover() -> dict:
         "display": os.getenv("DISPLAY") or "",
         "video_profile": profile,
     }
+
+
+def discover(*, force_refresh: bool = False) -> dict:
+    return _DISCOVER_CACHE.get_or_compute(
+        _discover_cache_key,
+        lambda: _discover_uncached(force_refresh=force_refresh),
+        force_refresh=force_refresh,
+    )

@@ -16,10 +16,12 @@ reset and is not user-editable. ``RELAYTV_DEVICE_ID`` lets an operator pin it
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import socket
 import tempfile
 import threading
+import time
 import uuid
 
 from . import config, state
@@ -31,6 +33,18 @@ DEVICE_ID_FILE = "device_id"
 
 _LOCK = threading.Lock()
 _CACHED_ID = ""
+_IPV4_CACHE_TTL_SEC = 15.0
+_CACHED_IPV4 = ""
+_CACHED_IPV4_TS = 0.0
+_CACHED_IPV4_KEY: tuple[int, ...] | None = None
+_FIB_TRIE_PATH = Path("/proc/net/fib_trie")
+_FIB_TRIE_IPV4_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})\s*$")
+_UDP_PROBE_TARGETS: tuple[tuple[str, int], ...] = (
+    ("8.8.8.8", 80),
+    ("192.168.0.1", 80),
+    ("10.0.0.1", 80),
+    ("172.16.0.1", 80),
+)
 _INVALID_ID_CHARS = re.compile(r"[^A-Za-z0-9._:-]")
 
 logger = get_logger("device_identity")
@@ -111,9 +125,12 @@ def device_id() -> str:
 
 
 def reset_cache_for_tests() -> None:
-    global _CACHED_ID
+    global _CACHED_ID, _CACHED_IPV4, _CACHED_IPV4_TS, _CACHED_IPV4_KEY
     with _LOCK:
         _CACHED_ID = ""
+        _CACHED_IPV4 = ""
+        _CACHED_IPV4_TS = 0.0
+        _CACHED_IPV4_KEY = None
 
 
 def device_name() -> str:
@@ -128,30 +145,114 @@ def device_name() -> str:
     return name[:80].strip() or "RelayTV"
 
 
+def _is_usable_ipv4(ip: str, *, allow_link_local: bool = False) -> bool:
+    addr = str(ip or "").strip()
+    if not addr or addr == "0.0.0.0" or addr.startswith("127."):
+        return False
+    if not allow_link_local and addr.startswith("169.254."):
+        return False
+    try:
+        socket.inet_aton(addr)
+    except OSError:
+        return False
+    return "." in addr
+
+
+def _ipv4_from_fib_trie(path: Path | None = None) -> list[str]:
+    target = path if path is not None else _FIB_TRIE_PATH
+    out: list[str] = []
+    seen: set[str] = set()
+    try:
+        if not target.is_file():
+            return out
+        prev_ip = ""
+        for raw in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "/32 host LOCAL" in raw and prev_ip:
+                if prev_ip not in seen:
+                    seen.add(prev_ip)
+                    out.append(prev_ip)
+                continue
+            match = _FIB_TRIE_IPV4_RE.search(raw)
+            prev_ip = match.group(1) if match else ""
+    except Exception:
+        return out
+    return out
+
+
+def _resolve_local_ipv4() -> str:
+    link_local_fallback = ""
+
+    for target in _UDP_PROBE_TARGETS:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(target)
+            ip = str(sock.getsockname()[0] or "").strip()
+            if _is_usable_ipv4(ip):
+                return ip
+            if not link_local_fallback and _is_usable_ipv4(ip, allow_link_local=True):
+                link_local_fallback = ip
+        except OSError:
+            continue
+        except Exception:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        for info in infos:
+            sockaddr = info[4] if len(info) > 4 else ()
+            ip = str(sockaddr[0] if sockaddr else "").strip()
+            if _is_usable_ipv4(ip):
+                return ip
+            if not link_local_fallback and _is_usable_ipv4(ip, allow_link_local=True):
+                link_local_fallback = ip
+    except Exception:
+        pass
+
+    for ip in _ipv4_from_fib_trie():
+        if _is_usable_ipv4(ip):
+            return ip
+        if not link_local_fallback and _is_usable_ipv4(ip, allow_link_local=True):
+            link_local_fallback = ip
+
+    return link_local_fallback or "127.0.0.1"
+
+
 def local_ipv4() -> str:
     """Best-effort LAN address other devices on the network can reach."""
     host_override = env_str("RELAYTV_MDNS_HOST", "").strip()
     if host_override:
         return host_override
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    except Exception:
-        return "127.0.0.1"
-    try:
-        sock.connect(("8.8.8.8", 80))
-        return sock.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
-    finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
+    global _CACHED_IPV4, _CACHED_IPV4_TS, _CACHED_IPV4_KEY
+    key = (id(socket.socket), id(socket.getaddrinfo), id(socket.gethostname), id(_FIB_TRIE_PATH))
+    now = time.monotonic()
+    with _LOCK:
+        if (
+            _CACHED_IPV4
+            and _CACHED_IPV4_KEY == key
+            and (now - _CACHED_IPV4_TS) <= _IPV4_CACHE_TTL_SEC
+        ):
+            return _CACHED_IPV4
+    resolved = _resolve_local_ipv4()
+    with _LOCK:
+        _CACHED_IPV4 = resolved
+        _CACHED_IPV4_TS = time.monotonic()
+        _CACHED_IPV4_KEY = key
+    return resolved
 
 
 def local_base_url() -> str:
     """Return the base URL a peer should use to reach this device."""
-    return f"http://{local_ipv4()}:{config.server_port()}"
+    host = local_ipv4()
+    if ":" in host and not host.startswith("["):
+        return f"http://[{host}]:{config.server_port()}"
+    return f"http://{host}:{config.server_port()}"
 
 
 def app_version() -> str:

@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import config
+from . import config, host_topology
 from .debug import configure_logging, get_logger, access_logging_enabled
 from .display_credentials import refresh_display_credentials
 
@@ -127,25 +127,15 @@ def _path_without(env: dict[str, str], drop: str) -> str:
 
 
 def _host_model() -> str:
-    for candidate in (Path("/proc/device-tree/model"), Path("/sys/firmware/devicetree/base/model")):
-        try:
-            if candidate.is_file():
-                return (
-                    candidate.read_text(encoding="utf-8", errors="ignore")
-                    .replace("\x00", "")
-                    .strip()
-                )
-        except Exception:
-            continue
-    return ""
+    return host_topology.host_model()
 
 
 def _host_profile(env: dict[str, str]) -> str:
     explicit = (env.get("RELAYTV_HOST_PROFILE") or "").strip().lower()
     if explicit:
         return explicit
-    model = _host_model().lower()
-    if "raspberry pi" in model:
+    model = _host_model()
+    if host_topology.pi_generation(model) is not None or "raspberry pi" in model.lower():
         return "raspi"
     machine = ""
     try:
