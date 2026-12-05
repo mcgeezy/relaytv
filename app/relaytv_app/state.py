@@ -21,6 +21,8 @@ from .i18n import (
 )
 from .media_identity import build_iptv_sentinel_url, build_plex_sentinel_url
 from .resolver import provider_from_url
+from . import url_boundary
+from . import ytdlp_format_policy
 from .debug import get_logger
 from .state_schema import (
     CURRENT_SCHEMA_VERSIONS as CURRENT_SCHEMA_VERSIONS,
@@ -102,10 +104,9 @@ def _normalize_ytdlp_format(v: str | None) -> str:
         return _default_ytdlp_format()
     if raw == "worst":
         return "worst"
-    if raw in {"360", "480", "720", "1080"}:
-        # Prefer capped non-AV1 split streams with a progressive fallback.
-        # This keeps resolution selections consistent with provider defaults.
-        return f"bestvideo[vcodec!*=av01][height<={raw}][fps<=60]+bestaudio/best[height<={raw}][fps<=60]/best"
+    expanded = ytdlp_format_policy.expand_height_shorthand(raw)
+    if expanded is not None:
+        return expanded
     # Ensure a broad fallback exists so providers with odd format catalogs still play.
     out = s
     if "/best" not in out:
@@ -179,9 +180,21 @@ def _normalize_invidious_base(v: object) -> str:
     if not s:
         return ""
     s = s.rstrip("/")
-    if not re.match(r"^https?://", s, flags=re.IGNORECASE):
+    parsed = url_boundary.parse_url(s)
+    if (
+        parsed is None
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or "@" in parsed.raw_netloc
+        or parsed.query
+        or parsed.fragment
+        or url_boundary.is_forbidden_ip_literal(parsed.hostname)
+    ):
         return ""
-    return s
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
 def _normalize_volume(v, default: float = 100.0) -> float:

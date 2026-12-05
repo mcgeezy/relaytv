@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import json
+import tempfile
 import time
 import urllib.request
 import shutil
 from collections import OrderedDict
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
-from .config import runtime_config
+from .config import env_int, runtime_config
 import platform
 import threading
 from urllib.parse import urlencode
@@ -79,7 +84,7 @@ def _mpv_ytdl_raw_options(args: list[str]) -> str:
         # length-prefixed quoting (%n%value) is the only way to carry a
         # comma, and a bare leading % would be read as a quote marker.
         if value and ("," in value or value.startswith("%")):
-            value = f"%{len(value)}%{value}"
+            value = f"%{len(value.encode('utf-8'))}%{value}"
         options.append(f"{key}={value}")
     return ",".join(options)
 
@@ -157,6 +162,11 @@ def _youtube_error_is_postlive_processing(low_err: str) -> bool:
     return "live stream recording is not available" in low_err
 
 
+def _youtube_error_is_post_live_unplayable(error_text: str) -> bool:
+    """Return True when YouTube reports an ended live stream replay is unplayable."""
+    return _youtube_error_is_postlive_processing(str(error_text or "").lower())
+
+
 def _youtube_error_upcoming_reason(error_text: str) -> str | None:
     """Extract upcoming / premiere timing reason from YouTube extractor error."""
     if not error_text:
@@ -172,6 +182,161 @@ def _youtube_error_upcoming_reason(error_text: str) -> str | None:
             if clean:
                 return clean[0].upper() + clean[1:]
     return None
+
+
+def _youtube_error_is_upcoming(error_text: str) -> bool:
+    """Return True when YouTube reports an unpremiered or upcoming live event."""
+    return _youtube_error_upcoming_reason(error_text) is not None
+
+
+class ResolverCancelledError(Exception):
+    """Raised when an in-flight resolver operation is cancelled."""
+
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+_RESOLVE_EXEC_CONTEXT = threading.local()
+_DEFAULT_POPEN_STDOUT_CAP_BYTES = 4 * 1024 * 1024
+_DEFAULT_POPEN_STDERR_CAP_BYTES = 256 * 1024
+
+
+def _current_should_cancel() -> Callable[[], bool] | None:
+    return getattr(_RESOLVE_EXEC_CONTEXT, "should_cancel", None)
+
+
+def _current_max_stdout_bytes() -> int | None:
+    return getattr(_RESOLVE_EXEC_CONTEXT, "max_stdout_bytes", None)
+
+
+def _check_cancelled(should_cancel: Callable[[], bool] | None = None) -> None:
+    cb = should_cancel if should_cancel is not None else _current_should_cancel()
+    if cb is not None and cb():
+        raise ResolverCancelledError("resolver cancelled")
+
+
+@contextmanager
+def resolve_cancel_scope(
+    should_cancel: Callable[[], bool] | None = None,
+    *,
+    max_stdout_bytes: int | None = None,
+):
+    """Install a thread-local cancellation predicate and/or stdout byte cap.
+
+    Nested scopes compose cancellation predicates (parent OR child) and keep
+    the tighter ``max_stdout_bytes`` cap.
+    """
+    prev_cancel = _current_should_cancel()
+    prev_max = _current_max_stdout_bytes()
+
+    if prev_cancel is None:
+        effective_cancel = should_cancel
+    elif should_cancel is None:
+        effective_cancel = prev_cancel
+    else:
+        effective_cancel = lambda: bool(prev_cancel() or should_cancel())  # noqa: E731
+
+    if prev_max is None:
+        effective_max = max_stdout_bytes
+    elif max_stdout_bytes is None:
+        effective_max = prev_max
+    else:
+        effective_max = min(prev_max, max_stdout_bytes)
+
+    _RESOLVE_EXEC_CONTEXT.should_cancel = effective_cancel
+    _RESOLVE_EXEC_CONTEXT.max_stdout_bytes = effective_max
+    try:
+        yield
+    finally:
+        _RESOLVE_EXEC_CONTEXT.should_cancel = prev_cancel
+        _RESOLVE_EXEC_CONTEXT.max_stdout_bytes = prev_max
+
+
+@contextmanager
+def _replace_resolve_cancel_scope(
+    should_cancel: Callable[[], bool] | None = None,
+    *,
+    max_stdout_bytes: int | None = None,
+):
+    """Replace the thread-local cancellation predicate without composing parent."""
+    prev_cancel = _current_should_cancel()
+    prev_max = _current_max_stdout_bytes()
+
+    if prev_max is None:
+        effective_max = max_stdout_bytes
+    elif max_stdout_bytes is None:
+        effective_max = prev_max
+    else:
+        effective_max = min(prev_max, max_stdout_bytes)
+
+    _RESOLVE_EXEC_CONTEXT.should_cancel = should_cancel
+    _RESOLVE_EXEC_CONTEXT.max_stdout_bytes = effective_max
+    try:
+        yield
+    finally:
+        _RESOLVE_EXEC_CONTEXT.should_cancel = prev_cancel
+        _RESOLVE_EXEC_CONTEXT.max_stdout_bytes = prev_max
+
+
+def _terminate_proc_group(proc: subprocess.Popen) -> None:
+    """Terminate a spawned subprocess and its process group cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.2)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _read_bounded_temp(handle, limit: int) -> str:
+    try:
+        handle.flush()
+        handle.seek(0)
+        raw = handle.read(max(0, int(limit)))
+        return raw.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+_EMPTY_LIVE_STATUS_TOKENS = frozenset({"", "na", "n/a", "none", "null"})
+
+
+def _normalize_live_status(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    return "" if val in _EMPTY_LIVE_STATUS_TOKENS else val
+
+
+def _read_bounded_json(resp, *, max_bytes: int) -> Any:
+    """Read and parse a JSON HTTP response while enforcing a hard byte cap."""
+    try:
+        raw = resp.read(max_bytes + 1)
+    except TypeError:
+        raw = resp.read()
+    if isinstance(raw, str):
+        raw_bytes = raw.encode("utf-8", "replace")
+    else:
+        raw_bytes = bytes(raw or b"")
+    if len(raw_bytes) > max_bytes:
+        raise ValueError("response too large")
+    return json.loads(raw_bytes.decode("utf-8", "replace"))
 
 
 # Compact resolver runtime telemetry for /status and /runtime/capabilities.
@@ -399,19 +564,108 @@ def provider_from_url(u: str) -> str:
 def run(
     argv: list[str], check: bool = True, timeout: int | None = None
 ) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(argv, text=True, capture_output=True, check=check, timeout=timeout)
-    except FileNotFoundError as e:
-        # Test/host environments may not have yt-dlp installed.
-        # Return a failed process so callers can use normal fallback logic.
-        return subprocess.CompletedProcess(argv, 127, "", str(e))
-    except subprocess.TimeoutExpired as e:
-        # Title/metadata lookups should degrade to fallback behavior rather than
-        # surfacing an exception through request handlers.
-        stdout = e.stdout if isinstance(e.stdout, str) else ""
-        stderr = e.stderr if isinstance(e.stderr, str) else ""
-        detail = stderr or f"Command timed out after {timeout}s"
-        return subprocess.CompletedProcess(argv, 124, stdout, detail)
+    should_cancel = _current_should_cancel()
+    max_stdout_bytes = _current_max_stdout_bytes()
+
+    if should_cancel is None and max_stdout_bytes is None:
+        try:
+            return subprocess.run(
+                argv, text=True, capture_output=True, check=check, timeout=timeout
+            )
+        except FileNotFoundError as e:
+            # Test/host environments may not have yt-dlp installed.
+            # Return a failed process so callers can use normal fallback logic.
+            return subprocess.CompletedProcess(argv, 127, "", str(e))
+        except subprocess.TimeoutExpired as e:
+            # Title/metadata lookups should degrade to fallback behavior rather than
+            # surfacing an exception through request handlers.
+            stdout = e.stdout if isinstance(e.stdout, str) else ""
+            stderr = e.stderr if isinstance(e.stderr, str) else ""
+            detail = stderr or f"Command timed out after {timeout}s"
+            return subprocess.CompletedProcess(argv, 124, stdout, detail)
+
+    if should_cancel is not None and should_cancel():
+        raise ResolverCancelledError("resolver cancelled")
+
+    # Preserve tests that monkeypatch resolver.subprocess.run directly.
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN and subprocess.Popen is _ORIG_SUBPROCESS_POPEN:
+        try:
+            res = subprocess.run(argv, text=True, capture_output=True, check=check, timeout=timeout)
+        except FileNotFoundError as e:
+            return subprocess.CompletedProcess(argv, 127, "", str(e))
+        except subprocess.TimeoutExpired as e:
+            stdout = e.stdout if isinstance(e.stdout, str) else ""
+            stderr = e.stderr if isinstance(e.stderr, str) else ""
+            detail = stderr or f"Command timed out after {timeout}s"
+            return subprocess.CompletedProcess(argv, 124, stdout, detail)
+        if should_cancel is not None and should_cancel():
+            raise ResolverCancelledError("resolver cancelled")
+        if max_stdout_bytes is not None:
+            raw_out = res.stdout if isinstance(res.stdout, str) else ""
+            if len(raw_out.encode("utf-8", "replace")) > max_stdout_bytes:
+                return subprocess.CompletedProcess(
+                    argv, 125, "", f"Command output exceeded {max_stdout_bytes} bytes"
+                )
+        return res
+
+    stdout_cap = (
+        max_stdout_bytes if max_stdout_bytes is not None else _DEFAULT_POPEN_STDOUT_CAP_BYTES
+    )
+    proc_deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+
+    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
+            )
+        except FileNotFoundError as e:
+            return subprocess.CompletedProcess(argv, 127, "", str(e))
+
+        rc: int | None = None
+        try:
+            while True:
+                rc = proc.poll()
+                if should_cancel is not None and should_cancel():
+                    _terminate_proc_group(proc)
+                    raise ResolverCancelledError("resolver cancelled")
+                if max_stdout_bytes is not None:
+                    try:
+                        out_size = os.fstat(out_f.fileno()).st_size
+                    except OSError:
+                        out_size = 0
+                    if out_size > max_stdout_bytes:
+                        _terminate_proc_group(proc)
+                        return subprocess.CompletedProcess(
+                            argv,
+                            125,
+                            "",
+                            f"Command output exceeded {max_stdout_bytes} bytes",
+                        )
+                if rc is not None:
+                    break
+                if proc_deadline is not None and time.monotonic() >= proc_deadline:
+                    _terminate_proc_group(proc)
+                    stdout_text = _read_bounded_temp(out_f, stdout_cap)
+                    stderr_text = _read_bounded_temp(err_f, _DEFAULT_POPEN_STDERR_CAP_BYTES)
+                    detail = stderr_text or f"Command timed out after {timeout}s"
+                    return subprocess.CompletedProcess(argv, 124, stdout_text, detail)
+                time.sleep(0.03)
+        except BaseException:
+            _terminate_proc_group(proc)
+            raise
+
+        if should_cancel is not None and should_cancel():
+            raise ResolverCancelledError("resolver cancelled")
+        stdout_text = _read_bounded_temp(out_f, stdout_cap)
+        stderr_text = _read_bounded_temp(err_f, _DEFAULT_POPEN_STDERR_CAP_BYTES)
+        if check and rc != 0:
+            raise subprocess.CalledProcessError(
+                rc, argv, output=stdout_text, stderr=stderr_text
+            )
+        return subprocess.CompletedProcess(argv, rc, stdout_text, stderr_text)
 
 
 def _truthy(v: object) -> bool:
@@ -484,16 +738,66 @@ def _youtube_error_is_botcheck(low_err: str) -> bool:
 
 
 def _youtube_strategy_related_retry(low_err: str) -> bool:
-    return (
+    if (
         _youtube_error_is_botcheck(low_err)
         or "challenge solving failed" in low_err
         or "remote component challenge solver script" in low_err
         or "remote components are disabled" in low_err
+        or "signature extraction failed" in low_err
+        or "po token" in low_err
+        or "http error 403" in low_err
+        or "403 forbidden" in low_err
+    ):
+        return True
+    if "cookie" in low_err and any(
+        tok in low_err
+        for tok in (
+            "no longer valid",
+            "invalid",
+            "expired",
+            "could not find",
+            "does not exist",
+            "permission denied",
+            "no such file",
+            "failed to load",
+            "cannot read",
+        )
+    ):
+        return True
+    return False
+
+
+def _format_related_retry(low_err: str) -> bool:
+    return (
+        "requested format is not available" in low_err or "only images are available" in low_err
     )
 
 
+def _classify_strategy_failure(provider: str, stderr_text: str, returncode: int) -> str:
+    """Classify a failed yt-dlp attempt for strategy/candidate retry control."""
+    if returncode == 127:
+        return "terminal"
+    err = str(stderr_text or "")
+    low_err = err.lower()
+    if (
+        _youtube_error_is_unavailable(err)
+        or _youtube_error_is_upcoming(err)
+        or _youtube_error_is_post_live_unplayable(err)
+    ):
+        return "terminal"
+    if _format_related_retry(low_err):
+        return "format_retry"
+    if _youtube_strategy_related_retry(low_err):
+        return "strategy_retry"
+    return "generic"
+
+
 _YTDLP_RESOLVE_TIMEOUT_SEC = 45
+_YTDLP_TOTAL_RESOLVE_BUDGET_SEC = 60.0
 _YTDLP_SOCKET_TIMEOUT_SEC = 15
+_MAX_INFO_JSON_BYTES = 8 * 1024 * 1024
+_MAX_INVIDIOUS_JSON_BYTES = 2 * 1024 * 1024
+_MAX_OEMBED_JSON_BYTES = 256 * 1024
 _NODE_MIN_MAJOR = 22
 _NODE_SUPPORT_CACHE: dict[str, bool] = {}
 
@@ -677,7 +981,13 @@ def build_ytdlp_base_args() -> list[str]:
       - RELAYTV_YTDLP_COOKIES_FROM_BROWSER or YTDLP_COOKIES_FROM_BROWSER: adds '--cookies-from-browser <spec>'
     """
     base = (os.getenv("YTDLP_ARGS") or "").strip()
-    parts: list[str] = shlex.split(base) if base else []
+    parts: list[str] = []
+    if base:
+        try:
+            parts = shlex.split(base)
+        except ValueError as exc:
+            logger.warning("ytdlp_args_parse_failed error=%s", scrub_resolver_error(exc))
+            parts = []
 
     def add_opt(opt: str, val: str | None = None) -> None:
         if _has_opt(parts, opt):
@@ -710,7 +1020,7 @@ def build_ytdlp_base_args() -> list[str]:
     if cookies_file and os.path.exists(cookies_file):
         add_opt("--cookies", cookies_file)
     elif cookies_file:
-        debug_log("youtube", f"Skipping missing cookies file: {cookies_file}")
+        debug_log("youtube", f"Skipping missing cookies file: {scrub_resolver_error(cookies_file)}")
 
     return ["yt-dlp", *parts, "--no-playlist"]
 
@@ -732,6 +1042,7 @@ def _run_ytdlp_provider_command(
     """
 
     def _invoke(args: list[str]) -> subprocess.CompletedProcess:
+        _check_cancelled()
         kwargs: dict[str, object] = {"check": False}
         if timeout is not None:
             kwargs["timeout"] = timeout
@@ -744,6 +1055,7 @@ def _run_ytdlp_provider_command(
     if not challenged or _has_opt(selected_args, "--impersonate"):
         return result, selected_args, challenged
 
+    _check_cancelled()
     selected_args = [*selected_args, "--impersonate", "chrome"]
     logger.info("ytdlp_strategy_retry provider=rumble reason=http_403 strategy=impersonate_chrome")
     return _invoke(selected_args), selected_args, True
@@ -810,11 +1122,6 @@ def resolve_streams_ytdlp(url: str):
     if is_youtube_url(u):
         strategies = _build_youtube_strategies(base, candidates)
 
-    def _format_related_retry(low_err: str) -> bool:
-        return (
-            "requested format is not available" in low_err or "only images are available" in low_err
-        )
-
     def _run_strategies(
         strategy_list: list[tuple[list[str], list[str]]],
     ) -> tuple[object, str, str, str, list[str], bool]:
@@ -824,49 +1131,94 @@ def resolve_streams_ytdlp(url: str):
         selected_candidate = fmt or ""
         selected_args: list[str] = list(base)
         rumble_challenge_seen = False
+
+        auth_p_local = None
+        auth_err_local = ""
+        auth_selected_format = selected_format
+        auth_selected_candidate = selected_candidate
+        auth_selected_args: list[str] = list(base)
+
+        budget_sec = max(0.0, float(_YTDLP_TOTAL_RESOLVE_BUDGET_SEC))
+        deadline = time.monotonic() + budget_sec
+
         for args_base, strategy_candidates in strategy_list:
+            _check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if p_local is None:
+                    p_local = subprocess.CompletedProcess(
+                        list(args_base),
+                        124,
+                        "",
+                        f"yt-dlp resolve budget exhausted after {budget_sec:.1f}s",
+                    )
+                    err_local = p_local.stderr
+                break
+
+            strategy_has_cookies = _has_opt(args_base, "--cookies") or _has_opt(
+                args_base, "--cookies-from-browser"
+            )
+            scrubbed_args = scrub_resolver_error(" ".join(args_base))
             debug_log(
                 "youtube",
-                f"Trying yt-dlp strategy: {' '.join(args_base)} (host_arch={host_arch or 'unknown'})",
+                f"Trying yt-dlp strategy: {scrubbed_args} (host_arch={host_arch or 'unknown'})",
             )
             _log_resolve(
-                f"yt-dlp strategy start host_arch={host_arch or 'unknown'} args={' '.join(args_base)}"
+                f"yt-dlp strategy start host_arch={host_arch or 'unknown'} args={scrubbed_args}"
             )
+            abort_all = False
+            all_format_retries = True
             for cand in strategy_candidates:
+                _check_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if p_local is None:
+                        p_local = subprocess.CompletedProcess(
+                            list(args_base),
+                            124,
+                            "",
+                            f"yt-dlp resolve budget exhausted after {budget_sec:.1f}s",
+                        )
+                        err_local = p_local.stderr
+                    abort_all = True
+                    break
+
+                attempt_timeout = max(
+                    1, min(int(_YTDLP_RESOLVE_TIMEOUT_SEC), int(math.ceil(remaining)))
+                )
                 t_attempt = time.monotonic()
                 command_args = list(output_args) if not cand else ["-f", cand, *output_args]
-                selected_format = cand or "auto"
-                selected_candidate = cand
-                selected_args = list(args_base)
-                p_local, selected_args, challenged = _run_ytdlp_provider_command(
+                attempt_format = cand or "auto"
+                attempt_candidate = cand
+                attempt_p, attempt_args, challenged = _run_ytdlp_provider_command(
                     u,
                     list(args_base),
                     command_args,
-                    timeout=_YTDLP_RESOLVE_TIMEOUT_SEC,
+                    timeout=attempt_timeout,
                 )
                 rumble_challenge_seen = rumble_challenge_seen or challenged
                 elapsed_ms = int((time.monotonic() - t_attempt) * 1000)
                 debug_log(
                     "youtube",
-                    f"yt-dlp attempt completed in {elapsed_ms}ms (format={cand or 'auto'}) rc={p_local.returncode}",
+                    f"yt-dlp attempt completed in {elapsed_ms}ms (format={cand or 'auto'}) rc={attempt_p.returncode}",
                 )
                 _log_resolve(
-                    f"yt-dlp attempt format={cand or 'auto'} rc={p_local.returncode} elapsed_ms={elapsed_ms}"
+                    f"yt-dlp attempt format={cand or 'auto'} rc={attempt_p.returncode} elapsed_ms={elapsed_ms}"
                 )
-                if p_local.returncode == 0 and (p_local.stdout or "").strip():
+                if attempt_p.returncode == 0 and (attempt_p.stdout or "").strip():
                     return (
-                        p_local,
+                        attempt_p,
                         "",
-                        selected_format,
-                        selected_candidate,
-                        selected_args,
+                        attempt_format,
+                        attempt_candidate,
+                        attempt_args,
                         rumble_challenge_seen,
                     )
 
-                err_local = (p_local.stderr or "").strip()
-                low_err = err_local.lower()
-                if err_local:
-                    one_line = " ".join(scrub_resolver_error(err_local).splitlines())
+                attempt_err = (attempt_p.stderr or "").strip()
+                low_err = attempt_err.lower()
+                if attempt_err:
+                    one_line = " ".join(scrub_resolver_error(attempt_err).splitlines())
                     if len(one_line) > 280:
                         one_line = one_line[:280] + "..."
                     debug_log(
@@ -874,10 +1226,49 @@ def resolve_streams_ytdlp(url: str):
                         f"yt-dlp stderr (format={cand or 'auto'}): {one_line}",
                     )
 
-                if _youtube_strategy_related_retry(low_err):
+                if (
+                    strategy_has_cookies
+                    and attempt_err
+                    and not _youtube_error_is_botcheck(low_err)
+                ):
+                    auth_p_local = attempt_p
+                    auth_err_local = attempt_err
+                    auth_selected_format = attempt_format
+                    auth_selected_candidate = attempt_candidate
+                    auth_selected_args = list(attempt_args)
+
+                if (
+                    (not strategy_has_cookies)
+                    and auth_err_local
+                    and _youtube_error_is_botcheck(low_err)
+                ):
+                    p_local = auth_p_local
+                    err_local = auth_err_local
+                    selected_format = auth_selected_format
+                    selected_candidate = auth_selected_candidate
+                    selected_args = list(auth_selected_args)
+                else:
+                    p_local = attempt_p
+                    err_local = attempt_err
+                    selected_format = attempt_format
+                    selected_candidate = attempt_candidate
+                    selected_args = list(attempt_args)
+
+                classification = _classify_strategy_failure(
+                    provider, attempt_err, int(attempt_p.returncode)
+                )
+                if classification == "terminal":
+                    abort_all = True
+                    all_format_retries = False
                     break
-                if _format_related_retry(low_err):
+                if classification == "format_retry":
                     continue
+                all_format_retries = False
+                break
+
+            if abort_all:
+                break
+            if all_format_retries and provider != "youtube":
                 break
         return (
             p_local,
@@ -996,7 +1387,7 @@ def resolve_streams_ytdlp(url: str):
             media_lines.append(line)
         lines = media_lines
         if lines and not lines[-1].lower().startswith(("http://", "https://")):
-            live_status = lines[-1].strip().lower()
+            live_status = _normalize_live_status(lines[-1])
             lines = lines[:-1]
     total_ms = int((time.monotonic() - t0) * 1000)
     debug_log(
@@ -1014,7 +1405,11 @@ def resolve_streams_ytdlp(url: str):
         # Live/post-live formats are segment feeds; their printed URLs serve
         # no data without per-segment parameters. Hand mpv the page URL so
         # its yt-dlp hook drives the manifest instead.
-        logger.info("ytdlp_live_stream_deferred_to_mpv live_status=%s url=%s", live_status, u)
+        logger.info(
+            "ytdlp_live_stream_deferred_to_mpv live_status=%s url=%s",
+            live_status,
+            scrub_resolver_error(u),
+        )
         return ResolvedStreams(
             stream=u,
             transport="mpv_ytdl",
@@ -1062,13 +1457,17 @@ def resolve_streams_invidious(youtube_url: str, base: str | None = None):
         raise HTTPException(status_code=400, detail="Could not extract YouTube video id")
 
     api_url = f"{resolved_base}/api/v1/videos/{vid}?{urlencode({'local': 'true'})}"
+    _check_cancelled()
     try:
         with url_boundary.safe_urlopen(api_url, timeout=15) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+            data = _read_bounded_json(r, max_bytes=_MAX_INVIDIOUS_JSON_BYTES)
+    except ResolverCancelledError:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Invidious API error: {scrub_resolver_error(e)}"
         )
+    _check_cancelled()
 
     fmt_streams = data.get("formatStreams") or []
     adaptive = data.get("adaptiveFormats") or []
@@ -1130,13 +1529,57 @@ def resolve_streams_invidious(youtube_url: str, base: str | None = None):
     return vbest, abest
 
 
-def resolve_streams(url: str):
-    """
-    Hybrid resolver:
-      - YouTube -> Invidious if enabled (avoids bot checks)
-      - Others -> yt-dlp
-    """
-    settings = _runtime_settings()
+@dataclass
+class _InflightStreamResolve:
+    done: threading.Event = field(default_factory=threading.Event)
+    subscribers: dict[int, Callable[[], bool] | None] = field(default_factory=dict)
+    result: Any = None
+    error: BaseException | None = None
+    cancelling: bool = False
+
+
+_RESOLVE_INFLIGHT_LOCK = threading.Lock()
+_RESOLVE_INFLIGHT: dict[tuple[str, str], _InflightStreamResolve] = {}
+_RESOLVE_SUB_SEQ = 0
+
+
+def _resolver_strategy_fingerprint(settings: dict, provider: str = "other") -> str:
+    s = settings if isinstance(settings, dict) else {}
+    use_invid = _invidious_enabled(s)
+    invid_base = _invidious_base(s)
+    fmt_setting = str(s.get("ytdlp_format") or "").strip()
+    quality_mode = ytdlp_format_policy.normalize_quality_mode(s.get("quality_mode"))
+    quality_cap = str(s.get("quality_cap") or ytdlp_format_policy._user_cap(s) or "").strip()
+    effective_fmt = ytdlp_format_policy.effective_ytdlp_format(s, provider=provider)
+    cookie_path = (
+        runtime_config.snapshot().raw("RELAYTV_YTDLP_COOKIES")
+        or os.getenv("YTDLP_COOKIES")
+        or str(s.get("youtube_cookies_path") or "").strip()
+    )
+    cookie_mtime_ns = 0
+    if cookie_path:
+        try:
+            cookie_mtime_ns = os.stat(cookie_path).st_mtime_ns
+        except OSError:
+            cookie_mtime_ns = 0
+    ytdlp_args = (os.getenv("YTDLP_ARGS") or "").strip()
+    return json.dumps(
+        [
+            use_invid,
+            invid_base,
+            fmt_setting,
+            quality_mode,
+            quality_cap,
+            effective_fmt,
+            cookie_path,
+            cookie_mtime_ns,
+            ytdlp_args,
+        ],
+        separators=(",", ":"),
+    )
+
+
+def _resolve_streams_uncached(url: str, settings: dict):
     use_invid = _invidious_enabled(settings)
     invid_base = _invidious_base(settings)
     provider = provider_from_url(url)
@@ -1155,8 +1598,11 @@ def resolve_streams(url: str):
 
         try:
             stream, audio = resolve_streams_invidious(url, base=invid_base)
+            _check_cancelled()
             _update_state("success", succ=True)
             return stream, audio
+        except ResolverCancelledError:
+            raise
         except HTTPException as exc:
             _update_state(_categorize_resolver_error(str(exc.detail or "")), str(exc.detail or ""))
             raise
@@ -1164,6 +1610,112 @@ def resolve_streams(url: str):
             _update_state("resolve_error", f"{type(exc).__name__}: {exc}")
             raise
     return resolve_streams_ytdlp(url)
+
+
+def resolve_streams(url: str):
+    """
+    Hybrid resolver with multi-subscriber ref-counted in-flight coalescing:
+      - YouTube -> Invidious if enabled (avoids bot checks)
+      - Others -> yt-dlp
+    """
+    global _RESOLVE_SUB_SEQ
+
+    caller_cancel = _current_should_cancel()
+    if caller_cancel is not None and caller_cancel():
+        raise ResolverCancelledError("resolver cancelled")
+
+    captured_max_stdout = _current_max_stdout_bytes()
+    settings = _runtime_settings()
+    norm_url = normalize_shared_url(extract_first_url(url) or url)
+    provider = provider_from_url(norm_url)
+    key = (norm_url, _resolver_strategy_fingerprint(settings, provider=provider))
+
+    with _RESOLVE_INFLIGHT_LOCK:
+        _RESOLVE_SUB_SEQ += 1
+        sub_id = _RESOLVE_SUB_SEQ
+        existing = _RESOLVE_INFLIGHT.get(key)
+        if existing is not None and not existing.done.is_set() and not existing.cancelling:
+            entry = existing
+            entry.subscribers[sub_id] = caller_cancel
+            is_leader = False
+        else:
+            entry = _InflightStreamResolve()
+            entry.subscribers[sub_id] = caller_cancel
+            _RESOLVE_INFLIGHT[key] = entry
+            is_leader = True
+
+    if is_leader:
+
+        def _leader_should_cancel() -> bool:
+            with _RESOLVE_INFLIGHT_LOCK:
+                if entry.cancelling:
+                    return True
+                subs = list(entry.subscribers.items())
+            if not subs:
+                with _RESOLVE_INFLIGHT_LOCK:
+                    entry.cancelling = True
+                    if _RESOLVE_INFLIGHT.get(key) is entry:
+                        _RESOLVE_INFLIGHT.pop(key, None)
+                return True
+            for _sid, cb in subs:
+                if cb is None or not cb():
+                    return False
+            with _RESOLVE_INFLIGHT_LOCK:
+                for _sid, cb in entry.subscribers.items():
+                    if cb is None or not cb():
+                        return False
+                entry.cancelling = True
+                if _RESOLVE_INFLIGHT.get(key) is entry:
+                    _RESOLVE_INFLIGHT.pop(key, None)
+            return True
+
+        def _worker() -> None:
+            try:
+                with _replace_resolve_cancel_scope(
+                    _leader_should_cancel, max_stdout_bytes=captured_max_stdout
+                ):
+                    entry.result = _resolve_streams_uncached(url, settings)
+            except BaseException as exc:
+                entry.error = exc
+            finally:
+                with _RESOLVE_INFLIGHT_LOCK:
+                    if _RESOLVE_INFLIGHT.get(key) is entry:
+                        _RESOLVE_INFLIGHT.pop(key, None)
+                entry.done.set()
+
+        worker = threading.Thread(target=_worker, name="relaytv-resolve", daemon=True)
+        worker.start()
+
+    try:
+        while True:
+            if entry.done.wait(timeout=0.04):
+                break
+            if caller_cancel is not None and caller_cancel():
+                no_active_left = False
+                with _RESOLVE_INFLIGHT_LOCK:
+                    entry.subscribers.pop(sub_id, None)
+                    remaining = list(entry.subscribers.values())
+                if not remaining or all(cb is not None and cb() for cb in remaining):
+                    with _RESOLVE_INFLIGHT_LOCK:
+                        if not entry.subscribers or all(
+                            cb is not None and cb() for cb in entry.subscribers.values()
+                        ):
+                            entry.cancelling = True
+                            if _RESOLVE_INFLIGHT.get(key) is entry:
+                                _RESOLVE_INFLIGHT.pop(key, None)
+                            no_active_left = True
+                if no_active_left:
+                    entry.done.wait(timeout=0.5)
+                raise ResolverCancelledError("resolver cancelled")
+    finally:
+        with _RESOLVE_INFLIGHT_LOCK:
+            entry.subscribers.pop(sub_id, None)
+
+    if caller_cancel is not None and caller_cancel():
+        raise ResolverCancelledError("resolver cancelled")
+    if entry.error is not None:
+        raise entry.error
+    return entry.result
 
 
 def title_from_invidious(youtube_url: str, base: str | None = None) -> str | None:
@@ -1176,7 +1728,7 @@ def title_from_invidious(youtube_url: str, base: str | None = None) -> str | Non
     api_url = f"{base}/api/v1/videos/{vid}"
     try:
         with url_boundary.safe_urlopen(api_url, timeout=10) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+            data = _read_bounded_json(r, max_bytes=_MAX_INVIDIOUS_JSON_BYTES)
         t = data.get("title")
         return t.strip() if isinstance(t, str) and t.strip() else None
     except Exception:
@@ -1212,7 +1764,7 @@ def youtube_oembed_info(youtube_url: str) -> dict | None:
     api_url = "https://www.youtube.com/oembed?" + urlencode({"url": u, "format": "json"})
     try:
         with url_boundary.safe_urlopen(api_url, timeout=10) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+            data = _read_bounded_json(r, max_bytes=_MAX_OEMBED_JSON_BYTES)
         if isinstance(data, dict) and data:
             return data
     except Exception:
@@ -1230,12 +1782,75 @@ def youtube_oembed_info(youtube_url: str) -> dict | None:
 # Concurrent lookups of the same URL each ran their own yt-dlp subprocess,
 # because nothing recorded that one was already in flight.
 _YTDLP_INFO_CACHE: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
-_YTDLP_INFO_TTL_SEC = int(os.getenv("YTDLP_INFO_TTL_SEC", "21600"))  # 6 hours
-_YTDLP_INFO_CACHE_MAX = max(16, int(os.getenv("YTDLP_INFO_CACHE_MAX") or "256"))
+_YTDLP_INFO_TTL_SEC = env_int("YTDLP_INFO_TTL_SEC", 21600, minimum=0)
+_YTDLP_INFO_CACHE_MAX = env_int("YTDLP_INFO_CACHE_MAX", 256, minimum=16)
 _YTDLP_INFO_LOCK = threading.Lock()
 # One condition per URL currently being fetched, so a second caller waits for
 # the first rather than spawning a duplicate subprocess.
 _YTDLP_INFO_INFLIGHT: dict[str, threading.Event] = {}
+
+_YTDLP_INFO_ALLOWED_KEYS = (
+    "id",
+    "title",
+    "thumbnail",
+    "channel",
+    "uploader",
+    "uploader_id",
+    "webpage_url",
+    "extractor",
+    "extractor_key",
+    "is_live",
+    "live_status",
+    "duration",
+    "availability",
+    "release_timestamp",
+)
+
+
+def _ytdlp_info_ttl_sec() -> int:
+    if os.getenv("YTDLP_INFO_TTL_SEC") is not None:
+        return env_int("YTDLP_INFO_TTL_SEC", _YTDLP_INFO_TTL_SEC, minimum=0)
+    return max(0, int(_YTDLP_INFO_TTL_SEC))
+
+
+def _ytdlp_info_cache_max() -> int:
+    if os.getenv("YTDLP_INFO_CACHE_MAX") is not None:
+        return env_int("YTDLP_INFO_CACHE_MAX", _YTDLP_INFO_CACHE_MAX, minimum=0)
+    return max(0, int(_YTDLP_INFO_CACHE_MAX))
+
+
+def _canonical_info_cache_key(url: str) -> str:
+    u = normalize_shared_url(extract_first_url(url or ""))
+    if not u:
+        return ""
+    if is_youtube_url(u):
+        vid = youtube_id_from_url(u)
+        if vid:
+            return f"https://www.youtube.com/watch?v={vid}"
+    return u
+
+
+def _project_ytdlp_info(info: dict) -> dict:
+    """Keep only compact scalar metadata fields RelayTV consumes."""
+    if not isinstance(info, dict):
+        return {}
+    out: dict[str, object] = {}
+    for key in _YTDLP_INFO_ALLOWED_KEYS:
+        if key not in info:
+            continue
+        val = info.get(key)
+        if key == "live_status":
+            norm = _normalize_live_status(val)
+            if norm:
+                out[key] = norm
+            elif val is not None:
+                out[key] = ""
+            continue
+        if val is None:
+            continue
+        if isinstance(val, (str, int, float, bool)):
+            out[key] = val
+    return out
 
 
 def _ytdlp_info_cached_locked(url: str, now: float) -> dict | None:
@@ -1243,7 +1858,8 @@ def _ytdlp_info_cached_locked(url: str, now: float) -> dict | None:
     entry = _YTDLP_INFO_CACHE.get(url)
     if entry is None:
         return None
-    if (now - entry[0]) >= _YTDLP_INFO_TTL_SEC:
+    ttl = _ytdlp_info_ttl_sec()
+    if (now - entry[0]) >= ttl:
         _YTDLP_INFO_CACHE.pop(url, None)
         return None
     _YTDLP_INFO_CACHE.move_to_end(url)
@@ -1257,15 +1873,17 @@ def _ytdlp_info_cached(url: str, now: float) -> dict | None:
 
 
 def _ytdlp_info_store(url: str, now: float, data: dict) -> None:
+    ttl = _ytdlp_info_ttl_sec()
+    cache_max = _ytdlp_info_cache_max()
     with _YTDLP_INFO_LOCK:
         _YTDLP_INFO_CACHE[url] = (now, data)
         _YTDLP_INFO_CACHE.move_to_end(url)
         # Drop anything past its TTL first, then the least recently used.
         for stale in [
-            k for k, (ts, _v) in _YTDLP_INFO_CACHE.items() if (now - ts) >= _YTDLP_INFO_TTL_SEC
+            k for k, (ts, _v) in _YTDLP_INFO_CACHE.items() if (now - ts) >= ttl
         ]:
             _YTDLP_INFO_CACHE.pop(stale, None)
-        while len(_YTDLP_INFO_CACHE) > _YTDLP_INFO_CACHE_MAX:
+        while len(_YTDLP_INFO_CACHE) > cache_max:
             _YTDLP_INFO_CACHE.popitem(last=False)
 
 
@@ -1277,19 +1895,20 @@ def reset_ytdlp_info_cache_for_tests() -> None:
 
 def ytdlp_info(url: str) -> dict | None:
     """
-    Fetch metadata via yt-dlp (no download) and return a dict that may include:
+    Fetch metadata via yt-dlp (no download) and return a projected dict that may include:
       - title
       - thumbnail
       - extractor / extractor_key
       - webpage_url
     Uses a small in-memory TTL cache.
     """
-    u = extract_first_url(url)
+    u = normalize_shared_url(extract_first_url(url or ""))
     if not u:
-        return None
+        return {}
+    cache_key = _canonical_info_cache_key(u)
 
     now = time.time()
-    cached = _ytdlp_info_cached(u, now)
+    cached = _ytdlp_info_cached(cache_key, now)
     if cached is not None:
         return cached
 
@@ -1299,38 +1918,44 @@ def ytdlp_info(url: str) -> dict | None:
         # The previous owner may have completed between the optimistic cache
         # read above and this lock acquisition. Recheck before claiming a new
         # subprocess or that narrow window launches the same yt-dlp twice.
-        cached = _ytdlp_info_cached_locked(u, time.time())
+        cached = _ytdlp_info_cached_locked(cache_key, time.time())
         if cached is not None:
             return cached
-        pending = _YTDLP_INFO_INFLIGHT.get(u)
+        pending = _YTDLP_INFO_INFLIGHT.get(cache_key)
         owner = pending is None
         if owner:
             pending = threading.Event()
-            _YTDLP_INFO_INFLIGHT[u] = pending
+            _YTDLP_INFO_INFLIGHT[cache_key] = pending
     if not owner:
         # Bounded: a hung lookup must not pin every other caller forever.
-        pending.wait(timeout=25.0)
-        return _ytdlp_info_cached(u, time.time())
+        pending.wait(timeout=45.0)
+        return _ytdlp_info_cached(cache_key, time.time())
 
     try:
-        p, _selected_args, _challenged = _run_ytdlp_provider_command(
-            u,
-            build_ytdlp_base_args(),
-            ["--no-check-formats", "--skip-download", "-J"],
-            timeout=20,
-        )
+        with resolve_cancel_scope(max_stdout_bytes=_MAX_INFO_JSON_BYTES):
+            p, _selected_args, _challenged = _run_ytdlp_provider_command(
+                u,
+                build_ytdlp_base_args(),
+                ["--no-check-formats", "--skip-download", "-J"],
+                timeout=20,
+            )
         if p.returncode != 0:
             return None
         data = json.loads((p.stdout or "").strip() or "{}")
         if not isinstance(data, dict) or not data:
             return None
-        _ytdlp_info_store(u, now, data)
-        return data
+        projected = _project_ytdlp_info(data)
+        if not projected:
+            return None
+        _ytdlp_info_store(cache_key, time.time(), projected)
+        return projected
+    except ResolverCancelledError:
+        raise
     except Exception:
         return None
     finally:
         with _YTDLP_INFO_LOCK:
-            _YTDLP_INFO_INFLIGHT.pop(u, None)
+            _YTDLP_INFO_INFLIGHT.pop(cache_key, None)
         pending.set()
 
 
@@ -1387,7 +2012,7 @@ def _apply_live_metadata(item: dict[str, object], info: object) -> bool:
     if not isinstance(item, dict) or not isinstance(info, dict):
         return False
     changed = False
-    live_status = str(info.get("live_status") or "").strip()
+    live_status = _normalize_live_status(info.get("live_status"))
     if live_status and item.get("live_status") != live_status:
         item["live_status"] = live_status
         changed = True
@@ -1455,11 +2080,14 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
     if prov == "rtsp":
         return False
     changed = False
+    raw_url = str(item.get("url") or "").strip()
+    norm_u = normalize_shared_url(u)
+    sanitized_u = public_media.sanitize_public_url(u)
     title = str(item.get("title") or "").strip()
     thumb = str(item.get("thumbnail") or "").strip()
     channel = str(item.get("channel") or "").strip()
 
-    if prov == "youtube":
+    if prov == "youtube" or is_youtube_url(u):
         info = ytdlp_info(u)
         if isinstance(info, dict):
             for k in ("channel", "uploader", "uploader_id"):
@@ -1476,6 +2104,24 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
                 changed = True
             if _apply_live_metadata(item, info):
                 changed = True
+            t = info.get("title")
+            if isinstance(t, str) and t.strip():
+                clean_t = t.strip()
+                placeholder_titles = {"", u, norm_u, raw_url, sanitized_u, "YouTube", "Video"}
+                if title in placeholder_titles and clean_t != title:
+                    item["title"] = clean_t
+                    title = clean_t
+                    changed = True
+            if item.get("duration_sec") is None and not item.get("is_live"):
+                raw_dur = info.get("duration")
+                if (
+                    isinstance(raw_dur, (int, float))
+                    and not isinstance(raw_dur, bool)
+                    and math.isfinite(raw_dur)
+                    and raw_dur > 0
+                ):
+                    item["duration_sec"] = int(raw_dur)
+                    changed = True
         attach_local_thumbnail(item)
         if "_metadata_lightweight" in item:
             item.pop("_metadata_lightweight", None)
@@ -1503,8 +2149,18 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
                 break
         if _apply_live_metadata(item, info):
             changed = True
+        if item.get("duration_sec") is None and not item.get("is_live"):
+            raw_dur = info.get("duration")
+            if (
+                isinstance(raw_dur, (int, float))
+                and not isinstance(raw_dur, bool)
+                and math.isfinite(raw_dur)
+                and raw_dur > 0
+            ):
+                item["duration_sec"] = int(raw_dur)
+                changed = True
 
-    if not title or title == u:
+    if not title or title in {u, norm_u, raw_url, sanitized_u}:
         resolved_title = resolve_title(u)
         if resolved_title and resolved_title != title:
             item["title"] = resolved_title
