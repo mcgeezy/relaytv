@@ -171,16 +171,33 @@ def _youtube_error_upcoming_reason(error_text: str) -> str | None:
     """Extract upcoming / premiere timing reason from YouTube extractor error."""
     if not error_text:
         return None
-    for pattern in (
+    patterns = (
         r"\b(premieres [^.\n]+)",
         r"\b(this live event will begin [^.\n]+)",
         r"\b(live event will begin [^.\n]+)",
-    ):
-        m = re.search(pattern, error_text, re.IGNORECASE)
-        if m:
-            clean = m.group(1).strip().rstrip(".,;!?:\"'")
-            if clean:
-                return clean[0].upper() + clean[1:]
+    )
+    saw_prefixed_line = False
+    for raw_line in str(error_text).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.upper().startswith("WARNING:"):
+            saw_prefixed_line = True
+            continue
+        err_match = re.match(r"ERROR:\s+(?:\[[^\]]+\]\s+\S+:\s+)?(.+)", line, re.I)
+        if err_match:
+            saw_prefixed_line = True
+            target = err_match.group(1)
+        elif saw_prefixed_line:
+            continue
+        else:
+            target = line
+        for pattern in patterns:
+            m = re.search(pattern, target, re.IGNORECASE)
+            if m:
+                clean = m.group(1).strip().rstrip(".,;!?:\"'")
+                if clean:
+                    return clean[0].upper() + clean[1:]
     return None
 
 
@@ -659,6 +676,17 @@ def run(
 
         if should_cancel is not None and should_cancel():
             raise ResolverCancelledError("resolver cancelled")
+        try:
+            final_out_size = os.fstat(out_f.fileno()).st_size
+        except OSError:
+            final_out_size = 0
+        if final_out_size > stdout_cap:
+            return subprocess.CompletedProcess(
+                argv,
+                125,
+                "",
+                f"Command output exceeded {stdout_cap} bytes",
+            )
         stdout_text = _read_bounded_temp(out_f, stdout_cap)
         stderr_text = _read_bounded_temp(err_f, _DEFAULT_POPEN_STDERR_CAP_BYTES)
         if check and rc != 0:
@@ -779,7 +807,7 @@ def _classify_strategy_failure(provider: str, stderr_text: str, returncode: int)
         return "terminal"
     err = str(stderr_text or "")
     low_err = err.lower()
-    if (
+    if provider == "youtube" and (
         _youtube_error_is_unavailable(err)
         or _youtube_error_is_upcoming(err)
         or _youtube_error_is_post_live_unplayable(err)
@@ -790,6 +818,44 @@ def _classify_strategy_failure(provider: str, stderr_text: str, returncode: int)
     if _youtube_strategy_related_retry(low_err):
         return "strategy_retry"
     return "generic"
+
+
+def _is_authoritative_youtube_cookie_error(stderr_text: str, returncode: int) -> bool:
+    """Return True only when a cookie-authenticated failure reflects a real video/access reason.
+
+    Transient timeouts (rc 124), stdout caps (rc 125), missing binaries (rc 127),
+    format mismatches, challenge/HTTP-403 retries, and invalid-cookie errors must
+    NOT mask a subsequent public strategy's ``YouTubeBotCheckError``, or callers
+    lose the actionable cookies/Invidious remediation prompt.
+    """
+    if returncode in (124, 125, 127):
+        return False
+    err = str(stderr_text or "").strip()
+    if not err:
+        return False
+    low_err = err.lower()
+    if (
+        _youtube_error_is_botcheck(low_err)
+        or _youtube_strategy_related_retry(low_err)
+        or _format_related_retry(low_err)
+    ):
+        return False
+    if any(
+        tok in low_err
+        for tok in (
+            "timed out",
+            "timeout",
+            "http error",
+            "connection reset",
+            "connection aborted",
+            "temporary failure",
+            "network is unreachable",
+            "eof occurred",
+            "ssl:",
+        )
+    ):
+        return False
+    return bool(re.search(r"ERROR:\s+\[youtube", err, re.I))
 
 
 _YTDLP_RESOLVE_TIMEOUT_SEC = 45
@@ -1031,6 +1097,7 @@ def _run_ytdlp_provider_command(
     command_args: list[str],
     *,
     timeout: int | None = None,
+    deadline: float | None = None,
 ) -> tuple[subprocess.CompletedProcess, list[str], bool]:
     """Run yt-dlp and conditionally recover from Rumble's HTTP challenge.
 
@@ -1041,24 +1108,31 @@ def _run_ytdlp_provider_command(
     same options to mpv's yt-dlp hook.
     """
 
-    def _invoke(args: list[str]) -> subprocess.CompletedProcess:
+    def _invoke(args: list[str], call_timeout: int | None) -> subprocess.CompletedProcess:
         _check_cancelled()
         kwargs: dict[str, object] = {"check": False}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
+        if call_timeout is not None:
+            kwargs["timeout"] = call_timeout
         return run([*args, *command_args, "--", url], **kwargs)
 
     selected_args = list(base_args)
-    result = _invoke(selected_args)
+    result = _invoke(selected_args, timeout)
     provider = provider_from_url(url)
     challenged = provider == "rumble" and _rumble_error_is_http_challenge(result.stderr)
     if not challenged or _has_opt(selected_args, "--impersonate"):
         return result, selected_args, challenged
 
     _check_cancelled()
+    retry_timeout = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return result, selected_args, True
+        cap = int(math.ceil(remaining))
+        retry_timeout = max(1, min(timeout, cap) if timeout is not None else cap)
     selected_args = [*selected_args, "--impersonate", "chrome"]
     logger.info("ytdlp_strategy_retry provider=rumble reason=http_403 strategy=impersonate_chrome")
-    return _invoke(selected_args), selected_args, True
+    return _invoke(selected_args, retry_timeout), selected_args, True
 
 
 def resolve_streams_ytdlp(url: str):
@@ -1195,6 +1269,7 @@ def resolve_streams_ytdlp(url: str):
                     list(args_base),
                     command_args,
                     timeout=attempt_timeout,
+                    deadline=deadline,
                 )
                 rumble_challenge_seen = rumble_challenge_seen or challenged
                 elapsed_ms = int((time.monotonic() - t_attempt) * 1000)
@@ -1226,10 +1301,8 @@ def resolve_streams_ytdlp(url: str):
                         f"yt-dlp stderr (format={cand or 'auto'}): {one_line}",
                     )
 
-                if (
-                    strategy_has_cookies
-                    and attempt_err
-                    and not _youtube_error_is_botcheck(low_err)
+                if strategy_has_cookies and _is_authoritative_youtube_cookie_error(
+                    attempt_err, int(attempt_p.returncode)
                 ):
                     auth_p_local = attempt_p
                     auth_err_local = attempt_err
@@ -1630,92 +1703,106 @@ def resolve_streams(url: str):
     provider = provider_from_url(norm_url)
     key = (norm_url, _resolver_strategy_fingerprint(settings, provider=provider))
 
-    with _RESOLVE_INFLIGHT_LOCK:
-        _RESOLVE_SUB_SEQ += 1
-        sub_id = _RESOLVE_SUB_SEQ
-        existing = _RESOLVE_INFLIGHT.get(key)
-        if existing is not None and not existing.done.is_set() and not existing.cancelling:
-            entry = existing
-            entry.subscribers[sub_id] = caller_cancel
-            is_leader = False
-        else:
-            entry = _InflightStreamResolve()
-            entry.subscribers[sub_id] = caller_cancel
-            _RESOLVE_INFLIGHT[key] = entry
-            is_leader = True
+    for _coalesce_attempt in range(3):
+        with _RESOLVE_INFLIGHT_LOCK:
+            _RESOLVE_SUB_SEQ += 1
+            sub_id = _RESOLVE_SUB_SEQ
+            existing = _RESOLVE_INFLIGHT.get(key)
+            if existing is not None and not existing.done.is_set() and not existing.cancelling:
+                entry = existing
+                entry.subscribers[sub_id] = caller_cancel
+                is_leader = False
+            else:
+                entry = _InflightStreamResolve()
+                entry.subscribers[sub_id] = caller_cancel
+                _RESOLVE_INFLIGHT[key] = entry
+                is_leader = True
 
-    if is_leader:
+        if is_leader:
 
-        def _leader_should_cancel() -> bool:
-            with _RESOLVE_INFLIGHT_LOCK:
-                if entry.cancelling:
-                    return True
-                subs = list(entry.subscribers.items())
-            if not subs:
+            def _leader_should_cancel(
+                _entry: _InflightStreamResolve = entry,
+            ) -> bool:
+                # Snapshot subscribers under lock, then evaluate predicates
+                # outside _RESOLVE_INFLIGHT_LOCK to prevent lock-order inversions
+                # and re-verify the subscriber set did not grow before cancelling.
                 with _RESOLVE_INFLIGHT_LOCK:
-                    entry.cancelling = True
-                    if _RESOLVE_INFLIGHT.get(key) is entry:
-                        _RESOLVE_INFLIGHT.pop(key, None)
-                return True
-            for _sid, cb in subs:
-                if cb is None or not cb():
-                    return False
-            with _RESOLVE_INFLIGHT_LOCK:
-                for _sid, cb in entry.subscribers.items():
+                    if _entry.cancelling:
+                        return True
+                    subs = list(_entry.subscribers.items())
+                for _sid, cb in subs:
                     if cb is None or not cb():
                         return False
-                entry.cancelling = True
-                if _RESOLVE_INFLIGHT.get(key) is entry:
-                    _RESOLVE_INFLIGHT.pop(key, None)
-            return True
-
-        def _worker() -> None:
-            try:
-                with _replace_resolve_cancel_scope(
-                    _leader_should_cancel, max_stdout_bytes=captured_max_stdout
-                ):
-                    entry.result = _resolve_streams_uncached(url, settings)
-            except BaseException as exc:
-                entry.error = exc
-            finally:
+                checked_ids = {sid for sid, _ in subs}
                 with _RESOLVE_INFLIGHT_LOCK:
-                    if _RESOLVE_INFLIGHT.get(key) is entry:
+                    if _entry.cancelling:
+                        return True
+                    # If any new subscriber joined while predicates were unlocked
+                    # (including when subs was empty), do not cancel underneath it.
+                    if not set(_entry.subscribers.keys()).issubset(checked_ids):
+                        return False
+                    _entry.cancelling = True
+                    if _RESOLVE_INFLIGHT.get(key) is _entry:
                         _RESOLVE_INFLIGHT.pop(key, None)
-                entry.done.set()
+                    return True
 
-        worker = threading.Thread(target=_worker, name="relaytv-resolve", daemon=True)
-        worker.start()
-
-    try:
-        while True:
-            if entry.done.wait(timeout=0.04):
-                break
-            if caller_cancel is not None and caller_cancel():
-                no_active_left = False
-                with _RESOLVE_INFLIGHT_LOCK:
-                    entry.subscribers.pop(sub_id, None)
-                    remaining = list(entry.subscribers.values())
-                if not remaining or all(cb is not None and cb() for cb in remaining):
+            def _worker(
+                _entry: _InflightStreamResolve = entry,
+            ) -> None:
+                try:
+                    with _replace_resolve_cancel_scope(
+                        _leader_should_cancel, max_stdout_bytes=captured_max_stdout
+                    ):
+                        _entry.result = _resolve_streams_uncached(url, settings)
+                except BaseException as exc:
+                    _entry.error = exc
+                finally:
                     with _RESOLVE_INFLIGHT_LOCK:
-                        if not entry.subscribers or all(
-                            cb is not None and cb() for cb in entry.subscribers.values()
-                        ):
-                            entry.cancelling = True
-                            if _RESOLVE_INFLIGHT.get(key) is entry:
-                                _RESOLVE_INFLIGHT.pop(key, None)
-                            no_active_left = True
-                if no_active_left:
-                    entry.done.wait(timeout=2.5)
-                raise ResolverCancelledError("resolver cancelled")
-    finally:
-        with _RESOLVE_INFLIGHT_LOCK:
-            entry.subscribers.pop(sub_id, None)
+                        if _RESOLVE_INFLIGHT.get(key) is _entry:
+                            _RESOLVE_INFLIGHT.pop(key, None)
+                    _entry.done.set()
 
-    if caller_cancel is not None and caller_cancel():
-        raise ResolverCancelledError("resolver cancelled")
-    if entry.error is not None:
-        raise entry.error
-    return entry.result
+            worker = threading.Thread(target=_worker, name="relaytv-resolve", daemon=True)
+            worker.start()
+
+        try:
+            while True:
+                if entry.done.wait(timeout=0.04):
+                    break
+                if caller_cancel is not None and caller_cancel():
+                    no_active_left = False
+                    with _RESOLVE_INFLIGHT_LOCK:
+                        entry.subscribers.pop(sub_id, None)
+                        remaining = list(entry.subscribers.items())
+                    all_remaining_cancelled = all(
+                        cb is not None and cb() for _sid, cb in remaining
+                    )
+                    if all_remaining_cancelled:
+                        remaining_ids = {sid for sid, _ in remaining}
+                        with _RESOLVE_INFLIGHT_LOCK:
+                            if set(entry.subscribers.keys()).issubset(remaining_ids):
+                                entry.cancelling = True
+                                if _RESOLVE_INFLIGHT.get(key) is entry:
+                                    _RESOLVE_INFLIGHT.pop(key, None)
+                                no_active_left = True
+                    if no_active_left:
+                        entry.done.wait(timeout=2.5)
+                    raise ResolverCancelledError("resolver cancelled")
+        finally:
+            with _RESOLVE_INFLIGHT_LOCK:
+                entry.subscribers.pop(sub_id, None)
+
+        if caller_cancel is not None and caller_cancel():
+            raise ResolverCancelledError("resolver cancelled")
+        if isinstance(entry.error, ResolverCancelledError):
+            # Another subscriber cancelled just before we joined; our own scope
+            # is still active, so retry cleanly as a fresh leader.
+            continue
+        if entry.error is not None:
+            raise entry.error
+        return entry.result
+
+    raise ResolverCancelledError("resolver cancelled")
 
 
 def title_from_invidious(youtube_url: str, base: str | None = None) -> str | None:
@@ -1925,14 +2012,38 @@ def ytdlp_info(url: str) -> dict | None:
         owner = pending is None
         if owner:
             pending = threading.Event()
+            setattr(pending, "_waiters", 0)
             _YTDLP_INFO_INFLIGHT[cache_key] = pending
+        else:
+            setattr(pending, "_waiters", int(getattr(pending, "_waiters", 0)) + 1)
     if not owner:
-        # Bounded: a hung lookup must not pin every other caller forever.
-        pending.wait(timeout=45.0)
-        return _ytdlp_info_cached(cache_key, time.time())
+        # Bounded: a hung lookup must not pin every other caller forever, while
+        # callers inside a cancel scope still abort promptly on supersession.
+        try:
+            wait_deadline = time.monotonic() + 45.0
+            while time.monotonic() < wait_deadline:
+                if pending.wait(timeout=0.05):
+                    break
+                _check_cancelled()
+            return _ytdlp_info_cached(cache_key, time.time())
+        finally:
+            with _YTDLP_INFO_LOCK:
+                setattr(pending, "_waiters", max(0, int(getattr(pending, "_waiters", 0)) - 1))
+
+    caller_cancel = _current_should_cancel()
+    waiter_count_lock = _YTDLP_INFO_LOCK
+
+    def _info_owner_should_cancel() -> bool:
+        if caller_cancel is None or not caller_cancel():
+            return False
+        with waiter_count_lock:
+            return int(getattr(pending, "_waiters", 0)) <= 0
 
     try:
-        with resolve_cancel_scope(max_stdout_bytes=_MAX_INFO_JSON_BYTES):
+        with _replace_resolve_cancel_scope(
+            _info_owner_should_cancel if caller_cancel is not None else None,
+            max_stdout_bytes=_MAX_INFO_JSON_BYTES,
+        ):
             p, _selected_args, _challenged = _run_ytdlp_provider_command(
                 u,
                 build_ytdlp_base_args(),
@@ -1940,14 +2051,18 @@ def ytdlp_info(url: str) -> dict | None:
                 timeout=20,
             )
         if p.returncode != 0:
+            _check_cancelled()
             return None
         data = json.loads((p.stdout or "").strip() or "{}")
         if not isinstance(data, dict) or not data:
+            _check_cancelled()
             return None
         projected = _project_ytdlp_info(data)
         if not projected:
+            _check_cancelled()
             return None
         _ytdlp_info_store(cache_key, time.time(), projected)
+        _check_cancelled()
         return projected
     except ResolverCancelledError:
         raise

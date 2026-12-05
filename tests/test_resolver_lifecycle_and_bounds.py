@@ -193,7 +193,8 @@ def test_slot_upgrade_never_exposes_a_half_installed_yt_dlp(monkeypatch, tmp_pat
     # before the switch.
     assert _slots(update_dir) == {v1_slot.name, v2_slot}
 
-    # A third upgrade retires v1: only the active slot and its predecessor stay.
+    # A third upgrade retires v1 when _MAX_RETAINED_SLOTS == 2.
+    monkeypatch.setattr(container_entrypoint, "_MAX_RETAINED_SLOTS", 2)
     time.sleep(0.005)  # distinct millisecond slot name
     pip.pause = False
     pip.version = V3
@@ -633,3 +634,49 @@ def test_pinned_console_script_imports_from_its_own_slot(tmp_path) -> None:
         [str(v2 / "bin" / "yt-dlp")], capture_output=True, text=True, env=env, check=True
     ).stdout.split()
     assert out[0] == V2 and out[1].startswith(str(v2)), out
+
+
+def test_noop_pip_when_persisted_is_ahead_of_channel_preserves_interval_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When pip stages nothing (persisted > channel), state must keep before_version and not loop."""
+    update_dir = tmp_path / "ytdlp"
+    env = _env(tmp_path, update_dir)
+    _promote_initial(update_dir, V3)
+
+    real_run = subprocess.run
+    pip_calls: list[list[str]] = []
+
+    def _noop_pip(cmd, *args, **kwargs):
+        if "pip" in list(cmd):
+            pip_calls.append(list(cmd))
+            # Simulate pip deciding nothing needs to be written into empty stage_dir.
+            return subprocess.CompletedProcess(cmd, 0, "Requirement already satisfied\n", "")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(container_entrypoint.subprocess, "run", _noop_pip)
+
+    # First check runs pip (no state file yet), keeps V3 live, and records V3 in state.
+    assert container_entrypoint.run_yt_dlp_update(env, force=False) is True
+    assert len(pip_calls) == 1
+    assert _run_live_ytdlp(update_dir, env) == (0, V3)
+
+    # Subsequent unforced polls within the 6h interval must skip without re-running pip!
+    assert container_entrypoint.run_yt_dlp_update(env, force=False) is False
+    assert container_entrypoint.run_yt_dlp_update(env, force=False) is False
+    assert len(pip_calls) == 1
+
+
+def test_default_slot_retention_keeps_up_to_four_generations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    update_dir = tmp_path / "ytdlp"
+    env = _env(tmp_path, update_dir)
+    _promote_initial(update_dir, "2026.06.01")
+    pip = _FakePip(monkeypatch)
+    for ver in ("2026.07.01", "2026.08.01", "2026.09.01", "2026.10.01"):
+        time.sleep(0.005)
+        pip.version = ver
+        assert container_entrypoint.run_yt_dlp_update(env, force=True) is True
+    assert len(_slots(update_dir)) == container_entrypoint._MAX_RETAINED_SLOTS == 4
+    assert _run_live_ytdlp(update_dir, env) == (0, "2026.10.01")

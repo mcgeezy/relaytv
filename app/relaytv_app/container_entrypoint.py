@@ -503,19 +503,36 @@ def _link_shared_slot_entries(update_dir: Path, stage_dir: Path) -> None:
             pass
 
 
-def _gc_ytdlp_slots(update_dir: Path, keep: set[str]) -> None:
-    """Remove every slot except ``keep`` (the active one and its predecessor).
+_MAX_RETAINED_SLOTS = 4
 
-    The predecessor survives one generation so a yt-dlp that resolved its
-    paths just before the switch can finish importing from them.
+
+def _gc_ytdlp_slots(update_dir: Path, keep: set[str]) -> None:
+    """Remove old slots beyond ``keep`` and ``_MAX_RETAINED_SLOTS``.
+
+    Retaining recent predecessors lets any yt-dlp already running (including
+    multi-hour post-live relay downloaders) finish importing from its own slot.
     """
     slots_root = update_dir / _SLOTS_DIRNAME
     try:
-        children = list(slots_root.iterdir())
+        children = [c for c in slots_root.iterdir() if c.name.startswith("slot-")]
+        all_children = list(slots_root.iterdir())
     except Exception:
         return
-    for child in children:
-        if child.name in keep:
+    max_keep = max(1, int(_MAX_RETAINED_SLOTS))
+    preserved = set(keep)
+    if len(preserved) < max_keep:
+        def _slot_mtime(p: Path) -> int:
+            try:
+                return p.lstat().st_mtime_ns
+            except OSError:
+                return 0
+
+        for candidate in sorted(children, key=_slot_mtime, reverse=True):
+            if len(preserved) >= max_keep:
+                break
+            preserved.add(candidate.name)
+    for child in all_children:
+        if child.name in preserved:
             continue
         try:
             if child.is_dir() and not child.is_symlink():
@@ -809,8 +826,7 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
             # pip found nothing newer than what is visible (nothing staged),
             # or staged the version already live: no promotion, no churn.
             _remove_stage_dir(update_dir, stage_dir)
-            if has_install:
-                after = before
+            after = before or after
         else:
             try:
                 mode = _promote_staged_ytdlp_slot(update_dir, stage_dir)

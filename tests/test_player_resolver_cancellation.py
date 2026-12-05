@@ -209,8 +209,16 @@ def test_play_item_coalesces_with_inflight_queue_prefetch_when_item_popped(
 
     play_thread = threading.Thread(target=_run_play, daemon=True)
     play_thread.start()
-    # Give play_thread a moment to join _RESOLVE_INFLIGHT before releasing.
-    time.sleep(0.1)
+    # Deterministically wait until play_thread has attached as subscriber #2 on _RESOLVE_INFLIGHT.
+    join_deadline = time.monotonic() + 2.0
+    joined_coalesced = False
+    while time.monotonic() < join_deadline:
+        with resolver._RESOLVE_INFLIGHT_LOCK:
+            if any(len(entry.subscribers) >= 2 for entry in resolver._RESOLVE_INFLIGHT.values()):
+                joined_coalesced = True
+                break
+        time.sleep(0.01)
+    assert joined_coalesced, "play_item did not join the in-flight prefetch resolve"
     release.set()
 
     prefetch_thread.join(timeout=2.0)

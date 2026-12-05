@@ -812,3 +812,196 @@ def test_resolver_strategy_fingerprint_tracks_cookie_mtime(
     os.utime(cookies, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
     fp2 = resolver._resolver_strategy_fingerprint({}, provider="youtube")
     assert fp1 != fp2
+
+
+@pytest.mark.parametrize(
+    ("cookie_rc", "cookie_stderr"),
+    [
+        (124, "Command timed out after 45s"),
+        (1, "ERROR: [youtube] bot12345678: HTTP Error 403: Forbidden"),
+        (1, "ERROR: [youtube] bot12345678: n challenge solving failed"),
+        (1, "ERROR: [youtube] bot12345678: Requested format is not available"),
+        (1, "WARNING: [youtube] The provided YouTube account cookies are no longer valid."),
+    ],
+)
+def test_transient_or_retryable_cookie_failure_does_not_mask_public_botcheck(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cookie_rc: int,
+    cookie_stderr: str,
+) -> None:
+    """Transient/challenge/format cookie errors must still surface YouTubeBotCheckError."""
+    _setup_youtube_cookie_strategies(monkeypatch, tmp_path)
+
+    def fake_run(cmd, check=False, timeout=None):
+        if "--cookies" in cmd:
+            return subprocess.CompletedProcess(cmd, cookie_rc, "", cookie_stderr)
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "ERROR: [youtube] bot12345678: Sign in to confirm you're not a bot",
+        )
+
+    monkeypatch.setattr(resolver, "run", fake_run)
+
+    with pytest.raises(resolver.YouTubeBotCheckError):
+        resolver.resolve_streams_ytdlp("https://www.youtube.com/watch?v=bot12345678")
+
+
+def test_uncancelled_subscriber_retries_cleanly_if_inflight_leader_cancels_in_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subscriber with should_cancel=False must never receive ResolverCancelledError."""
+    _clear_resolver_env(monkeypatch)
+    monkeypatch.setattr("relaytv_app.state.get_settings", lambda: {})
+    monkeypatch.setattr(resolver, "_invidious_enabled", lambda *_a, **_k: False)
+
+    attempt_num = {"n": 0}
+    first_entered = threading.Event()
+    allow_first_cancel_check = threading.Event()
+
+    def _ytdlp(url: str):
+        attempt_num["n"] += 1
+        if attempt_num["n"] == 1:
+            first_entered.set()
+            allow_first_cancel_check.wait(timeout=2.0)
+            resolver._check_cancelled()
+            time.sleep(0.05)
+            resolver._check_cancelled()
+        return resolver.ResolvedStreams("https://cdn.example/recovered.mp4", None)
+
+    monkeypatch.setattr(resolver, "resolve_streams_ytdlp", _ytdlp)
+
+    cancel_a = threading.Event()
+    out_a: dict[str, object] = {}
+    out_b: dict[str, object] = {}
+
+    def _caller_a() -> None:
+        try:
+            with resolver.resolve_cancel_scope(cancel_a.is_set):
+                out_a["res"] = resolver.resolve_streams("https://www.youtube.com/watch?v=race1234567")
+        except BaseException as exc:
+            out_a["exc"] = exc
+
+    def _caller_b() -> None:
+        try:
+            with resolver.resolve_cancel_scope(lambda: False):
+                out_b["res"] = resolver.resolve_streams("https://www.youtube.com/watch?v=race1234567")
+        except BaseException as exc:
+            out_b["exc"] = exc
+
+    ta = threading.Thread(target=_caller_a, daemon=True)
+    ta.start()
+    assert first_entered.wait(timeout=2.0)
+
+    cancel_a.set()
+    tb = threading.Thread(target=_caller_b, daemon=True)
+    tb.start()
+    time.sleep(0.06)
+    allow_first_cancel_check.set()
+
+    ta.join(timeout=2.0)
+    tb.join(timeout=2.0)
+    assert isinstance(out_a.get("exc"), resolver.ResolverCancelledError)
+    assert "exc" not in out_b, f"uncancelled caller B got exception: {out_b.get('exc')!r}"
+    assert out_b["res"].stream == "https://cdn.example/recovered.mp4"
+
+
+def test_rumble_challenge_retry_clamps_timeout_to_remaining_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_resolver_env(monkeypatch)
+    monkeypatch.setattr("relaytv_app.state.get_settings", lambda: {})
+    monkeypatch.setattr(resolver, "_YTDLP_TOTAL_RESOLVE_BUDGET_SEC", 12.0)
+    monkeypatch.setattr(resolver, "_YTDLP_RESOLVE_TIMEOUT_SEC", 45)
+
+    clock = {"now": 50.0}
+    monkeypatch.setattr(resolver.time, "monotonic", lambda: clock["now"])
+    seen_timeouts: list[int | None] = []
+
+    def fake_run(cmd, check=False, timeout=None):
+        seen_timeouts.append(timeout)
+        clock["now"] += 9.0
+        if "--impersonate" not in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "ERROR: [RumbleEmbed] v1abc: HTTP Error 403: Forbidden"
+            )
+        return subprocess.CompletedProcess(cmd, 0, "https://cdn.rumble.example/v.mp4\nnot_live\n", "")
+
+    monkeypatch.setattr(resolver, "run", fake_run)
+    res = resolver.resolve_streams_ytdlp("https://rumble.com/v1abc-test.html")
+    assert res.stream == "https://cdn.rumble.example/v.mp4"
+    assert seen_timeouts == [12, 3]
+
+
+def test_upcoming_warning_line_does_not_false_trigger_terminal_upcoming() -> None:
+    stderr = (
+        "WARNING: [youtube] Premieres in title metadata note\n"
+        "ERROR: [youtube] warn1234567: Requested format is not available\n"
+    )
+    assert resolver._youtube_error_is_upcoming(stderr) is False
+    assert resolver._classify_strategy_failure("youtube", stderr, 1) == "format_retry"
+    assert (
+        resolver._classify_strategy_failure(
+            "vimeo", "ERROR: [vimeo] 123: Private video", 1
+        )
+        == "generic"
+    )
+
+
+def test_ytdlp_info_superseded_owner_keeps_running_for_uncancelled_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolver.reset_ytdlp_info_cache_for_tests()
+    monkeypatch.setattr(resolver, "build_ytdlp_base_args", lambda: ["yt-dlp"])
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _slow_info_run(cmd, check=False, timeout=None):
+        entered.set()
+        while not release.is_set():
+            resolver._check_cancelled()
+            time.sleep(0.02)
+        return subprocess.CompletedProcess(cmd, 0, '{"title": "Shared Info"}', "")
+
+    monkeypatch.setattr(resolver, "run", _slow_info_run)
+
+    cancel_owner = threading.Event()
+    owner_out: dict[str, object] = {}
+    waiter_out: dict[str, object] = {}
+    url = "https://example.com/shared-info-video"
+
+    def _owner() -> None:
+        try:
+            with resolver.resolve_cancel_scope(cancel_owner.is_set):
+                owner_out["res"] = resolver.ytdlp_info(url)
+        except BaseException as exc:
+            owner_out["exc"] = exc
+
+    def _waiter() -> None:
+        waiter_out["res"] = resolver.ytdlp_info(url)
+
+    t_owner = threading.Thread(target=_owner, daemon=True)
+    t_owner.start()
+    assert entered.wait(timeout=2.0)
+
+    t_waiter = threading.Thread(target=_waiter, daemon=True)
+    t_waiter.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        with resolver._YTDLP_INFO_LOCK:
+            ev = resolver._YTDLP_INFO_INFLIGHT.get(url)
+            if ev is not None and int(getattr(ev, "_waiters", 0)) >= 1:
+                break
+        time.sleep(0.01)
+
+    cancel_owner.set()
+    time.sleep(0.06)
+    release.set()
+
+    t_owner.join(timeout=2.0)
+    t_waiter.join(timeout=2.0)
+    assert isinstance(owner_out.get("exc"), resolver.ResolverCancelledError)
+    assert waiter_out.get("res") == {"title": "Shared Info"}

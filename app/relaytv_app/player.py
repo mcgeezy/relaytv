@@ -7288,7 +7288,8 @@ def _play_item_owned(
                 item = make_item(str(item_or_text), lightweight=False)
         except ResolverCancelledError:
             _require_owned("item_prepare")
-            raise _PlaybackSuperseded("item_prepare") from None
+            with resolve_cancel_scope(lambda: not playback_intent_current(intent)):
+                item = make_item(str(item_or_text), lightweight=False)
 
     if str(item.get("provider") or "").strip().lower() == "iptv" and item.get("iptv_source_id"):
         from .integrations import iptv_service
@@ -7452,7 +7453,8 @@ def _play_item_owned(
                     result = resolve_streams(raw)
             except ResolverCancelledError:
                 _require_owned("resolve_streams", plex_stream=prepared_plex_stream)
-                raise _PlaybackSuperseded("resolve_streams") from None
+                with resolve_cancel_scope(lambda: not playback_intent_current(intent)):
+                    result = resolve_streams(raw)
             except YouTubePostLiveProcessingError:
                 _clear_prefetched_stream(item)
                 _notify_post_live_processing(item)
