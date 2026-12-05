@@ -17,10 +17,80 @@ TELEMETRY_WAIT_SEC="${TELEMETRY_WAIT_SEC:-45}"
 TELEMETRY_POLL_SEC="${TELEMETRY_POLL_SEC:-0.5}"
 export BASE_URL CONTROL_DELTA STARTUP_WAIT_SEC STARTUP_POLL_SEC TELEMETRY_WAIT_SEC TELEMETRY_POLL_SEC
 
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-PYTEST_BIN="${PYTEST_BIN:-python3 -m pytest}"
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if [[ -x "$ROOT_DIR/.venv/bin/python3" ]]; then
+    PYTHON_BIN="$ROOT_DIR/.venv/bin/python3"
+  else
+    PYTHON_BIN="python3"
+  fi
+fi
+PYTEST_BIN="${PYTEST_BIN:-$PYTHON_BIN -m pytest}"
 
-FOCUS_EXPR='runtime_capabilities_qt_runtime or runtime_capabilities_qt_runtime_backend_ready_without_ipc or runtime_capabilities_qt_runtime_does_not_report_mpv_ipc_source or status_runtime_fields_match_runtime_capabilities or status_reports_native_qt_playback_telemetry_source or status_native_qt_does_not_fallback_to_mpv_ipc_reporting or playback_state_reports_native_qt_fast_path or playback_state_falls_back_to_session_fast_path or ui_prefers_playback_state_fast_polling or pause_route_returns_native_ack_fields or resume_route_returns_native_ack_fields or seek_abs_route_returns_native_ack_fields or volume_route_returns_native_ack_fields or resume_session_returns_native_ack_fields or qt_shell_runtime_write_control_assigns_request_id or qt_shell_runtime_control_when_ipc_unavailable or mpv_command_prefers_qt_runtime_control_for_non_get_property or mpv_command_waits_for_qt_runtime_control_ack or mpv_command_returns_error_when_qt_runtime_control_ack_fails or updates_cache_after_success or prefers_qt_shell_runtime_when_available or mpv_get_skips_ipc_for_qt_runtime_backed_property or mpv_get_uses_stale_cache_for_qt_runtime_backed_property_without_ipc or mpv_get_many_skips_ipc_for_qt_runtime_backed_properties or wait_for_ipc_ready_accepts_qt_runtime_for_native_embed or start_mpv_qt_backend_embed_accepts_qt_runtime_without_ipc or video_output_healthy_uses_qt_runtime_output_state_without_ipc or audio_output_ready_uses_qt_runtime_output_state_without_ipc or audio_output_ready_accepts_degraded_native_runtime_without_ipc or load_stream_in_existing_mpv_uses_qt_runtime_control_without_ipc or mpv_get_many_uses_qt_runtime_playlist_state_without_ipc or prime_mpv_up_next_from_queue_uses_qt_runtime_control_without_ipc or mpv_get_skips_ipc_for_qt_runtime_track_list or jellyfin_runtime_selected_audio_stream_uses_qt_runtime_track_list_without_ipc or jellyfin_try_set_mpv_audio_track_uses_qt_runtime_track_list_without_ipc or qt_shell_runtime_snapshot_caches_track_list_when_stream_stable or qt_shell_runtime_snapshot_refreshes_track_list_when_aid_changes'
+parse_dotenv_scalar() {
+  local raw="${1#*=}"
+  raw="${raw%$'\r'}"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  local dq_pattern='^"(([^"\\]|\\.)*)"[[:space:]]*(#.*)?$'
+  if [[ "$raw" =~ $dq_pattern ]]; then
+    local inner="${BASH_REMATCH[1]}" out="" i=0 len="${#BASH_REMATCH[1]}" ch next
+    while (( i < len )); do
+      ch="${inner:i:1}"
+      if [[ "$ch" == "\\" ]] && (( i + 1 < len )); then
+        next="${inner:i+1:1}"
+        case "$next" in
+          \"|\\|\$)
+            out+="$next"
+            (( i += 2 ))
+            continue
+            ;;
+        esac
+      fi
+      out+="$ch"
+      (( i += 1 ))
+    done
+    printf '%s' "$out"
+  elif [[ "$raw" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    if [[ "$raw" =~ ^#.*$ ]]; then
+      raw=""
+    elif [[ "$raw" =~ ^(.*[^[:space:]])[[:space:]]+#.*$ ]]; then
+      raw="${BASH_REMATCH[1]}"
+    else
+      raw="${raw%"${raw##*[![:space:]]}"}"
+    fi
+    printf '%s' "$raw"
+  fi
+}
+
+read_env_value() {
+  local key="$1"
+  local env_file="$ROOT_DIR/.env"
+  local line found=""
+  [[ -f "$env_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] && [[ "${BASH_REMATCH[2]}" == "$key" ]]; then
+      found="$line"
+    fi
+  done < "$env_file"
+  if [[ -n "$found" ]]; then
+    parse_dotenv_scalar "$found"
+  fi
+}
+
+resolve_api_token() {
+  local token="${RELAYTV_API_TOKEN:-}"
+  if [[ -z "$token" ]]; then
+    token="$(read_env_value RELAYTV_API_TOKEN || true)"
+  fi
+  printf '%s' "$token"
+}
+
+
+RELAYTV_API_TOKEN="$(resolve_api_token)"
+export RELAYTV_API_TOKEN
+
 
 say() {
   printf '%s\n' "$*"
@@ -48,13 +118,13 @@ say " - startup_poll_sec=$STARTUP_POLL_SEC"
 say " - telemetry_wait_sec=$TELEMETRY_WAIT_SEC"
 say " - telemetry_poll_sec=$TELEMETRY_POLL_SEC"
 
-run_cmd "$PYTHON_BIN" -m py_compile \
-  app/relaytv_app/player.py \
-  app/relaytv_app/qt_shell_app.py \
-  app/relaytv_app/routes.py \
-  tests/test_qt_shell_backend.py
+shopt -s nullglob
+compile_files=(app/relaytv_app/player.py app/relaytv_app/qt_shell_app.py)
+compile_files+=(app/relaytv_app/qt_shell_*.py app/relaytv_app/routes/*.py tests/test_qt_shell_*.py)
+shopt -u nullglob
+run_cmd "$PYTHON_BIN" -m py_compile "${compile_files[@]}"
 
-run_shell "env PYTHONPATH='$PYTHONPATH' $PYTEST_BIN -q tests/test_qt_shell_backend.py -k \"$FOCUS_EXPR\""
+run_shell "env PYTHONPATH='$PYTHONPATH' $PYTEST_BIN -q tests/test_qt_shell_*.py"
 
 if [[ "$REBUILD_APP" == "1" ]]; then
   run_cmd docker compose up -d --build relaytv
@@ -87,6 +157,9 @@ def req(path, body=None, *, method=None):
     headers = {} if body is None else {"Content-Type": "application/json"}
     if method is None:
         method = "POST" if body is not None else "GET"
+    token = os.environ.get("RELAYTV_API_TOKEN", "").strip()
+    if method != "GET" and token:
+        headers["Authorization"] = f"Bearer {token}"
     req_obj = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req_obj, timeout=8) as resp:
         return json.load(resp)
