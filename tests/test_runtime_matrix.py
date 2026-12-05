@@ -91,6 +91,26 @@ RUNTIME_PROFILE_MATRIX = [
         },
     },
     {
+        "profile": "amd64-amd-vaapi-native-qt-embed",
+        "description": "amd64 AMD Radeon box, Wayland session, native Qt embedded with VAAPI hardware decode",
+        "env": {
+            "RELAYTV_MODE": "wayland",
+            "RELAYTV_HOST_SESSION_TYPE": "wayland",
+            "RELAYTV_PLAYER_BACKEND": "qt",
+        },
+        "host": {"machine": "x86_64", "model": "", "has_dri": True, "gpu_vendor": "amd"},
+        "decode": {"hwaccels": ["vaapi", "drm", "vulkan"], "av1_paths": ["vaapi", "libdav1d"]},
+        "expected": {
+            "host_profile": "amd64",
+            "entrypoint_defaults": {"RELAYTV_QT_RUNTIME_MODE": "embed"},
+            "qt_backend_enabled": True,
+            "qt_runtime_mode_configured": "embed",
+            "qt_runtime_mode_effective": "embed",
+            "decode_profile": "vaapi_generic",
+            "av1_allowed": True,
+        },
+    },
+    {
         "profile": "amd64-wayland-qt-external-mpv",
         "description": "amd64, Wayland session, Qt shell with external mpv (explicit operator opt-in)",
         "env": {

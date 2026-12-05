@@ -114,6 +114,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_DISABLE_WORKERS` | `main.py` | - | static env |
 | `RELAYTV_DISPLAY_CAP_HEIGHT` | `video_profile.py`<br>`ytdlp_format_policy.py` | - | static env |
 | `RELAYTV_DRM_CONNECTOR` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
+| `RELAYTV_DRM_MODE` | `config.py`<br>`main.py`<br>`player.py`<br>`routes/settings.py`<br>`state.py` | `main.py`<br>`routes/settings.py` | settings bus |
 | `RELAYTV_DRM_VIDEO_FALLBACK_TO_X11` | `player.py` | - | static env |
 | `RELAYTV_FORCE_RESOLVE_PROVIDERS` | `player.py` | - | static env |
 | `RELAYTV_HEADLESS_REMOTE_DISPLAY` | `container_entrypoint.py` | - | pre-app entrypoint |
@@ -210,6 +211,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_MDNS_SERVICE_TYPE` | `discovery_mdns.py` | - | static env |
 | `RELAYTV_MODE` | `container_entrypoint.py`<br>`player.py`<br>`routes/capabilities.py` | `container_entrypoint.py` | entrypoint input |
 | `RELAYTV_MPV_AUTO_TUNE` | `player.py` | - | static env |
+| `RELAYTV_MPV_HWDEC` | `player.py`<br>`qt_shell_engine.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRIES` | `player.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC` | `player.py` | - | static env |
 | `RELAYTV_MPV_POLL_CACHE_SEC` | `player.py` | - | static env |
