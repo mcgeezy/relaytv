@@ -44,15 +44,17 @@ selected format (yt-dlp cannot merge two formats to stdout, so a
 expression means the resolver won with yt-dlp's default selection and
 splits to `bv*` + `ba` — never `-f best`, which post_live cannot serve).
 Each downloader re-runs the resolver's exact winning argv (same client
-args, cookies, JS-runtime flags), and runs in its own writable temp
-workdir because the dash downloader stages `--FragN.part` files in its
-cwd even when streaming to stdout.
+args, cookies, JS-runtime flags, plus `--force-ipv4` when the resolver's
+dual-stack probe detects an unreachable IPv6 segment edge), enforces a
+`10s` per-socket timeout (`--socket-timeout 10`) unless already supplied,
+and runs in its own writable temp workdir because the dash downloader
+stages `--FragN.part` files in its cwd even when streaming to stdout.
 
 ffmpeg muxes the streams (`-c copy`, no transcode) into a matroska
-**spool file** under `STATE_DIR/cache/postlive/<token>.mkv`. The
-`GET /postlive/{token}.mkv` route tail-follows the growing file, so
-playback starts within seconds while the download runs at network speed
-(typically several times realtime).
+**spool file** under `STATE_DIR/cache/postlive/<token>.mkv`. The async
+`GET /postlive/{token}.mkv` route tail-follows the growing file without
+pinning Starlette worker threads, so playback starts within seconds while
+the download runs at network speed (typically several times realtime).
 
 When the download completes, ffmpeg finalizes the spool with duration and
 cues — an ordinary seekable mkv. A player watch thread spots that moment
@@ -73,11 +75,14 @@ through the normal VOD path with no relay involved.
 - **Single-use tokens**: a consumed, unknown, or superseded token returns
   404. mpv opens the URL directly (`try_ytdl_first` is off), so no yt-dlp
   probe burns the token.
-- **Teardown triggers**: route reader disconnect, supersession, and a
-  reaper for sessions whose reader never attached (60s grace) or has
-  detached. Kill order is ffmpeg first (so downloaders see EPIPE), then
-  terminate → 3s → kill. stderr of all three processes is drained into
-  bounded ring buffers and the tails are logged on close.
+- **Teardown triggers**: async route reader finish or disconnect, explicit
+  playback transitions (`close_current`, `stop_current`, `clear_session`,
+  `natural_end`, `complete_peer_handoff`, playback replacement, and
+  `playback_start_timeout`), supersession, and a reaper for sessions whose
+  reader never attached (60s grace) or has detached. Kill order is ffmpeg
+  first (so downloaders see EPIPE), then terminate → 3s → kill. stderr of
+  all three processes is drained into bounded ring buffers and the tails
+  are logged on close.
 - **Spool retention**: only a *cleanly finished* mux (ffmpeg exit 0 — a
   terminated mux never reports 0, so truncated files are never presented
   as seekable) survives its session, and only the newest one is kept.

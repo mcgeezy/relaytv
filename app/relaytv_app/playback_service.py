@@ -430,16 +430,24 @@ def natural_end() -> str:
     # Record here only when a successor is about to start; otherwise the same
     # ended item is reported twice. This must still happen before advance_queue
     # because the successor's play_item moves the mpv log boundary.
+    ended_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     try:
-        player.note_playback_failure_if_no_progress(
-            state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-        )
+        player.note_playback_failure_if_no_progress(ended_now)
     except Exception:
         pass
 
     player._set_auto_next_transition(True)
     try:
         advance_queue(mode="auto_next", prefer_playlist_next=True)
+        player.close_postlive_relay_for_item(
+            ended_now,
+            reason="playback ended",
+            exclude_token=player._relay_token_from_url(
+                str((state.NOW_PLAYING or {}).get("stream") or "")
+            )
+            if isinstance(state.NOW_PLAYING, dict)
+            else "",
+        )
         return "advanced"
     except QueueAdvanceEmptyError:
         player._handle_playback_idle_no_queue()
@@ -499,6 +507,43 @@ def clear_auto_next_suppression() -> None:
 # Transition cores moved from routes; HTTP guards, response shaping
 # (_control_ack_payload), UI events, and the Jellyfin stopped hint stay with
 # the route handlers.
+
+
+def _sample_active_pos_and_duration(
+    now_item: dict | None,
+    *,
+    is_rtsp: bool,
+    swallow_errors: bool,
+) -> tuple[Any, Any]:
+    """Read mpv position/duration only when mpv's active path matches ``now_item``."""
+    pos = None
+    dur = None
+    raw_path = None
+    try:
+        cand_path = player.mpv_get("path")
+        if isinstance(cand_path, str) and cand_path.strip():
+            raw_path = cand_path.strip()
+    except Exception:
+        raw_path = None
+    if raw_path is not None and not player._telemetry_matches_active_playback_path(
+        raw_path, now_item
+    ):
+        return None, None
+    if swallow_errors:
+        try:
+            pos = None if is_rtsp else player.mpv_get("time-pos")
+        except Exception:
+            pos = None
+        try:
+            dur = player.mpv_get("duration")
+        except Exception:
+            dur = None
+    else:
+        pos = None if is_rtsp else player.mpv_get("time-pos")
+        dur = player.mpv_get("duration")
+    if player._is_progressive_postlive_item(now_item):
+        dur = None
+    return pos, dur
 
 
 def can_preserve_closed_session() -> bool:
@@ -840,6 +885,7 @@ def complete_peer_handoff(snapshot: dict, *, idle_surface_enabled: bool) -> bool
         kept_shell = idle_surface_enabled and player.stop_playback_keep_qt_shell()
         if not kept_shell:
             player.stop_mpv(restart_splash=idle_surface_enabled)
+        player.close_postlive_relay_for_item(snapshot.get("item"), reason="peer handoff")
         state.update_session(now_playing=None, session_position=None, session_state="idle")
         # The autoplay worker advances remaining local entries. Do not start
         # a resolver inside this critical section or claim a newer Play here.
@@ -984,14 +1030,11 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
             and str(state.NOW_PLAYING.get("provider") or "").strip().lower() == "rtsp"
         )
         with player.MPV_LOCK:
-            try:
-                pos = None if is_rtsp else player.mpv_get("time-pos")
-            except Exception:
-                pos = None
-            try:
-                dur = player.mpv_get("duration")
-            except Exception:
-                dur = None
+            pos, dur = _sample_active_pos_and_duration(
+                state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None,
+                is_rtsp=is_rtsp,
+                swallow_errors=True,
+            )
         if not is_rtsp and pos is None and isinstance(state.NOW_PLAYING, dict):
             pos = state.NOW_PLAYING.get("resume_pos")
         try:
@@ -1024,6 +1067,7 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
     if not stopped_in_place:
         with player.MPV_LOCK:
             stop_all(restart_splash=idle_surface_enabled)
+    player.close_postlive_relay_for_item(timeline_now, reason="session closed")
 
     if preserve_resume:
         player.update_history_progress(
@@ -1158,7 +1202,9 @@ def clear_session() -> None:
     """Reset the session to idle: no current item, no resume position."""
     # Terminal transition: a play still resolving must not republish over the
     # idle session this is establishing.
+    prev_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     player.retire_playback_intents("clear_session")
+    player.close_postlive_relay_for_item(prev_now, reason="session cleared")
     state.update_session(now_playing=None, session_position=None, session_state="idle")
     try:
         state.persist_queue()
@@ -1239,8 +1285,11 @@ def stop_current() -> dict[str, Any]:
             and str(state.NOW_PLAYING.get("provider") or "").strip().lower() == "rtsp"
         )
         with player.MPV_LOCK:
-            pos = None if is_rtsp else player.mpv_get("time-pos")
-            dur = player.mpv_get("duration")
+            pos, dur = _sample_active_pos_and_duration(
+                state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None,
+                is_rtsp=is_rtsp,
+                swallow_errors=False,
+            )
         try:
             session_update["session_position"] = float(pos) if pos is not None else None
         except Exception:
@@ -1274,6 +1323,7 @@ def stop_current() -> dict[str, Any]:
             stopped_in_place = bool(stop_keep_shell())
         if not stopped_in_place:
             stop_all()
+    player.close_postlive_relay_for_item(timeline_now, reason="session stopped")
 
     if preserve_resume:
         player.update_history_progress(

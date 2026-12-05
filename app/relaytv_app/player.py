@@ -976,6 +976,7 @@ _QUEUE_METADATA_PREFETCH_INFLIGHT: set[str] = set()
 _MPV_PROP_CACHE_LOCK = threading.Lock()
 _MPV_PROP_CACHE_TS = 0.0
 _MPV_PROP_CACHE: dict[str, Any] = {}
+_MPV_PROP_KEY_TS: dict[str, float] = {}
 _QT_EXTERNAL_RUNTIME_LOCK = threading.Lock()
 _QT_EXTERNAL_RUNTIME_STATE: dict[str, object] = {
     "last_launch_ts": 0.0,
@@ -1055,19 +1056,51 @@ def _mpv_poll_ipc_timeout_sec() -> float:
     return 0.35 if _is_arm_arch() else 0.6
 
 
+_MPV_MEDIA_PROP_KEYS = (
+    "path",
+    "time-pos",
+    "duration",
+    "eof-reached",
+    "playlist-pos",
+    "playlist-count",
+    "track-list",
+    "paused-for-cache",
+    "demuxer-cache-state",
+)
+
+
+def _mpv_cache_clear_media_state() -> None:
+    """Drop per-item properties so a buffering stream never inherits outgoing media."""
+    with _MPV_PROP_CACHE_LOCK:
+        for key in _MPV_MEDIA_PROP_KEYS:
+            _MPV_PROP_CACHE.pop(key, None)
+            _MPV_PROP_KEY_TS.pop(key, None)
+
+
 def _mpv_cache_update(values: dict[str, Any]) -> None:
-    global _MPV_PROP_CACHE_TS, _MPV_PROP_CACHE
+    global _MPV_PROP_CACHE_TS, _MPV_PROP_CACHE, _MPV_PROP_KEY_TS
     if not isinstance(values, dict) or not values:
         return
     now = time.time()
+    incoming_path = values.get("path")
+    incoming_path_text = incoming_path.strip() if isinstance(incoming_path, str) else ""
     with _MPV_PROP_CACHE_LOCK:
         merged = dict(_MPV_PROP_CACHE)
+        merged_ts = dict(_MPV_PROP_KEY_TS)
+        cached_path = merged.get("path")
+        cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
+        if incoming_path_text and cached_path_text and incoming_path_text != cached_path_text:
+            for media_key in _MPV_MEDIA_PROP_KEYS:
+                merged.pop(media_key, None)
+                merged_ts.pop(media_key, None)
         for k, v in values.items():
             key = str(k or "").strip()
             if not key:
                 continue
             merged[key] = v
+            merged_ts[key] = now
         _MPV_PROP_CACHE = merged
+        _MPV_PROP_KEY_TS = merged_ts
         _MPV_PROP_CACHE_TS = now
 
 
@@ -1078,14 +1111,18 @@ def _mpv_cache_get_many(
         return {}
     now = time.time()
     with _MPV_PROP_CACHE_LOCK:
-        age = now - float(_MPV_PROP_CACHE_TS or 0.0)
-        if age > max_age_sec:
+        cache_ts = float(_MPV_PROP_CACHE_TS or 0.0)
+        if not _MPV_PROP_KEY_TS and (now - cache_ts) > max_age_sec:
             return {}
         snap = dict(_MPV_PROP_CACHE)
+        snap_ts = dict(_MPV_PROP_KEY_TS)
     out: dict[str, Any] = {}
     for p in props:
         k = str(p or "").strip()
         if not k or k not in snap:
+            continue
+        key_age = now - float(snap_ts.get(k, cache_ts) or 0.0)
+        if key_age > max_age_sec:
             continue
         out[k] = snap.get(k)
     if project_playback and ("time-pos" in out):
@@ -1099,7 +1136,8 @@ def _mpv_cache_get_many(
             and (core_idle is not True)
             and (eof_reached is not True)
         ):
-            est = float(pos) + max(0.0, float(age))
+            pos_age = now - float(snap_ts.get("time-pos", cache_ts) or 0.0)
+            est = float(pos) + max(0.0, float(pos_age))
             dur = snap.get("duration")
             if isinstance(dur, (int, float)):
                 est = min(est, max(0.0, float(dur)))
@@ -3151,6 +3189,7 @@ def stop_mpv(*, restart_splash: bool = True):
     _ACTIVE_YTDL_OVERRIDES.clear()
     _ACTIVE_LANG_OVERRIDES.clear()
     _clear_active_audio_volume_state()
+    _mpv_cache_clear_media_state()
     _set_mpv_process_start_option_active(False)
     if MPV_PROC and MPV_PROC.poll() is None:
         try:
@@ -4870,12 +4909,26 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
             max_age_sec=_mpv_poll_cache_stale_sec(),
             project_playback=True,
         )
+        host_path = host.get("path")
+        host_path_text = host_path.strip() if isinstance(host_path, str) else ""
+        with _MPV_PROP_CACHE_LOCK:
+            cached_path = _MPV_PROP_CACHE.get("path")
+        cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
+        cross_item_host = bool(
+            host_path_text and cached_path_text and host_path_text != cached_path_text
+        )
+        fresh_host = {k: v for k, v in host.items() if v is not None}
+        if cross_item_host and fresh_host:
+            _mpv_cache_update(fresh_host)
         out: dict[str, Any] = dict(host)
         for p in normalized:
+            if cross_item_host and p in _MPV_MEDIA_PROP_KEYS:
+                continue
             if out.get(p) is None and stale.get(p) is not None:
                 out[p] = stale.get(p)
         if all(out.get(p) is not None for p in normalized):
-            _mpv_cache_update(out)
+            if fresh_host and not cross_item_host:
+                _mpv_cache_update(fresh_host)
             return _project_plex_conversion_properties(out)
     if not fresh and not prefer_host and (not live_ipc_required):
         cache_ttl = _mpv_poll_cache_ttl_sec()
@@ -6013,6 +6066,38 @@ def _relay_token_from_url(stream_url: str) -> str:
     return text.rsplit("/", 1)[-1][: -len(".mkv")]
 
 
+def close_postlive_relay_for_item(
+    item_or_url: object,
+    *,
+    reason: str,
+    exclude_token: str = "",
+) -> None:
+    """Close any active post-live relay session owned by an ending item."""
+    candidates: list[str] = []
+    if isinstance(item_or_url, dict):
+        for key in ("stream", "_resolved_stream", "url"):
+            val = str(item_or_url.get(key) or "").strip()
+            if val:
+                candidates.append(val)
+        prep = item_or_url.get("_prepared_post_live_relay")
+        if isinstance(prep, dict):
+            prep_stream = str(prep.get("stream") or "").strip()
+            if prep_stream:
+                candidates.append(prep_stream)
+    elif isinstance(item_or_url, str):
+        candidates.append(item_or_url.strip())
+    seen: set[str] = set()
+    for raw_url in candidates:
+        tok = _relay_token_from_url(raw_url)
+        if not tok or tok == exclude_token or tok in seen:
+            continue
+        seen.add(tok)
+        try:
+            postlive_relay.close_session(tok, reason=reason)
+        except Exception:
+            pass
+
+
 _POST_LIVE_UPGRADED_LOCK = threading.Lock()
 _POST_LIVE_UPGRADED_SPOOLS: dict[str, str] = {}
 _PLAYBACK_LOAD_STARTED_TS: float = 0.0
@@ -6069,6 +6154,16 @@ def _upgraded_postlive_spool_path(token: str, now_item: dict | None = None) -> s
     return ""
 
 
+def _is_progressive_postlive_item(item: dict | None) -> bool:
+    """True while a post-live item is reading the unseekable progressive relay."""
+    if not isinstance(item, dict):
+        return False
+    tok = _relay_token_from_url(str(item.get("stream") or ""))
+    if not tok:
+        return False
+    return not bool(_upgraded_postlive_spool_path(tok, item))
+
+
 def _post_live_upgrade_step(token: str, expected_url: str, path_misses: int) -> tuple[str, int]:
     """One poll of the relay-to-local-file upgrade watch.
 
@@ -6103,6 +6198,19 @@ def _post_live_upgrade_step(token: str, expected_url: str, path_misses: int) -> 
     except Exception:
         pos = None
     with MPV_LOCK:
+        now_item = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if (
+            isinstance(now_item, dict)
+            and _relay_token_from_url(str(now_item.get("stream") or "")) == token
+            and now_item.get("closed") is True
+        ):
+            return "stop", 0
+        try:
+            locked_current = str(mpv_get("path") or "").strip()
+        except Exception:
+            locked_current = ""
+        if locked_current != expected_url:
+            return "stop", 0
         swapped = _load_stream_in_existing_mpv(spool, start_pos=pos)
     if not swapped:
         # Seamless replace declined; the progressive stream keeps playing
@@ -6154,7 +6262,7 @@ def _telemetry_matches_active_playback_path(runtime_path: str, now_item: dict | 
     if not path or not isinstance(now_item, dict):
         return True
     candidates: set[str] = set()
-    for key in ("stream", "_resolved_stream", "_postlive_spool_path", "url"):
+    for key in ("stream", "_resolved_stream", "_postlive_spool_path", "_local_stream_path", "url"):
         raw_val = str(now_item.get(key) or "").strip()
         if not raw_val:
             continue
@@ -6294,6 +6402,10 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             mpv_command(["stop"])
         except Exception:
             pass
+        close_postlive_relay_for_item(
+            now_item,
+            reason="playback start timeout",
+        )
         try:
             from . import playback_service
 
@@ -7890,7 +8002,8 @@ def _play_item_owned(
         except (TypeError, ValueError):
             item_duration_sec = None
         if (
-            item_duration_sec is None
+            relay_playback
+            or item_duration_sec is None
             or not math.isfinite(item_duration_sec)
             or item_duration_sec <= 0.0
         ):
@@ -8096,6 +8209,11 @@ def _play_item_owned(
         # after it was gone. A repeat report for an already-stopped item is
         # dropped downstream, so emitting here is safe from either caller.
         if _outgoing_now is not None and _outgoing_now is not now:
+            close_postlive_relay_for_item(
+                _outgoing_now,
+                reason="playback replaced",
+                exclude_token=_relay_token_from_url(stream) if relay_playback else "",
+            )
             _emit_plex_timeline_from_now(_outgoing_now, "stopped")
         _run_owned("publish", _publish_playback)
     finally:
@@ -8199,6 +8317,7 @@ def note_playback_started(start_pos: float | None) -> None:
     offset = _mpv_log_size()
     _note_playback_load_started_ts()
     _reset_playback_seek_state()
+    _mpv_cache_clear_media_state()
     with _PLAYBACK_ERROR_LOCK:
         _PLAYBACK_STARTED_POS = value
         # The previous failure is deliberately *not* cleared here. When a queue
@@ -8327,6 +8446,7 @@ def _handle_playback_idle_no_queue() -> None:
     """Transition app/UI state when playback has ended and queue is empty."""
     global _NATURAL_IDLE_RESET_UNTIL, _NATURAL_IDLE_ENSURE_TIMER
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    close_postlive_relay_for_item(now, reason="playback ended")
     note_playback_failure_if_no_progress(now)
     update_history_progress(now, completed=_natural_end_item_completed(now), force=True)
     _emit_jellyfin_stopped_from_now(now)
@@ -9473,19 +9593,26 @@ def _session_tracker_tick() -> None:
                 return
             _prime_mpv_up_next_from_queue()
             return
-        pos = props.get("time-pos")
+        runtime_path = props.get("path")
+        path_matches_now = consumed or (
+            not isinstance(runtime_path, str)
+            or not runtime_path.strip()
+            or _telemetry_matches_active_playback_path(runtime_path, now)
+        )
+        pos = props.get("time-pos") if path_matches_now else None
         paused = bool(props.get("pause"))
         updated = None
         if pos is not None:
             pos_f = float(pos)
             updated = dict(now)
             updated["resume_pos"] = pos_f
-            try:
-                duration_f = float(props.get("duration"))
-                if duration_f > 0:
-                    updated["duration_sec"] = duration_f
-            except Exception:
-                pass
+            if not _is_progressive_postlive_item(now):
+                try:
+                    duration_f = float(props.get("duration"))
+                    if duration_f > 0:
+                        updated["duration_sec"] = duration_f
+                except Exception:
+                    pass
             session_update = {
                 "now_playing": updated,
                 "session_position": pos_f,

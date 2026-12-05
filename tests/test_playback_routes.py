@@ -1083,12 +1083,16 @@ def test_playback_state_route_reports_dead_backend_with_queue_as_runtime_gap(mon
 def test_postlive_route_streams_relay_session(monkeypatch) -> None:
     from relaytv_app import postlive_relay
 
-    def fake_iter_stream(token, chunk_size=65536):
+    async def _chunks():
+        yield b"mkv-"
+        yield b"bytes"
+
+    def fake_aiter_stream(token, chunk_size=65536):
         if token == "tok123":
-            return iter([b"mkv-", b"bytes"])
+            return _chunks()
         return None
 
-    monkeypatch.setattr(postlive_relay, "iter_stream", fake_iter_stream)
+    monkeypatch.setattr(postlive_relay, "aiter_stream", fake_aiter_stream)
 
     client = TestClient(create_app(testing=True))
     response = client.get("/postlive/tok123.mkv")
@@ -1101,9 +1105,9 @@ def test_postlive_route_streams_relay_session(monkeypatch) -> None:
 def test_postlive_route_rejects_unknown_or_consumed_tokens(monkeypatch) -> None:
     from relaytv_app import postlive_relay
 
-    # iter_stream returns None for unknown tokens, closed sessions, and
+    # aiter_stream returns None for unknown tokens, closed sessions, and
     # reconnects (the relay is progressive-only and single-reader).
-    monkeypatch.setattr(postlive_relay, "iter_stream", lambda token, chunk_size=65536: None)
+    monkeypatch.setattr(postlive_relay, "aiter_stream", lambda token, chunk_size=65536: None)
 
     client = TestClient(create_app(testing=True))
     response = client.get("/postlive/nope.mkv")

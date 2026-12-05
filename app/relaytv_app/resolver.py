@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import ipaddress
 import math
 import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import json
 import tempfile
@@ -18,7 +20,7 @@ from typing import Any, Callable
 from .config import env_int, runtime_config
 import platform
 import threading
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import HTTPException
 
@@ -59,6 +61,16 @@ class ResolvedStreams:
         yield self.audio
 
 
+_MPV_YTDL_RAW_BOOL_FLAGS = frozenset(
+    {
+        "force-ipv4",
+        "force-ipv6",
+        "no-playlist",
+        "ignore-config",
+    }
+)
+
+
 def _mpv_ytdl_raw_options(args: list[str]) -> str:
     """Translate the successful yt-dlp strategy into mpv hook options."""
     options: list[str] = []
@@ -66,17 +78,26 @@ def _mpv_ytdl_raw_options(args: list[str]) -> str:
     while idx < len(args):
         token = str(args[idx] or "").strip()
         idx += 1
-        if not token.startswith("--"):
+        if token == "-4":
+            key, value = "force-ipv4", ""
+        elif token == "-6":
+            key, value = "force-ipv6", ""
+        elif not token.startswith("--"):
             continue
-        key_value = token[2:]
-        if "=" in key_value:
-            key, value = key_value.split("=", 1)
         else:
-            key = key_value
-            value = ""
-            if idx < len(args) and not str(args[idx]).startswith("-"):
-                value = str(args[idx])
-                idx += 1
+            key_value = token[2:]
+            if "=" in key_value:
+                key, value = key_value.split("=", 1)
+            else:
+                key = key_value
+                value = ""
+                if (
+                    key not in _MPV_YTDL_RAW_BOOL_FLAGS
+                    and idx < len(args)
+                    and not str(args[idx]).startswith("-")
+                ):
+                    value = str(args[idx])
+                    idx += 1
         if key in {"no-playlist", "ignore-config"}:
             continue
         # mpv's key/value-list parser splits pairs on commas and has no
@@ -87,6 +108,115 @@ def _mpv_ytdl_raw_options(args: list[str]) -> str:
             value = f"%{len(value.encode('utf-8'))}%{value}"
         options.append(f"{key}={value}")
     return ",".join(options)
+
+
+_SEGMENT_IPV4_CACHE_LOCK = threading.Lock()
+_SEGMENT_IPV4_CACHE: OrderedDict[tuple[str, int], tuple[bool, float]] = OrderedDict()
+_SEGMENT_IPV4_CACHE_TTL_SEC = 300.0
+_SEGMENT_IPV4_CACHE_MAX = 64
+_SEGMENT_IPV6_PROBE_TIMEOUT_SEC = 0.6
+_SEGMENT_IPV4_PROBE_TIMEOUT_SEC = 1.0
+
+
+def _args_specify_ip_family(args: list[str] | tuple[str, ...]) -> bool:
+    for raw in args or ():
+        tok = str(raw or "").strip()
+        if tok in {"-4", "--force-ipv4", "-6", "--force-ipv6", "--source-address"}:
+            return True
+        if tok.startswith(("--force-ipv4=", "--force-ipv6=", "--source-address=")):
+            return True
+    return False
+
+
+def _can_tcp_connect(addrinfo_entry: tuple, timeout_sec: float) -> bool:
+    family, socktype, proto, _canon, sockaddr = addrinfo_entry
+    try:
+        with socket.socket(family, socktype, proto) as sock:
+            sock.settimeout(timeout_sec)
+            sock.connect(sockaddr)
+        return True
+    except OSError:
+        return False
+
+
+def _host_prefers_ipv4(host: str, port: int) -> bool:
+    key = (host.lower(), int(port))
+    now = time.monotonic()
+    with _SEGMENT_IPV4_CACHE_LOCK:
+        cached = _SEGMENT_IPV4_CACHE.get(key)
+        if cached is not None and (now - cached[1]) < _SEGMENT_IPV4_CACHE_TTL_SEC:
+            _SEGMENT_IPV4_CACHE.move_to_end(key)
+            return cached[0]
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    v6_entry = None
+    v4_entry = None
+    for entry in infos:
+        family = entry[0]
+        sockaddr = entry[4]
+        ip_text = str(sockaddr[0] if sockaddr else "")
+        if not ip_text or url_boundary.is_forbidden_ip_literal(ip_text):
+            return False
+        if family == socket.AF_INET6 and v6_entry is None:
+            v6_entry = entry
+        elif family == socket.AF_INET and v4_entry is None:
+            v4_entry = entry
+    if v6_entry is None or v4_entry is None:
+        with _SEGMENT_IPV4_CACHE_LOCK:
+            _SEGMENT_IPV4_CACHE[key] = (False, time.monotonic())
+            while len(_SEGMENT_IPV4_CACHE) > _SEGMENT_IPV4_CACHE_MAX:
+                _SEGMENT_IPV4_CACHE.popitem(last=False)
+        return False
+    if _can_tcp_connect(v6_entry, _SEGMENT_IPV6_PROBE_TIMEOUT_SEC):
+        with _SEGMENT_IPV4_CACHE_LOCK:
+            _SEGMENT_IPV4_CACHE[key] = (False, time.monotonic())
+            while len(_SEGMENT_IPV4_CACHE) > _SEGMENT_IPV4_CACHE_MAX:
+                _SEGMENT_IPV4_CACHE.popitem(last=False)
+        return False
+    if _can_tcp_connect(v4_entry, _SEGMENT_IPV4_PROBE_TIMEOUT_SEC):
+        logger.info("ytdlp_segment_host_ipv6_fallback host=%s", host)
+        with _SEGMENT_IPV4_CACHE_LOCK:
+            _SEGMENT_IPV4_CACHE[key] = (True, time.monotonic())
+            while len(_SEGMENT_IPV4_CACHE) > _SEGMENT_IPV4_CACHE_MAX:
+                _SEGMENT_IPV4_CACHE.popitem(last=False)
+        return True
+    return False
+
+
+def _segment_host_prefers_ipv4(segment_urls: list[str]) -> bool:
+    """Detect dual-stack segment CDN nodes whose IPv6 path is unreachable.
+
+    YouTube control endpoints can answer quickly over IPv6 while a regional
+    googlevideo edge blackholes IPv6 SYN packets, stalling yt-dlp's fragment
+    probes past the playback-start watchdog unless IPv4 is selected.
+    """
+    seen: set[tuple[str, int]] = set()
+    for raw_url in (segment_urls or [])[:2]:
+        try:
+            parsed = urlsplit(str(raw_url or "").strip())
+            scheme = parsed.scheme.lower()
+            if scheme not in {"https", "http"}:
+                continue
+            host = (parsed.hostname or "").strip().lower()
+            if not host or url_boundary.is_forbidden_ip_literal(host):
+                continue
+            try:
+                ipaddress.ip_address(host)
+                continue
+            except ValueError:
+                pass
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except Exception:
+            continue
+        target = (host, port)
+        if target in seen:
+            continue
+        seen.add(target)
+        if _host_prefers_ipv4(host, port):
+            return True
+    return False
 
 
 class YouTubeBotCheckError(HTTPException):
@@ -1169,6 +1299,22 @@ def resolve_streams_ytdlp(url: str):
         candidates = ytdlp_format_policy.youtube_progressive_startup_candidates(
             settings, profile=profile
         )
+    if is_youtube_url(u) and candidates and all("+" not in c and c != "" for c in candidates):
+        # Muxed-only YouTube selectors (e.g. RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT=1
+        # or progressive-first startup) fail on post_live replays because YouTube
+        # serves only split DASH video+audio feeds while processing. Append
+        # single-merge ('video+audio') fallbacks compatible with
+        # postlive_relay.split_format_expression.
+        cap = ytdlp_format_policy.extract_quality_cap_from_format(fmt) or 1080
+        low_fmt = str(fmt or "").lower()
+        split_fallbacks: list[str] = []
+        if "vcodec^=avc1" in low_fmt and not av1_allowed:
+            split_fallbacks.append(f"bestvideo[vcodec^=avc1][height<={cap}][fps<=30]+bestaudio")
+        elif not av1_allowed:
+            split_fallbacks.append(f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio")
+        else:
+            split_fallbacks.append(f"bestvideo[height<={cap}][fps<=60]+bestaudio")
+        candidates = [*candidates, *split_fallbacks]
     candidates = list(dict.fromkeys(candidates))
 
     # For YouTube and Rumble, print live_status alongside the stream URLs: live and
@@ -1475,6 +1621,20 @@ def resolve_streams_ytdlp(url: str):
         success=True,
     )
     if live_status in ("is_live", "post_live"):
+        effective_args = list(selected_args)
+        if not _args_specify_ip_family(effective_args) and _segment_host_prefers_ipv4(lines):
+            effective_args.append("--force-ipv4")
+        if _has_opt(effective_args, "--socket-timeout"):
+            hook_args = list(effective_args)
+        elif effective_args and not str(effective_args[0]).startswith("-"):
+            hook_args = [
+                effective_args[0],
+                "--socket-timeout",
+                str(_YTDLP_SOCKET_TIMEOUT_SEC),
+                *effective_args[1:],
+            ]
+        else:
+            hook_args = ["--socket-timeout", str(_YTDLP_SOCKET_TIMEOUT_SEC), *effective_args]
         # Live/post-live formats are segment feeds; their printed URLs serve
         # no data without per-segment parameters. Hand mpv the page URL so
         # its yt-dlp hook drives the manifest instead.
@@ -1487,10 +1647,10 @@ def resolve_streams_ytdlp(url: str):
             stream=u,
             transport="mpv_ytdl",
             ytdl_format=selected_candidate,
-            ytdl_raw_options=_mpv_ytdl_raw_options(selected_args),
+            ytdl_raw_options=_mpv_ytdl_raw_options(hook_args),
             live_status=live_status,
             available_at=available_at,
-            ytdlp_args=tuple(selected_args),
+            ytdlp_args=tuple(effective_args),
         )
     if not lines:
         raise HTTPException(status_code=400, detail="yt-dlp returned no stream URLs")

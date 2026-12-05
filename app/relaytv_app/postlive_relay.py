@@ -22,21 +22,23 @@ seeking is unavailable and duration unknown; an info toast sets the
 expectation. See docs/POSTLIVE_REPLAY.md.
 
 Sessions are capped at one (single-player appliance): creating a session
-supersedes any existing one. Teardown triggers are the route reader
-disconnecting, supersession, and a reaper for sessions whose reader never
-attached or has detached. A completed spool (ffmpeg exit 0) outlives its
-session so the in-place upgrade can attach to it; completed spools are
-pruned to the most recent one, expired by the reaper, swept at startup,
-and removed on shutdown. Disk, not pipe backpressure, buffers the
-download, so disk is bounded explicitly: creation refuses to start (after
-evicting kept spools) while free space is under a floor, and the reaper
-tears down a session whose spool outgrows its cap or drives free space
-under that floor — before a full /data can take settings writes down
-with it.
+supersedes any existing one. Teardown triggers are the async route reader
+finishing or disconnecting, explicit playback transitions (stop, close,
+clear, replacement, natural end, peer handoff, start-timeout), supersession,
+and a reaper for sessions whose reader never attached or has detached. A
+completed spool (ffmpeg exit 0) outlives its session so the in-place
+upgrade can attach to it; completed spools are pruned to the most recent
+one, expired by the reaper, swept at startup, and removed on shutdown. Disk,
+not pipe backpressure, buffers the download, so disk is bounded explicitly:
+creation refuses to start (after evicting kept spools) while free space is
+under a floor, and the reaper tears down a session whose spool outgrows its
+cap or drives free space under that floor — before a full /data can take
+settings writes down with it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import os
 import secrets
@@ -65,6 +67,10 @@ _STDERR_TAIL_LINES = 30
 # YouTube's own processing finishes well inside this window anyway.
 _SPOOL_TTL_SEC = 6 * 3600.0
 _SPOOL_POLL_SEC = 0.05
+# Bound per-socket stalls inside relay yt-dlp children (for example unrouted
+# dual-stack CDN edges) so fallback/recovery happens well inside the player's
+# 45s playback-start watchdog.
+_YTDLP_SOCKET_TIMEOUT_SEC = 10
 # Spool disk bounds. Module constants, not env knobs: RELAYTV_POSTLIVE_RELAY
 # is the relay's only operator setting (docs/POSTLIVE_REPLAY.md). The spool
 # shares the state volume with settings, history, and uploads, so the floor
@@ -180,6 +186,14 @@ def _ensure_spool_headroom(root: str) -> None:
     )
 
 
+def _args_have_socket_timeout(args: list[str]) -> bool:
+    for raw in args or ():
+        tok = str(raw or "").strip()
+        if tok == "--socket-timeout" or tok.startswith("--socket-timeout="):
+            return True
+    return False
+
+
 def _ytdlp_base_args(ytdlp_args) -> list[str]:
     args = [str(a) for a in (ytdlp_args or []) if str(a).strip()]
     if not args or args[0].startswith("-"):
@@ -281,6 +295,11 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
 
     video_fmt, audio_fmt = split_format_expression(ytdl_format)
     base = _ytdlp_base_args(ytdlp_args)
+    timeout_args = (
+        []
+        if _args_have_socket_timeout(base)
+        else ["--socket-timeout", str(_YTDLP_SOCKET_TIMEOUT_SEC)]
+    )
     token = secrets.token_urlsafe(16)
 
     ytdlp_procs: list[subprocess.Popen] = []
@@ -305,7 +324,7 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
             workdirs.append(workdir)
             ytdlp_procs.append(
                 subprocess.Popen(
-                    [*base, "-f", fmt, "--no-progress", "-o", "-", "--", url],
+                    [*base, "-f", fmt, *timeout_args, "--no-progress", "-o", "-", "--", url],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -414,13 +433,14 @@ def spool_ready_path(token: str) -> str | None:
     return None
 
 
-def iter_stream(token: str, chunk_size: int = 65536):
-    """Yield muxed output for the route; exactly one reader per session.
+def aiter_stream(token: str, chunk_size: int = 65536):
+    """Yield muxed output asynchronously for the route; one reader per session.
 
-    Tail-follows the growing spool file: yields what exists, waits for more
-    while the mux is running, and drains the remainder once it exits. One
-    reader per session — the token is single-use and a reconnect closes the
-    session rather than replaying it.
+    Tail-follows the growing spool file using ``asyncio.sleep`` so waiting on
+    ffmpeg headers or segment bursts never pins a threadpool worker, and task
+    cancellation on client disconnect tears the pipeline down immediately even
+    before byte 1 is muxed. One reader per session — the token is single-use
+    and a reconnect returns None (404) rather than replaying it.
     """
     with _LOCK:
         session = _SESSIONS.get(str(token or ""))
@@ -428,30 +448,47 @@ def iter_stream(token: str, chunk_size: int = 65536):
             return None
         session.reader_attached = True
 
-    def gen():
+    async def gen():
+        close_reason = "reader closed"
         try:
             # ffmpeg creates the spool only after both input headers parse,
             # so the file can lag the reader by a moment.
             while not os.path.exists(session.spool_path):
                 if session.closed or session.ffmpeg_proc.poll() is not None:
                     return
-                time.sleep(_SPOOL_POLL_SEC)
+                await asyncio.sleep(_SPOOL_POLL_SEC)
             with open(session.spool_path, "rb") as spool:
                 while True:
-                    if chunk := spool.read(chunk_size):
+                    chunk = spool.read(chunk_size)
+                    if chunk:
                         yield chunk
-                    elif session.closed:
+                        continue
+                    if session.closed:
                         return
-                    elif session.ffmpeg_proc.poll() is not None:
+                    if session.ffmpeg_proc.poll() is not None:
                         # The mux exited; drain whatever it flushed last.
                         while tail := spool.read(chunk_size):
                             yield tail
                         return
-                    else:
-                        time.sleep(_SPOOL_POLL_SEC)
+                    await asyncio.sleep(_SPOOL_POLL_SEC)
+        except (asyncio.CancelledError, GeneratorExit):
+            close_reason = "reader disconnected"
+            raise
         finally:
             session.reader_detached = True
-            close_session(session.token, reason="reader closed")
+            with _LOCK:
+                still_open = session.token in _SESSIONS and not session.closed
+            if still_open:
+                if close_reason == "reader disconnected":
+                    threading.Thread(
+                        target=close_session,
+                        args=(session.token,),
+                        kwargs={"reason": close_reason},
+                        name="relaytv-postlive-close",
+                        daemon=True,
+                    ).start()
+                else:
+                    await asyncio.to_thread(close_session, session.token, reason=close_reason)
 
     return gen()
 
