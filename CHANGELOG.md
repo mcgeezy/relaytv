@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.1](https://github.com/mcgeezy/relaytv/compare/v0.14.0...v0.14.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* harden Qt shell runtime, ARM engine parity, and supervisor lifecycle ([#193](https://github.com/mcgeezy/relaytv/issues/193)) ([b655b6f](https://github.com/mcgeezy/relaytv/commit/b655b6f72ad5c50ddb9a545c907fecc7d3472c36))
+
 ## [0.14.0](https://github.com/mcgeezy/relaytv/compare/v0.13.2...v0.14.0) (2026-12-04)
 
 
