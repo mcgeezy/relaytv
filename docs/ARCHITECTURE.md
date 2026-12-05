@@ -68,12 +68,17 @@ git history.
   extraction). Queue Play-now opts into an explicit superseded exception so
   canceled resolution can use revision-guarded queue rollback; legacy player
   callers retain their normal return contract.
-- `app/relaytv_app/qt_shell_app.py`, `app/relaytv_app/x11_overlay.py`,
-  `app/relaytv_app/overlay_app.py`, and `app/relaytv_app/display_credentials.py`:
-  native Qt TV shell (`libmpv` embedded OpenGL and subprocess modes, persistent
-  cursor hiding, WebEngine overlay watchdog, and live mpv log rotation), X11
-  click-through GTK/Qt WebEngine notification/idle overlay fallback, and X11 /
-  Wayland display authority discovery and refresh.
+- `app/relaytv_app/qt_shell_app.py`, `app/relaytv_app/qt_shell_engine.py`,
+  `app/relaytv_app/x11_overlay.py`, `app/relaytv_app/overlay_app.py`, and
+  `app/relaytv_app/display_credentials.py`: native Qt TV shell (`qt_shell_app.py`
+  windowing/WebEngine composition, `QFileSystemWatcher` control wakeup,
+  event-driven `libmpv` OpenGL frame callback, persistent cursor hiding, and
+  WebEngine overlay watchdog paired with `qt_shell_engine.py`'s pure-Python
+  `LibMpvEngine`, `SubprocessMpvEngine` with idle option staging and canonical
+  runtime telemetry snapshots, `request_id`-deduped `QtRuntimeController`, and
+  live mpv log rotation), X11 click-through GTK/Qt WebEngine notification/idle
+  overlay fallback coordinated through `player.reconcile_idle_surfaces()`, and
+  X11 / Wayland display authority discovery and refresh.
 - `app/relaytv_app/video_profile.py`, `app/relaytv_app/ytdlp_format_policy.py`,
   and `app/relaytv_app/ytdlp_update.py`: host GPU/Pi generation hardware decode
   profiles, provider- and profile-aware `yt-dlp` format selection and fallback

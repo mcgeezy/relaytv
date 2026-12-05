@@ -1016,7 +1016,7 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
         session_update["session_position"] = None
 
     state.update_session(**session_update)
-    keep_qt_shell = bool(preserve_resume and idle_surface_enabled and keep_shell_allowed)
+    keep_qt_shell = bool(idle_surface_enabled and keep_shell_allowed)
     stopped_in_place = False
     if keep_qt_shell:
         with player.MPV_LOCK:
@@ -1103,6 +1103,7 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
     else:
         player.retire_playback_intents("resume_session")
         with player.MPV_LOCK:
+            player._mark_playback_transition()
             player.note_playback_started(start_pos)
             stream_url = stream.strip()
             audio_url = audio.strip() if isinstance(audio, str) and audio.strip() else None
@@ -1264,9 +1265,17 @@ def stop_current() -> dict[str, Any]:
 
     state.update_session(**session_update)
 
-    if preserve_resume:
-        with player.MPV_LOCK:
+    keep_qt_shell = bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)()) and bool(
+        getattr(player, "_idle_qt_shell_enabled", lambda: False)()
+    )
+    stopped_in_place = False
+    with player.MPV_LOCK:
+        if keep_qt_shell:
+            stopped_in_place = bool(stop_keep_shell())
+        if not stopped_in_place:
             stop_all()
+
+    if preserve_resume:
         player.update_history_progress(
             state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None,
             position_sec=pos,
@@ -1279,17 +1288,25 @@ def stop_current() -> dict[str, Any]:
             position_sec=pos,
             duration_sec=dur,
         )
-        return {"preserve_resume": True, "position": pos, "duration": dur}
+        return {
+            "preserve_resume": True,
+            "position": pos,
+            "duration": dur,
+            "stopped_in_place": stopped_in_place,
+        }
 
-    with player.MPV_LOCK:
-        stop_all()
     player._emit_plex_timeline_from_now(
         timeline_now,
         "stopped",
         position_sec=pos,
         duration_sec=dur,
     )
-    return {"preserve_resume": False, "position": pos, "duration": dur}
+    return {
+        "preserve_resume": False,
+        "position": pos,
+        "duration": dur,
+        "stopped_in_place": stopped_in_place,
+    }
 
 
 # --- temporary playback (picture-in-place interruptions with restore) ------

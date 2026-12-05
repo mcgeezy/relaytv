@@ -936,13 +936,6 @@ do_soak() {
     run_jellyfin_queue=0
   fi
 
-  # Native Qt profile should inherit the installer/.env turn-up policy and not
-  # force legacy compatibility mode toggles.
-  if [[ "$soak_profile" == "native_qt" ]]; then
-    mode=""
-    native_playback=""
-  fi
-
   if [[ "$skip_up" != "1" ]]; then
     run_compose_up 0 0 "$mode" "$native_playback"
   fi
