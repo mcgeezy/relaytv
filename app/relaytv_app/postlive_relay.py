@@ -37,6 +37,7 @@ with it.
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import os
 import secrets
@@ -46,6 +47,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Awaitable, Callable
 
 from . import config, state
 from .debug import get_logger
@@ -65,6 +67,11 @@ _STDERR_TAIL_LINES = 30
 # YouTube's own processing finishes well inside this window anyway.
 _SPOOL_TTL_SEC = 6 * 3600.0
 _SPOOL_POLL_SEC = 0.05
+_DISCONNECT_POLL_INTERVAL_SEC = 0.25
+# Bound per-socket stalls inside relay yt-dlp children (for example unrouted
+# dual-stack CDN edges) so fallback/recovery happens well inside the player's
+# 45s playback-start watchdog.
+_YTDLP_SOCKET_TIMEOUT_SEC = 10
 # Spool disk bounds. Module constants, not env knobs: RELAYTV_POSTLIVE_RELAY
 # is the relay's only operator setting (docs/POSTLIVE_REPLAY.md). The spool
 # shares the state volume with settings, history, and uploads, so the floor
@@ -180,6 +187,14 @@ def _ensure_spool_headroom(root: str) -> None:
     )
 
 
+def _args_have_socket_timeout(args: list[str]) -> bool:
+    for raw in args or ():
+        tok = str(raw or "").strip()
+        if tok == "--socket-timeout" or tok.startswith("--socket-timeout="):
+            return True
+    return False
+
+
 def _ytdlp_base_args(ytdlp_args) -> list[str]:
     args = [str(a) for a in (ytdlp_args or []) if str(a).strip()]
     if not args or args[0].startswith("-"):
@@ -281,6 +296,11 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
 
     video_fmt, audio_fmt = split_format_expression(ytdl_format)
     base = _ytdlp_base_args(ytdlp_args)
+    timeout_args = (
+        []
+        if _args_have_socket_timeout(base)
+        else ["--socket-timeout", str(_YTDLP_SOCKET_TIMEOUT_SEC)]
+    )
     token = secrets.token_urlsafe(16)
 
     ytdlp_procs: list[subprocess.Popen] = []
@@ -305,7 +325,7 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
             workdirs.append(workdir)
             ytdlp_procs.append(
                 subprocess.Popen(
-                    [*base, "-f", fmt, "--no-progress", "-o", "-", "--", url],
+                    [*base, "-f", fmt, *timeout_args, "--no-progress", "-o", "-", "--", url],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -452,6 +472,92 @@ def iter_stream(token: str, chunk_size: int = 65536):
         finally:
             session.reader_detached = True
             close_session(session.token, reason="reader closed")
+
+    return gen()
+
+
+_DEFAULT_ITER_STREAM = iter_stream
+
+
+def aiter_stream(
+    token: str,
+    *,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    chunk_size: int = 65536,
+):
+    """Async muxed output stream for the FastAPI route.
+
+    Avoids pinning a threadpool worker while waiting on segment downloads or
+    ffmpeg headers, and checks ``is_disconnected`` while waiting so client
+    aborts tear the relay down immediately even before byte 1 is muxed.
+    """
+    with _LOCK:
+        session = _SESSIONS.get(str(token or ""))
+        if session is None or session.closed or session.reader_attached:
+            return None
+        session.reader_attached = True
+
+    async def _client_gone() -> bool:
+        if is_disconnected is None:
+            return False
+        try:
+            return bool(await is_disconnected())
+        except Exception:
+            return False
+
+    async def gen():
+        last_disconnect_check = 0.0
+        close_reason = "reader closed"
+        try:
+            while not os.path.exists(session.spool_path):
+                if session.closed or session.ffmpeg_proc.poll() is not None:
+                    return
+                now = time.monotonic()
+                if now - last_disconnect_check >= _DISCONNECT_POLL_INTERVAL_SEC:
+                    last_disconnect_check = now
+                    if await _client_gone():
+                        close_reason = "reader disconnected"
+                        return
+                await asyncio.sleep(_SPOOL_POLL_SEC)
+            with open(session.spool_path, "rb") as spool:
+                while True:
+                    chunk = spool.read(chunk_size)
+                    if chunk:
+                        yield chunk
+                        continue
+                    if session.closed:
+                        return
+                    if session.ffmpeg_proc.poll() is not None:
+                        while tail := spool.read(chunk_size):
+                            yield tail
+                        return
+                    now = time.monotonic()
+                    if now - last_disconnect_check >= _DISCONNECT_POLL_INTERVAL_SEC:
+                        last_disconnect_check = now
+                        if await _client_gone():
+                            close_reason = "reader disconnected"
+                            return
+                    await asyncio.sleep(_SPOOL_POLL_SEC)
+        except (asyncio.CancelledError, GeneratorExit):
+            close_reason = "reader disconnected"
+            raise
+        finally:
+            session.reader_detached = True
+            with _LOCK:
+                still_open = session.token in _SESSIONS and not session.closed
+            if still_open:
+                try:
+                    await asyncio.shield(
+                        asyncio.to_thread(close_session, session.token, reason=close_reason)
+                    )
+                except BaseException:
+                    threading.Thread(
+                        target=close_session,
+                        args=(session.token,),
+                        kwargs={"reason": close_reason},
+                        name="relaytv-postlive-close",
+                        daemon=True,
+                    ).start()
 
     return gen()
 

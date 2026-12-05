@@ -272,6 +272,8 @@ def test_postlive_relay_session_spawns_winning_strategy_pipeline(
         assert video_proc.cmd[len(base) :] == [
             "-f",
             "bestvideo[height<=1080]",
+            "--socket-timeout",
+            "10",
             "--no-progress",
             "-o",
             "-",
@@ -281,6 +283,8 @@ def test_postlive_relay_session_spawns_winning_strategy_pipeline(
         assert audio_proc.cmd[len(base) :] == [
             "-f",
             "bestaudio/best",
+            "--socket-timeout",
+            "10",
             "--no-progress",
             "-o",
             "-",
@@ -815,4 +819,435 @@ def test_play_item_consumes_prepared_post_live_relay_without_resolving(
     assert armed == [relay_stream]
     assert now["stream"] == relay_stream
     assert "_resolved_stream" not in now
-    assert "_resolved_stream" not in now
+
+
+def test_resolver_postlive_adds_force_ipv4_when_dual_stack_segment_host_blackholes_ipv6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket as _socket
+
+    resolver._SEGMENT_IPV4_CACHE.clear()
+    try:
+        v6_probe = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+        v6_probe.bind(("::1", 0))
+        closed_v6_port = v6_probe.getsockname()[1]
+        v6_probe.close()
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable on test host")
+
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as v4_srv:
+        v4_srv.bind(("127.0.0.1", 0))
+        v4_srv.listen(4)
+        open_v4_port = v4_srv.getsockname()[1]
+
+        monkeypatch.setattr(resolver.url_boundary, "is_forbidden_ip_literal", lambda _ip: False)
+        monkeypatch.setattr(
+            resolver.socket,
+            "getaddrinfo",
+            lambda host, port, family=0, type=0, *a: [
+                (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("::1", closed_v6_port, 0, 0)),
+                (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", open_v4_port)),
+            ],
+        )
+        _patch_resolver_ytdlp_env(
+            monkeypatch,
+            "https://rr3.googlevideo.example/videoplayback?itag=398\n"
+            "https://rr3.googlevideo.example/videoplayback?itag=251\n"
+            "post_live\n",
+        )
+        result = resolver.resolve_streams_ytdlp("https://www.youtube.com/watch?v=postlive_v6")
+        assert "--force-ipv4" in result.ytdlp_args
+        assert "force-ipv4=" in result.ytdl_raw_options
+
+        # Healthy dual-stack IPv6 must NOT force IPv4.
+        resolver._SEGMENT_IPV4_CACHE.clear()
+        with _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM) as v6_srv:
+            v6_srv.bind(("::1", 0))
+            v6_srv.listen(4)
+            open_v6_port = v6_srv.getsockname()[1]
+            monkeypatch.setattr(
+                resolver.socket,
+                "getaddrinfo",
+                lambda host, port, family=0, type=0, *a: [
+                    (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("::1", open_v6_port, 0, 0)),
+                    (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", open_v4_port)),
+                ],
+            )
+            healthy = resolver.resolve_streams_ytdlp("https://www.youtube.com/watch?v=postlive_ok")
+            assert "--force-ipv4" not in healthy.ytdlp_args
+            assert "force-ipv4=" not in healthy.ytdl_raw_options
+
+    resolver._SEGMENT_IPV4_CACHE.clear()
+
+
+def test_mpv_ytdl_raw_options_handles_boolean_ipv4_flags_without_eating_next_arg() -> None:
+    out = resolver._mpv_ytdl_raw_options(
+        ["yt-dlp", "--force-ipv4", "https://youtube.com/watch?v=x", "-6", "--cookies", "/tmp/c"]
+    )
+    assert out == "force-ipv4=,force-ipv6=,cookies=/tmp/c"
+
+
+def test_postlive_route_async_disconnect_closes_session_before_first_byte(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from relaytv_app.main import create_app
+
+    procs = _patch_relay_popen(monkeypatch)
+    monkeypatch.setattr(postlive_relay, "_SPOOL_POLL_SEC", 0.01)
+    monkeypatch.setattr(postlive_relay, "_DISCONNECT_POLL_INTERVAL_SEC", 0.02)
+    session = postlive_relay.create_session("https://youtube.com/watch?v=x", "bv+ba", ("yt-dlp",))
+    # Intentionally do NOT create session.spool_path: reproduces ffmpeg waiting
+    # on yt-dlp headers when the client (mpv) disconnects.
+    app = create_app(testing=True)
+
+    async def _drive_aborted_stream() -> int:
+        response_started = asyncio.Event()
+        sent_status = 0
+
+        async def receive():
+            await response_started.wait()
+            await asyncio.sleep(0.05)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal sent_status
+            if message["type"] == "http.response.start":
+                sent_status = int(message["status"])
+                response_started.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": f"/postlive/{session.token}.mkv",
+            "raw_path": f"/postlive/{session.token}.mkv".encode("ascii"),
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 54321),
+            "server": ("127.0.0.1", 8787),
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=2.0)
+        return sent_status
+
+    try:
+        status = asyncio.run(_drive_aborted_stream())
+        assert status == 200
+        assert session.closed is True
+        assert session.close_reason == "reader disconnected"
+        assert postlive_relay.get_session(session.token) is None
+        assert all(proc.terminated for proc in procs)
+    finally:
+        postlive_relay.close_all(reason="test teardown")
+
+
+@pytest.mark.parametrize("transition", ["close_current", "stop_current", "clear_session"])
+def test_terminal_transitions_close_active_postlive_relay_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+    transition: str,
+) -> None:
+    from relaytv_app import playback_service, state
+
+    procs = _patch_relay_popen(monkeypatch)
+    session = postlive_relay.create_session("https://youtube.com/watch?v=x", "bv+ba", ("yt-dlp",))
+    relay_stream = postlive_relay.relay_url(session.token)
+    now = {
+        "url": "https://youtube.com/watch?v=x",
+        "title": "Live Replay",
+        "provider": "youtube",
+        "stream": relay_stream,
+        "history_id": "hist-relay-term",
+        "started": 100,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(state, "update_session", lambda **_kw: True)
+    monkeypatch.setattr(state, "persist_queue", lambda: None)
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get", lambda _prop: None)
+    monkeypatch.setattr(player, "stop_mpv", lambda **_kw: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a, **kw: None)
+
+    try:
+        if transition == "close_current":
+            playback_service.close_current(idle_surface_enabled=False, keep_shell_allowed=False)
+        elif transition == "stop_current":
+            playback_service.stop_current()
+        else:
+            playback_service.clear_session()
+
+        assert session.closed is True
+        assert postlive_relay.get_session(session.token) is None
+        assert all(proc.terminated for proc in procs)
+    finally:
+        postlive_relay.close_all(reason="test teardown")
+
+
+def test_playback_start_watchdog_closes_stalled_postlive_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from relaytv_app import playback_service, state
+
+    procs = _patch_relay_popen(monkeypatch)
+    session = postlive_relay.create_session("https://youtube.com/watch?v=x", "bv+ba", ("yt-dlp",))
+    relay_stream = postlive_relay.relay_url(session.token)
+    now = {
+        "url": "https://youtube.com/watch?v=x",
+        "title": "Stalled Replay",
+        "provider": "youtube",
+        "stream": relay_stream,
+        "history_id": "hist-watchdog-relay",
+        "started": 777,
+    }
+    natural_ended = threading.Event()
+    monkeypatch.setenv("RELAYTV_PLAYBACK_START_TIMEOUT_SEC", "0.08")
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(player, "_playback_runtime_started", lambda: False)
+    monkeypatch.setattr(player, "_notify_warn_toast", lambda _msg: None)
+    monkeypatch.setattr(player, "mpv_command", lambda _cmd: {"error": "success"})
+    monkeypatch.setattr(playback_service, "natural_end", lambda: natural_ended.set() or "idle")
+
+    try:
+        player._arm_playback_start_watchdog(now)
+        assert natural_ended.wait(2.0)
+        assert session.closed is True
+        assert session.close_reason == "playback start timeout"
+        assert all(proc.terminated for proc in procs)
+    finally:
+        postlive_relay.close_all(reason="test teardown")
+
+
+def test_buffering_postlive_stream_does_not_inherit_stale_position_or_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app import playback_service, state
+
+    # 1. Seed property cache from the outgoing video (263s into a 681.88s VOD).
+    player._mpv_cache_update(
+        {
+            "pause": False,
+            "path": "https://youtube.com/watch?v=prev",
+            "time-pos": 263.0,
+            "duration": 681.88,
+            "core-idle": False,
+            "eof-reached": False,
+        }
+    )
+    relay_url = "http://127.0.0.1:8787/postlive/tokbuf.mkv"
+    now = {
+        "url": "https://www.youtube.com/watch?v=e9Ws_48oL30",
+        "title": "Live Replay",
+        "provider": "youtube",
+        "stream": relay_url,
+        "live_status": "post_live",
+        "history_id": "hist-postlive-buf",
+        "started": 500,
+    }
+
+    # 2. Transition starts: qt_shell has loaded the relay URL, but byte 1 has
+    # not arrived so time-pos and duration are None on the host runtime.
+    player.note_playback_started(None)
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_requires_live_mpv_ipc", lambda _props=None: False)
+    monkeypatch.setattr(
+        player,
+        "_host_runtime_mpv_properties",
+        lambda props: {
+            p: (
+                False
+                if p == "pause"
+                else (relay_url if p == "path" else None)
+            )
+            for p in props
+        },
+    )
+    monkeypatch.setattr(
+        player,
+        "_mpv_ipc_request_many",
+        lambda payloads, timeout=1.0: [{"error": "property unavailable"} for _ in payloads],
+    )
+
+    sampled = player.mpv_get_many(["pause", "time-pos", "duration", "path"])
+    assert sampled["time-pos"] is None
+    assert sampled["duration"] is None
+
+    # 3. Also verify _session_tracker_tick and close_current reject an outgoing
+    # runtime path and unfinalized progressive postlive duration.
+    session_updates: list[dict] = []
+    history_updates: list[tuple] = []
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(
+        state,
+        "update_session",
+        lambda **kw: session_updates.append(dict(kw)) or True,
+    )
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+    monkeypatch.setattr(
+        player,
+        "update_history_progress",
+        lambda item, position_sec=None, duration_sec=None, **kw: history_updates.append(
+            (dict(item) if isinstance(item, dict) else item, position_sec, duration_sec)
+        ),
+    )
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "_consume_mpv_queued_next_if_started", lambda _props: False)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda force=False: False)
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda _props: {
+            "time-pos": 308.31,
+            "duration": 681.88,
+            "pause": False,
+            "playlist-pos": 0,
+            "playlist-count": 1,
+            "path": "https://youtube.com/watch?v=prev",
+            "core-idle": False,
+            "eof-reached": False,
+        },
+    )
+
+    player._session_tracker_tick()
+    assert all("now_playing" not in u for u in session_updates)
+    assert history_updates == []
+
+    # Even once mpv reports the progressive /postlive/ path with decoded time-pos,
+    # un-upgraded progressive duration must stay unset until local-spool upgrade.
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda _props: {
+            "time-pos": 14.5,
+            "duration": 681.88,
+            "pause": False,
+            "playlist-pos": 0,
+            "playlist-count": 1,
+            "path": relay_url,
+            "core-idle": False,
+            "eof-reached": False,
+        },
+    )
+    player._session_tracker_tick()
+    assert session_updates[-1]["now_playing"]["resume_pos"] == 14.5
+    assert "duration_sec" not in session_updates[-1]["now_playing"]
+
+    history_updates.clear()
+    monkeypatch.setattr(
+        player,
+        "mpv_get",
+        lambda prop: (
+            "https://youtube.com/watch?v=prev"
+            if prop == "path"
+            else (308.31 if prop == "time-pos" else 681.88)
+        ),
+    )
+    monkeypatch.setattr(player, "stop_mpv", lambda **_kw: None)
+    closed = playback_service.close_current(idle_surface_enabled=False, keep_shell_allowed=False)
+    assert closed["position"] is None
+    assert closed["duration"] is None
+    assert history_updates[-1][1] is None
+    assert history_updates[-1][2] is None
+
+
+def test_mpv_get_many_does_not_self_renew_stale_cache_indefinitely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_now = [1000.0]
+    monkeypatch.setattr(player.time, "time", lambda: fake_now[0])
+    monkeypatch.setenv("RELAYTV_MPV_POLL_CACHE_STALE_SEC", "1.0")
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_requires_live_mpv_ipc", lambda _props=None: False)
+
+    player._mpv_cache_update(
+        {
+            "pause": False,
+            "path": "https://example.com/v1.mp4",
+            "time-pos": 100.0,
+            "duration": 500.0,
+            "core-idle": False,
+            "eof-reached": False,
+        }
+    )
+    monkeypatch.setattr(
+        player,
+        "_host_runtime_mpv_properties",
+        lambda props: {
+            p: (False if p == "pause" else ("https://example.com/v2.mp4" if p == "path" else None))
+            for p in props
+        },
+    )
+    monkeypatch.setattr(
+        player,
+        "_mpv_ipc_request_many",
+        lambda payloads, timeout=1.0: [{"error": "property unavailable"} for _ in payloads],
+    )
+
+    # Within stale window (0.4s): bridge works once.
+    fake_now[0] = 1000.4
+    within = player.mpv_get_many(["pause", "time-pos", "duration", "path"])
+    assert within["time-pos"] == pytest.approx(100.4)
+
+    # Polling every 0.4s past the original 1.0s stale TTL must NOT keep the
+    # stale time-pos alive forever.
+    fake_now[0] = 1000.8
+    player.mpv_get_many(["pause", "time-pos", "duration", "path"])
+    fake_now[0] = 1001.2
+    expired = player.mpv_get_many(["pause", "time-pos", "duration", "path"])
+    assert expired["time-pos"] is None
+    assert expired["duration"] is None
+
+
+def test_pi_arm_safe_muxed_selector_falls_back_to_av1_safe_split_on_postlive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setenv("RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT", "1")
+    monkeypatch.setattr("relaytv_app.ytdlp_format_policy.platform.machine", lambda: "aarch64")
+    monkeypatch.setattr("relaytv_app.resolver.platform.machine", lambda: "aarch64")
+    monkeypatch.setattr("relaytv_app.state.get_settings", lambda: {})
+    monkeypatch.setattr(
+        "relaytv_app.video_profile.get_profile",
+        lambda: {"decode_profile": "arm_safe", "display_cap_height": 1080, "av1_allowed": False},
+    )
+    monkeypatch.setattr(resolver.shutil, "which", lambda _name: None)
+
+    class _FailMuxed:
+        returncode = 1
+        stdout = ""
+        stderr = (
+            "ERROR: [youtube] e9Ws_48oL30: Requested format is not available. "
+            "Use --list-formats for a list of available formats"
+        )
+
+    class _OkSplit:
+        returncode = 0
+        stdout = (
+            "https://segments.example/videoplayback?itag=136\n"
+            "https://segments.example/videoplayback?itag=251\n"
+            "post_live\n"
+        )
+        stderr = ""
+
+    def fake_run(cmd, check=False, **_kwargs):
+        calls.append(list(cmd))
+        fmt_arg = cmd[cmd.index("-f") + 1] if "-f" in cmd else ""
+        if "+" not in fmt_arg:
+            return _FailMuxed()
+        return _OkSplit()
+
+    monkeypatch.setattr(resolver, "run", fake_run)
+
+    res = resolver.resolve_streams_ytdlp("https://www.youtube.com/watch?v=e9Ws_48oL30")
+    assert res.live_status == "post_live"
+    assert res.ytdl_format.count("+") == 1
+    assert "av01" not in res.ytdl_format or "vcodec!*=av01" in res.ytdl_format
+    assert postlive_relay.split_format_expression(res.ytdl_format)[1] == "bestaudio"
+    assert len(calls) == 2
