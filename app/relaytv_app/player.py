@@ -750,6 +750,7 @@ MPV_LOCK = threading.Lock()
 _INTENT_LOCK = threading.Lock()
 _PLAYBACK_INTENT = 0
 _PLAYBACK_LOAD_STARTED_INTENT: int | None = None
+_PLAYBACK_INFLIGHT_LOAD_INTENT: int = 0
 _PLAYBACK_PUBLISHED_INTENT: int | None = None
 
 
@@ -767,8 +768,59 @@ def _mpv_unwrap_loadfile_opt_value(raw: str) -> str:
     if raw.startswith("%"):
         sep = raw.find("%", 1)
         if sep > 1 and raw[1:sep].isdigit():
-            return raw[sep + 1 :]
+            byte_len = int(raw[1:sep])
+            rest_bytes = raw[sep + 1 :].encode("utf-8")
+            return rest_bytes[:byte_len].decode("utf-8", "replace")
     return raw
+
+
+def _parse_mpv_loadfile_opts(option_arg: str) -> list[tuple[str, str]] | None:
+    """Parse comma-separated mpv ``loadfile`` options honoring ``%<byte_len>%`` spans."""
+    data = str(option_arg or "").encode("utf-8")
+    if not data:
+        return []
+    pairs: list[tuple[str, str]] = []
+    idx = 0
+    n = len(data)
+    while idx < n:
+        eq = data.find(b"=", idx)
+        comma_before = data.find(b",", idx)
+        if eq <= idx or (0 <= comma_before < eq):
+            return None
+        key = data[idx:eq].decode("utf-8", "replace").strip()
+        if not key:
+            return None
+        val_start = eq + 1
+        if val_start < n and data[val_start : val_start + 1] == b"%":
+            pct2 = data.find(b"%", val_start + 1)
+            if pct2 > val_start + 1 and data[val_start + 1 : pct2].isdigit():
+                byte_len = int(data[val_start + 1 : pct2].decode("ascii"))
+                content_start = pct2 + 1
+                content_end = content_start + byte_len
+                if content_end > n:
+                    return None
+                val = data[content_start:content_end].decode("utf-8", "replace")
+                idx = content_end
+                if idx < n:
+                    if data[idx : idx + 1] != b",":
+                        return None
+                    idx += 1
+                    if idx == n:
+                        return None
+                pairs.append((key, val))
+                continue
+        next_comma = data.find(b",", val_start)
+        if next_comma == -1:
+            val = data[val_start:].decode("utf-8", "replace")
+            pairs.append((key, val))
+            idx = n
+        else:
+            val = data[val_start:next_comma].decode("utf-8", "replace")
+            pairs.append((key, val))
+            idx = next_comma + 1
+            if idx == n:
+                return None
+    return pairs
 
 
 def claim_playback_intent() -> int:
@@ -802,13 +854,29 @@ def playback_intent_loading(intent: int) -> bool:
         return intent == _PLAYBACK_INTENT and _PLAYBACK_LOAD_STARTED_INTENT == intent
 
 
+def playback_any_intent_loading() -> bool:
+    with _INTENT_LOCK:
+        return (
+            _PLAYBACK_INFLIGHT_LOAD_INTENT != 0
+            and _PLAYBACK_INFLIGHT_LOAD_INTENT == _PLAYBACK_INTENT
+        )
+
+
 def _begin_playback_load(intent: int) -> bool:
-    global _PLAYBACK_LOAD_STARTED_INTENT
+    global _PLAYBACK_LOAD_STARTED_INTENT, _PLAYBACK_INFLIGHT_LOAD_INTENT
     with _INTENT_LOCK:
         if intent != _PLAYBACK_INTENT:
             return False
         _PLAYBACK_LOAD_STARTED_INTENT = intent
+        _PLAYBACK_INFLIGHT_LOAD_INTENT = intent
         return True
+
+
+def _end_playback_load(intent: int) -> None:
+    global _PLAYBACK_INFLIGHT_LOAD_INTENT
+    with _INTENT_LOCK:
+        if _PLAYBACK_INFLIGHT_LOAD_INTENT == intent:
+            _PLAYBACK_INFLIGHT_LOAD_INTENT = 0
 
 
 def current_playback_intent() -> int:
@@ -1239,6 +1307,7 @@ def _stop_qt_shell() -> None:
             if live:
                 _signal_pids(live, signal.SIGKILL)
         QT_SHELL_PROC = None
+    _ACTIVE_HTTP_HEADERS.clear()
     _ACTIVE_YTDL_OVERRIDES.clear()
     _ACTIVE_LANG_OVERRIDES.clear()
 
@@ -1630,6 +1699,65 @@ def ensure_qt_shell_idle(*, force: bool = False, allow_notification_fallback: bo
     if not _qt_shell_display_stable():
         return
     _start_qt_shell(None, audio_url=None)
+
+
+def reconcile_idle_surfaces(*, allow_stop_idle_shell: bool = True) -> str:
+    """Reconcile active/idle visual surfaces across Qt shell, X11 overlay, and desktop."""
+    from . import x11_overlay
+
+    if _is_playing() or playback_transitioning() or playback_any_intent_loading():
+        if _qt_shell_backend_enabled():
+            try:
+                x11_overlay.stop_overlay()
+            except Exception:
+                pass
+        return "playing"
+
+    if _idle_dashboard_enabled():
+        try:
+            x11_overlay.stop_overlay()
+        except Exception:
+            pass
+        if _qt_shell_backend_enabled():
+            ensure_qt_shell_idle(force=True)
+        else:
+            start_splash_screen()
+        return "idle_dashboard"
+
+    if _idle_notifications_enabled():
+        if _x11_idle_notifications_available():
+            if (
+                allow_stop_idle_shell
+                and _qt_shell_running()
+                and not (_is_playing() or playback_transitioning() or playback_any_intent_loading())
+            ):
+                _stop_qt_shell()
+            try:
+                x11_overlay.start_overlay()
+            except Exception:
+                pass
+            try:
+                overlay_up = bool(x11_overlay.overlay_running())
+            except Exception:
+                overlay_up = False
+            if not overlay_up and _qt_shell_backend_enabled():
+                ensure_qt_shell_idle(force=True, allow_notification_fallback=True)
+        elif _qt_shell_backend_enabled():
+            ensure_qt_shell_idle(force=True, allow_notification_fallback=True)
+        return "idle_notifications"
+
+    try:
+        x11_overlay.stop_overlay()
+    except Exception:
+        pass
+    if (
+        allow_stop_idle_shell
+        and _qt_shell_running()
+        and not (_is_playing() or playback_transitioning() or playback_any_intent_loading())
+    ):
+        _stop_qt_shell()
+    stop_splash_screen()
+    return "desktop"
 
 
 def _idle_browser_command() -> str | None:
@@ -2181,6 +2309,7 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "qt_overlay_watchdog_enabled": (data or {}).get("qt_overlay_watchdog_enabled"),
         "qt_overlay_heartbeat_ok": (data or {}).get("qt_overlay_heartbeat_ok"),
         "qt_overlay_recycles": (data or {}).get("qt_overlay_recycles"),
+        "qt_overlay_last_recycle_ts": (data or {}).get("qt_overlay_last_recycle_ts"),
         "qt_overlay_last_recycle_reason": (data or {}).get("qt_overlay_last_recycle_reason"),
         "qt_overlay_renderer_rss_mb": (data or {}).get("qt_overlay_renderer_rss_mb"),
         "qt_overlay_visible": (data or {}).get("qt_overlay_visible"),
@@ -2222,6 +2351,9 @@ def _qt_shell_runtime_mpv_property(prop: str):
         "mute": "mpv_runtime_mute",
         "core-idle": "mpv_runtime_core_idle",
         "eof-reached": "mpv_runtime_eof_reached",
+        "aid": "mpv_runtime_aid",
+        "current-vo": "mpv_runtime_current_vo",
+        "current-ao": "mpv_runtime_current_ao",
         "playlist-pos": "mpv_runtime_playlist_pos",
         "playlist-count": "mpv_runtime_playlist_count",
         "track-list": "mpv_runtime_track_list",
@@ -2244,6 +2376,9 @@ def _qt_shell_runtime_supports_mpv_property(prop: str) -> bool:
         "mute",
         "core-idle",
         "eof-reached",
+        "aid",
+        "current-vo",
+        "current-ao",
         "playlist-pos",
         "playlist-count",
         "track-list",
@@ -2327,24 +2462,12 @@ def _qt_shell_runtime_requires_live_mpv_ipc(props: list[str] | None = None) -> b
     if not sample_detail.startswith("subprocess_runtime"):
         return False
     if not props:
-        return True
-    live_props = {
-        "pause",
-        "time-pos",
-        "duration",
-        "path",
-        "volume",
-        "mute",
-        "core-idle",
-        "eof-reached",
-        "playlist-pos",
-        "playlist-count",
-        "track-list",
-        "demuxer-cache-state",
-    }
+        return snap.get("mpv_runtime_initialized") is True
     for prop in list(props or []):
         key = str(prop or "").strip().lower()
-        if key in live_props:
+        if not key:
+            continue
+        if _qt_shell_runtime_mpv_property(key) is None:
             return True
     return False
 
@@ -2400,7 +2523,11 @@ def _qt_shell_runtime_write_control(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _qt_shell_runtime_load_stream(
-    stream_url: str, audio_url: str | None = None, start_pos: float | None = None
+    stream_url: str,
+    audio_url: str | None = None,
+    start_pos: float | None = None,
+    *,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stream = str(stream_url or "").strip()
     if not stream:
@@ -2416,6 +2543,8 @@ def _qt_shell_runtime_load_stream(
     pos = _normalize_start_pos(start_pos)
     if pos is not None:
         payload["start_pos"] = pos
+    if isinstance(options, dict) and options:
+        payload["options"] = dict(options)
     return _qt_shell_runtime_submit_control(
         payload,
         timeout_sec=max(1.5, _qt_shell_runtime_control_wait_sec()),
@@ -2478,29 +2607,52 @@ def _qt_shell_runtime_command(cmd_list: list):
         )
     if (
         command_name == "loadfile"
-        and len(cmd) >= 4
+        and len(cmd) in (4, 5)
         and str(cmd[2] or "").strip().lower() == "replace"
     ):
         stream = str(cmd[1] or "").strip()
-        option_arg = ""
-        if len(cmd) >= 5 and str(cmd[3] or "").strip() == "-1":
+        option_arg: str | None = None
+        if len(cmd) == 5 and str(cmd[3] or "").strip() == "-1":
             option_arg = str(cmd[4] or "").strip()
-        else:
+        elif len(cmd) == 4 and str(cmd[3] or "").strip() != "-1":
             option_arg = str(cmd[3] or "").strip()
-        audio = ""
-        if stream and option_arg.startswith("audio-file="):
-            audio = _mpv_unwrap_loadfile_opt_value(option_arg.split("=", 1)[1])
-        elif stream and option_arg.startswith("audio-files-append="):
-            audio = _mpv_unwrap_loadfile_opt_value(option_arg.split("=", 1)[1])
-        if stream and audio:
-            return _qt_shell_runtime_write_control(
-                {
-                    "action": "load_stream",
-                    "stream": stream,
-                    "audio": audio,
-                    "ts": time.time(),
-                }
-            )
+        parsed_opts = _parse_mpv_loadfile_opts(option_arg) if option_arg else None
+        if stream and parsed_opts:
+            allowed_keys = {"audio-file", "audio-files-append", "start"}
+            audio_vals: list[str] = []
+            start_vals: list[str] = []
+            can_rewrite = all(opt_key in allowed_keys for opt_key, _ in parsed_opts)
+            if can_rewrite:
+                for opt_key, opt_val in parsed_opts:
+                    if opt_key in ("audio-file", "audio-files-append"):
+                        audio_vals.append(opt_val.strip())
+                    elif opt_key == "start":
+                        start_vals.append(opt_val.strip())
+                if len(audio_vals) <= 1 and len(start_vals) <= 1:
+                    audio = audio_vals[0] if audio_vals else ""
+                    parsed_start_pos: float | None = None
+                    start_valid = True
+                    if start_vals:
+                        try:
+                            raw_start_float = float(start_vals[0])
+                        except (TypeError, ValueError):
+                            start_valid = False
+                        else:
+                            if not math.isfinite(raw_start_float) or raw_start_float < 0.0:
+                                start_valid = False
+                            else:
+                                parsed_start_pos = _normalize_start_pos(raw_start_float)
+                    if start_valid and (audio or start_vals):
+                        load_payload: dict[str, Any] = {
+                            "action": "load_stream",
+                            "stream": stream,
+                            "ts": time.time(),
+                        }
+                        if audio:
+                            load_payload["audio"] = audio
+                        if parsed_start_pos is not None:
+                            load_payload["start_pos"] = parsed_start_pos
+                        return _qt_shell_runtime_write_control(load_payload)
     return _qt_shell_runtime_write_control(
         {
             "action": "command",
@@ -2571,7 +2723,7 @@ def _qt_shell_runtime_wait_for_ack(
         if timeout_sec is None
         else max(0.0, float(timeout_sec))
     )
-    deadline = time.time() + wait_sec
+    deadline = time.monotonic() + wait_sec
     telemetry: dict[str, Any] = {}
     while True:
         telemetry = qt_shell_runtime_telemetry(max_age_sec=max(wait_sec + 1.0, 3.0))
@@ -2595,7 +2747,7 @@ def _qt_shell_runtime_wait_for_ack(
                 "request_id": rid,
                 "telemetry": telemetry,
             }
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return {
                 "ok": False,
                 "observed": False,
@@ -2824,6 +2976,7 @@ def stop_mpv(*, restart_splash: bool = True):
     _reset_mpv_up_next_state()
     _reset_live_stream_stall_state()
     _reset_playback_seek_state()
+    _ACTIVE_HTTP_HEADERS.clear()
     _ACTIVE_YTDL_OVERRIDES.clear()
     _ACTIVE_LANG_OVERRIDES.clear()
     _set_mpv_process_start_option_active(False)
@@ -2843,7 +2996,15 @@ def stop_mpv(*, restart_splash: bool = True):
     _cleanup_ipc_socket()
 
     if restart_splash and _qt_shell_backend_enabled():
-        ensure_qt_shell_idle(force=True)
+        if _idle_qt_shell_enabled():
+            ensure_qt_shell_idle(force=True)
+        elif _x11_idle_notifications_available():
+            try:
+                from . import x11_overlay
+
+                x11_overlay.start_overlay()
+            except Exception:
+                pass
     elif restart_splash:
         start_splash_screen()
 
@@ -3398,13 +3559,13 @@ def _audio_output_ready() -> bool:
         aid = native_state.get("aid")
         if ao:
             return True
-        if isinstance(aid, int) and aid > 0:
+        if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
             return True
-        if native_state.get("sample_detail") == "property_read_degraded" and native_state.get(
-            "playback_active"
-        ):
+        sample_detail = str(native_state.get("sample_detail") or "").strip().lower()
+        if sample_detail == "property_read_degraded" and native_state.get("playback_active"):
             return True
-        return False
+        if not (sample_detail.startswith("subprocess_runtime") and not ao and aid is None):
+            return False
     try:
         props = mpv_get_many(["current-ao", "audio-params", "current-tracks/audio/id"])
     except Exception:
@@ -3581,7 +3742,7 @@ def _load_stream_in_existing_mpv(
     ytdl_raw_options_override: str | None = None,
 ) -> bool:
     """Try seamless in-process stream replacement on an already-running mpv."""
-    global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES
+    global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES, _LAST_MPV_SUB_FORCED_OFF
     if not _env_bool("RELAYTV_MPV_SEAMLESS_REPLACE", True):
         return False
     if (
@@ -3664,9 +3825,13 @@ def _load_stream_in_existing_mpv(
     if not control_available:
         return False
 
-    if ytdl_format_override is not None or ytdl_raw_options_override is not None or _ACTIVE_YTDL_OVERRIDES:
+    raw_stream_url = stream_url
+    headers = http_headers or {}
+    use_qt_control = _qt_shell_runtime_accepts_mpv_commands()
+    if use_qt_control:
         if (
-            _qt_shell_backend_enabled()
+            (ytdl_format_override is not None or ytdl_raw_options_override is not None)
+            and _qt_shell_backend_enabled()
             and (not _qt_runtime_uses_external_mpv())
             and (not os.path.exists(IPC_PATH))
         ):
@@ -3674,76 +3839,164 @@ def _load_stream_in_existing_mpv(
             if (
                 isinstance(idle_snap, dict)
                 and idle_snap.get("alive") is True
-                and idle_snap.get("mpv_runtime_initialized") is not True
+                and idle_snap.get("mpv_runtime_initialized") is None
+                and "mpv_runtime_core_idle" not in idle_snap
+                and not str(idle_snap.get("mpv_runtime_sample_detail") or "").strip()
             ):
-                # Subprocess Qt shell in idle mode has no running mpv instance yet:
-                # any prior process overrides are already gone, and new overrides
-                # require launching with CLI flags via start_mpv.
                 _ACTIVE_YTDL_OVERRIDES.clear()
                 _ACTIVE_LANG_OVERRIDES.clear()
-                if ytdl_format_override is not None or ytdl_raw_options_override is not None:
-                    return False
+                return False
 
-    if ytdl_format_override is not None or ytdl_raw_options_override is not None:
-        next_ytdl_overrides = {
-            "ytdl-format": ytdl_format_override or "",
-            "ytdl-raw-options": ytdl_raw_options_override or "",
-        }
-        for prop, value in next_ytdl_overrides.items():
-            try:
-                response = mpv_command(["set_property", prop, value])
-            except Exception:
-                return False
-            if not isinstance(response, dict) or response.get("error") != "success":
-                return False
-            _ACTIVE_YTDL_OVERRIDES[prop] = value
-    elif _ACTIVE_YTDL_OVERRIDES:
-        settings = getattr(state, "get_settings", lambda: {})()
-        provider_hint = _provider_hint_for_stream(stream_url, fallback_now_playing=False)
-        default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
-        default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
-        for prop, value in (
-            ("ytdl-format", default_ytdl_format),
-            ("ytdl-raw-options", default_ytdl_raw),
-        ):
-            try:
-                response = mpv_command(["set_property", prop, value])
-            except Exception:
-                return False
-            if not isinstance(response, dict) or response.get("error") != "success":
-                return False
-            _ACTIVE_YTDL_OVERRIDES.pop(prop, None)
-        _ACTIVE_YTDL_OVERRIDES.clear()
+        load_options: dict[str, Any] = {}
+        next_ytdl_overrides: dict[str, str] | None = None
+        clear_ytdl_overrides = False
+        if ytdl_format_override is not None or ytdl_raw_options_override is not None:
+            next_ytdl_overrides = {
+                "ytdl-format": ytdl_format_override or "",
+                "ytdl-raw-options": ytdl_raw_options_override or "",
+            }
+            load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
+            load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
+        elif _ACTIVE_YTDL_OVERRIDES:
+            settings = getattr(state, "get_settings", lambda: {})()
+            provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
+            default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
+            default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
+            load_options["ytdl_format"] = default_ytdl_format
+            load_options["ytdl_raw_options"] = default_ytdl_raw
+            clear_ytdl_overrides = True
 
-    headers = http_headers or {}
-    if headers or _ACTIVE_HTTP_HEADERS:
-        for prop, value in (
-            ("user-agent", headers.get("User-Agent", "")),
-            ("referrer", headers.get("Referer", "")),
-        ):
-            try:
-                response = mpv_command(["set_property", prop, value])
-            except Exception:
-                return False
-            if not isinstance(response, dict) or response.get("error") != "success":
-                return False
-        _ACTIVE_HTTP_HEADERS = dict(headers)
+        update_http_headers = False
+        if headers or _ACTIVE_HTTP_HEADERS:
+            load_options["user_agent"] = headers.get("User-Agent", "")
+            load_options["referrer"] = headers.get("Referer", "")
+            update_http_headers = True
 
-    stream_url = youtube_stream.proxy_url(stream_url)
-    audio_url = youtube_stream.proxy_url(audio_url)
-    load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
-        stream_url, fallback_now_playing=False
-    )
-    _sync_mpv_language_preferences(provider=load_provider, reset_when_unset=True)
-    if _qt_shell_runtime_accepts_mpv_commands():
+        stream_url = youtube_stream.proxy_url(stream_url)
+        audio_url = youtube_stream.proxy_url(audio_url)
+        load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
+            stream_url, fallback_now_playing=False
+        )
+        lang_settings = getattr(state, "get_settings", lambda: {})()
+        audio_lang = _effective_audio_lang(lang_settings, provider=load_provider)
+        sub_lang = _effective_sub_lang(lang_settings, provider=load_provider)
+        prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
+        prev_sub = _ACTIVE_LANG_OVERRIDES.get("sub_lang", "")
+        formatted_audio = _format_mpv_lang_list(audio_lang) if audio_lang else ""
+        sub_off = sub_lang == "off"
+        formatted_sub = "" if (not sub_lang or sub_off) else _format_mpv_lang_list(sub_lang)
+        audio_needs_sync = bool(
+            (formatted_audio and audio_lang != prev_audio) or (not audio_lang and prev_audio)
+        )
+        sub_needs_sync = bool(
+            (sub_off and (prev_sub != "off" or not _LAST_MPV_SUB_FORCED_OFF))
+            or (
+                sub_lang
+                and not sub_off
+                and (
+                    (formatted_sub and (sub_lang != prev_sub or _LAST_MPV_SUB_FORCED_OFF))
+                    or _LAST_MPV_SUB_FORCED_OFF
+                )
+            )
+            or (not sub_lang and (prev_sub or _LAST_MPV_SUB_FORCED_OFF))
+        )
+        if audio_needs_sync or sub_needs_sync:
+            load_options["audio_lang"] = formatted_audio
+            load_options["sub_lang"] = formatted_sub
+            load_options["sub_off"] = sub_off
+
+        load_kwargs: dict[str, Any] = {}
+        if _normalize_start_pos(start_pos) is not None:
+            load_kwargs["start_pos"] = start_pos
         try:
-            if _normalize_start_pos(start_pos) is not None:
-                resp = _qt_shell_runtime_load_stream(stream_url, audio_url, start_pos=start_pos)
+            if load_options:
+                try:
+                    resp = _qt_shell_runtime_load_stream(
+                        stream_url,
+                        audio_url,
+                        options=load_options,
+                        **load_kwargs,
+                    )
+                except TypeError:
+                    resp = _qt_shell_runtime_load_stream(stream_url, audio_url, **load_kwargs)
             else:
-                resp = _qt_shell_runtime_load_stream(stream_url, audio_url)
+                resp = _qt_shell_runtime_load_stream(stream_url, audio_url, **load_kwargs)
         except Exception:
             return False
+        if not isinstance(resp, dict) or resp.get("error") != "success":
+            return False
+
+        if next_ytdl_overrides is not None:
+            _ACTIVE_YTDL_OVERRIDES.update(next_ytdl_overrides)
+        elif clear_ytdl_overrides:
+            _ACTIVE_YTDL_OVERRIDES.clear()
+        if update_http_headers:
+            _ACTIVE_HTTP_HEADERS = dict(headers)
+        if audio_needs_sync or sub_needs_sync:
+            if audio_lang:
+                _ACTIVE_LANG_OVERRIDES["audio_lang"] = audio_lang
+            else:
+                _ACTIVE_LANG_OVERRIDES.pop("audio_lang", None)
+            if sub_off:
+                _ACTIVE_LANG_OVERRIDES["sub_lang"] = "off"
+                _LAST_MPV_SUB_FORCED_OFF = True
+            elif sub_lang:
+                _ACTIVE_LANG_OVERRIDES["sub_lang"] = sub_lang
+                _LAST_MPV_SUB_FORCED_OFF = False
+            else:
+                _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
+                _LAST_MPV_SUB_FORCED_OFF = False
     else:
+        if ytdl_format_override is not None or ytdl_raw_options_override is not None:
+            next_ytdl_overrides = {
+                "ytdl-format": ytdl_format_override or "",
+                "ytdl-raw-options": ytdl_raw_options_override or "",
+            }
+            for prop, value in next_ytdl_overrides.items():
+                try:
+                    response = mpv_command(["set_property", prop, value])
+                except Exception:
+                    return False
+                if not isinstance(response, dict) or response.get("error") != "success":
+                    return False
+                _ACTIVE_YTDL_OVERRIDES[prop] = value
+        elif _ACTIVE_YTDL_OVERRIDES:
+            settings = getattr(state, "get_settings", lambda: {})()
+            provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
+            default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
+            default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
+            for prop, value in (
+                ("ytdl-format", default_ytdl_format),
+                ("ytdl-raw-options", default_ytdl_raw),
+            ):
+                try:
+                    response = mpv_command(["set_property", prop, value])
+                except Exception:
+                    return False
+                if not isinstance(response, dict) or response.get("error") != "success":
+                    return False
+                _ACTIVE_YTDL_OVERRIDES.pop(prop, None)
+            _ACTIVE_YTDL_OVERRIDES.clear()
+
+        if headers or _ACTIVE_HTTP_HEADERS:
+            for prop, value in (
+                ("user-agent", headers.get("User-Agent", "")),
+                ("referrer", headers.get("Referer", "")),
+            ):
+                try:
+                    response = mpv_command(["set_property", prop, value])
+                except Exception:
+                    return False
+                if not isinstance(response, dict) or response.get("error") != "success":
+                    return False
+            _ACTIVE_HTTP_HEADERS = dict(headers)
+
+        stream_url = youtube_stream.proxy_url(stream_url)
+        audio_url = youtube_stream.proxy_url(audio_url)
+        load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
+            stream_url, fallback_now_playing=False
+        )
+        _sync_mpv_language_preferences(provider=load_provider, reset_when_unset=True)
         cmd: list[object] = ["loadfile", str(stream_url), "replace"]
         start_value = _mpv_start_option_value(start_pos)
         loadfile_opts: list[str] = []
@@ -3759,8 +4012,8 @@ def _load_stream_in_existing_mpv(
             resp = mpv_command(cmd)
         except Exception:
             return False
-    if not isinstance(resp, dict) or resp.get("error") != "success":
-        return False
+        if not isinstance(resp, dict) or resp.get("error") != "success":
+            return False
 
     # Existing "up-next armed" state points at the old timeline.
     _note_playback_load_started_ts()
@@ -6856,7 +7109,7 @@ def play_item(
         # into mpv (so its load was never published) and this play itself failed
         # before publishing, tear down the uncommitted runtime so audio/video is
         # never orphaned on screen without a NOW_PLAYING owner.
-        global _PLAYBACK_LOAD_STARTED_INTENT, _PLAYBACK_PUBLISHED_INTENT
+        global _PLAYBACK_LOAD_STARTED_INTENT, _PLAYBACK_INFLIGHT_LOAD_INTENT, _PLAYBACK_PUBLISHED_INTENT
         try:
             with MPV_LOCK:
                 with _INTENT_LOCK:
@@ -6871,6 +7124,7 @@ def play_item(
                     with _INTENT_LOCK:
                         if intent == _PLAYBACK_INTENT:
                             _PLAYBACK_LOAD_STARTED_INTENT = None
+                            _PLAYBACK_INFLIGHT_LOAD_INTENT = 0
                             _PLAYBACK_PUBLISHED_INTENT = None
                     if uncommitted_load and state.NOW_PLAYING is not None:
                         state.update_session(
@@ -7186,307 +7440,325 @@ def _play_item_owned(
         relay_stream=stream if relay_playback else "",
         plex_stream=stream if plex_playback else "",
     )
-    with MPV_LOCK:
-        # Rechecked under the lock: a Stop can land between the wait above and
-        # acquiring it, and loading media is the point of no return.
-        _require_owned(
-            "pre_load",
-            relay_stream=stream if relay_playback else "",
-            plex_stream=stream if plex_playback else "",
-        )
-        if not _begin_playback_load(intent):
+    global _PENDING_LOAD_PROVIDER
+    try:
+        with MPV_LOCK:
+            # Rechecked under the lock: a Stop can land between the wait above and
+            # acquiring it, and loading media is the point of no return.
             _require_owned(
-                "pre_load", relay_stream=stream if relay_playback else "",
+                "pre_load",
+                relay_stream=stream if relay_playback else "",
                 plex_stream=stream if plex_playback else "",
             )
-        note_playback_started(start_pos)
-        t_mpv = time.monotonic()
-        # Resolver work can outlast the initial transition window. Refresh it
-        # immediately before the playback handoff so background idle workers do
-        # not collapse the session while the reused runtime is loading media.
-        _mark_playback_transition()
-        if _qt_shell_backend_enabled():
-            try:
-                from . import x11_overlay
+            if not _begin_playback_load(intent):
+                _require_owned(
+                    "pre_load",
+                    relay_stream=stream if relay_playback else "",
+                    plex_stream=stream if plex_playback else "",
+                )
+            note_playback_started(start_pos)
+            t_mpv = time.monotonic()
+            # Resolver work can outlast the initial transition window. Refresh it
+            # immediately before the playback handoff so background idle workers do
+            # not collapse the session while the reused runtime is loading media.
+            _mark_playback_transition()
+            if _qt_shell_backend_enabled():
+                try:
+                    from . import x11_overlay
 
-                x11_overlay.stop_overlay()
-            except Exception:
-                pass
-        global _PENDING_LOAD_PROVIDER
-        _PENDING_LOAD_PROVIDER = provider
-        try:
-            reused_runtime = _load_stream_in_existing_mpv(
-                stream,
-                audio_url=audio,
-                start_pos=player_start_pos,
-                **http_header_kwargs,
-                **ytdl_handoff_kwargs,
-            )
-            if (not reused_runtime) and _qt_shell_backend_enabled():
-                # ARM hosts can expose a brief control-gap at EOF; retry a couple
-                # of times before escalating to full player restart.
-                try:
-                    retries = int(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRIES", "2"))
+                    x11_overlay.stop_overlay()
                 except Exception:
-                    retries = 2
-                retries = max(0, min(6, retries))
-                try:
-                    delay_sec = float(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC", "0.12"))
-                except Exception:
-                    delay_sec = 0.12
-                delay_sec = max(0.01, min(1.0, delay_sec))
-                for _ in range(retries):
-                    time.sleep(delay_sec)
-                    reused_runtime = _load_stream_in_existing_mpv(
-                        stream,
-                        audio_url=audio,
-                        start_pos=player_start_pos,
-                        **http_header_kwargs,
-                        **ytdl_handoff_kwargs,
-                    )
-                    if reused_runtime:
-                        break
-            if reused_runtime:
-                # Keep auto-idle/orphan watchdogs suppressed while the reused shell
-                # transitions from idle surface to the newly loaded stream.
-                _mark_playback_transition()
-            if not reused_runtime:
-                start_mpv(
+                    pass
+            _PENDING_LOAD_PROVIDER = provider
+            try:
+                reused_runtime = _load_stream_in_existing_mpv(
                     stream,
                     audio_url=audio,
                     start_pos=player_start_pos,
                     **http_header_kwargs,
                     **ytdl_handoff_kwargs,
                 )
-        finally:
-            _PENDING_LOAD_PROVIDER = None
-        debug_log(
-            "player",
-            f"{'seamless_replace' if reused_runtime else 'start_mpv'} finished in "
-            f"{int((time.monotonic() - t_mpv) * 1000)}ms",
-        )
-
-    _require_owned(
-        "post_load",
-        relay_stream=stream if relay_playback else "",
-        plex_stream=stream if plex_playback else "",
-    )
-
-    if relay_playback:
-        # Once the relay's mux finalizes the spool file, swap mpv onto the
-        # local file for a real timeline (seeking, known duration).
-        _arm_post_live_relay_upgrade(stream)
-
-    if resume_start_pos is not None:
-        try:
-            mpv_set("pause", False)
-        except Exception:
-            pass
-
-    raw_item_duration = item.get("duration_sec")
-    if raw_item_duration is None:
-        raw_item_duration = item.get("duration")
-    try:
-        item_duration_sec = float(raw_item_duration) if raw_item_duration is not None else None
-    except (TypeError, ValueError):
-        item_duration_sec = None
-    if (
-        item_duration_sec is None
-        or not math.isfinite(item_duration_sec)
-        or item_duration_sec <= 0.0
-    ):
-        item_duration_sec = None
-
-    item_live_status = str(item.get("live_status") or "").strip().lower()
-    item_is_live = _item_looks_like_live_stream(item) and item_live_status not in {
-        "was_live",
-        "not_live",
-        "post_live",
-        "is_upcoming",
-    }
-
-    now = {
-        "input": raw,
-        "url": raw,
-        "title": title,
-        "provider": provider,
-        "stream": stream,
-        "audio": audio,
-        "started": int(time.time()),
-        "mode": mode,
-        "thumbnail": item.get("thumbnail"),
-        "thumbnail_local": item.get("thumbnail_local"),
-        "channel": item.get("channel"),
-        **({"duration_sec": item_duration_sec} if item_duration_sec is not None else {}),
-        **({"is_live": True} if item_is_live else {}),
-        **({"live_status": item.get("live_status")} if item.get("live_status") else {}),
-        **({"http_headers": http_headers} if http_headers else {}),
-        **({"history_id": item.get("history_id")} if item.get("history_id") else {}),
-        **(
-            {"jellyfin_item_id": item.get("jellyfin_item_id")}
-            if item.get("jellyfin_item_id")
-            else {}
-        ),
-        **(
-            {"jellyfin_media_source_id": item.get("jellyfin_media_source_id")}
-            if item.get("jellyfin_media_source_id")
-            else {}
-        ),
-        **(
-            {"jellyfin_stream_mode": item.get("jellyfin_stream_mode")}
-            if item.get("jellyfin_stream_mode")
-            else {}
-        ),
-        **(
-            {"jellyfin_stream_reason": item.get("jellyfin_stream_reason")}
-            if item.get("jellyfin_stream_reason")
-            else {}
-        ),
-        **(
-            {"jellyfin_audio_stream_index": item.get("jellyfin_audio_stream_index")}
-            if item.get("jellyfin_audio_stream_index") is not None
-            else {}
-        ),
-        **(
-            {"jellyfin_subtitle_stream_index": item.get("jellyfin_subtitle_stream_index")}
-            if item.get("jellyfin_subtitle_stream_index") is not None
-            else {}
-        ),
-        **(
-            {"audio_streams": list(item["audio_streams"])}
-            if isinstance(item.get("audio_streams"), list)
-            else {}
-        ),
-        **(
-            {"subtitle_streams": list(item["subtitle_streams"])}
-            if isinstance(item.get("subtitle_streams"), list)
-            else {}
-        ),
-        **(
-            {"audio_language": item.get("audio_language")}
-            if item.get("audio_language")
-            else {}
-        ),
-        **(
-            {"subtitle_language": item.get("subtitle_language")}
-            if item.get("subtitle_language")
-            else {}
-        ),
-        **(
-            {"jellyfin_audio_language": item.get("jellyfin_audio_language")}
-            if item.get("jellyfin_audio_language")
-            else {}
-        ),
-        **(
-            {"jellyfin_subtitle_language": item.get("jellyfin_subtitle_language")}
-            if item.get("jellyfin_subtitle_language")
-            else {}
-        ),
-        **(
-            {"jellyfin_play_session_id": item.get("jellyfin_play_session_id")}
-            if item.get("jellyfin_play_session_id")
-            else {}
-        ),
-        **(
-            {"browse_server_id": item.get("browse_server_id")}
-            if item.get("browse_server_id")
-            else {}
-        ),
-        **(
-            {"browse_server_type": item.get("browse_server_type")}
-            if item.get("browse_server_type")
-            else {}
-        ),
-        **(
-            {"jellyfin_controlling_user_id": item.get("jellyfin_controlling_user_id")}
-            if item.get("jellyfin_controlling_user_id")
-            else {}
-        ),
-        **(
-            {"_jellyfin_metadata_user_id": item.get("_jellyfin_metadata_user_id")}
-            if item.get("_jellyfin_metadata_user_id")
-            else {}
-        ),
-        **({"iptv_source_id": item.get("iptv_source_id")} if item.get("iptv_source_id") else {}),
-        **({"iptv_channel_id": item.get("iptv_channel_id")} if item.get("iptv_channel_id") else {}),
-        **({"plex_item_id": item.get("plex_item_id")} if item.get("plex_item_id") else {}),
-        **({"plex_part_id": item.get("plex_part_id")} if item.get("plex_part_id") else {}),
-        **({"plex_audio_id": item.get("plex_audio_id")} if item.get("plex_audio_id") else {}),
-        **(
-            {"plex_subtitle_id": item.get("plex_subtitle_id")}
-            if item.get("plex_subtitle_id")
-            else {}
-        ),
-        **(
-            {"plex_server_machine_id": item.get("plex_server_machine_id")}
-            if item.get("plex_server_machine_id")
-            else {}
-        ),
-        **(
-            {"plex_stream_mode": item.get("plex_stream_mode")}
-            if item.get("plex_stream_mode")
-            else {}
-        ),
-        **({"plex_container": item.get("plex_container")} if item.get("plex_container") else {}),
-        **(
-            {"plex_video_codec": item.get("plex_video_codec")}
-            if item.get("plex_video_codec")
-            else {}
-        ),
-        **(
-            {"plex_audio_codec": item.get("plex_audio_codec")}
-            if item.get("plex_audio_codec")
-            else {}
-        ),
-    }
-    # Relay URLs are single-use loopback tokens: caching one as a resolved
-    # stream would replay a dead token (404) instead of re-resolving.
-    if stream and stream != raw and not relay_playback:
-        now["_resolved_source_url"] = raw
-        now["_resolved_stream"] = stream
-        now["_resolved_audio"] = audio or ""
-        try:
-            resolved_at = (
-                float(item.get("_resolved_at") or time.time())
-                if isinstance(item, dict)
-                else time.time()
+                if (not reused_runtime) and _qt_shell_backend_enabled():
+                    # ARM hosts can expose a brief control-gap at EOF; retry a couple
+                    # of times before escalating to full player restart.
+                    try:
+                        retries = int(os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRIES", "2"))
+                    except Exception:
+                        retries = 2
+                    retries = max(0, min(6, retries))
+                    try:
+                        delay_sec = float(
+                            os.getenv("RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC", "0.12")
+                        )
+                    except Exception:
+                        delay_sec = 0.12
+                    delay_sec = max(0.01, min(1.0, delay_sec))
+                    for _ in range(retries):
+                        time.sleep(delay_sec)
+                        reused_runtime = _load_stream_in_existing_mpv(
+                            stream,
+                            audio_url=audio,
+                            start_pos=player_start_pos,
+                            **http_header_kwargs,
+                            **ytdl_handoff_kwargs,
+                        )
+                        if reused_runtime:
+                            break
+                if reused_runtime:
+                    # Keep auto-idle/orphan watchdogs suppressed while the reused shell
+                    # transitions from idle surface to the newly loaded stream.
+                    _mark_playback_transition()
+                if not reused_runtime:
+                    start_mpv(
+                        stream,
+                        audio_url=audio,
+                        start_pos=player_start_pos,
+                        **http_header_kwargs,
+                        **ytdl_handoff_kwargs,
+                    )
+            finally:
+                _PENDING_LOAD_PROVIDER = None
+            debug_log(
+                "player",
+                f"{'seamless_replace' if reused_runtime else 'start_mpv'} finished in "
+                f"{int((time.monotonic() - t_mpv) * 1000)}ms",
             )
-        except Exception:
-            resolved_at = time.time()
-        now["_resolved_at"] = resolved_at
-    # Keep last resume position on the now_playing dict for close/resume UX.
-    if start_pos is not None:
-        try:
-            now["resume_pos"] = float(start_pos)
-            now["_playback_started_pos"] = float(start_pos)
-        except Exception:
-            pass
-    else:
-        now["_playback_started_pos"] = 0.0
 
-    # Publishing must be one owned effect, not a check followed by mutations.
-    # Stop/Close retire intents without MPV_LOCK, so either this complete
-    # history/session publication wins first and the terminal transition
-    # overwrites it, or retirement wins and none of it lands.
-    def _publish_playback() -> None:
-        global _PLAYBACK_PUBLISHED_INTENT
-        _PLAYBACK_PUBLISHED_INTENT = intent
-        _add_history_entry(now)
-        state.update_session(
-            now_playing=now,
-            session_state="playing",
-            pause_reason=None,
-            session_position=float(start_pos) if start_pos is not None else 0.0,
+        _require_owned(
+            "post_load",
+            relay_stream=stream if relay_playback else "",
+            plex_stream=stream if plex_playback else "",
         )
 
-    # Replacing an item is a stop for whatever was on screen. Auto-advance
-    # reports that itself before it gets here, but a user picking something
-    # else never did, so Plex kept showing the replaced item as playing long
-    # after it was gone. A repeat report for an already-stopped item is
-    # dropped downstream, so emitting here is safe from either caller.
-    if _outgoing_now is not None and _outgoing_now is not now:
-        _emit_plex_timeline_from_now(_outgoing_now, "stopped")
-    _run_owned("publish", _publish_playback)
+        if relay_playback:
+            # Once the relay's mux finalizes the spool file, swap mpv onto the
+            # local file for a real timeline (seeking, known duration).
+            _arm_post_live_relay_upgrade(stream)
+
+        if resume_start_pos is not None:
+            try:
+                mpv_set("pause", False)
+            except Exception:
+                pass
+
+        raw_item_duration = item.get("duration_sec")
+        if raw_item_duration is None:
+            raw_item_duration = item.get("duration")
+        try:
+            item_duration_sec = float(raw_item_duration) if raw_item_duration is not None else None
+        except (TypeError, ValueError):
+            item_duration_sec = None
+        if (
+            item_duration_sec is None
+            or not math.isfinite(item_duration_sec)
+            or item_duration_sec <= 0.0
+        ):
+            item_duration_sec = None
+
+        item_live_status = str(item.get("live_status") or "").strip().lower()
+        item_is_live = _item_looks_like_live_stream(item) and item_live_status not in {
+            "was_live",
+            "not_live",
+            "post_live",
+            "is_upcoming",
+        }
+
+        now = {
+            "input": raw,
+            "url": raw,
+            "title": title,
+            "provider": provider,
+            "stream": stream,
+            "audio": audio,
+            "started": int(time.time()),
+            "mode": mode,
+            "thumbnail": item.get("thumbnail"),
+            "thumbnail_local": item.get("thumbnail_local"),
+            "channel": item.get("channel"),
+            **({"duration_sec": item_duration_sec} if item_duration_sec is not None else {}),
+            **({"is_live": True} if item_is_live else {}),
+            **({"live_status": item.get("live_status")} if item.get("live_status") else {}),
+            **({"http_headers": http_headers} if http_headers else {}),
+            **({"history_id": item.get("history_id")} if item.get("history_id") else {}),
+            **(
+                {"jellyfin_item_id": item.get("jellyfin_item_id")}
+                if item.get("jellyfin_item_id")
+                else {}
+            ),
+            **(
+                {"jellyfin_media_source_id": item.get("jellyfin_media_source_id")}
+                if item.get("jellyfin_media_source_id")
+                else {}
+            ),
+            **(
+                {"jellyfin_stream_mode": item.get("jellyfin_stream_mode")}
+                if item.get("jellyfin_stream_mode")
+                else {}
+            ),
+            **(
+                {"jellyfin_stream_reason": item.get("jellyfin_stream_reason")}
+                if item.get("jellyfin_stream_reason")
+                else {}
+            ),
+            **(
+                {"jellyfin_audio_stream_index": item.get("jellyfin_audio_stream_index")}
+                if item.get("jellyfin_audio_stream_index") is not None
+                else {}
+            ),
+            **(
+                {"jellyfin_subtitle_stream_index": item.get("jellyfin_subtitle_stream_index")}
+                if item.get("jellyfin_subtitle_stream_index") is not None
+                else {}
+            ),
+            **(
+                {"audio_streams": list(item["audio_streams"])}
+                if isinstance(item.get("audio_streams"), list)
+                else {}
+            ),
+            **(
+                {"subtitle_streams": list(item["subtitle_streams"])}
+                if isinstance(item.get("subtitle_streams"), list)
+                else {}
+            ),
+            **(
+                {"audio_language": item.get("audio_language")}
+                if item.get("audio_language")
+                else {}
+            ),
+            **(
+                {"subtitle_language": item.get("subtitle_language")}
+                if item.get("subtitle_language")
+                else {}
+            ),
+            **(
+                {"jellyfin_audio_language": item.get("jellyfin_audio_language")}
+                if item.get("jellyfin_audio_language")
+                else {}
+            ),
+            **(
+                {"jellyfin_subtitle_language": item.get("jellyfin_subtitle_language")}
+                if item.get("jellyfin_subtitle_language")
+                else {}
+            ),
+            **(
+                {"jellyfin_play_session_id": item.get("jellyfin_play_session_id")}
+                if item.get("jellyfin_play_session_id")
+                else {}
+            ),
+            **(
+                {"browse_server_id": item.get("browse_server_id")}
+                if item.get("browse_server_id")
+                else {}
+            ),
+            **(
+                {"browse_server_type": item.get("browse_server_type")}
+                if item.get("browse_server_type")
+                else {}
+            ),
+            **(
+                {"jellyfin_controlling_user_id": item.get("jellyfin_controlling_user_id")}
+                if item.get("jellyfin_controlling_user_id")
+                else {}
+            ),
+            **(
+                {"_jellyfin_metadata_user_id": item.get("_jellyfin_metadata_user_id")}
+                if item.get("_jellyfin_metadata_user_id")
+                else {}
+            ),
+            **(
+                {"iptv_source_id": item.get("iptv_source_id")}
+                if item.get("iptv_source_id")
+                else {}
+            ),
+            **(
+                {"iptv_channel_id": item.get("iptv_channel_id")}
+                if item.get("iptv_channel_id")
+                else {}
+            ),
+            **({"plex_item_id": item.get("plex_item_id")} if item.get("plex_item_id") else {}),
+            **({"plex_part_id": item.get("plex_part_id")} if item.get("plex_part_id") else {}),
+            **({"plex_audio_id": item.get("plex_audio_id")} if item.get("plex_audio_id") else {}),
+            **(
+                {"plex_subtitle_id": item.get("plex_subtitle_id")}
+                if item.get("plex_subtitle_id")
+                else {}
+            ),
+            **(
+                {"plex_server_machine_id": item.get("plex_server_machine_id")}
+                if item.get("plex_server_machine_id")
+                else {}
+            ),
+            **(
+                {"plex_stream_mode": item.get("plex_stream_mode")}
+                if item.get("plex_stream_mode")
+                else {}
+            ),
+            **(
+                {"plex_container": item.get("plex_container")}
+                if item.get("plex_container")
+                else {}
+            ),
+            **(
+                {"plex_video_codec": item.get("plex_video_codec")}
+                if item.get("plex_video_codec")
+                else {}
+            ),
+            **(
+                {"plex_audio_codec": item.get("plex_audio_codec")}
+                if item.get("plex_audio_codec")
+                else {}
+            ),
+        }
+        # Relay URLs are single-use loopback tokens: caching one as a resolved
+        # stream would replay a dead token (404) instead of re-resolving.
+        if stream and stream != raw and not relay_playback:
+            now["_resolved_source_url"] = raw
+            now["_resolved_stream"] = stream
+            now["_resolved_audio"] = audio or ""
+            try:
+                resolved_at = (
+                    float(item.get("_resolved_at") or time.time())
+                    if isinstance(item, dict)
+                    else time.time()
+                )
+            except Exception:
+                resolved_at = time.time()
+            now["_resolved_at"] = resolved_at
+        # Keep last resume position on the now_playing dict for close/resume UX.
+        if start_pos is not None:
+            try:
+                now["resume_pos"] = float(start_pos)
+                now["_playback_started_pos"] = float(start_pos)
+            except Exception:
+                pass
+        else:
+            now["_playback_started_pos"] = 0.0
+
+        # Publishing must be one owned effect, not a check followed by mutations.
+        # Stop/Close retire intents without MPV_LOCK, so either this complete
+        # history/session publication wins first and the terminal transition
+        # overwrites it, or retirement wins and none of it lands.
+        def _publish_playback() -> None:
+            global _PLAYBACK_PUBLISHED_INTENT
+            _PLAYBACK_PUBLISHED_INTENT = intent
+            _add_history_entry(now)
+            state.update_session(
+                now_playing=now,
+                session_state="playing",
+                pause_reason=None,
+                session_position=float(start_pos) if start_pos is not None else 0.0,
+            )
+
+        # Replacing an item is a stop for whatever was on screen. Auto-advance
+        # reports that itself before it gets here, but a user picking something
+        # else never did, so Plex kept showing the replaced item as playing long
+        # after it was gone. A repeat report for an already-stopped item is
+        # dropped downstream, so emitting here is safe from either caller.
+        if _outgoing_now is not None and _outgoing_now is not now:
+            _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+        _run_owned("publish", _publish_playback)
+    finally:
+        _end_playback_load(intent)
     _emit_plex_timeline_from_now(now, "playing")
 
     if provider in ("jellyfin", "emby") and now.get("jellyfin_item_id"):
@@ -7736,6 +8008,10 @@ def _handle_playback_idle_no_queue() -> None:
         if not _idle_qt_shell_enabled():
             try:
                 stop_mpv(restart_splash=False)
+            except Exception:
+                pass
+            try:
+                reconcile_idle_surfaces(allow_stop_idle_shell=False)
             except Exception:
                 pass
             return
@@ -8146,6 +8422,8 @@ _QT_SHELL_DISPLAY_READY_MONOTONIC = 0.0
 _QT_SHELL_DISPLAY_READY_WALL = 0.0
 _QT_SHELL_PLAYBACK_STALL_SEC = 12.0
 _QT_SHELL_PLAYBACK_STALL_EPSILON_SEC = 0.05
+_QT_OVERLAY_REPAIR_GRACE_SEC = 12.0
+_QT_OVERLAY_REPAIR_MIN_FAILURES = 4
 _QT_SHELL_PLAYBACK_PROGRESS_STATE: dict[str, object] = {
     "identity": None,
     "time_pos": None,
@@ -8719,7 +8997,7 @@ def _startup_session_restore_waiting_for_qt_runtime() -> bool:
 
 def _repair_orphan_runtime_playback(props: dict[str, Any] | None = None) -> bool:
     """Stop runtime playback if media is active but RelayTV lost session state."""
-    if playback_transitioning() or auto_next_transitioning():
+    if playback_transitioning() or auto_next_transitioning() or playback_any_intent_loading():
         return False
     if natural_idle_reset_holding():
         return False
@@ -8752,24 +9030,45 @@ def _repair_orphan_runtime_playback(props: dict[str, Any] | None = None) -> bool
     if eof_reached is True:
         return False
 
-    logger.warning("orphan_runtime_playback_reset path=%s", path)
-    try:
-        stop_mpv(restart_splash=True)
-    except Exception:
+    if not MPV_LOCK.acquire(blocking=False):
         return False
     try:
-        state.set_session_state("idle")
-    except Exception:
-        pass
-    try:
-        state.set_session_position(None)
-    except Exception:
-        pass
-    try:
-        state.set_pause_reason(None)
-    except Exception:
-        pass
-    return True
+        if (
+            playback_transitioning()
+            or auto_next_transitioning()
+            or playback_any_intent_loading()
+            or natural_idle_reset_holding()
+            or getattr(state, "SESSION_STATE", "idle") == "closed"
+            or isinstance(getattr(state, "NOW_PLAYING", None), dict)
+        ):
+            return False
+        try:
+            if float(getattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0) or 0.0) > (
+                time.time() + 60.0
+            ):
+                return False
+        except Exception:
+            pass
+        logger.warning("orphan_runtime_playback_reset path=%s", path)
+        try:
+            stop_mpv(restart_splash=True)
+        except Exception:
+            return False
+        try:
+            state.set_session_state("idle")
+        except Exception:
+            pass
+        try:
+            state.set_session_position(None)
+        except Exception:
+            pass
+        try:
+            state.set_pause_reason(None)
+        except Exception:
+            pass
+        return True
+    finally:
+        MPV_LOCK.release()
 
 
 def natural_idle_reset_holding() -> bool:
@@ -8975,6 +9274,28 @@ def _qt_shell_idle_needs_repair(telemetry: dict[str, Any]) -> tuple[bool, str]:
     if telemetry.get("alive") is False:
         return True, "idle_runtime_not_alive"
     if telemetry.get("qt_overlay_enabled") is True and telemetry.get("qt_overlay_load_ok") is False:
+        now_ts = time.time()
+        try:
+            last_recycle_ts = float(telemetry.get("qt_overlay_last_recycle_ts") or 0.0)
+        except Exception:
+            last_recycle_ts = 0.0
+        try:
+            last_error_ts = float(telemetry.get("qt_overlay_last_error_ts") or 0.0)
+        except Exception:
+            last_error_ts = 0.0
+        load_failures = telemetry.get("qt_overlay_load_failures")
+        if last_recycle_ts > 0.0 and 0.0 <= (now_ts - last_recycle_ts) < _QT_OVERLAY_REPAIR_GRACE_SEC:
+            return False, ""
+        if (
+            isinstance(load_failures, int)
+            and not isinstance(load_failures, bool)
+            and 0 < load_failures < _QT_OVERLAY_REPAIR_MIN_FAILURES
+            and (
+                last_error_ts <= 0.0
+                or 0.0 <= (now_ts - last_error_ts) < _QT_OVERLAY_REPAIR_GRACE_SEC
+            )
+        ):
+            return False, ""
         return True, "idle_overlay_load_failed"
     return False, ""
 
@@ -9310,7 +9631,17 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
 
 
 def _repair_idle_qt_shell(reason: str) -> bool:
+    if not MPV_LOCK.acquire(blocking=False):
+        return False
     try:
+        if (
+            playback_transitioning()
+            or auto_next_transitioning()
+            or playback_any_intent_loading()
+            or _is_playing()
+            or not _idle_qt_shell_enabled()
+        ):
+            return False
         if _qt_shell_running():
             _stop_qt_shell()
         ensure_qt_shell_idle(force=True)
@@ -9320,6 +9651,8 @@ def _repair_idle_qt_shell(reason: str) -> bool:
         logger.warning("qt_shell_supervisor_idle_repair_failed reason=%s error=%s", reason, exc)
         _qt_shell_supervisor_set(last_action="repair_failed", last_reason=reason)
         return False
+    finally:
+        MPV_LOCK.release()
 
 
 def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
@@ -9342,7 +9675,7 @@ def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
     if not _qt_shell_display_stable(now):
         _qt_shell_supervisor_set(last_action="waiting", last_reason="display_not_stable")
         return False
-    if playback_transitioning() or auto_next_transitioning():
+    if playback_transitioning() or auto_next_transitioning() or playback_any_intent_loading():
         _reset_qt_shell_playback_progress_state()
         _qt_shell_supervisor_set(last_action="skipped", last_reason="playback_transition")
         return False
