@@ -123,8 +123,6 @@ def test_transition_inventory_doc_matches_source() -> None:
 # non-service writer is a documented exception:
 # - player.py: the process adapter updating session bookkeeping inside
 #   commands the service invoked (play_item, monitors, handoff mechanics).
-# - routes/status.py _status_payload: status-side session reconciliation
-#   (self-healing on read); candidate for a service reconcile command later.
 # - routes/queue.py, routes/uploads.py, upload_store.py: queue CRUD and
 #   upload retention — queue content management, not playback transitions.
 # - integrations/jellyfin_service.py: queue URL retargeting after language
@@ -136,12 +134,10 @@ EXPECTED_TRANSITION_WRITERS: dict[str, set[str]] = {
     "NOW_PLAYING": {
         "playback_service.py",
         "player.py",
-        "routes/status.py",
     },
     "SESSION_STATE": {
         "playback_service.py",
         "player.py",
-        "routes/status.py",
     },
     "SESSION_POSITION": {"playback_service.py", "player.py"},
     "AUTO_NEXT_SUPPRESS_UNTIL": {"playback_service.py"},

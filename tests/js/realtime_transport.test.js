@@ -190,3 +190,72 @@ test('application sequence tracking rejects stale state and reports forward gaps
   assert.equal(tracker.accept('hello', 0).lastSequence, 0);
   assert.equal(tracker.accept('playback', 1).apply, true);
 });
+
+test('retained replay snapshots advance lastSequence without false gap while live jumps still report gaps', ()=>{
+  const state = fixture();
+  const attempt = state.policy.createWebSocketAttempt(state.websocketCapabilities);
+  const tracker = createSequenceTracker();
+
+  const hello = state.policy.acceptWebSocketEnvelope(attempt, {
+    version:1,
+    event:'hello',
+    sequence:0,
+    data:{protocol_version:1},
+  });
+  assert.equal(hello.replay, false);
+  assert.deepEqual(tracker.accept(hello.event, hello.sequence, {replay:hello.replay}), {
+    apply:true,
+    gap:false,
+    lastSequence:0,
+  });
+
+  const replayedPlayback = state.policy.acceptWebSocketEnvelope(attempt, {
+    version:1,
+    event:'playback',
+    sequence:40,
+    replay:true,
+    data:{playing:true, position:12},
+  });
+  assert.equal(replayedPlayback.replay, true);
+  assert.deepEqual(
+    tracker.accept(replayedPlayback.event, replayedPlayback.sequence, {replay:replayedPlayback.replay}),
+    {apply:true, gap:false, lastSequence:40},
+  );
+
+  const replayedStatus = state.policy.acceptWebSocketEnvelope(attempt, {
+    version:1,
+    event:'status',
+    sequence:45,
+    replay:true,
+    data:{state:'playing'},
+  });
+  assert.equal(replayedStatus.replay, true);
+  assert.deepEqual(
+    tracker.accept(replayedStatus.event, replayedStatus.sequence, {replay:replayedStatus.replay}),
+    {apply:true, gap:false, lastSequence:45},
+  );
+
+  const liveNext = state.policy.acceptWebSocketEnvelope(attempt, {
+    version:1,
+    event:'queue',
+    sequence:46,
+    data:{queue_length:1},
+  });
+  assert.equal(liveNext.replay, false);
+  assert.deepEqual(
+    tracker.accept(liveNext.event, liveNext.sequence, {replay:liveNext.replay}),
+    {apply:true, gap:false, lastSequence:46},
+  );
+
+  const liveGap = state.policy.acceptWebSocketEnvelope(attempt, {
+    version:1,
+    event:'playback',
+    sequence:48,
+    data:{playing:true, position:14},
+  });
+  assert.equal(liveGap.replay, false);
+  assert.deepEqual(
+    tracker.accept(liveGap.event, liveGap.sequence, {replay:liveGap.replay}),
+    {apply:true, gap:true, lastSequence:48},
+  );
+});

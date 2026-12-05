@@ -38,6 +38,7 @@ class RealtimeEvent:
     sequence: int
     data: dict[str, Any]
     timestamp: float
+    replay: bool = False
 
     @classmethod
     def create(
@@ -47,6 +48,7 @@ class RealtimeEvent:
         data: dict[str, Any] | None = None,
         *,
         timestamp: float | None = None,
+        replay: bool = False,
     ) -> "RealtimeEvent":
         name = str(event or "").strip()
         if not name:
@@ -56,17 +58,38 @@ class RealtimeEvent:
             raise ValueError("realtime sequence must be non-negative")
         payload = copy.deepcopy(dict(data or {}))
         emitted_at = float(time.time() if timestamp is None else timestamp)
-        return cls(event=name, sequence=number, data=payload, timestamp=emitted_at)
+        return cls(
+            event=name,
+            sequence=number,
+            data=payload,
+            timestamp=emitted_at,
+            replay=bool(replay),
+        )
+
+    def as_replay(self) -> "RealtimeEvent":
+        """Return an equivalent event marked as a retained-snapshot replay."""
+        if self.replay:
+            return self
+        return RealtimeEvent(
+            event=self.event,
+            sequence=self.sequence,
+            data=self.data,
+            timestamp=self.timestamp,
+            replay=True,
+        )
 
     def envelope(self) -> dict[str, Any]:
         """Return the stable JSON-compatible WebSocket envelope."""
-        return {
+        envelope: dict[str, Any] = {
             "version": PROTOCOL_VERSION,
             "event": self.event,
             "sequence": self.sequence,
             "timestamp": self.timestamp,
             "data": dict(self.data),
         }
+        if self.replay:
+            envelope["replay"] = True
+        return envelope
 
 
 class RealtimeSubscriptionClosed(RuntimeError):
@@ -208,7 +231,7 @@ class RealtimeHub:
             # Schedule retained snapshots before a concurrent publisher can
             # allocate and hand off a newer channel sequence.
             for event in retained:
-                subscription.schedule(event)
+                subscription.schedule(event.as_replay())
         return subscription
 
     def unsubscribe(self, subscription: RealtimeSubscription) -> None:
@@ -268,6 +291,12 @@ class RealtimeHub:
                 if subscription.channel == channel
                 and (transport is None or subscription.transport == transport)
             )
+
+    def close_all(self) -> None:
+        with self._lock:
+            subscriptions = list(self._subscriptions.values())
+        for subscription in subscriptions:
+            self.unsubscribe(subscription)
 
     def metrics(self) -> dict[str, Any]:
         with self._lock:
