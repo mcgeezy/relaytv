@@ -433,10 +433,6 @@ def _ensure_idle_dashboard_surface() -> None:
         return
     try:
         if bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)()):
-            try:
-                x11_overlay.stop_overlay()
-            except Exception:
-                pass
             player.ensure_qt_shell_idle(force=True)
             return
     except Exception:
@@ -448,7 +444,7 @@ def _ensure_idle_dashboard_surface() -> None:
 
 
 def _playback_busy_for_idle_sync() -> bool:
-    for attr in ("is_playing", "playback_transitioning", "playback_any_intent_loading"):
+    for attr in ("is_playing", "playback_any_intent_loading"):
         try:
             if bool(getattr(player, attr, lambda: False)()):
                 return True
