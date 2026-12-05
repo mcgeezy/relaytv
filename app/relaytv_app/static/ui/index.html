@@ -52,10 +52,10 @@
               <svg class="menuGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
             </button>
             <div id="hdrMenuPanel" class="hdrMenuPanel hidden" role="menu" aria-label="Header menu" data-i18n-aria-label="header.header_menu">
-              <button id="notifyMenuBtn" class="hdrMenuItem" role="menuitem" title="Send notification" data-i18n-title="header.send_notification"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.7 21a2 2 0 0 1-3.4 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg><span data-i18n="header.notification">Notification</span></button>
-              <button id="histBtn" class="hdrMenuItem" role="menuitem" title="History" data-i18n-title="header.history"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5v4H8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.2 9a8 8 0 1 1-1.1 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><path d="M12 8.5V12l2.6 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span data-i18n="header.history">History</span></button>
-              <button id="aboutBtn" class="hdrMenuItem" role="menuitem" title="About RelayTV" data-i18n-title="header.about_aria"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 11.2v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="12" cy="7.9" r="1.15" fill="currentColor"/></svg><span data-i18n="header.about">About</span></button>
               <button id="settingsBtn" class="hdrMenuItem" role="menuitem" title="Settings" data-i18n-title="header.settings"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h8m6 0h2M4 12h2m6 0h8M4 17h10m6 0h0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="15" cy="7" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="9" cy="12" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="17" cy="17" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/></svg><span data-i18n="header.settings">Settings</span></button>
+              <button id="histBtn" class="hdrMenuItem" role="menuitem" title="History" data-i18n-title="header.history"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5v4H8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.2 9a8 8 0 1 1-1.1 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><path d="M12 8.5V12l2.6 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span data-i18n="header.history">History</span></button>
+              <button id="notifyMenuBtn" class="hdrMenuItem hdrMenuNotifyDup" role="menuitem" title="Send notification" data-i18n-title="header.send_notification"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13.7 21a2 2 0 0 1-3.4 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg><span data-i18n="header.notification">Notification</span></button>
+              <button id="aboutBtn" class="hdrMenuItem" role="menuitem" title="About RelayTV" data-i18n-title="header.about_aria"><svg class="miIcon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 11.2v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><circle cx="12" cy="7.9" r="1.15" fill="currentColor"/></svg><span data-i18n="header.about">About</span></button>
               <div class="hdrMenuTheme" role="group" aria-label="Theme" data-i18n-aria-label="header.theme">
                 <span class="mtLabel" data-i18n="header.theme">Theme</span>
                 <div class="mtSeg">
@@ -626,26 +626,79 @@
             </div>
           </div>
 
+          <div id="settingsSearchWrap" class="settingsSearchWrap">
+            <span class="settingsSearchIcon" aria-hidden="true">⌕</span>
+            <input id="settingsSearchInput" class="settingsSearchInput" type="search" data-settings-local="1" autocomplete="off" spellcheck="false" placeholder="Filter settings…" aria-label="Filter settings" data-i18n-placeholder="settings.filter_settings_placeholder" data-i18n-aria-label="settings.filter_settings_aria" />
+            <button type="button" id="settingsSearchClearBtn" class="settingsSearchClear hidden" title="Clear filter" aria-label="Clear filter" data-i18n-title="common.clear" data-i18n-aria-label="common.clear">✕</button>
+          </div>
+
           <nav id="settingsTabs" class="settingsTabs" role="tablist" aria-label="Settings categories" data-i18n-aria-label="settings.settings_categories">
-            <button type="button" class="settingsTabBtn active" data-settings-tab="device" role="tab" aria-selected="true" data-i18n="settings.device_tv">Device &amp; TV</button>
-            <button type="button" class="settingsTabBtn" data-settings-tab="media" role="tab" aria-selected="false" data-i18n="settings.servers">Servers</button>
-            <button type="button" class="settingsTabBtn" data-settings-tab="sources" role="tab" aria-selected="false" data-i18n="settings.sources">Sources</button>
-            <button type="button" class="settingsTabBtn" data-settings-tab="all" role="tab" aria-selected="false" data-i18n="settings.all">All</button>
+            <button type="button" id="settingsTabDevice" class="settingsTabBtn active" data-settings-tab="device" role="tab" aria-selected="true" aria-controls="settingsTabPanel" tabindex="0" data-i18n="settings.tab_general_playback">General &amp; Playback</button>
+            <button type="button" id="settingsTabTv" class="settingsTabBtn" data-settings-tab="tv" role="tab" aria-selected="false" aria-controls="settingsTabPanel" tabindex="-1" data-i18n="settings.tab_tv_idle">TV &amp; Idle</button>
+            <button type="button" id="settingsTabMedia" class="settingsTabBtn" data-settings-tab="media" role="tab" aria-selected="false" aria-controls="settingsTabPanel" tabindex="-1" data-i18n="settings.tab_media_libraries">Media Libraries</button>
+            <button type="button" id="settingsTabSources" class="settingsTabBtn" data-settings-tab="sources" role="tab" aria-selected="false" aria-controls="settingsTabPanel" tabindex="-1" data-i18n="settings.tab_streams_storage">Streams &amp; Storage</button>
           </nav>
+
+          <div id="settingsErrorBanner" class="settingsErrorBanner hidden" role="alert">
+            <span id="settingsErrorText" class="settingsErrorText"></span>
+            <button type="button" id="settingsErrorDismissBtn" class="iconBtn sm settingsErrorDismiss" title="Dismiss" aria-label="Dismiss" data-i18n-title="link.dismiss" data-i18n-aria-label="link.dismiss">✕</button>
+          </div>
         </div>
+
+        <div id="settingsTabPanel" class="settingsTabPanel" role="tabpanel" aria-labelledby="settingsTabDevice">
+        <div id="settingsSearchEmpty" class="settingsSearchEmpty hidden" role="status" aria-live="polite" data-i18n="settings.no_matching_settings">No settings match that filter.</div>
+
+        <details class="settingsGroup settingsRemoteCard" id="setRemoteGroup" data-settings-cat="device" open>
+          <summary><span class="summaryTitle" data-i18n="settings.this_remote_heading">This Remote</span> <span class="sectionStatus scopePill" data-i18n="settings.scope_this_browser">This browser</span></summary>
+          <div class="settingsBody">
+            <div class="fieldGrid2">
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setUiLocale" data-i18n="settings.remote_language">Remote language (this browser)</label>
+                <select id="setUiLocale" class="input" data-settings-local="1"><option value="auto" data-i18n="settings.remote_language_auto">Auto (browser)</option></select>
+                <div class="hint" data-i18n="settings.remote_language_hint">Changes only this phone or browser without affecting the TV.</div>
+              </div>
+              <div class="fieldRow">
+                <span class="fieldLbl" id="settingsThemeLbl" data-i18n="header.theme">Theme</span>
+                <div id="settingsThemeSeg" class="mtSeg settingsThemeSeg" role="radiogroup" aria-labelledby="settingsThemeLbl">
+                  <button type="button" class="mtBtn" data-theme-mode="auto" data-settings-local="1" role="radio" aria-checked="true" data-i18n="common.auto">Auto</button>
+                  <button type="button" class="mtBtn" data-theme-mode="dark" data-settings-local="1" role="radio" aria-checked="false" data-i18n="header.dark">Dark</button>
+                  <button type="button" class="mtBtn" data-theme-mode="light" data-settings-local="1" role="radio" aria-checked="false" data-i18n="header.light">Light</button>
+                </div>
+                <div class="hint" data-i18n="settings.remote_theme_hint">Applies immediately to this browser.</div>
+              </div>
+            </div>
+
+            <div id="setApiTokenWrap" class="settingsSubSection hidden">
+              <div class="settingsSubHead" data-i18n="peers.api_token">API token</div>
+              <div id="setApiTokenStatus" class="hint statusBanner" role="status"></div>
+              <div class="weatherLocRow" style="margin-top:8px;">
+                <input id="setApiTokenInput" class="input" type="password" data-settings-local="1" autocomplete="off" spellcheck="false" placeholder="Enter RELAYTV_API_TOKEN…" data-i18n-placeholder="settings.api_token_placeholder" />
+                <button type="button" id="setApiTokenSaveBtn" class="btn electricBlue" data-i18n="settings.save_token">Save token</button>
+                <button type="button" id="setApiTokenClearBtn" class="btn danger hidden" data-i18n="settings.forget_token">Forget token</button>
+              </div>
+              <div class="hint" data-i18n="settings.api_token_browser_hint">Stored only in this browser to authorize control actions. Never saved to server settings.</div>
+            </div>
+          </div>
+        </details>
 
         <details class="settingsGroup" id="setPlaybackGroup" data-settings-cat="device" open>
           <summary><span class="summaryTitle" data-i18n="settings.playback_device">Playback &amp; Device</span></summary>
           <div class="settingsBody">
             <div class="fieldRow">
               <label class="fieldLbl" for="setDeviceName" data-i18n="settings.device_name">Device name</label>
-              <input id="setDeviceName" class="input" placeholder="RelayTV Living Room" maxlength="80"  data-i18n-placeholder="settings.relaytv_living_room"/>
+              <div class="weatherLocRow">
+                <input id="setDeviceName" class="input" placeholder="RelayTV Living Room" maxlength="80" data-i18n-placeholder="settings.relaytv_living_room"/>
+                <button type="button" id="setOpenPeersBtn" class="btn" title="Manage other RelayTV devices on your network" data-i18n="settings.room_devices_btn" data-i18n-title="settings.room_devices_hint">Room devices…</button>
+              </div>
               <div class="hint" data-i18n="settings.used_for_ui_branding_and">Used for UI branding and Jellyfin client/session identity.</div>
             </div>
 
             <div class="fieldRow">
               <label class="fieldLbl" for="setAudioDev" data-i18n="settings.audio_device">Audio device</label>
-              <select id="setAudioDev" class="input"></select>
+              <div class="weatherLocRow">
+                <select id="setAudioDev" class="input"></select>
+                <button type="button" id="setAudioRefreshBtn" class="btn" title="Re-scan connected HDMI and audio outputs" aria-label="Refresh audio devices" data-i18n-title="settings.refresh_audio_devices" data-i18n-aria-label="settings.refresh_audio_devices">↻ <span data-i18n="common.refresh">Refresh</span></button>
+              </div>
               <div class="hint" data-i18n="settings.auto_picks_the_hdmi_alsa">Auto picks the HDMI ALSA device that best matches the active connector.</div>
             </div>
 
@@ -706,80 +759,33 @@
               </div>
             </div>
 
+            <details class="settingsDiag" id="setHardwareDiagWrap">
+              <summary data-i18n="settings.hardware_display_status">Hardware &amp; display status</summary>
+              <div id="setHardwareDiag" class="settingsDiagGrid hint"></div>
+            </details>
+          </div>
+        </details>
+
+        <details class="settingsGroup hidden" id="setIdleGroup" data-settings-cat="tv" open>
+          <summary><span class="summaryTitle" data-i18n="settings.idle_dashboard_weather">Idle Dashboard &amp; Weather</span></summary>
+          <div class="settingsBody">
             <div class="fieldGrid2">
-              <div class="fieldRow">
-                <label class="fieldLbl" for="setUiLocale" data-i18n="settings.remote_language">Remote language (this browser)</label>
-                <select id="setUiLocale" class="input"><option value="auto" data-i18n="settings.remote_language_auto">Auto (browser)</option></select>
-                <div class="hint" data-i18n="settings.remote_language_hint">Changes only this phone or browser without affecting the TV.</div>
-              </div>
               <div class="fieldRow">
                 <label class="fieldLbl" for="setDeviceLocale" data-i18n="settings.tv_language">TV display language</label>
                 <select id="setDeviceLocale" class="input"><option value="auto" data-i18n="settings.tv_language_auto">Auto (English)</option></select>
                 <div class="hint" data-i18n="settings.tv_language_hint">Applies to the TV idle dashboard, weather, and on-screen notifications. Includes compact CJK fallback glyphs; add fonts in /data/fonts or set RELAYTV_INSTALL_CJK_FONTS=1 for full Noto CJK weights.</div>
               </div>
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setClockFormat" data-i18n="settings.tv_clock_format">TV clock format</label>
+                <select id="setClockFormat" class="input">
+                  <option value="auto" data-i18n="settings.tv_clock_format_auto">Auto</option>
+                  <option value="12h" data-i18n="settings.tv_clock_format_12h">12-hour</option>
+                  <option value="24h" data-i18n="settings.tv_clock_format_24h">24-hour</option>
+                </select>
+                <div class="hint" data-i18n="settings.tv_clock_format_hint">Controls the clock on the TV idle screen.</div>
+              </div>
             </div>
 
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setClockFormat" data-i18n="settings.tv_clock_format">TV clock format</label>
-              <select id="setClockFormat" class="input">
-                <option value="auto" data-i18n="settings.tv_clock_format_auto">Auto</option>
-                <option value="12h" data-i18n="settings.tv_clock_format_12h">12-hour</option>
-                <option value="24h" data-i18n="settings.tv_clock_format_24h">24-hour</option>
-              </select>
-            </div>
-          </div>
-        </details>
-
-        <details class="settingsGroup" id="setTvControlGroup" data-settings-cat="device">
-          <summary><span class="summaryTitle" data-i18n="settings.tv_control">TV Control</span> <span id="setCecStatus" class="sectionStatus unknown" data-i18n="common.unknown">Unknown</span></summary>
-          <div class="settingsBody">
-            <div id="setCecAvailabilityHint" class="hint" data-i18n="settings.checking_hdmi_cec_adapter_availability">Checking HDMI-CEC adapter availability.</div>
-            <div class="toggleRow">
-              <div class="toggleCopy">
-                <div class="toggleTitle" data-i18n="settings.enable_hdmi_cec">Enable HDMI-CEC</div>
-                <div class="toggleHint" data-i18n="settings.allow_relaytv_to_send_tv">Allow RelayTV to send TV power, input, and source commands through the host CEC adapter.</div>
-              </div>
-              <label class="toggleSwitch" for="setCecEnabled" title="Enable HDMI-CEC" data-i18n-title="settings.enable_hdmi_cec">
-                <input type="checkbox" id="setCecEnabled" />
-                <span class="toggleTrack" aria-hidden="true"></span>
-              </label>
-            </div>
-            <div class="toggleRow">
-              <div class="toggleCopy">
-                <div class="toggleTitle" data-i18n="settings.switch_to_this_hdmi_input">Switch to this HDMI input on playback</div>
-                <div class="toggleHint" data-i18n="settings.when_playback_starts_from_a">When playback starts from a share or play request, announce RelayTV as the active source.</div>
-              </div>
-              <label class="toggleSwitch" for="setTvTakeoverEnabled" title="Switch to this HDMI input on playback" data-i18n-title="settings.switch_to_this_hdmi_input">
-                <input type="checkbox" id="setTvTakeoverEnabled" />
-                <span class="toggleTrack" aria-hidden="true"></span>
-              </label>
-            </div>
-            <div class="toggleRow">
-              <div class="toggleCopy">
-                <div class="toggleTitle" data-i18n="settings.pause_when_tv_leaves_this">Pause when TV leaves this input</div>
-                <div class="toggleHint" data-i18n="settings.pause_playback_if_cec_reports">Pause playback if CEC reports a different active HDMI source.</div>
-              </div>
-              <label class="toggleSwitch" for="setTvPauseOnInputChange" title="Pause when TV leaves this input" data-i18n-title="settings.pause_when_tv_leaves_this">
-                <input type="checkbox" id="setTvPauseOnInputChange" />
-                <span class="toggleTrack" aria-hidden="true"></span>
-              </label>
-            </div>
-            <div class="toggleRow">
-              <div class="toggleCopy">
-                <div class="toggleTitle" data-i18n="settings.resume_when_tv_returns">Resume when TV returns</div>
-                <div class="toggleHint" data-i18n="settings.resume_playback_when_cec_reports">Resume playback when CEC reports this RelayTV input as active again.</div>
-              </div>
-              <label class="toggleSwitch" for="setTvAutoResumeOnReturn" title="Resume when TV returns" data-i18n-title="settings.resume_when_tv_returns">
-                <input type="checkbox" id="setTvAutoResumeOnReturn" />
-                <span class="toggleTrack" aria-hidden="true"></span>
-              </label>
-            </div>
-          </div>
-        </details>
-
-        <details class="settingsGroup" id="setIdleGroup" data-settings-cat="device">
-          <summary><span class="summaryTitle" data-i18n="settings.idle_dashboard_weather">Idle Dashboard &amp; Weather</span></summary>
-          <div class="settingsBody">
             <div class="toggleRow">
               <div class="toggleCopy">
                 <div class="toggleTitle" data-i18n="settings.show_idle_dashboard_between_plays">Show idle dashboard between plays</div>
@@ -801,7 +807,7 @@
               </label>
             </div>
 
-            <div class="settingsSubSection">
+            <div id="setIdleQrSection" class="settingsSubSection">
               <div class="settingsSubHead" data-i18n="settings.qr_code_in_idle">QR Code in Idle</div>
               <div class="toggleRow">
                 <div class="toggleCopy">
@@ -820,7 +826,7 @@
               </div>
             </div>
 
-            <div class="settingsSubSection">
+            <div id="setIdleWeatherSection" class="settingsSubSection">
               <div class="settingsSubHead" data-i18n="settings.weather">Weather</div>
               <div class="hint" data-i18n="settings.powered_by_open_meteo_choose">Powered by Open-Meteo. Choose your city and card layout for the idle screen.</div>
               <div id="setIdlePanels"></div>
@@ -836,9 +842,10 @@
                 <label class="fieldLbl" for="setWeatherCity" data-i18n="settings.weather_location">Weather location</label>
                 <div class="weatherLocStack">
                   <div class="weatherLocRow">
-                    <input id="setWeatherCity" class="input" placeholder="City or postal code (e.g. Seattle, WA)" autocomplete="off"  data-i18n-placeholder="settings.city_or_postal_code_e"/>
+                    <input id="setWeatherCity" class="input" placeholder="City or postal code (e.g. Seattle, WA)" autocomplete="off" data-i18n-placeholder="settings.city_or_postal_code_e"/>
                     <button type="button" id="setWeatherFindBtn" class="btn" data-i18n="settings.find_city">Find city</button>
                   </div>
+                  <div id="setWeatherCandidates" class="weatherCandidates hidden" role="listbox" aria-label="Matching cities" data-i18n-aria-label="settings.matching_cities"></div>
                   <div id="setWeatherLocationMeta" class="weatherLocMeta"></div>
                 </div>
               </div>
@@ -846,74 +853,56 @@
           </div>
         </details>
 
-        <details class="settingsGroup hidden" id="setBrowseServersGroup" data-settings-cat="media" open>
-          <summary><span class="summaryTitle" data-i18n="settings.unified_browse_servers">Unified Browse Servers</span> <span id="setBrowseStatus" class="sectionStatus unknown" data-i18n="settings.0_connected">0 connected</span></summary>
+        <details class="settingsGroup hidden" id="setTvControlGroup" data-settings-cat="tv">
+          <summary><span class="summaryTitle" data-i18n="settings.tv_control">TV Control</span> <span id="setCecStatus" class="sectionStatus unknown" data-i18n="common.unknown">Unknown</span></summary>
           <div class="settingsBody">
-            <div class="hint" data-i18n="settings.combine_multiple_jellyfin_emby_and">Combine multiple Jellyfin, Emby, and Plex servers into a single unified Browse library. Duplicate movies and shows are deduplicated automatically across servers.</div>
-            <div class="inlineApplyRow">
-              <button type="button" id="setBrowseProbeBtn" class="btn electricBlue" data-i18n="settings.probe_servers">Probe servers</button>
-              <button type="button" id="setBrowseAddServerBtn" class="btn" data-i18n="settings.add_server">+ Add server</button>
-              <div id="setBrowseActionMsg" class="inlineApplyMsg" aria-live="polite"></div>
+            <div id="setCecAvailabilityHint" class="hint" data-i18n="settings.checking_hdmi_cec_adapter_availability">Checking HDMI-CEC adapter availability.</div>
+            <div class="toggleRow">
+              <div class="toggleCopy">
+                <div class="toggleTitle" data-i18n="settings.enable_hdmi_cec">Enable HDMI-CEC</div>
+                <div class="toggleHint" data-i18n="settings.allow_relaytv_to_send_tv">Allow RelayTV to send TV power, input, and source commands through the host CEC adapter.</div>
+              </div>
+              <label class="toggleSwitch" for="setCecEnabled" title="Enable HDMI-CEC" data-i18n-title="settings.enable_hdmi_cec">
+                <input type="checkbox" id="setCecEnabled" />
+                <span class="toggleTrack" aria-hidden="true"></span>
+              </label>
             </div>
-            <div id="setBrowseServerList" class="browseServerList"></div>
-            <div id="setBrowseServerForm" class="browseServerForm hidden">
-              <h3 id="setBrowseFormTitle" data-i18n="settings.add_media_server">Add media server</h3>
-              <input type="hidden" id="setBrowseFormId" value="" />
-              <div class="fieldGrid2">
-                <div class="fieldRow">
-                  <label class="fieldLbl" for="setBrowseFormType" data-i18n="settings.server_type">Server type</label>
-                  <select id="setBrowseFormType" class="input">
-                    <option value="jellyfin" data-i18n="settings.jellyfin">Jellyfin</option>
-                    <option value="emby" data-i18n="settings.emby">Emby</option>
-                    <option value="plex" data-i18n="settings.plex">Plex</option>
-                  </select>
+            <div id="setCecChildOptions" class="settingsDependentGroup">
+              <div class="toggleRow">
+                <div class="toggleCopy">
+                  <div class="toggleTitle" data-i18n="settings.switch_to_this_hdmi_input">Switch to this HDMI input on playback</div>
+                  <div class="toggleHint" data-i18n="settings.when_playback_starts_from_a">When playback starts from a share or play request, announce RelayTV as the active source.</div>
                 </div>
-                <div class="fieldRow">
-                  <label class="fieldLbl" for="setBrowseFormName" data-i18n="settings.display_name">Display name</label>
-                  <input id="setBrowseFormName" class="input" placeholder="e.g. NAS Jellyfin" maxlength="80"  data-i18n-placeholder="settings.e_g_nas_jellyfin"/>
-                </div>
+                <label class="toggleSwitch" for="setTvTakeoverEnabled" title="Switch to this HDMI input on playback" data-i18n-title="settings.switch_to_this_hdmi_input">
+                  <input type="checkbox" id="setTvTakeoverEnabled" />
+                  <span class="toggleTrack" aria-hidden="true"></span>
+                </label>
               </div>
-              <div class="fieldRow">
-                <label class="fieldLbl" for="setBrowseFormUrl" data-i18n="settings.server_url">Server URL</label>
-                <input id="setBrowseFormUrl" class="input" type="url" dir="ltr" placeholder="http://10.0.55.2:8096" />
-              </div>
-              <div id="setBrowseFormJfFields">
-                <div class="fieldGrid2">
-                  <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormUsername" data-i18n="settings.username_optional_if_api_key">Username (optional if API key set)</label>
-                    <input id="setBrowseFormUsername" class="input" placeholder="username"  data-i18n-placeholder="settings.username"/>
-                  </div>
-                  <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormPassword" data-i18n="settings.password">Password</label>
-                    <input id="setBrowseFormPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep)"  data-i18n-placeholder="settings.leave_blank_to_keep"/>
-                  </div>
+              <div class="toggleRow">
+                <div class="toggleCopy">
+                  <div class="toggleTitle" data-i18n="settings.pause_when_tv_leaves_this">Pause when TV leaves this input</div>
+                  <div class="toggleHint" data-i18n="settings.pause_playback_if_cec_reports">Pause playback if CEC reports a different active HDMI source.</div>
                 </div>
-                <div class="fieldGrid2">
-                  <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormApiKey" data-i18n="settings.api_key_optional">API key (optional)</label>
-                    <input id="setBrowseFormApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep)"  data-i18n-placeholder="settings.leave_blank_to_keep"/>
-                  </div>
-                  <div class="fieldRow">
-                    <label class="fieldLbl" for="setBrowseFormUserId" data-i18n="settings.user_id_optional">User ID (optional)</label>
-                    <input id="setBrowseFormUserId" class="input" placeholder="UUID (optional)"  data-i18n-placeholder="settings.uuid_optional"/>
-                  </div>
-                </div>
+                <label class="toggleSwitch" for="setTvPauseOnInputChange" title="Pause when TV leaves this input" data-i18n-title="settings.pause_when_tv_leaves_this">
+                  <input type="checkbox" id="setTvPauseOnInputChange" />
+                  <span class="toggleTrack" aria-hidden="true"></span>
+                </label>
               </div>
-              <div id="setBrowseFormPlexFields" class="hidden">
-                <div class="fieldRow">
-                  <label class="fieldLbl" for="setBrowseFormToken" data-i18n="settings.x_plex_token_optional_if">X-Plex-Token (optional if account linked)</label>
-                  <input id="setBrowseFormToken" class="input" type="password" autocomplete="new-password" placeholder="(uses linked Plex account token if blank)"  data-i18n-placeholder="settings.uses_linked_plex_account_token"/>
+              <div class="toggleRow">
+                <div class="toggleCopy">
+                  <div class="toggleTitle" data-i18n="settings.resume_when_tv_returns">Resume when TV returns</div>
+                  <div class="toggleHint" data-i18n="settings.resume_playback_when_cec_reports">Resume playback when CEC reports this RelayTV input as active again.</div>
                 </div>
-              </div>
-              <div class="inlineApplyRow">
-                <button type="button" id="setBrowseFormSaveBtn" class="btn primary electricBlue" data-i18n="settings.save_server">Save server</button>
-                <button type="button" id="setBrowseFormCancelBtn" class="btn" data-i18n="common.cancel">Cancel</button>
+                <label class="toggleSwitch" for="setTvAutoResumeOnReturn" title="Resume when TV returns" data-i18n-title="settings.resume_when_tv_returns">
+                  <input type="checkbox" id="setTvAutoResumeOnReturn" />
+                  <span class="toggleTrack" aria-hidden="true"></span>
+                </label>
               </div>
             </div>
           </div>
         </details>
 
-        <details class="settingsGroup hidden" id="setJfGroup" data-settings-cat="media">
+        <details class="settingsGroup hidden" id="setJfGroup" data-settings-cat="media" open>
           <summary><span class="summaryTitle"><span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.integration_heading">Integration</span></span> <span id="setJfStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
           <div class="settingsBody">
             <div class="toggleRow">
@@ -927,106 +916,146 @@
               </label>
             </div>
 
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.server_suffix">server</span></label>
-              <input id="setJfServerUrl" class="input" dir="ltr" placeholder="http://10.0.55.2:8096" />
-              <div class="hint"><span data-i18n="settings.jf_server_url_hint_prefix">Use your local Jellyfin or Emby base URL, for example</span> <code>http://10.0.55.2:8096</code>. <span data-i18n="settings.jf_server_url_hint_suffix">The server type is detected automatically.</span></div>
-            </div>
-
-            <div id="setJfUserAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfClientHeading">
-              <h3 id="setJfClientHeading" class="settingsSubHead" data-i18n="settings.client_login">Client login</h3>
-              <div class="hint" data-i18n="settings.sign_in_for_relaytv_s">Sign in for RelayTV’s media browser, personal library, and resume points. Works alongside the shared cast target below.</div>
-              <div class="hint statusBanner" id="setJfClientStatus" role="status"></div>
-              <div class="fieldGrid2">
-                <div class="fieldRow">
-                  <label class="fieldLbl" for="setJfUsername" data-i18n="settings.username_2">Username</label>
-                  <input id="setJfUsername" class="input" placeholder="server username"  data-i18n-placeholder="settings.server_username"/>
-                </div>
-                <div class="fieldRow">
-                  <label class="fieldLbl" for="setJfPassword" data-i18n="settings.password">Password</label>
-                  <input id="setJfPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)"  data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
-                </div>
-              </div>
-              <div class="secretFooterRow">
-                <div class="hint secretState" id="setJfPasswordState"></div>
-                <label class="secretClearToggle" for="setJfClearPassword" title="Clear stored password" data-i18n-title="settings.clear_stored_password">
-                  <span data-i18n="settings.clear_stored_password">Clear stored password</span>
-                  <span class="toggleSwitch sm">
-                    <input type="checkbox" id="setJfClearPassword" />
-                    <span class="toggleTrack" aria-hidden="true"></span>
-                  </span>
-                </label>
-              </div>
+            <div id="setJfConfigBody" class="settingsIntegrationBody">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setJfUserId" data-i18n="settings.preferred_user_id_optional">Preferred user ID (optional)</label>
-                <input id="setJfUserId" class="input" placeholder="Server user Id (UUID)"  data-i18n-placeholder="settings.server_user_id_uuid"/>
-                <div class="hint" data-i18n="settings.leave_blank_to_use_the">Leave blank to use the signed-in account. For API-key-only browsing, enter a server user ID.</div>
-                <div class="hint" id="setJfUserIdState" role="status"></div>
+                <label class="fieldLbl" for="setJfServerUrl"><span class="jfBrand">Jellyfin / Emby</span> <span data-i18n="settings.server_suffix">server</span></label>
+                <input id="setJfServerUrl" class="input" dir="ltr" placeholder="http://10.0.55.2:8096" />
+                <div class="hint"><span data-i18n="settings.jf_server_url_hint_prefix">Use your local Jellyfin or Emby base URL, for example</span> <code>http://10.0.55.2:8096</code>. <span data-i18n="settings.jf_server_url_hint_suffix">The server type is detected automatically.</span></div>
               </div>
-            </div>
 
-            <div id="setJfSharedAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfCastHeading">
-              <h3 id="setJfCastHeading" class="settingsSubHead" data-i18n="settings.shared_cast_target">Shared cast target</h3>
-              <div class="toggleRow">
-                <div class="toggleCopy">
-                  <div class="toggleTitle" data-i18n="settings.share_this_cast_target_using">Share this cast target using an API key</div>
-                  <div class="toggleHint" data-i18n="settings.let_permitted_jellyfin_users_cast">Let permitted Jellyfin users cast to this TV independently of the client login.</div>
+              <div id="setJfUserAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfClientHeading">
+                <h3 id="setJfClientHeading" class="settingsSubHead" data-i18n="settings.client_login">Client login</h3>
+                <div class="hint" data-i18n="settings.sign_in_for_relaytv_s">Sign in for RelayTV’s media browser, personal library, and resume points. Works alongside the shared cast target below.</div>
+                <div class="hint statusBanner" id="setJfClientStatus" role="status"></div>
+                <div class="fieldGrid2">
+                  <div class="fieldRow">
+                    <label class="fieldLbl" for="setJfUsername" data-i18n="settings.username_2">Username</label>
+                    <input id="setJfUsername" class="input" placeholder="server username" data-i18n-placeholder="settings.server_username"/>
+                  </div>
+                  <div class="fieldRow">
+                    <label class="fieldLbl" for="setJfPassword" data-i18n="settings.password">Password</label>
+                    <input id="setJfPassword" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)" data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
+                  </div>
                 </div>
-                <label class="toggleSwitch" for="setJfSharedCastEnabled" title="Enable shared cast target" data-i18n-title="settings.enable_shared_cast_target">
-                  <input type="checkbox" id="setJfSharedCastEnabled" />
-                  <span class="toggleTrack" aria-hidden="true"></span>
-                </label>
-              </div>
-              <div class="hint" id="setJfAuthModeHint"></div>
-              <div class="hint statusBanner" id="setJfCastStatus" role="status"></div>
-              <div class="fieldRow">
-                <label class="fieldLbl" for="setJfApiKey" data-i18n="settings.server_api_key">Server API key</label>
-                <input id="setJfApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)"  data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
-                <div class="hint" data-i18n="settings.create_a_key_in_jellyfin">Create a key in Jellyfin Dashboard → Advanced → API Keys. API keys are administrator-level secrets.</div>
                 <div class="secretFooterRow">
-                  <div class="hint secretState" id="setJfApiKeyState"></div>
-                  <label class="secretClearToggle" for="setJfClearApiKey" title="Clear stored Jellyfin API key" data-i18n-title="settings.clear_stored_jellyfin_api_key">
-                    <span data-i18n="settings.clear_stored_api_key">Clear stored API key</span>
+                  <div class="hint secretState" id="setJfPasswordState"></div>
+                  <label class="secretClearToggle" for="setJfClearPassword" title="Clear stored password" data-i18n-title="settings.clear_stored_password">
+                    <span data-i18n="settings.clear_stored_password">Clear stored password</span>
                     <span class="toggleSwitch sm">
-                      <input type="checkbox" id="setJfClearApiKey" />
+                      <input type="checkbox" id="setJfClearPassword" />
                       <span class="toggleTrack" aria-hidden="true"></span>
                     </span>
                   </label>
                 </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setJfUserId" data-i18n="settings.preferred_user_id_optional">Preferred user ID (optional)</label>
+                  <input id="setJfUserId" class="input" placeholder="Server user Id (UUID)" data-i18n-placeholder="settings.server_user_id_uuid"/>
+                  <div class="hint" data-i18n="settings.leave_blank_to_use_the">Leave blank to use the signed-in account. For API-key-only browsing, enter a server user ID.</div>
+                  <div class="hint" id="setJfUserIdState" role="status"></div>
+                </div>
               </div>
-            </div>
 
-            <div class="fieldGrid2">
-              <div class="fieldRow">
-                <label class="fieldLbl" for="setJfAudioLang" data-i18n="settings.preferred_audio_language">Preferred audio language</label>
-                <input id="setJfAudioLang" class="input" dir="ltr" placeholder="e.g. en, pt-BR"  data-i18n-placeholder="settings.e_g_en_pt_br"/>
-                <div class="hint" data-i18n="settings.jf_audio_lang_override_hint">Overrides the default audio language for Jellyfin/Emby. Leave empty to inherit Playback defaults (supports comma-separated lists, e.g. ja,en).</div>
+              <div id="setJfSharedAuthFields" class="settingsSubSection" role="group" aria-labelledby="setJfCastHeading">
+                <h3 id="setJfCastHeading" class="settingsSubHead" data-i18n="settings.shared_cast_target">Shared cast target</h3>
+                <div class="toggleRow">
+                  <div class="toggleCopy">
+                    <div class="toggleTitle" data-i18n="settings.share_this_cast_target_using">Share this cast target using an API key</div>
+                    <div class="toggleHint" data-i18n="settings.let_permitted_jellyfin_users_cast">Let permitted Jellyfin users cast to this TV independently of the client login.</div>
+                  </div>
+                  <label class="toggleSwitch" for="setJfSharedCastEnabled" title="Enable shared cast target" data-i18n-title="settings.enable_shared_cast_target">
+                    <input type="checkbox" id="setJfSharedCastEnabled" />
+                    <span class="toggleTrack" aria-hidden="true"></span>
+                  </label>
+                </div>
+                <div class="hint" id="setJfAuthModeHint"></div>
+                <div class="hint statusBanner" id="setJfCastStatus" role="status"></div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setJfApiKey" data-i18n="settings.server_api_key">Server API key</label>
+                  <input id="setJfApiKey" class="input" type="password" autocomplete="new-password" placeholder="(leave blank to keep existing)" data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
+                  <div class="hint" data-i18n="settings.create_a_key_in_jellyfin">Create a key in Jellyfin Dashboard → Advanced → API Keys. API keys are administrator-level secrets.</div>
+                  <div class="secretFooterRow">
+                    <div class="hint secretState" id="setJfApiKeyState"></div>
+                    <label class="secretClearToggle" for="setJfClearApiKey" title="Clear stored Jellyfin API key" data-i18n-title="settings.clear_stored_jellyfin_api_key">
+                      <span data-i18n="settings.clear_stored_api_key">Clear stored API key</span>
+                      <span class="toggleSwitch sm">
+                        <input type="checkbox" id="setJfClearApiKey" />
+                        <span class="toggleTrack" aria-hidden="true"></span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+                <div id="setJfCastWatchAttributionRow" class="fieldRow">
+                  <label class="fieldLbl" for="setJfCastWatchAttribution" data-i18n="settings.jf_cast_watch_attribution">Cast watch-state attribution</label>
+                  <select id="setJfCastWatchAttribution" class="input">
+                    <option value="initiating_user" data-i18n="settings.jf_cast_watch_initiating_user">Attribute resume &amp; watched status to casting user</option>
+                    <option value="off" data-i18n="settings.jf_cast_watch_off">Off (live session reporting only)</option>
+                  </select>
+                  <div class="hint" data-i18n="settings.jf_cast_watch_attribution_hint">Syncs resume points and watched completion back to the verified Jellyfin user who initiated a shared cast.</div>
+                </div>
+              </div>
+
+              <div class="fieldGrid2">
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setJfAudioLangPreset" data-i18n="settings.preferred_audio_language">Preferred audio language</label>
+                  <select id="setJfAudioLangPreset" class="input" data-settings-local="1">
+                    <option value="" data-i18n="settings.inherit_playback_default">Inherit Playback default</option>
+                    <option value="en" data-i18n="settings.english">English</option>
+                    <option value="es" data-i18n="settings.lang_es">Spanish</option>
+                    <option value="de" data-i18n="settings.lang_de">German</option>
+                    <option value="fr" data-i18n="settings.lang_fr">French</option>
+                    <option value="pt" data-i18n="settings.lang_pt">Portuguese</option>
+                    <option value="ja" data-i18n="settings.lang_ja">Japanese</option>
+                    <option value="pl" data-i18n="settings.lang_pl">Polish</option>
+                    <option value="ar" data-i18n="settings.lang_ar">Arabic</option>
+                    <option value="he" data-i18n="settings.lang_he">Hebrew</option>
+                    <option value="ja,en" data-i18n="settings.lang_ja_en">Japanese, then English</option>
+                    <option value="es,en" data-i18n="settings.lang_es_en">Spanish, then English</option>
+                    <option value="custom" data-i18n="settings.lang_custom">Custom priority list…</option>
+                  </select>
+                  <input id="setJfAudioLang" class="input hidden" dir="ltr" placeholder="e.g. en, pt-BR" aria-label="Custom Jellyfin audio language priority list" data-i18n-placeholder="settings.e_g_en_pt_br" data-i18n-aria-label="settings.audio_lang_custom_aria" style="margin-top:6px;" />
+                  <div class="hint" data-i18n="settings.jf_audio_lang_override_hint">Overrides the default audio language for Jellyfin/Emby. Leave empty to inherit Playback defaults (supports comma-separated lists, e.g. ja,en).</div>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setJfSubLangPreset" data-i18n="settings.preferred_subtitle_language">Preferred subtitle language</label>
+                  <select id="setJfSubLangPreset" class="input" data-settings-local="1">
+                    <option value="" data-i18n="settings.inherit_playback_default">Inherit Playback default</option>
+                    <option value="off" data-i18n="settings.sub_lang_force_off">Always off (all sources)</option>
+                    <option value="en" data-i18n="settings.english">English</option>
+                    <option value="es" data-i18n="settings.lang_es">Spanish</option>
+                    <option value="de" data-i18n="settings.lang_de">German</option>
+                    <option value="fr" data-i18n="settings.lang_fr">French</option>
+                    <option value="pt" data-i18n="settings.lang_pt">Portuguese</option>
+                    <option value="ja" data-i18n="settings.lang_ja">Japanese</option>
+                    <option value="pl" data-i18n="settings.lang_pl">Polish</option>
+                    <option value="ar" data-i18n="settings.lang_ar">Arabic</option>
+                    <option value="he" data-i18n="settings.lang_he">Hebrew</option>
+                    <option value="en,es" data-i18n="settings.lang_en_es">English, then Spanish</option>
+                    <option value="custom" data-i18n="settings.lang_custom">Custom priority list…</option>
+                  </select>
+                  <input id="setJfSubLang" class="input hidden" dir="ltr" placeholder="e.g. en, pt-BR, or off" aria-label="Custom Jellyfin subtitle language priority list" data-i18n-placeholder="settings.e_g_en_pt_br_2" data-i18n-aria-label="settings.sub_lang_custom_aria" style="margin-top:6px;" />
+                  <div class="hint"><span data-i18n="settings.jf_sub_off_hint_prefix">Set</span> <code>off</code> <span data-i18n="settings.jf_sub_lang_override_hint_suffix">to force subtitles off, or leave empty to inherit Playback defaults (supports comma-separated lists, e.g. en,es).</span></div>
+                </div>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setJfSubLang" data-i18n="settings.preferred_subtitle_language">Preferred subtitle language</label>
-                <input id="setJfSubLang" class="input" dir="ltr" placeholder="e.g. en, pt-BR, or off"  data-i18n-placeholder="settings.e_g_en_pt_br_2"/>
-                <div class="hint"><span data-i18n="settings.jf_sub_off_hint_prefix">Set</span> <code>off</code> <span data-i18n="settings.jf_sub_lang_override_hint_suffix">to force subtitles off, or leave empty to inherit Playback defaults (supports comma-separated lists, e.g. en,es).</span></div>
+                <label class="fieldLbl" for="setJfPlaybackMode" data-i18n="settings.playback_mode">Playback mode</label>
+                <select id="setJfPlaybackMode" class="input">
+                  <option value="auto" data-i18n="settings.auto_direct_unless_compatibility_risk">Auto (direct unless compatibility risk)</option>
+                  <option value="direct" data-i18n="settings.direct_play_preferred">Direct play preferred</option>
+                  <option value="transcode" data-i18n="settings.always_transcode_to_compatibility_stream">Always transcode to compatibility stream</option>
+                </select>
+                <div class="hint" data-i18n="settings.auto_uses_host_decode_profile">Auto uses host decode profile and display cap to choose direct or transcode.</div>
               </div>
+              <div class="inlineApplyRow">
+                <button type="button" id="setJfApplyBtn" class="btn electricBlue"><span data-i18n="settings.save_and_test">Save &amp; Test</span> <span class="jfBrand">Jellyfin / Emby</span></button>
+                <button type="button" id="setJfCacheClearBtn" class="btn" data-i18n="settings.clear_catalog_cache">Clear Catalog Cache</button>
+                <div id="setJfApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
+                <div id="setJfCacheClearResult" class="inlineApplyMsg" aria-live="polite"></div>
+              </div>
+              <details class="settingsDiag">
+                <summary data-i18n="settings.sync_cache_diagnostics">Sync &amp; cache diagnostics</summary>
+                <div id="setJfSyncDiag" class="settingsDiagGrid hint"></div>
+              </details>
             </div>
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setJfPlaybackMode" data-i18n="settings.playback_mode">Playback mode</label>
-              <select id="setJfPlaybackMode" class="input">
-                <option value="auto" data-i18n="settings.auto_direct_unless_compatibility_risk">Auto (direct unless compatibility risk)</option>
-                <option value="direct" data-i18n="settings.direct_play_preferred">Direct play preferred</option>
-                <option value="transcode" data-i18n="settings.always_transcode_to_compatibility_stream">Always transcode to compatibility stream</option>
-              </select>
-              <div class="hint" data-i18n="settings.auto_uses_host_decode_profile">Auto uses host decode profile and display cap to choose direct or transcode.</div>
-            </div>
-            <div class="inlineApplyRow">
-              <button type="button" id="setJfApplyBtn" class="btn electricBlue"><span data-i18n="common.apply">Apply</span> <span class="jfBrand">Jellyfin / Emby</span></button>
-              <button type="button" id="setJfCacheClearBtn" class="btn" data-i18n="settings.clear_catalog_cache">Clear Catalog Cache</button>
-              <div id="setJfApplyResult" class="inlineApplyMsg"></div>
-              <div id="setJfCacheClearResult" class="inlineApplyMsg"></div>
-            </div>
-            <details class="settingsDiag">
-              <summary data-i18n="settings.sync_cache_diagnostics">Sync &amp; cache diagnostics</summary>
-              <div id="setJfSyncDiag" class="hint"></div>
-            </details>
           </div>
         </details>
 
@@ -1044,54 +1073,174 @@
               </label>
             </div>
 
-            <div class="settingsSubSection" role="group" aria-labelledby="setPlexAccountHeading">
-              <h3 id="setPlexAccountHeading" class="settingsSubHead" data-i18n="settings.plex_account">Plex account</h3>
-              <div class="hint" data-i18n="settings.link_on_plex_s_site">Link on Plex’s site. RelayTV never asks for or stores your Plex password.</div>
-              <div id="setPlexAccountStatus" class="hint statusBanner" role="status" data-i18n="settings.no_account_linked">No account linked.</div>
-              <div class="inlineApplyRow">
-                <button type="button" id="setPlexLinkBtn" class="btn electricBlue" data-i18n="settings.link_plex_account">Link Plex account</button>
-                <a id="setPlexLinkUrl" class="btn electricBlue hidden" href="#" target="_blank" rel="noopener noreferrer" data-i18n="settings.continue_on_plex">Continue on Plex</a>
-                <button type="button" id="setPlexPollBtn" class="btn hidden" data-i18n="settings.check_link">Check link</button>
-                <button type="button" id="setPlexCancelBtn" class="btn hidden" data-i18n="settings.cancel_link">Cancel link</button>
-                <button type="button" id="setPlexUnlinkBtn" class="btn danger hidden" data-i18n="settings.unlink_account">Unlink account</button>
+            <div id="setPlexConfigBody" class="settingsIntegrationBody">
+              <div class="settingsSubSection" role="group" aria-labelledby="setPlexAccountHeading">
+                <h3 id="setPlexAccountHeading" class="settingsSubHead" data-i18n="settings.plex_account">Plex account</h3>
+                <div class="hint" data-i18n="settings.link_on_plex_s_site">Link on Plex’s site. RelayTV never asks for or stores your Plex password.</div>
+                <div id="setPlexAccountStatus" class="hint statusBanner" role="status" data-i18n="settings.no_account_linked">No account linked.</div>
+                <div class="inlineApplyRow">
+                  <button type="button" id="setPlexLinkBtn" class="btn electricBlue" data-i18n="settings.link_plex_account">Link Plex account</button>
+                  <a id="setPlexLinkUrl" class="btn electricBlue hidden" href="#" target="_blank" rel="noopener noreferrer" data-i18n="settings.continue_on_plex">Continue on Plex</a>
+                  <button type="button" id="setPlexPollBtn" class="btn hidden" data-i18n="settings.check_link">Check link</button>
+                  <button type="button" id="setPlexCancelBtn" class="btn hidden" data-i18n="settings.cancel_link">Cancel link</button>
+                  <button type="button" id="setPlexUnlinkBtn" class="btn danger hidden" data-i18n="settings.unlink_account">Unlink account</button>
+                </div>
               </div>
-            </div>
 
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setPlexServer" data-i18n="settings.library_server">Library server</label>
-              <select id="setPlexServer" class="input">
-                <option value="" data-i18n="settings.link_an_account_to_load">Link an account to load servers</option>
-              </select>
-              <div class="hint" data-i18n="settings.local_connections_are_preferred_relay">Local connections are preferred. Relay connections are excluded.</div>
-            </div>
-            <div class="fieldGrid2">
               <div class="fieldRow">
-                <label class="fieldLbl" for="setPlexPlaybackMode" data-i18n="settings.playback_mode">Playback mode</label>
-                <select id="setPlexPlaybackMode" class="input">
-                  <option value="auto" data-i18n="settings.automatic">Automatic</option>
-                  <option value="direct" data-i18n="settings.direct_play">Direct play</option>
-                  <option value="transcode" data-i18n="settings.always_transcode">Always transcode</option>
+                <label class="fieldLbl" for="setPlexServer" data-i18n="settings.library_server">Library server</label>
+                <select id="setPlexServer" class="input">
+                  <option value="" data-i18n="settings.link_an_account_to_load">Link an account to load servers</option>
                 </select>
-                <div class="hint" data-i18n="settings.automatic_prefers_direct_play_and">Automatic prefers direct play and converts when needed.</div>
+                <div class="hint" data-i18n="settings.local_connections_are_preferred_relay">Local connections are preferred. Relay connections are excluded.</div>
+              </div>
+              <div class="fieldGrid2">
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setPlexPlaybackMode" data-i18n="settings.playback_mode">Playback mode</label>
+                  <select id="setPlexPlaybackMode" class="input">
+                    <option value="auto" data-i18n="settings.automatic">Automatic</option>
+                    <option value="direct" data-i18n="settings.direct_play">Direct play</option>
+                    <option value="transcode" data-i18n="settings.always_transcode">Always transcode</option>
+                  </select>
+                  <div class="hint" data-i18n="settings.automatic_prefers_direct_play_and">Automatic prefers direct play and converts when needed.</div>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setPlexMaxBitrate" data-i18n="settings.maximum_video_bitrate">Maximum video bitrate</label>
+                  <select id="setPlexMaxBitrate" class="input">
+                    <option value="0" data-i18n="settings.original_quality">Original quality</option>
+                    <option value="20000" data-i18n="settings.20_mbps">20 Mbps</option>
+                    <option value="12000" data-i18n="settings.12_mbps">12 Mbps</option>
+                    <option value="8000" data-i18n="settings.8_mbps">8 Mbps</option>
+                    <option value="4000" data-i18n="settings.4_mbps">4 Mbps</option>
+                  </select>
+                  <div class="hint" data-i18n="settings.automatic_converts_files_above_this">Automatic converts files above this limit.</div>
+                </div>
+              </div>
+              <div class="inlineApplyRow">
+                <button type="button" id="setPlexApplyBtn" class="btn electricBlue" data-i18n="settings.apply_plex">Apply Plex</button>
+                <button type="button" id="setPlexTestBtn" class="btn" data-i18n="settings.test_server">Test server</button>
+                <div id="setPlexApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
+              </div>
+              <div id="setPlexDiag" class="hint"></div>
+            </div>
+          </div>
+        </details>
+
+        <details class="settingsGroup hidden" id="setSeerrGroup" data-settings-cat="media">
+          <summary><span class="summaryTitle" data-i18n="settings.seerr_integration">Seerr Integration</span> <span id="setSeerrStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
+          <div class="settingsBody">
+            <div class="toggleRow">
+              <div class="toggleCopy"><div class="toggleTitle" data-i18n="settings.enable_seerr">Enable Seerr</div><div class="toggleHint" data-i18n="settings.show_relaytv_discovery_search_and">Show RelayTV discovery, search, and request status backed by Seerr.</div></div>
+              <label class="toggleSwitch" for="setSeerrEnabled" title="Enable Seerr integration" data-i18n-title="settings.enable_seerr_integration"><input type="checkbox" id="setSeerrEnabled" /><span class="toggleTrack" aria-hidden="true"></span></label>
+            </div>
+            <div id="setSeerrConfigBody" class="settingsIntegrationBody">
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setSeerrServerUrl" data-i18n="settings.seerr_server">Seerr server</label>
+                <input id="setSeerrServerUrl" class="input" type="url" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://10.0.55.2:5055" />
+                <div class="hint" data-i18n="settings.use_the_seerr_base_url">Use the Seerr base URL. An API key is required only for shared browsing and administrator requests.</div>
               </div>
               <div class="fieldRow">
-                <label class="fieldLbl" for="setPlexMaxBitrate" data-i18n="settings.maximum_video_bitrate">Maximum video bitrate</label>
-                <select id="setPlexMaxBitrate" class="input">
-                  <option value="0" data-i18n="settings.original_quality">Original quality</option>
-                  <option value="20000" data-i18n="settings.20_mbps">20 Mbps</option>
-                  <option value="12000" data-i18n="settings.12_mbps">12 Mbps</option>
-                  <option value="8000" data-i18n="settings.8_mbps">8 Mbps</option>
-                  <option value="4000" data-i18n="settings.4_mbps">4 Mbps</option>
-                </select>
-                <div class="hint" data-i18n="settings.automatic_converts_files_above_this">Automatic converts files above this limit.</div>
+                <label class="fieldLbl" for="setSeerrApiKey" data-i18n="settings.api_key">API key</label>
+                <input id="setSeerrApiKey" class="input" type="password" autocomplete="new-password" spellcheck="false" placeholder="(leave blank to keep existing)" data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
+                <div class="secretFooterRow">
+                  <div id="setSeerrApiKeyState" class="hint secretState"></div>
+                  <label class="secretClearToggle" for="setSeerrClearApiKey" title="Clear stored Seerr API key" data-i18n-title="settings.clear_stored_seerr_api_key">
+                    <span data-i18n="settings.clear_stored_api_key">Clear stored API key</span>
+                    <span class="toggleSwitch sm">
+                      <input type="checkbox" id="setSeerrClearApiKey" />
+                      <span class="toggleTrack" aria-hidden="true"></span>
+                    </span>
+                  </label>
+                </div>
               </div>
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setSeerrRequestMode" data-i18n="settings.request_identity">Request identity</label>
+                <select id="setSeerrRequestMode" class="input">
+                  <option value="disabled" data-i18n="settings.requests_disabled">Requests disabled</option>
+                  <option value="shared_admin" data-i18n="settings.shared_administrator_api">Shared administrator API</option>
+                  <option value="caller_session" data-i18n="settings.caller_specific_sign_in">Caller-specific sign-in</option>
+                </select>
+                <div id="setSeerrRequestModeHint" class="hint" data-i18n="settings.choose_exactly_which_seerr_identity">Choose exactly which Seerr identity is allowed to create requests.</div>
+              </div>
+              <div id="setSeerrRequestUserRow" class="fieldRow hidden">
+                <label class="fieldLbl" for="setSeerrRequestUser" data-i18n="settings.shared_request_attribution">Shared request attribution</label>
+                <select id="setSeerrRequestUser" class="input"><option value="" data-i18n="settings.api_identity_default">API identity (default)</option></select>
+                <div class="hint" data-i18n="settings.changes_attribution_only_the_administrat">Changes attribution only; the administrator API identity still controls permissions and auto-approval.</div>
+              </div>
+              <div class="inlineApplyRow">
+                <button type="button" id="setSeerrApplyBtn" class="btn electricBlue" data-i18n="settings.apply_seerr">Apply Seerr</button>
+                <button type="button" id="setSeerrTestBtn" class="btn" data-i18n="settings.test_connection">Test connection</button>
+                <div id="setSeerrApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
+              </div>
+              <div id="setSeerrDiag" class="hint"></div>
             </div>
+          </div>
+        </details>
+
+        <details class="settingsGroup hidden" id="setBrowseServersGroup" data-settings-cat="media">
+          <summary><span class="summaryTitle" data-i18n="settings.additional_browse_servers">Additional Browse Servers</span> <span id="setBrowseStatus" class="sectionStatus unknown" data-i18n="settings.0_connected">0 connected</span></summary>
+          <div class="settingsBody">
+            <div class="hint" data-i18n="settings.additional_browse_servers_hint">Enabled Jellyfin/Emby and Plex integrations above are included in Unified Browse automatically. Add secondary servers here to merge and deduplicate titles across libraries.</div>
             <div class="inlineApplyRow">
-              <button type="button" id="setPlexApplyBtn" class="btn electricBlue" data-i18n="settings.apply_plex">Apply Plex</button>
-              <button type="button" id="setPlexTestBtn" class="btn" data-i18n="settings.test_server">Test server</button>
-              <div id="setPlexApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
+              <button type="button" id="setBrowseProbeBtn" class="btn electricBlue" data-i18n="settings.probe_servers">Probe servers</button>
+              <button type="button" id="setBrowseAddServerBtn" class="btn" data-i18n="settings.add_server">+ Add server</button>
+              <div id="setBrowseActionMsg" class="inlineApplyMsg" aria-live="polite"></div>
             </div>
-            <div id="setPlexDiag" class="hint"></div>
+            <div id="setBrowseServerList" class="browseServerList"></div>
+            <div id="setBrowseServerForm" class="browseServerForm hidden">
+              <h3 id="setBrowseFormTitle" data-i18n="settings.add_media_server">Add media server</h3>
+              <input type="hidden" id="setBrowseFormId" value="" />
+              <div class="fieldGrid2">
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setBrowseFormType" data-i18n="settings.server_type">Server type</label>
+                  <select id="setBrowseFormType" class="input" data-settings-local="1">
+                    <option value="jellyfin" data-i18n="settings.jellyfin">Jellyfin</option>
+                    <option value="emby" data-i18n="settings.emby">Emby</option>
+                    <option value="plex" data-i18n="settings.plex">Plex</option>
+                  </select>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setBrowseFormName" data-i18n="settings.display_name">Display name</label>
+                  <input id="setBrowseFormName" class="input" data-settings-local="1" placeholder="e.g. NAS Jellyfin" maxlength="80" data-i18n-placeholder="settings.e_g_nas_jellyfin"/>
+                </div>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setBrowseFormUrl" data-i18n="settings.server_url">Server URL</label>
+                <input id="setBrowseFormUrl" class="input" type="url" dir="ltr" data-settings-local="1" placeholder="http://10.0.55.2:8096" />
+              </div>
+              <div id="setBrowseFormJfFields">
+                <div class="fieldGrid2">
+                  <div class="fieldRow">
+                    <label class="fieldLbl" for="setBrowseFormUsername" data-i18n="settings.username_optional_if_api_key">Username (optional if API key set)</label>
+                    <input id="setBrowseFormUsername" class="input" data-settings-local="1" placeholder="username" data-i18n-placeholder="settings.username"/>
+                  </div>
+                  <div class="fieldRow">
+                    <label class="fieldLbl" for="setBrowseFormPassword" data-i18n="settings.password">Password</label>
+                    <input id="setBrowseFormPassword" class="input" type="password" data-settings-local="1" autocomplete="new-password" placeholder="(leave blank to keep)" data-i18n-placeholder="settings.leave_blank_to_keep"/>
+                  </div>
+                </div>
+                <div class="fieldGrid2">
+                  <div class="fieldRow">
+                    <label class="fieldLbl" for="setBrowseFormApiKey" data-i18n="settings.api_key_optional">API key (optional)</label>
+                    <input id="setBrowseFormApiKey" class="input" type="password" data-settings-local="1" autocomplete="new-password" placeholder="(leave blank to keep)" data-i18n-placeholder="settings.leave_blank_to_keep"/>
+                  </div>
+                  <div class="fieldRow">
+                    <label class="fieldLbl" for="setBrowseFormUserId" data-i18n="settings.user_id_optional">User ID (optional)</label>
+                    <input id="setBrowseFormUserId" class="input" data-settings-local="1" placeholder="UUID (optional)" data-i18n-placeholder="settings.uuid_optional"/>
+                  </div>
+                </div>
+              </div>
+              <div id="setBrowseFormPlexFields" class="hidden">
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setBrowseFormToken" data-i18n="settings.x_plex_token_optional_if">X-Plex-Token (optional if account linked)</label>
+                  <input id="setBrowseFormToken" class="input" type="password" data-settings-local="1" autocomplete="new-password" placeholder="(uses linked Plex account token if blank)" data-i18n-placeholder="settings.uses_linked_plex_account_token"/>
+                </div>
+              </div>
+              <div class="inlineApplyRow">
+                <button type="button" id="setBrowseFormSaveBtn" class="btn primary electricBlue" data-i18n="settings.save_server">Save server</button>
+                <button type="button" id="setBrowseFormCancelBtn" class="btn" data-i18n="common.cancel">Cancel</button>
+              </div>
+            </div>
           </div>
         </details>
 
@@ -1118,7 +1267,7 @@
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
-            <div class="fieldRow">
+            <div id="setYtInvidiousRow" class="fieldRow">
               <label class="fieldLbl" for="setYtInvidiousBase" data-i18n="settings.invidious_server">Invidious server</label>
               <input id="setYtInvidiousBase" class="input" dir="ltr" placeholder="https://invidious.example.org" />
               <div class="hint" data-i18n="settings.used_when_invidious_mode_is">Used when Invidious mode is enabled. Enter base URL only.</div>
@@ -1126,14 +1275,36 @@
             <div class="settingsSubSection">
               <div class="settingsSubHead" data-i18n="settings.direct_play_cookies_txt">Direct-play cookies.txt</div>
               <div class="fieldRow">
-                <input id="setYtCookiesFile" class="input fileInput" type="file" accept=".txt,text/plain" aria-label="Direct-play cookies.txt"  data-i18n-aria-label="settings.direct_play_cookies_txt"/>
+                <input id="setYtCookiesFile" class="input fileInput" type="file" data-settings-local="1" accept=".txt,text/plain" aria-label="Direct-play cookies.txt" data-i18n-aria-label="settings.direct_play_cookies_txt"/>
                 <div class="hint" data-i18n="settings.upload_netscape_format_cookies_txt">Upload Netscape-format cookies.txt for yt-dlp (Deno EJS challenge flow).</div>
               </div>
               <div class="inlineApplyRow">
                 <button type="button" id="setYtCookiesUploadBtn" class="btn electricBlue" data-i18n="settings.upload_cookies_txt">Upload cookies.txt</button>
                 <button type="button" id="setYtCookiesClearBtn" class="btn" data-i18n="settings.clear_cookies_txt">Clear cookies.txt</button>
-                <div id="setYtCookiesState" class="inlineApplyMsg"></div>
+                <div id="setYtCookiesState" class="inlineApplyMsg" aria-live="polite"></div>
               </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="settingsGroup hidden" id="setIptvGroup" data-settings-cat="sources">
+          <summary><span class="summaryTitle" data-i18n="settings.iptv_integration">IPTV Integration</span> <span id="setIptvStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
+          <div class="settingsBody">
+            <div class="toggleRow">
+              <div class="toggleCopy">
+                <div class="toggleTitle" data-i18n="settings.enable_iptv">Enable IPTV</div>
+                <div class="toggleHint" data-i18n="settings.show_searchable_live_channel_browsing">Show searchable live-channel browsing, favorites, visibility controls, and source discovery.</div>
+              </div>
+              <label class="toggleSwitch" for="setIptvEnabled" title="Enable IPTV integration" data-i18n-title="settings.enable_iptv_integration">
+                <input type="checkbox" id="setIptvEnabled" />
+                <span class="toggleTrack" aria-hidden="true"></span>
+              </label>
+            </div>
+            <div class="hint"><span data-i18n="settings.iptv_storage_hint_prefix">Playlists and stream credentials are stored owner-only in</span> <code>/data/iptv.sqlite3</code><span data-i18n="settings.iptv_storage_hint_suffix">, but are not encrypted at rest. Free directory providers are opt-in.</span></div>
+            <div id="setIptvManageRow" class="inlineApplyRow">
+              <button type="button" id="setIptvManageSourcesBtn" class="btn electricBlue" data-i18n="settings.manage_iptv_playlists">Manage IPTV playlists →</button>
+              <div id="setIptvSummary" class="hint" style="margin-top:0;"></div>
+              <div id="setIptvApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
             </div>
           </div>
         </details>
@@ -1154,80 +1325,15 @@
             </div>
           </div>
         </details>
+        </div>
 
-        <details class="settingsGroup hidden" id="setIptvGroup" data-settings-cat="sources">
-          <summary><span class="summaryTitle" data-i18n="settings.iptv_integration">IPTV Integration</span> <span id="setIptvStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
-          <div class="settingsBody">
-            <div class="toggleRow">
-              <div class="toggleCopy">
-                <div class="toggleTitle" data-i18n="settings.enable_iptv">Enable IPTV</div>
-                <div class="toggleHint" data-i18n="settings.show_searchable_live_channel_browsing">Show searchable live-channel browsing, favorites, visibility controls, and source discovery.</div>
-              </div>
-              <label class="toggleSwitch" for="setIptvEnabled" title="Enable IPTV integration" data-i18n-title="settings.enable_iptv_integration">
-                <input type="checkbox" id="setIptvEnabled" />
-                <span class="toggleTrack" aria-hidden="true"></span>
-              </label>
-            </div>
-            <div class="hint"><span data-i18n="settings.iptv_storage_hint_prefix">Playlists and stream credentials are stored owner-only in</span> <code>/data/iptv.sqlite3</code><span data-i18n="settings.iptv_storage_hint_suffix">, but are not encrypted at rest. Free directory providers are opt-in.</span></div>
-            <div class="inlineApplyRow">
-              <button type="button" id="setIptvApplyBtn" class="btn electricBlue" data-i18n="settings.apply_iptv">Apply IPTV</button>
-              <div id="setIptvApplyResult" class="inlineApplyMsg"></div>
-            </div>
+        <div class="modalBottom settingsFooter">
+          <div id="settingsDirtyStatus" class="settingsDirtyStatus" role="status" aria-live="polite"></div>
+          <div class="settingsFooterBtns">
+            <button type="button" id="settingsCancelBtn" class="btn" data-i18n="common.cancel">Cancel</button>
+            <button type="button" id="settingsApplyStayBtn" class="btn" data-i18n="common.save">Save</button>
+            <button id="settingsSaveBtn" class="btn primary electricBlue" data-i18n="settings.save_close">Save &amp; Close</button>
           </div>
-        </details>
-
-        <details class="settingsGroup hidden" id="setSeerrGroup" data-settings-cat="sources">
-          <summary><span class="summaryTitle" data-i18n="settings.seerr_integration">Seerr Integration</span> <span id="setSeerrStatus" class="sectionStatus unknown" data-i18n="common.disabled">Disabled</span></summary>
-          <div class="settingsBody">
-            <div class="toggleRow">
-              <div class="toggleCopy"><div class="toggleTitle" data-i18n="settings.enable_seerr">Enable Seerr</div><div class="toggleHint" data-i18n="settings.show_relaytv_discovery_search_and">Show RelayTV discovery, search, and request status backed by Seerr.</div></div>
-              <label class="toggleSwitch" for="setSeerrEnabled" title="Enable Seerr integration" data-i18n-title="settings.enable_seerr_integration"><input type="checkbox" id="setSeerrEnabled" /><span class="toggleTrack" aria-hidden="true"></span></label>
-            </div>
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setSeerrServerUrl" data-i18n="settings.seerr_server">Seerr server</label>
-              <input id="setSeerrServerUrl" class="input" type="url" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://10.0.55.2:5055" />
-              <div class="hint" data-i18n="settings.use_the_seerr_base_url">Use the Seerr base URL. An API key is required only for shared browsing and administrator requests.</div>
-            </div>
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setSeerrApiKey" data-i18n="settings.api_key">API key</label>
-              <input id="setSeerrApiKey" class="input" type="password" autocomplete="new-password" spellcheck="false" placeholder="(leave blank to keep existing)"  data-i18n-placeholder="settings.leave_blank_to_keep_existing"/>
-              <div class="secretFooterRow">
-                <div id="setSeerrApiKeyState" class="hint secretState"></div>
-                <label class="secretClearToggle" for="setSeerrClearApiKey" title="Clear stored Seerr API key" data-i18n-title="settings.clear_stored_seerr_api_key">
-                  <span data-i18n="settings.clear_stored_api_key">Clear stored API key</span>
-                  <span class="toggleSwitch sm">
-                    <input type="checkbox" id="setSeerrClearApiKey" />
-                    <span class="toggleTrack" aria-hidden="true"></span>
-                  </span>
-                </label>
-              </div>
-            </div>
-            <div class="fieldRow">
-              <label class="fieldLbl" for="setSeerrRequestMode" data-i18n="settings.request_identity">Request identity</label>
-              <select id="setSeerrRequestMode" class="input">
-                <option value="disabled" data-i18n="settings.requests_disabled">Requests disabled</option>
-                <option value="shared_admin" data-i18n="settings.shared_administrator_api">Shared administrator API</option>
-                <option value="caller_session" data-i18n="settings.caller_specific_sign_in">Caller-specific sign-in</option>
-              </select>
-              <div id="setSeerrRequestModeHint" class="hint" data-i18n="settings.choose_exactly_which_seerr_identity">Choose exactly which Seerr identity is allowed to create requests.</div>
-            </div>
-            <div id="setSeerrRequestUserRow" class="fieldRow hidden">
-              <label class="fieldLbl" for="setSeerrRequestUser" data-i18n="settings.shared_request_attribution">Shared request attribution</label>
-              <select id="setSeerrRequestUser" class="input"><option value="" data-i18n="settings.api_identity_default">API identity (default)</option></select>
-              <div class="hint" data-i18n="settings.changes_attribution_only_the_administrat">Changes attribution only; the administrator API identity still controls permissions and auto-approval.</div>
-            </div>
-            <div class="inlineApplyRow">
-              <button type="button" id="setSeerrApplyBtn" class="btn electricBlue" data-i18n="settings.apply_seerr">Apply Seerr</button>
-              <button type="button" id="setSeerrTestBtn" class="btn" data-i18n="settings.test_connection">Test connection</button>
-              <div id="setSeerrApplyResult" class="inlineApplyMsg" aria-live="polite"></div>
-            </div>
-            <div id="setSeerrDiag" class="hint"></div>
-          </div>
-        </details>
-
-        <div class="modalBottom">
-          <button type="button" id="settingsCancelBtn" class="btn" data-i18n="common.cancel">Cancel</button>
-          <button id="settingsSaveBtn" class="btn primary electricBlue" data-i18n="settings.save_close">Save &amp; Close</button>
         </div>
       </div>
     </div>

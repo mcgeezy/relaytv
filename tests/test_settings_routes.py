@@ -567,3 +567,142 @@ def test_settings_locale_and_clock_format_defaults_updates_and_normalization(mon
     assert normalized.json()["settings"]["clock_format"] == "auto"
     assert runtime_config.snapshot().raw("RELAYTV_LOCALE") == "auto"
     assert runtime_config.snapshot().raw("RELAYTV_CLOCK_FORMAT") == "auto"
+
+
+def test_non_playback_and_cross_provider_apply_now_do_not_restart_stream(monkeypatch) -> None:
+    current: dict[str, object] = {
+        "youtube_invidious_base": "https://invidious.example",
+        "seerr_server_url": "https://seerr.example",
+    }
+    mpv_sets: list[tuple[str, object]] = []
+    restarts: list[str] = []
+
+    def update(patch):
+        current.update(patch)
+        return dict(current)
+
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(
+        routes.state,
+        "NOW_PLAYING",
+        {"provider": "youtube", "url": "https://youtube.com/watch?v=abc"},
+        raising=False,
+    )
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(current))
+    monkeypatch.setattr(routes.state, "update_settings", update)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: True)
+    monkeypatch.setattr(
+        routes.player,
+        "mpv_set",
+        lambda prop, val: mpv_sets.append((prop, val)) or True,
+    )
+    monkeypatch.setattr(
+        routes.player,
+        "restart_current",
+        lambda: restarts.append("restarted") or dict(routes.state.NOW_PLAYING),
+    )
+
+    client = TestClient(create_app(testing=True))
+
+    # 1. Saving non-playback / other-provider settings with apply_now=True leaves YouTube uninterrupted.
+    res = client.post(
+        "/settings",
+        json={
+            "clock_format": "24h",
+            "weather": {"forecast_days": 3, "latitude": 47.6, "longitude": -122.3},
+            "iptv_enabled": True,
+            "seerr_enabled": True,
+            "jellyfin_playback_mode": "transcode",
+            "apply_now": True,
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["apply_performed"] is False
+    assert restarts == []
+    assert "jellyfin_playback_mode" in res.json()["live_applied"]
+
+    # 2. Changing YouTube Invidious routing while playing YouTube DOES restart playback.
+    res_yt = client.post(
+        "/settings",
+        json={"youtube_use_invidious": True, "apply_now": True},
+    )
+    assert res_yt.status_code == 200
+    assert res_yt.json()["apply_performed"] is True
+    assert restarts == ["restarted"]
+
+    # 3. Conversely, YouTube Invidious routing does NOT restart active Jellyfin playback,
+    # while jellyfin_playback_mode DOES restart active Jellyfin playback.
+    restarts.clear()
+    monkeypatch.setattr(
+        routes.state,
+        "NOW_PLAYING",
+        {"provider": "jellyfin", "url": "https://jf.example/Videos/1"},
+        raising=False,
+    )
+    res_cross = client.post(
+        "/settings",
+        json={"youtube_use_invidious": False, "apply_now": True},
+    )
+    assert res_cross.status_code == 200
+    assert res_cross.json()["apply_performed"] is False
+    assert restarts == []
+
+    res_jf = client.post(
+        "/settings",
+        json={"jellyfin_playback_mode": "direct", "apply_now": True},
+    )
+    assert res_jf.status_code == 200
+    assert res_jf.json()["apply_performed"] is True
+    assert restarts == ["restarted"]
+
+
+def test_apply_now_while_idle_still_applies_live_runtime_audio_and_volume(monkeypatch) -> None:
+    current: dict[str, object] = {}
+    mpv_sets: list[tuple[str, object]] = []
+    synced_audio: list[str] = []
+    synced_vol: list[float] = []
+
+    def update(patch):
+        current.update(patch)
+        return dict(current)
+
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "idle", raising=False)
+    monkeypatch.setattr(routes.state, "NOW_PLAYING", None, raising=False)
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(current))
+    monkeypatch.setattr(routes.state, "update_settings", update)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.player, "can_apply_live_runtime_settings", lambda: True)
+    monkeypatch.setattr(
+        routes.player,
+        "mpv_set",
+        lambda prop, val: mpv_sets.append((prop, val)) or True,
+    )
+    monkeypatch.setattr(
+        routes.player,
+        "note_settings_audio_synced",
+        lambda _s, dev: synced_audio.append(dev),
+    )
+    monkeypatch.setattr(
+        routes.player,
+        "note_settings_volume_synced",
+        lambda vol: synced_vol.append(vol),
+    )
+
+    client = TestClient(create_app(testing=True))
+    res = client.post(
+        "/settings",
+        json={
+            "audio_device": "alsa/hdmi:CARD=PCH,DEV=0",
+            "volume": 45,
+            "apply_now": True,
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["apply_performed"] is False
+    assert "audio_device" in body["live_applied"]
+    assert "volume" in body["live_applied"]
+    assert ("volume", 45.0) in mpv_sets
+    assert ("audio-device", "alsa/hdmi:CARD=PCH,DEV=0") in mpv_sets
+    assert synced_audio == ["alsa/hdmi:CARD=PCH,DEV=0"]
+    assert synced_vol == [45.0]
