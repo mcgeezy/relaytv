@@ -58,6 +58,7 @@ _DEDUPED_ITEMS: dict[str, dict[str, Any]] = {}
 # dedupe_key -> every cached winning reference, including randomized Plex aliases.
 _DEDUPE_KEY_TO_ITEM_IDS: dict[str, set[str]] = {}
 MAX_DEDUPED_ITEMS = 512
+MAX_SERIES_GROUPS = MAX_DEDUPED_ITEMS
 
 # server_id -> {"access_token": str, "user_id": str, "authenticated_at": float}
 _CUSTOM_JF_SESSIONS: dict[str, dict[str, Any]] = {}
@@ -565,13 +566,17 @@ class _SameOriginCustomJfRedirectHandler(_urlrequest.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
+_CUSTOM_JF_OPENER = url_boundary.safe_http_opener(_SameOriginCustomJfRedirectHandler())
+
+
 def _open_custom_jf_request(req: _urlrequest.Request, *, timeout: float):
-    if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+    if not url_boundary.is_syntactically_allowed_outbound_http_url(req.full_url):
         raise _urlerror.URLError("Blocked unsafe custom server target")
     if _urlrequest.urlopen is not _ORIG_URLOPEN:
+        if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+            raise _urlerror.URLError("Blocked unsafe custom server target")
         return _urlrequest.urlopen(req, timeout=timeout)
-    opener = url_boundary.safe_http_opener(_SameOriginCustomJfRedirectHandler())
-    return opener.open(req, timeout=timeout)
+    return _CUSTOM_JF_OPENER.open(req, timeout=timeout)
 
 
 def _custom_jf_get_json(url: str, *, token: str = "", timeout: float = 5.0) -> Any:
@@ -1177,7 +1182,11 @@ def _register_series_group(winning_id: str, candidates: list[dict[str, Any]]) ->
             members.append((sid, rid, title, year))
     if members:
         with _SERIES_GROUP_LOCK:
+            _SERIES_GROUPS.pop(winning_id, None)
             _SERIES_GROUPS[winning_id] = members
+            while len(_SERIES_GROUPS) > MAX_SERIES_GROUPS:
+                oldest_id = next(iter(_SERIES_GROUPS))
+                _SERIES_GROUPS.pop(oldest_id, None)
 
 
 def _fetch_server_home_buckets(
@@ -3074,6 +3083,9 @@ class _NoArtworkRedirect(_urlrequest.HTTPRedirectHandler):
         return None
 
 
+_NO_ARTWORK_REDIRECT_OPENER = url_boundary.safe_http_opener(_NoArtworkRedirect())
+
+
 def fetch_server_artwork(server_id: str, path: str) -> PlexBinaryResponse:
     server = _find_server_by_id(server_id)
     if not server:
@@ -3094,13 +3106,14 @@ def fetch_server_artwork(server_id: str, path: str) -> PlexBinaryResponse:
         else:
             base, token, _uid = _resolve_custom_jf_auth(server)
         req = _urlrequest.Request(base.rstrip("/") + path, headers=_custom_jf_headers(token))
-        if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+        if not url_boundary.is_syntactically_allowed_outbound_http_url(req.full_url):
             raise ValueError("Blocked unsafe artwork URL")
-        open_artwork = (
-            _urlrequest.urlopen(req, timeout=5.0)
-            if _urlrequest.urlopen is not _ORIG_URLOPEN
-            else url_boundary.safe_http_opener(_NoArtworkRedirect()).open(req, timeout=5.0)
-        )
+        if _urlrequest.urlopen is not _ORIG_URLOPEN:
+            if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+                raise ValueError("Blocked unsafe artwork URL")
+            open_artwork = _urlrequest.urlopen(req, timeout=5.0)
+        else:
+            open_artwork = _NO_ARTWORK_REDIRECT_OPENER.open(req, timeout=5.0)
         with open_artwork as response:
             body = response.read(MAX_BINARY_RESPONSE_BYTES + 1)
             media_type = str(response.headers.get("Content-Type") or "").partition(";")[0].strip().lower()
