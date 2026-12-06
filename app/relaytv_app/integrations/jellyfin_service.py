@@ -19,10 +19,11 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 
 from fastapi import HTTPException
 
-from typing import Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .. import playback_service, player, resolver, state, url_boundary, video_profile
@@ -67,6 +68,18 @@ _USER_WATCH_SYNC_STATE: dict[str, object] = {
     "last_pos_ticks": None,
     "wrote_nonzero_position": False,
 }
+
+_OUTBOUND_REPORT_STATE_LOCK = threading.Lock()
+_OUTBOUND_REPORT_COND = threading.Condition(threading.Lock())
+_OUTBOUND_NEXT_TICKET = 0
+_OUTBOUND_SERVING_TICKET = 1
+_OUTBOUND_ABANDONED_TICKETS: set[int] = set()
+_OUTBOUND_REPORT_SEQ = 0
+_OUTBOUND_STOPPED_SEQ = 0
+_OUTBOUND_STOPPED_INTENT: int | None = None
+_OUTBOUND_STOPPED_TARGET: tuple[str, str] | None = None
+_ACTIVE_PROGRESS_HINT_SEQ = threading.local()
+_UNSET = object()
 
 
 def cast_watch_attribution_mode() -> str:
@@ -172,8 +185,93 @@ def _user_watch_target_key(
     )
 
 
+def _current_playback_intent_safe() -> int | None:
+    try:
+        intent = player.current_playback_intent()
+    except Exception:
+        return None
+    if isinstance(intent, bool) or not isinstance(intent, int):
+        return None
+    return intent
+
+
+def _claim_outbound_ticket() -> int:
+    global _OUTBOUND_NEXT_TICKET
+    with _OUTBOUND_REPORT_COND:
+        _OUTBOUND_NEXT_TICKET += 1
+        return _OUTBOUND_NEXT_TICKET
+
+
+def _advance_outbound_ticket_locked() -> None:
+    global _OUTBOUND_SERVING_TICKET
+    _OUTBOUND_SERVING_TICKET += 1
+    while _OUTBOUND_SERVING_TICKET in _OUTBOUND_ABANDONED_TICKETS:
+        _OUTBOUND_ABANDONED_TICKETS.discard(_OUTBOUND_SERVING_TICKET)
+        _OUTBOUND_SERVING_TICKET += 1
+    _OUTBOUND_REPORT_COND.notify_all()
+
+
+def _abandon_outbound_ticket(ticket: int) -> None:
+    with _OUTBOUND_REPORT_COND:
+        if ticket == _OUTBOUND_SERVING_TICKET:
+            _advance_outbound_ticket_locked()
+        elif ticket > _OUTBOUND_SERVING_TICKET:
+            _OUTBOUND_ABANDONED_TICKETS.add(ticket)
+
+
+@contextmanager
+def _outbound_report_turn(ticket: int):
+    with _OUTBOUND_REPORT_COND:
+        while ticket != _OUTBOUND_SERVING_TICKET:
+            _OUTBOUND_REPORT_COND.wait()
+    try:
+        yield
+    finally:
+        with _OUTBOUND_REPORT_COND:
+            _advance_outbound_ticket_locked()
+
+
+def _outbound_target_key(
+    item_id: object, play_session_id: object = ""
+) -> tuple[str, str]:
+    return (
+        canonical_item_id(item_id),
+        str(play_session_id or "").strip(),
+    )
+
+
+def _is_stopped_outbound_target_locked(
+    item_id: object,
+    play_session_id: object = "",
+    current_intent: int | None = None,
+) -> bool:
+    global _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
+    if _OUTBOUND_STOPPED_SEQ <= 0 or _OUTBOUND_STOPPED_TARGET is None:
+        return False
+    if (
+        _OUTBOUND_STOPPED_INTENT is not None
+        and current_intent is not None
+        and current_intent != _OUTBOUND_STOPPED_INTENT
+    ):
+        _OUTBOUND_STOPPED_INTENT = None
+        _OUTBOUND_STOPPED_TARGET = None
+        return False
+    stopped_iid, stopped_psid = _OUTBOUND_STOPPED_TARGET
+    cand_iid, cand_psid = _outbound_target_key(item_id, play_session_id)
+    if not stopped_iid or cand_iid != stopped_iid:
+        return False
+    if stopped_psid and cand_psid and stopped_psid != cand_psid:
+        return False
+    return True
+
+
+def _outbound_progress_seq_active_locked(seq: int) -> bool:
+    return _OUTBOUND_REPORT_SEQ == seq and _OUTBOUND_STOPPED_SEQ < seq
+
+
 def _reset_user_watch_sync_state() -> None:
     global _USER_WATCH_STOP_SEQ
+    global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
     with _USER_WATCH_SYNC_LOCK:
         _USER_WATCH_STOP_SEQ = 0
         _STOPPED_USER_WATCH_TARGETS.clear()
@@ -188,6 +286,11 @@ def _reset_user_watch_sync_state() -> None:
                 "wrote_nonzero_position": False,
             }
         )
+    with _OUTBOUND_REPORT_STATE_LOCK:
+        _OUTBOUND_REPORT_SEQ = 0
+        _OUTBOUND_STOPPED_SEQ = 0
+        _OUTBOUND_STOPPED_INTENT = None
+        _OUTBOUND_STOPPED_TARGET = None
 
 
 def _capture_user_progress_context() -> dict[str, object] | None:
@@ -2463,12 +2566,32 @@ def enrich_now_stream_metadata(
     return out
 
 
-def try_set_mpv_audio_track(
+def _try_set_mpv_track(
     *,
+    kind: Literal["audio", "subtitle"],
     language: str = "",
     display: str = "",
     preferred_stream_index: int | None = None,
+    off: bool = False,
 ) -> bool:
+    is_subtitle = kind == "subtitle"
+    prop_name = "sid" if is_subtitle else "aid"
+    matches_type = (
+        track_type_is_subtitle
+        if is_subtitle
+        else (lambda t: str(t or "").strip().lower() == "audio")
+    )
+    if is_subtitle and off:
+        try:
+            player.mpv_set("sid", "no")
+            try:
+                player.mpv_set("sub-visibility", False)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
     target_langs, _ = parse_media_lang_priority(language, allow_off=False)
     target_display = str(display or "").strip().lower()
     target_display_tokens = [
@@ -2483,9 +2606,7 @@ def try_set_mpv_audio_track(
 
     candidates: list[tuple[int, int]] = []
     for idx, row in enumerate(track_list):
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("type") or "").strip().lower() != "audio":
+        if not isinstance(row, dict) or not matches_type(row.get("type")):
             continue
         try:
             tid = int(row.get("id"))
@@ -2533,7 +2654,12 @@ def try_set_mpv_audio_track(
     selected_tid = int(candidates[0][1])
 
     try:
-        player.mpv_set("aid", selected_tid)
+        player.mpv_set(prop_name, selected_tid)
+        if is_subtitle:
+            try:
+                player.mpv_set("sub-visibility", True)
+            except Exception:
+                pass
     except Exception:
         return False
 
@@ -2544,9 +2670,7 @@ def try_set_mpv_audio_track(
         updated = None
     if isinstance(updated, list):
         for row in updated:
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("type") or "").strip().lower() != "audio":
+            if not isinstance(row, dict) or not matches_type(row.get("type")):
                 continue
             if not bool(row.get("selected")):
                 continue
@@ -2572,6 +2696,20 @@ def try_set_mpv_audio_track(
             if target_display and target_display in title:
                 return True
     return False
+
+
+def try_set_mpv_audio_track(
+    *,
+    language: str = "",
+    display: str = "",
+    preferred_stream_index: int | None = None,
+) -> bool:
+    return _try_set_mpv_track(
+        kind="audio",
+        language=language,
+        display=display,
+        preferred_stream_index=preferred_stream_index,
+    )
 
 
 def try_set_mpv_subtitle_track(
@@ -2581,122 +2719,13 @@ def try_set_mpv_subtitle_track(
     preferred_stream_index: int | None = None,
     off: bool = False,
 ) -> bool:
-    if off:
-        try:
-            player.mpv_set("sid", "no")
-            try:
-                player.mpv_set("sub-visibility", False)
-            except Exception:
-                pass
-            return True
-        except Exception:
-            return False
-
-    target_langs, _ = parse_media_lang_priority(language, allow_off=False)
-    target_display = str(display or "").strip().lower()
-    target_display_tokens = [
-        tok for tok in re.split(r"[^a-z0-9]+", target_display) if len(tok) >= 3
-    ]
-    try:
-        track_list = player.mpv_get("track-list")
-    except Exception:
-        track_list = None
-    if not isinstance(track_list, list):
-        return False
-
-    candidates: list[tuple[int, int]] = []
-    for idx, row in enumerate(track_list):
-        if not isinstance(row, dict):
-            continue
-        if not track_type_is_subtitle(row.get("type")):
-            continue
-        try:
-            tid = int(row.get("id"))
-        except Exception:
-            continue
-        if tid <= 0:
-            continue
-        src_id = None
-        ff_index = None
-        try:
-            src_id = int(row.get("src-id"))
-        except Exception:
-            src_id = None
-        try:
-            ff_index = int(row.get("ff-index"))
-        except Exception:
-            ff_index = None
-        lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
-        title = str(row.get("title") or row.get("name") or "").strip().lower()
-        score = 0
-        if preferred_stream_index is not None:
-            if ff_index is not None and ff_index == preferred_stream_index:
-                score += 20
-            if src_id is not None and (src_id - 1) == preferred_stream_index:
-                score += 18
-        if target_langs:
-            for rank, pref_tag in enumerate(target_langs):
-                match_rank = media_lang_match_rank(pref_tag, lang)
-                if match_rank > 0:
-                    score += 6 + max(1, 8 - rank) * 4 + match_rank
-                    break
-        if target_display and title:
-            if target_display in title or title in target_display:
-                score += 4
-            elif target_display_tokens:
-                token_hits = sum(1 for tok in target_display_tokens if tok in title)
-                score += min(3, token_hits)
-        if score <= 0:
-            continue
-        candidates.append((score * 1000 - idx, tid))
-    if not candidates:
-        return False
-    candidates.sort(reverse=True)
-    selected_tid = int(candidates[0][1])
-
-    try:
-        player.mpv_set("sid", selected_tid)
-        try:
-            player.mpv_set("sub-visibility", True)
-        except Exception:
-            pass
-    except Exception:
-        return False
-
-    try:
-        updated = player.mpv_get("track-list")
-    except Exception:
-        updated = None
-    if isinstance(updated, list):
-        for row in updated:
-            if not isinstance(row, dict):
-                continue
-            if not track_type_is_subtitle(row.get("type")):
-                continue
-            if not bool(row.get("selected")):
-                continue
-            src_id = None
-            ff_index = None
-            try:
-                src_id = int(row.get("src-id"))
-            except Exception:
-                src_id = None
-            try:
-                ff_index = int(row.get("ff-index"))
-            except Exception:
-                ff_index = None
-            if preferred_stream_index is not None:
-                if ff_index is not None and ff_index == preferred_stream_index:
-                    return True
-                if src_id is not None and (src_id - 1) == preferred_stream_index:
-                    return True
-            lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
-            title = str(row.get("title") or row.get("name") or "").strip().lower()
-            if target_langs and any(_language_matches(pref_tag, lang) for pref_tag in target_langs):
-                return True
-            if target_display and target_display in title:
-                return True
-    return False
+    return _try_set_mpv_track(
+        kind="subtitle",
+        language=language,
+        display=display,
+        preferred_stream_index=preferred_stream_index,
+        off=off,
+    )
 
 
 def apply_startup_stream_tracks(
@@ -2946,20 +2975,22 @@ def apply_startup_stream_tracks(
         _worker()
 
 
-def runtime_selected_audio_stream(audio_streams: list[dict[str, object]]) -> tuple[int | None, str]:
-    """Resolve selected Jellyfin audio stream index from mpv runtime track data."""
-    try:
-        track_list = player.mpv_get("track-list")
-    except Exception:
-        track_list = None
+def _match_runtime_selected_stream(
+    streams: list[dict[str, object]],
+    track_list: object,
+    *,
+    kind: Literal["audio", "subtitle"],
+) -> tuple[int | None, str]:
     if not isinstance(track_list, list):
         return None, ""
-
+    matches_type = (
+        track_type_is_subtitle
+        if kind == "subtitle"
+        else (lambda t: str(t or "").strip().lower() == "audio")
+    )
     selected: dict[str, object] | None = None
     for row in track_list:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("type") or "").strip().lower() != "audio":
+        if not isinstance(row, dict) or not matches_type(row.get("type")):
             continue
         if bool(row.get("selected")):
             selected = row
@@ -2985,7 +3016,7 @@ def runtime_selected_audio_stream(audio_streams: list[dict[str, object]]) -> tup
         src_id = None
 
     if ff_index is not None:
-        for row in audio_streams:
+        for row in streams:
             if not isinstance(row, dict):
                 continue
             try:
@@ -2995,7 +3026,7 @@ def runtime_selected_audio_stream(audio_streams: list[dict[str, object]]) -> tup
                 continue
     if src_id is not None:
         candidate = int(src_id) - 1
-        for row in audio_streams:
+        for row in streams:
             if not isinstance(row, dict):
                 continue
             try:
@@ -3006,7 +3037,7 @@ def runtime_selected_audio_stream(audio_streams: list[dict[str, object]]) -> tup
 
     best_idx: int | None = None
     best_score = 0
-    for row in audio_streams:
+    for row in streams:
         if not isinstance(row, dict):
             continue
         try:
@@ -3030,6 +3061,15 @@ def runtime_selected_audio_stream(audio_streams: list[dict[str, object]]) -> tup
     return best_idx, selected_lang
 
 
+def runtime_selected_audio_stream(audio_streams: list[dict[str, object]]) -> tuple[int | None, str]:
+    """Resolve selected Jellyfin audio stream index from mpv runtime track data."""
+    try:
+        track_list = player.mpv_get("track-list")
+    except Exception:
+        track_list = None
+    return _match_runtime_selected_stream(audio_streams, track_list, kind="audio")
+
+
 def runtime_selected_subtitle_stream(
     subtitle_streams: list[dict[str, object]],
 ) -> tuple[int | None, str, bool]:
@@ -3045,98 +3085,68 @@ def runtime_selected_subtitle_stream(
     sid_off = sid_text in {"no", "0", "-1", "false"}
     if sub_visible is False or sid_off:
         return None, "off", True
-    if not isinstance(track_list, list):
-        return None, "", False
-
-    selected: dict[str, object] | None = None
-    for row in track_list:
-        if not isinstance(row, dict):
-            continue
-        if not track_type_is_subtitle(row.get("type")):
-            continue
-        if bool(row.get("selected")):
-            selected = row
-            break
-    if not isinstance(selected, dict):
-        return None, "", False
-
-    selected_lang = _normalize_lang_pref(
-        str(selected.get("lang") or selected.get("language") or "")
+    idx, selected_lang = _match_runtime_selected_stream(
+        subtitle_streams, track_list, kind="subtitle"
     )
-    selected_title = str(selected.get("title") or selected.get("name") or "").strip().lower()
-    selected_title_tokens = [
-        tok for tok in re.split(r"[^a-z0-9]+", selected_title) if len(tok) >= 3
-    ]
+    return idx, selected_lang, False
 
-    try:
-        ff_index = int(selected.get("ff-index"))
-    except Exception:
-        ff_index = None
-    try:
-        src_id = int(selected.get("src-id"))
-    except Exception:
-        src_id = None
 
-    if ff_index is not None:
-        for row in subtitle_streams:
-            if not isinstance(row, dict):
-                continue
-            try:
-                if int(row.get("index")) == ff_index:
-                    return ff_index, selected_lang, False
-            except Exception:
-                continue
-    if src_id is not None:
-        candidate = int(src_id) - 1
-        for row in subtitle_streams:
-            if not isinstance(row, dict):
-                continue
-            try:
-                if int(row.get("index")) == candidate:
-                    return candidate, selected_lang, False
-            except Exception:
-                continue
-
-    best_idx: int | None = None
-    best_score = 0
-    for row in subtitle_streams:
-        if not isinstance(row, dict):
-            continue
-        try:
-            idx = int(row.get("index"))
-        except Exception:
-            continue
-        score = 0
-        row_lang = _normalize_lang_pref(str(row.get("language") or ""))
-        if selected_lang and _language_matches(selected_lang, row_lang):
-            score += 3
-        row_display = str(row.get("display") or "").strip().lower()
-        if selected_title and row_display:
-            if selected_title in row_display or row_display in selected_title:
-                score += 2
-            elif selected_title_tokens:
-                token_hits = sum(1 for tok in selected_title_tokens if tok in row_display)
-                score += min(2, token_hits)
-        if score > best_score:
-            best_score = score
-            best_idx = idx
-    return best_idx, selected_lang, False
-    return None, selected_lang
+def _provided_progress_snapshot() -> dict | None:
+    payload = progress_snapshot()
+    if not isinstance(payload, dict) or not payload:
+        return None
+    current_intent = _current_playback_intent_safe()
+    with _OUTBOUND_REPORT_STATE_LOCK:
+        hint_seq = getattr(_ACTIVE_PROGRESS_HINT_SEQ, "seq", None)
+        if hint_seq is not None and not _outbound_progress_seq_active_locked(hint_seq):
+            return None
+        if _is_stopped_outbound_target_locked(
+            payload.get("ItemId"),
+            payload.get("PlaySessionId"),
+            current_intent=current_intent,
+        ):
+            return None
+    return payload
 
 
 def emit_progress_hint() -> None:
     """Trigger an immediate best-effort progress push without blocking request paths."""
+    global _OUTBOUND_REPORT_SEQ
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    current_intent = _current_playback_intent_safe()
+    with _OUTBOUND_REPORT_STATE_LOCK:
+        if isinstance(now, dict) and _is_stopped_outbound_target_locked(
+            now.get("jellyfin_item_id"),
+            _first_nonempty_str(
+                [
+                    now.get("jellyfin_play_session_id"),
+                    _extract_play_session_id_from_url(str(now.get("url") or "")),
+                ]
+            ),
+            current_intent=current_intent,
+        ):
+            return
+        _OUTBOUND_REPORT_SEQ += 1
+        seq = _OUTBOUND_REPORT_SEQ
+        ticket = _claim_outbound_ticket()
 
     def _run() -> None:
-        try:
-            jellyfin_receiver.send_progress_once()
-        except Exception:
-            pass
+        with _outbound_report_turn(ticket):
+            with _OUTBOUND_REPORT_STATE_LOCK:
+                if not _outbound_progress_seq_active_locked(seq):
+                    return
+            _ACTIVE_PROGRESS_HINT_SEQ.seq = seq
+            try:
+                jellyfin_receiver.send_progress_once()
+            except Exception:
+                pass
+            finally:
+                _ACTIVE_PROGRESS_HINT_SEQ.seq = None
 
     try:
         threading.Thread(target=_run, daemon=True, name="relaytv-jellyfin-progress-hint").start()
     except Exception:
-        pass
+        _abandon_outbound_ticket(ticket)
 
 
 def emit_playback_start_hint() -> None:
@@ -3146,31 +3156,51 @@ def emit_playback_start_hint() -> None:
     start report, so a progress post that beats it describes an item the server
     does not think is playing yet.
     """
+    global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
+    with _OUTBOUND_REPORT_STATE_LOCK:
+        _OUTBOUND_REPORT_SEQ += 1
+        seq = _OUTBOUND_REPORT_SEQ
+        _OUTBOUND_STOPPED_INTENT = None
+        _OUTBOUND_STOPPED_TARGET = None
+        ticket = _claim_outbound_ticket()
 
     def _run() -> None:
-        now_snapshot = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
-        try:
-            payload = progress_snapshot()
-        except Exception:
-            payload = None
-        if isinstance(payload, dict) and payload:
+        with _outbound_report_turn(ticket):
+            with _OUTBOUND_REPORT_STATE_LOCK:
+                if _OUTBOUND_STOPPED_SEQ >= seq:
+                    return
+            now_snapshot = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
             try:
-                jellyfin_receiver.send_playback_start_once(payload)
+                payload = progress_snapshot()
+            except Exception:
+                payload = None
+            with _OUTBOUND_REPORT_STATE_LOCK:
+                if _OUTBOUND_STOPPED_SEQ >= seq:
+                    return
+            if isinstance(payload, dict) and payload:
+                try:
+                    jellyfin_receiver.send_playback_start_once(payload)
+                except Exception:
+                    pass
+                try:
+                    sync_user_watch_start(now_snapshot, payload)
+                except Exception:
+                    pass
+            with _OUTBOUND_REPORT_STATE_LOCK:
+                if not _outbound_progress_seq_active_locked(seq):
+                    return
+            _ACTIVE_PROGRESS_HINT_SEQ.seq = seq
+            try:
+                jellyfin_receiver.send_progress_once()
             except Exception:
                 pass
-            try:
-                sync_user_watch_start(now_snapshot, payload)
-            except Exception:
-                pass
-        try:
-            jellyfin_receiver.send_progress_once()
-        except Exception:
-            pass
+            finally:
+                _ACTIVE_PROGRESS_HINT_SEQ.seq = None
 
     try:
         threading.Thread(target=_run, daemon=True, name="relaytv-jellyfin-start-hint").start()
     except Exception:
-        pass
+        _abandon_outbound_ticket(ticket)
 
 
 def _require_current_jellyfin_item(
@@ -3395,13 +3425,193 @@ def _finish_switch(now_out: dict, *, was_paused: bool, pause_reason: str | None)
     emit_progress_hint()
 
 
-def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
-    """Switch the audio track of the current Jellyfin item.
+def stream_options_for_item(
+    *,
+    kind: Literal["audio", "subtitle"],
+    refresh: bool = False,
+    now: Any = _UNSET,
+    extract_item_id_fn: Callable[[str | None], str] | None = None,
+    extract_stream_index_fn: Callable[[str], str] | None = None,
+    runtime_selected_fn: Callable[[list[dict[str, object]]], tuple] | None = None,
+) -> dict[str, object]:
+    """Assemble current audio or subtitle stream options for the active Jellyfin item."""
+    if kind not in ("audio", "subtitle"):
+        raise ValueError(f"unsupported stream kind: {kind}")
+    is_subtitle = kind == "subtitle"
+    now_obj = (
+        (state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None)
+        if now is _UNSET
+        else now
+    )
+    if not isinstance(now_obj, dict) or not now_obj:
+        raise HTTPException(status_code=409, detail="no active now_playing item")
+    provider = str(now_obj.get("provider") or "").strip().lower()
+    item_id = str(now_obj.get("jellyfin_item_id") or "").strip()
+    extract_iid = extract_item_id_fn or extract_item_id_from_url_raw
+    if not item_id:
+        item_id = extract_iid(str(now_obj.get("url") or ""))
+    if provider != "jellyfin" and not item_id:
+        raise HTTPException(status_code=409, detail="now_playing is not a jellyfin item")
+    if not item_id:
+        raise HTTPException(status_code=409, detail="missing jellyfin item_id for current playback")
+    media_source_id = _first_nonempty_str(
+        [
+            str(now_obj.get("jellyfin_media_source_id") or "").strip(),
+            extract_media_source_id_from_url(str(now_obj.get("url") or "")),
+        ]
+    )
+    try:
+        detail = _get_item_detail_for_source(
+            item_id, media_source_id=media_source_id, refresh=bool(refresh)
+        )
+    except Exception as e:
+        jellyfin_receiver.mark_error(str(e))
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "failed to fetch jellyfin subtitle options"
+                if is_subtitle
+                else "failed to fetch jellyfin stream options"
+            ),
+        )
 
-    Prefers an in-place mpv track change; falls back to restarting playback
-    with a rewritten stream URL at the captured position. Raises HTTPException
-    with the same statuses the route historically returned.
-    """
+    streams_key = "subtitle_streams" if is_subtitle else "audio_streams"
+    streams = (
+        detail.get(streams_key)
+        if isinstance(detail, dict) and isinstance(detail.get(streams_key), list)
+        else []
+    )
+    index_field = "jellyfin_subtitle_stream_index" if is_subtitle else "jellyfin_audio_stream_index"
+    extract_idx = extract_stream_index_fn or (
+        extract_subtitle_stream_index_from_url if is_subtitle else extract_audio_stream_index_from_url
+    )
+    current_idx = _first_nonempty_str(
+        [
+            str(now_obj.get(index_field) or "").strip(),
+            extract_idx(str(now_obj.get("url") or "")),
+        ]
+    )
+    if is_subtitle:
+        runtime_fn = runtime_selected_fn or runtime_selected_subtitle_stream
+        runtime_idx, runtime_lang, runtime_off = runtime_fn(streams)
+        if runtime_off:
+            current_idx = "-1"
+        elif runtime_idx is not None:
+            current_idx = str(runtime_idx)
+        current_is_off = current_idx == "-1"
+    else:
+        runtime_fn = runtime_selected_fn or runtime_selected_audio_stream
+        runtime_idx, runtime_lang = runtime_fn(streams)
+        if runtime_idx is not None:
+            current_idx = str(runtime_idx)
+        current_is_off = False
+
+    selected_numeric: int | None = None
+    try:
+        if not current_is_off and current_idx != "":
+            selected_numeric = int(current_idx)
+    except Exception:
+        selected_numeric = None
+
+    options: list[dict[str, object]] = (
+        [
+            {
+                "index": -1,
+                "language": "",
+                "display": "Off",
+                "is_default": False,
+                "is_current": current_is_off,
+                "is_off": True,
+            }
+        ]
+        if is_subtitle
+        else []
+    )
+    current_opt: dict[str, object] | None = (
+        options[0] if (is_subtitle and current_is_off) else None
+    )
+    fallback_default: dict[str, object] | None = None
+    fallback_first: dict[str, object] | None = None
+    for row in streams:
+        if not isinstance(row, dict):
+            continue
+        try:
+            idx_int = int(row.get("index"))
+        except Exception:
+            continue
+        opt: dict[str, object] = {
+            "index": idx_int,
+            "language": str(row.get("language") or "").strip(),
+            "display": str(row.get("display") or "").strip(),
+            "is_default": bool(row.get("is_default")),
+            "is_current": False,
+        }
+        if is_subtitle:
+            opt["is_off"] = False
+        if fallback_first is None:
+            fallback_first = opt
+        if bool(opt["is_default"]) and fallback_default is None:
+            fallback_default = opt
+        if selected_numeric is not None and idx_int == selected_numeric:
+            opt["is_current"] = True
+            current_opt = opt
+        options.append(opt)
+
+    if current_opt is None and fallback_default is not None:
+        for opt in options:
+            if int(opt.get("index")) == int(fallback_default.get("index")):
+                opt["is_current"] = True
+                current_opt = opt
+                break
+    if current_opt is None and fallback_first is not None:
+        for opt in options:
+            if int(opt.get("index")) == int(fallback_first.get("index")):
+                opt["is_current"] = True
+                current_opt = opt
+                break
+
+    lang_key = "subtitle_language" if is_subtitle else "audio_language"
+    prefixed_lang_key = f"jellyfin_{lang_key}"
+    current_lang = (
+        "off"
+        if current_is_off
+        else _first_nonempty_str(
+            [
+                str((current_opt or {}).get("language") or "").strip(),
+                runtime_lang,
+                str(now_obj.get(prefixed_lang_key) or "").strip(),
+                str(now_obj.get(lang_key) or "").strip(),
+                str(detail.get(lang_key) if isinstance(detail, dict) else "").strip(),
+            ]
+        )
+    )
+    if is_subtitle:
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "current_subtitle_stream_index": (
+                -1 if current_is_off else (current_opt or {}).get("index")
+            ),
+            "current_subtitle_language": current_lang,
+            "current_subtitle_off": current_is_off,
+            "options": options,
+        }
+    return {
+        "ok": True,
+        "item_id": item_id,
+        "current_audio_stream_index": (current_opt or {}).get("index"),
+        "current_audio_language": current_lang,
+        "options": options,
+    }
+
+
+def _switch_stream_track(
+    requested_index: object,
+    *,
+    kind: Literal["audio", "subtitle"],
+    server_status: dict,
+) -> dict:
+    is_subtitle = kind == "subtitle"
     now, item_id = _require_current_jellyfin_item(server_status=server_status)
     current_media_source_id = _first_nonempty_str(
         [
@@ -3418,45 +3628,69 @@ def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
         jellyfin_receiver.mark_error(str(e))
         raise HTTPException(status_code=502, detail="failed to fetch jellyfin item detail")
 
-    audio_streams = (
-        detail.get("audio_streams")
-        if isinstance(detail, dict) and isinstance(detail.get("audio_streams"), list)
+    streams_key = "subtitle_streams" if is_subtitle else "audio_streams"
+    streams = (
+        detail.get(streams_key)
+        if isinstance(detail, dict) and isinstance(detail.get(streams_key), list)
         else []
     )
     try:
         requested_idx = int(requested_index)
     except Exception:
-        raise HTTPException(status_code=400, detail="audio index must be an integer")
-    if requested_idx < 0:
+        raise HTTPException(
+            status_code=400,
+            detail=("subtitle index must be an integer" if is_subtitle else "audio index must be an integer"),
+        )
+    if is_subtitle:
+        if requested_idx < -1:
+            raise HTTPException(
+                status_code=400, detail="subtitle index must be -1 or non-negative"
+            )
+    elif requested_idx < 0:
         raise HTTPException(status_code=400, detail="audio index must be non-negative")
-    requested_audio_language = ""
-    requested_audio_display = ""
-    if audio_streams:
+
+    requested_language = ""
+    requested_display = ""
+    if (not is_subtitle or requested_idx >= 0) and streams:
         valid = False
-        for row in audio_streams:
+        for row in streams:
             if not isinstance(row, dict):
                 continue
             try:
                 if int(row.get("index")) == requested_idx:
                     valid = True
-                    requested_audio_language = str(row.get("language") or "").strip()
-                    requested_audio_display = str(row.get("display") or "").strip()
+                    requested_language = str(row.get("language") or "").strip()
+                    requested_display = str(row.get("display") or "").strip()
                     break
             except Exception:
                 continue
         if not valid:
             raise HTTPException(
-                status_code=400, detail="requested audio stream index is unavailable"
+                status_code=400,
+                detail=(
+                    "requested subtitle stream index is unavailable"
+                    if is_subtitle
+                    else "requested audio stream index is unavailable"
+                ),
             )
-    preferred_audio_lang = _normalize_lang_pref(requested_audio_language)
+
+    preferred_lang = (
+        "off"
+        if (is_subtitle and requested_idx < 0)
+        else _normalize_lang_pref(requested_language)
+    )
     queue_retargeted = 0
-    if preferred_audio_lang:
+    if is_subtitle or preferred_lang:
+        setting_key = "jellyfin_sub_lang" if is_subtitle else "jellyfin_audio_lang"
         try:
-            state.update_settings({"jellyfin_audio_lang": preferred_audio_lang})
+            state.update_settings({setting_key: preferred_lang})
         except Exception:
             pass
         try:
-            runtime_config.set_value("RELAYTV_JELLYFIN_AUDIO_LANG", preferred_audio_lang)
+            if is_subtitle:
+                runtime_config.set_value("RELAYTV_JELLYFIN_SUB_LANG", preferred_lang)
+            else:
+                runtime_config.set_value("RELAYTV_JELLYFIN_AUDIO_LANG", preferred_lang)
         except Exception:
             pass
         try:
@@ -3473,31 +3707,78 @@ def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
             str(detail.get("media_source_id") if isinstance(detail, dict) else "").strip(),
         ]
     )
-    subtitle_stream_index = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_subtitle_stream_index") or "").strip(),
-            extract_subtitle_stream_index_from_url(str(now.get("url") or "")),
-        ]
-    )
-    audio_stream_index = str(requested_idx)
+    if is_subtitle:
+        audio_stream_index = _first_nonempty_str(
+            [
+                str(now.get("jellyfin_audio_stream_index") or "").strip(),
+                extract_audio_stream_index_from_url(str(now.get("url") or "")),
+            ]
+        )
+        subtitle_stream_index = "-1" if requested_idx < 0 else str(requested_idx)
+    else:
+        subtitle_stream_index = _first_nonempty_str(
+            [
+                str(now.get("jellyfin_subtitle_stream_index") or "").strip(),
+                extract_subtitle_stream_index_from_url(str(now.get("url") or "")),
+            ]
+        )
+        audio_stream_index = str(requested_idx)
 
-    def _try_mpv_audio() -> bool:
+    def _try_mpv() -> bool:
+        if is_subtitle:
+            return bool(
+                try_set_mpv_subtitle_track(
+                    language=requested_language,
+                    display=requested_display,
+                    preferred_stream_index=(requested_idx if requested_idx >= 0 else None),
+                    off=(requested_idx < 0),
+                )
+            )
         try:
             return bool(
                 try_set_mpv_audio_track(
-                    language=requested_audio_language,
-                    display=requested_audio_display,
+                    language=requested_language,
+                    display=requested_display,
                     preferred_stream_index=requested_idx,
                 )
             )
         except TypeError:
             return bool(
                 try_set_mpv_audio_track(
-                    language=requested_audio_language, display=requested_audio_display
+                    language=requested_language, display=requested_display
                 )
             )
 
-    if _try_mpv_audio():
+    def _result(now_out: dict, *, method: str = "") -> dict:
+        lang_val = str(
+            now_out.get(
+                "jellyfin_subtitle_language" if is_subtitle else "jellyfin_audio_language"
+            )
+            or now_out.get("subtitle_language" if is_subtitle else "audio_language")
+            or ""
+        ).strip()
+        res: dict[str, object] = {
+            "ok": True,
+            **({"method": method} if method else {}),
+            "item_id": item_id,
+            **(
+                {
+                    "current_subtitle_stream_index": requested_idx,
+                    "current_subtitle_language": lang_val,
+                    "current_subtitle_off": requested_idx < 0,
+                }
+                if is_subtitle
+                else {
+                    "current_audio_stream_index": requested_idx,
+                    "current_audio_language": lang_val,
+                }
+            ),
+            "queued_items_retargeted": queue_retargeted,
+            "now_playing": now_out,
+        }
+        return res
+
+    if _try_mpv():
         now_out = enrich_now_stream_metadata(
             dict(now),
             detail=detail if isinstance(detail, dict) else {},
@@ -3506,17 +3787,10 @@ def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
         )
         playback_service.update_now_playing(now_out)
         emit_progress_hint()
-        return {
-            "ok": True,
-            "method": "mpv_runtime_aid",
-            "item_id": item_id,
-            "current_audio_stream_index": requested_idx,
-            "current_audio_language": str(
-                now_out.get("jellyfin_audio_language") or now_out.get("audio_language") or ""
-            ).strip(),
-            "queued_items_retargeted": queue_retargeted,
-            "now_playing": now_out,
-        }
+        return _result(
+            now_out,
+            method=("mpv_runtime_sid" if is_subtitle else "mpv_runtime_aid"),
+        )
 
     now_out = _restart_with_stream_params(
         now=now,
@@ -3527,20 +3801,21 @@ def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
         audio_stream_index=audio_stream_index,
         subtitle_stream_index=subtitle_stream_index,
         start_pos=start_pos,
-        mode="jellyfin_audio_switch",
+        mode=("jellyfin_subtitle_switch" if is_subtitle else "jellyfin_audio_switch"),
     )
-    _try_mpv_audio()
+    _try_mpv()
     _finish_switch(now_out, was_paused=was_paused, pause_reason=pause_reason)
-    return {
-        "ok": True,
-        "item_id": item_id,
-        "current_audio_stream_index": requested_idx,
-        "current_audio_language": str(
-            now_out.get("jellyfin_audio_language") or now_out.get("audio_language") or ""
-        ).strip(),
-        "queued_items_retargeted": queue_retargeted,
-        "now_playing": now_out,
-    }
+    return _result(now_out)
+
+
+def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
+    """Switch the audio track of the current Jellyfin item.
+
+    Prefers an in-place mpv track change; falls back to restarting playback
+    with a rewritten stream URL at the captured position. Raises HTTPException
+    with the same statuses the route historically returned.
+    """
+    return _switch_stream_track(requested_index, kind="audio", server_status=server_status)
 
 
 def switch_subtitle_track(requested_index: object, *, server_status: dict) -> dict:
@@ -3549,142 +3824,7 @@ def switch_subtitle_track(requested_index: object, *, server_status: dict) -> di
     Same in-place-first strategy and HTTP error statuses as
     ``switch_audio_track``; index -1 turns subtitles off.
     """
-    now, item_id = _require_current_jellyfin_item(server_status=server_status)
-    current_media_source_id = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_media_source_id") or "").strip(),
-            extract_media_source_id_from_url(str(now.get("url") or "")),
-        ]
-    )
-
-    try:
-        detail = _get_item_detail_for_source(
-            item_id, media_source_id=current_media_source_id
-        )
-    except Exception as e:
-        jellyfin_receiver.mark_error(str(e))
-        raise HTTPException(status_code=502, detail="failed to fetch jellyfin item detail")
-
-    subtitle_streams = (
-        detail.get("subtitle_streams")
-        if isinstance(detail, dict) and isinstance(detail.get("subtitle_streams"), list)
-        else []
-    )
-    try:
-        requested_idx = int(requested_index)
-    except Exception:
-        raise HTTPException(status_code=400, detail="subtitle index must be an integer")
-    if requested_idx < -1:
-        raise HTTPException(status_code=400, detail="subtitle index must be -1 or non-negative")
-    requested_subtitle_language = ""
-    requested_subtitle_display = ""
-    if requested_idx >= 0 and subtitle_streams:
-        valid = False
-        for row in subtitle_streams:
-            if not isinstance(row, dict):
-                continue
-            try:
-                if int(row.get("index")) == requested_idx:
-                    valid = True
-                    requested_subtitle_language = str(row.get("language") or "").strip()
-                    requested_subtitle_display = str(row.get("display") or "").strip()
-                    break
-            except Exception:
-                continue
-        if not valid:
-            raise HTTPException(
-                status_code=400, detail="requested subtitle stream index is unavailable"
-            )
-    preferred_subtitle_lang = (
-        "off" if requested_idx < 0 else _normalize_lang_pref(requested_subtitle_language)
-    )
-    queue_retargeted = 0
-    try:
-        state.update_settings({"jellyfin_sub_lang": preferred_subtitle_lang})
-    except Exception:
-        pass
-    try:
-        runtime_config.set_value("RELAYTV_JELLYFIN_SUB_LANG", preferred_subtitle_lang)
-    except Exception:
-        pass
-    try:
-        queue_retargeted = int(retarget_queue_stream_preferences())
-    except Exception:
-        queue_retargeted = 0
-
-    start_pos, was_paused, pause_reason = _capture_switch_position(now)
-
-    media_source_id = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_media_source_id") or "").strip(),
-            extract_media_source_id_from_url(str(now.get("url") or "")),
-            str(detail.get("media_source_id") if isinstance(detail, dict) else "").strip(),
-        ]
-    )
-    audio_stream_index = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_audio_stream_index") or "").strip(),
-            extract_audio_stream_index_from_url(str(now.get("url") or "")),
-        ]
-    )
-    subtitle_stream_index = "-1" if requested_idx < 0 else str(requested_idx)
-
-    if try_set_mpv_subtitle_track(
-        language=requested_subtitle_language,
-        display=requested_subtitle_display,
-        preferred_stream_index=(requested_idx if requested_idx >= 0 else None),
-        off=(requested_idx < 0),
-    ):
-        now_out = enrich_now_stream_metadata(
-            dict(now),
-            detail=detail if isinstance(detail, dict) else {},
-            audio_stream_index=audio_stream_index,
-            subtitle_stream_index=subtitle_stream_index,
-        )
-        playback_service.update_now_playing(now_out)
-        emit_progress_hint()
-        return {
-            "ok": True,
-            "method": "mpv_runtime_sid",
-            "item_id": item_id,
-            "current_subtitle_stream_index": requested_idx,
-            "current_subtitle_language": str(
-                now_out.get("jellyfin_subtitle_language") or now_out.get("subtitle_language") or ""
-            ).strip(),
-            "current_subtitle_off": requested_idx < 0,
-            "queued_items_retargeted": queue_retargeted,
-            "now_playing": now_out,
-        }
-
-    now_out = _restart_with_stream_params(
-        now=now,
-        detail=detail if isinstance(detail, dict) else {},
-        item_id=item_id,
-        server_url=str(server_status.get("server_url") or ""),
-        media_source_id=media_source_id,
-        audio_stream_index=audio_stream_index,
-        subtitle_stream_index=subtitle_stream_index,
-        start_pos=start_pos,
-        mode="jellyfin_subtitle_switch",
-    )
-    try_set_mpv_subtitle_track(
-        language=requested_subtitle_language,
-        display=requested_subtitle_display,
-        preferred_stream_index=(requested_idx if requested_idx >= 0 else None),
-        off=(requested_idx < 0),
-    )
-    _finish_switch(now_out, was_paused=was_paused, pause_reason=pause_reason)
-    return {
-        "ok": True,
-        "item_id": item_id,
-        "current_subtitle_stream_index": requested_idx,
-        "current_subtitle_language": str(
-            now_out.get("jellyfin_subtitle_language") or now_out.get("subtitle_language") or ""
-        ).strip(),
-        "current_subtitle_off": requested_idx < 0,
-        "queued_items_retargeted": queue_retargeted,
-        "now_playing": now_out,
-    }
+    return _switch_stream_track(requested_index, kind="subtitle", server_status=server_status)
 
 
 def complete_ratio() -> float:
@@ -3820,6 +3960,7 @@ def stopped_snapshot(
 
 
 def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> None:
+    global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
     if not isinstance(payload, dict) or not payload:
         return
     now_snapshot = (
@@ -3827,26 +3968,48 @@ def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> No
         if isinstance(now, dict)
         else (dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None)
     )
+    stopped_iid = _first_nonempty_str(
+        [
+            payload.get("ItemId"),
+            (now_snapshot or {}).get("jellyfin_item_id"),
+        ]
+    )
+    stopped_psid = _first_nonempty_str(
+        [
+            payload.get("PlaySessionId"),
+            (now_snapshot or {}).get("jellyfin_play_session_id"),
+            _extract_play_session_id_from_url(str((now_snapshot or {}).get("url") or "")),
+        ]
+    )
+    stopped_intent = _current_playback_intent_safe()
+    with _OUTBOUND_REPORT_STATE_LOCK:
+        _OUTBOUND_REPORT_SEQ += 1
+        seq = _OUTBOUND_REPORT_SEQ
+        _OUTBOUND_STOPPED_SEQ = seq
+        _OUTBOUND_STOPPED_INTENT = stopped_intent
+        _OUTBOUND_STOPPED_TARGET = _outbound_target_key(stopped_iid, stopped_psid)
+        ticket = _claim_outbound_ticket()
 
     def _run() -> None:
-        try:
-            jellyfin_receiver.send_progress_payload_once(payload)
-        except Exception:
-            pass
-        try:
-            stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
-        except Exception:
-            stop_res = None
-        if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
+        with _outbound_report_turn(ticket):
             try:
-                sync_user_watch_stopped(now_snapshot, payload)
+                jellyfin_receiver.send_progress_payload_once(payload)
             except Exception:
                 pass
+            try:
+                stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
+            except Exception:
+                stop_res = None
+            if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
+                try:
+                    sync_user_watch_stopped(now_snapshot, payload)
+                except Exception:
+                    pass
 
     try:
         threading.Thread(target=_run, daemon=True, name="relaytv-jellyfin-stopped-hint").start()
     except Exception:
-        pass
+        _abandon_outbound_ticket(ticket)
 
 
 def emit_stopped_hint(position_sec: float | None = None, duration_sec: float | None = None) -> None:
@@ -5239,7 +5402,7 @@ def handle_command(
         )
 
 
-jellyfin_receiver.register_progress_provider(progress_snapshot)
+jellyfin_receiver.register_progress_provider(_provided_progress_snapshot)
 jellyfin_receiver.register_attribution_status_provider(active_cast_user_attributed)
 jellyfin_receiver.register_user_progress_hook(
     _on_receiver_progress_payload,

@@ -270,6 +270,8 @@ def test_rebinding_cannot_connect_to_forbidden_address(monkeypatch, tmp_path, th
         else f"http://{target}/image.jpg"
     )
     try:
+        if not thumbnail and not redirect:
+            assert url_boundary.is_allowed_outbound_http_url(url) is True
         with pytest.raises(urllib.error.URLError):
             if thumbnail:
                 thumb_cache._download_to(url, str(tmp_path / "image.jpg"))

@@ -333,18 +333,23 @@ class SeerrClient:
             headers=request_headers,
             method=str(method or "GET").upper(),
         )
-        if not url_boundary.is_allowed_outbound_http_url(url):
+        if not url_boundary.is_syntactically_allowed_outbound_http_url(url):
             raise SeerrError(
                 "seerr_unreachable",
                 "Seerr could not be reached",
                 status_code=502,
             )
         try:
-            open_call = (
-                urllib.request.urlopen(request, timeout=self.timeout_sec)
-                if self._opener is _DEFAULT_OPENER and urllib.request.urlopen is not _ORIG_URLOPEN
-                else self._opener.open(request, timeout=self.timeout_sec)
-            )
+            if self._opener is _DEFAULT_OPENER and urllib.request.urlopen is not _ORIG_URLOPEN:
+                if not url_boundary.is_allowed_outbound_http_url(url):
+                    raise SeerrError(
+                        "seerr_unreachable",
+                        "Seerr could not be reached",
+                        status_code=502,
+                    )
+                open_call = urllib.request.urlopen(request, timeout=self.timeout_sec)
+            else:
+                open_call = self._opener.open(request, timeout=self.timeout_sec)
             with open_call as response:
                 raw = response.read(max_bytes + 1)
                 if len(raw) > max_bytes:

@@ -766,235 +766,27 @@ def jellyfin_item_action(req: JellyfinItemActionReq):
 @router.get("/jellyfin/audio/options")
 def jellyfin_audio_options(refresh: bool = False):
     _require_jellyfin_catalog_ready_for_playback()
-    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    if not isinstance(now, dict) or not now:
-        raise HTTPException(status_code=409, detail="no active now_playing item")
-    provider = str(now.get("provider") or "").strip().lower()
-    item_id = str(now.get("jellyfin_item_id") or "").strip()
-    if not item_id:
-        item_id = _extract_jellyfin_item_id_from_url_raw(str(now.get("url") or ""))
-    if provider != "jellyfin" and not item_id:
-        raise HTTPException(status_code=409, detail="now_playing is not a jellyfin item")
-    if not item_id:
-        raise HTTPException(status_code=409, detail="missing jellyfin item_id for current playback")
-    media_source_id = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_media_source_id") or "").strip(),
-            jellyfin_service.extract_media_source_id_from_url(str(now.get("url") or "")),
-        ]
+    return jellyfin_service.stream_options_for_item(
+        kind="audio",
+        refresh=refresh,
+        now=state.NOW_PLAYING,
+        extract_item_id_fn=_extract_jellyfin_item_id_from_url_raw,
+        extract_stream_index_fn=_extract_jellyfin_audio_stream_index_from_url,
+        runtime_selected_fn=_jellyfin_runtime_selected_audio_stream,
     )
-    try:
-        detail = jellyfin_service._get_item_detail_for_source(
-            item_id, media_source_id=media_source_id, refresh=bool(refresh)
-        )
-    except Exception as e:
-        jellyfin_receiver.mark_error(str(e))
-        raise HTTPException(status_code=502, detail="failed to fetch jellyfin stream options")
-
-    audio_streams = (
-        detail.get("audio_streams")
-        if isinstance(detail, dict) and isinstance(detail.get("audio_streams"), list)
-        else []
-    )
-    current_idx = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_audio_stream_index") or "").strip(),
-            _extract_jellyfin_audio_stream_index_from_url(str(now.get("url") or "")),
-        ]
-    )
-    runtime_idx, runtime_lang = _jellyfin_runtime_selected_audio_stream(audio_streams)
-    if runtime_idx is not None:
-        current_idx = str(runtime_idx)
-    selected_numeric: int | None = None
-    try:
-        if current_idx != "":
-            selected_numeric = int(current_idx)
-    except Exception:
-        selected_numeric = None
-
-    options: list[dict[str, object]] = []
-    current_opt: dict[str, object] | None = None
-    fallback_default: dict[str, object] | None = None
-    fallback_first: dict[str, object] | None = None
-    for row in audio_streams:
-        if not isinstance(row, dict):
-            continue
-        try:
-            idx_int = int(row.get("index"))
-        except Exception:
-            continue
-        opt = {
-            "index": idx_int,
-            "language": str(row.get("language") or "").strip(),
-            "display": str(row.get("display") or "").strip(),
-            "is_default": bool(row.get("is_default")),
-            "is_current": False,
-        }
-        if fallback_first is None:
-            fallback_first = opt
-        if bool(opt["is_default"]) and fallback_default is None:
-            fallback_default = opt
-        if selected_numeric is not None and idx_int == selected_numeric:
-            opt["is_current"] = True
-            current_opt = opt
-        options.append(opt)
-
-    if current_opt is None and fallback_default is not None:
-        for opt in options:
-            if int(opt.get("index")) == int(fallback_default.get("index")):
-                opt["is_current"] = True
-                current_opt = opt
-                break
-    if current_opt is None and fallback_first is not None:
-        for opt in options:
-            if int(opt.get("index")) == int(fallback_first.get("index")):
-                opt["is_current"] = True
-                current_opt = opt
-                break
-
-    current_lang = _first_nonempty_str(
-        [
-            str((current_opt or {}).get("language") or "").strip(),
-            runtime_lang,
-            str(now.get("jellyfin_audio_language") or "").strip(),
-            str(now.get("audio_language") or "").strip(),
-            str(detail.get("audio_language") if isinstance(detail, dict) else "").strip(),
-        ]
-    )
-    return {
-        "ok": True,
-        "item_id": item_id,
-        "current_audio_stream_index": (current_opt or {}).get("index"),
-        "current_audio_language": current_lang,
-        "options": options,
-    }
 
 
 @router.get("/jellyfin/subtitle/options")
 def jellyfin_subtitle_options(refresh: bool = False):
     _require_jellyfin_catalog_ready_for_playback()
-    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    if not isinstance(now, dict) or not now:
-        raise HTTPException(status_code=409, detail="no active now_playing item")
-    provider = str(now.get("provider") or "").strip().lower()
-    item_id = str(now.get("jellyfin_item_id") or "").strip()
-    if not item_id:
-        item_id = _extract_jellyfin_item_id_from_url_raw(str(now.get("url") or ""))
-    if provider != "jellyfin" and not item_id:
-        raise HTTPException(status_code=409, detail="now_playing is not a jellyfin item")
-    if not item_id:
-        raise HTTPException(status_code=409, detail="missing jellyfin item_id for current playback")
-    media_source_id = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_media_source_id") or "").strip(),
-            jellyfin_service.extract_media_source_id_from_url(str(now.get("url") or "")),
-        ]
+    return jellyfin_service.stream_options_for_item(
+        kind="subtitle",
+        refresh=refresh,
+        now=state.NOW_PLAYING,
+        extract_item_id_fn=_extract_jellyfin_item_id_from_url_raw,
+        extract_stream_index_fn=_extract_jellyfin_subtitle_stream_index_from_url,
+        runtime_selected_fn=_jellyfin_runtime_selected_subtitle_stream,
     )
-    try:
-        detail = jellyfin_service._get_item_detail_for_source(
-            item_id, media_source_id=media_source_id, refresh=bool(refresh)
-        )
-    except Exception as e:
-        jellyfin_receiver.mark_error(str(e))
-        raise HTTPException(status_code=502, detail="failed to fetch jellyfin subtitle options")
-
-    subtitle_streams = (
-        detail.get("subtitle_streams")
-        if isinstance(detail, dict) and isinstance(detail.get("subtitle_streams"), list)
-        else []
-    )
-    current_idx = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_subtitle_stream_index") or "").strip(),
-            _extract_jellyfin_subtitle_stream_index_from_url(str(now.get("url") or "")),
-        ]
-    )
-    runtime_idx, runtime_lang, runtime_off = _jellyfin_runtime_selected_subtitle_stream(
-        subtitle_streams
-    )
-    if runtime_off:
-        current_idx = "-1"
-    elif runtime_idx is not None:
-        current_idx = str(runtime_idx)
-    current_is_off = current_idx == "-1"
-    selected_numeric: int | None = None
-    try:
-        if not current_is_off and current_idx != "":
-            selected_numeric = int(current_idx)
-    except Exception:
-        selected_numeric = None
-
-    options: list[dict[str, object]] = [
-        {
-            "index": -1,
-            "language": "",
-            "display": "Off",
-            "is_default": False,
-            "is_current": current_is_off,
-            "is_off": True,
-        }
-    ]
-    current_opt: dict[str, object] | None = options[0] if current_is_off else None
-    fallback_default: dict[str, object] | None = None
-    fallback_first: dict[str, object] | None = None
-    for row in subtitle_streams:
-        if not isinstance(row, dict):
-            continue
-        try:
-            idx_int = int(row.get("index"))
-        except Exception:
-            continue
-        opt = {
-            "index": idx_int,
-            "language": str(row.get("language") or "").strip(),
-            "display": str(row.get("display") or "").strip(),
-            "is_default": bool(row.get("is_default")),
-            "is_current": False,
-            "is_off": False,
-        }
-        if fallback_first is None:
-            fallback_first = opt
-        if bool(opt["is_default"]) and fallback_default is None:
-            fallback_default = opt
-        if selected_numeric is not None and idx_int == selected_numeric:
-            opt["is_current"] = True
-            current_opt = opt
-        options.append(opt)
-
-    if current_opt is None and fallback_default is not None:
-        for opt in options:
-            if int(opt.get("index")) == int(fallback_default.get("index")):
-                opt["is_current"] = True
-                current_opt = opt
-                break
-    if current_opt is None and fallback_first is not None:
-        for opt in options:
-            if int(opt.get("index")) == int(fallback_first.get("index")):
-                opt["is_current"] = True
-                current_opt = opt
-                break
-
-    current_lang = (
-        "off"
-        if current_is_off
-        else _first_nonempty_str(
-            [
-                str((current_opt or {}).get("language") or "").strip(),
-                runtime_lang,
-                str(now.get("jellyfin_subtitle_language") or "").strip(),
-                str(now.get("subtitle_language") or "").strip(),
-                str(detail.get("subtitle_language") if isinstance(detail, dict) else "").strip(),
-            ]
-        )
-    )
-    return {
-        "ok": True,
-        "item_id": item_id,
-        "current_subtitle_stream_index": -1 if current_is_off else (current_opt or {}).get("index"),
-        "current_subtitle_language": current_lang,
-        "current_subtitle_off": current_is_off,
-        "options": options,
-    }
 
 
 @router.post("/jellyfin/audio/select")

@@ -484,7 +484,11 @@ class PlexClient:
         )
 
     def _open_request(self, request: urllib.request.Request, *, timeout: float):
+        if not url_boundary.is_syntactically_allowed_outbound_http_url(request.full_url):
+            raise urllib.error.URLError("Blocked unsafe Plex URL target")
         if self._opener is _DEFAULT_OPENER and urllib.request.urlopen is not _ORIG_URLOPEN:
+            if not url_boundary.is_allowed_outbound_http_url(request.full_url):
+                raise urllib.error.URLError("Blocked unsafe Plex URL target")
             return urllib.request.urlopen(request, timeout=timeout)
         return self._opener.open(request, timeout=timeout)
 
