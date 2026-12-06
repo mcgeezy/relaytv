@@ -213,11 +213,46 @@
 
     let _statusPollTimer = null;
     let _statusPollInFlight = false;
+    let _overlayWsPlaybackActive = false;
+
+    function stopNowPlayingPoll(){
+      if (_statusPollTimer) {
+        clearTimeout(_statusPollTimer);
+        _statusPollTimer = null;
+      }
+    }
 
     function scheduleNowPlayingPoll(delayMs){
-      if (_statusPollTimer) clearTimeout(_statusPollTimer);
-      const ms = Math.max(250, Number(delayMs || 800));
+      stopNowPlayingPoll();
+      if (_overlayWsPlaybackActive) return;
+      const ms = Math.max(250, Number(delayMs || 2000));
       _statusPollTimer = setTimeout(refreshNowPlaying, ms);
+    }
+
+    function applyOverlayPlaybackState(raw){
+      const j = (raw && typeof raw === 'object' && raw.state && typeof raw.state === 'object')
+        ? raw.state
+        : (raw || {});
+      const isPlaying = overlayPlaybackVisible(j);
+      const idleEnabled = idleDashboardEnabled(j);
+      if (isPlaying){
+        document.body.classList.add('playing');
+        document.body.classList.remove('idle');
+        _wasPlaying = true;
+        return 450;
+      }
+      if (idleEnabled) {
+        document.body.classList.remove('playing');
+        document.body.classList.add('idle');
+        if (_wasPlaying) refreshIdleFrame(true);
+        _wasPlaying = false;
+        const nextDelay = 2500;
+        return nextDelay;
+      }
+      document.body.classList.remove('playing');
+      document.body.classList.remove('idle');
+      _wasPlaying = false;
+      return 2500;
     }
 
     async function refreshNowPlaying(){
@@ -237,31 +272,13 @@
           const r = await fetch('/status', {cache:'no-store', signal: ctrl.signal});
           j = await r.json();
         }
-        const isPlaying = overlayPlaybackVisible(j);
-        const idleEnabled = idleDashboardEnabled(j);
-        if (isPlaying){
-          document.body.classList.add('playing');
-          document.body.classList.remove('idle');
-          _wasPlaying = true;
-          nextDelay = 450;
-        } else if (idleEnabled) {
-          document.body.classList.remove('playing');
-          document.body.classList.add('idle');
-          if (_wasPlaying) refreshIdleFrame(true);
-          _wasPlaying = false;
-          nextDelay = 2500;
-        } else {
-          document.body.classList.remove('playing');
-          document.body.classList.remove('idle');
-          _wasPlaying = false;
-          nextDelay = 2500;
-        }
+        nextDelay = applyOverlayPlaybackState(j);
       }catch(_e){
         nextDelay = 1200;
       }finally{
         if (timeoutId) clearTimeout(timeoutId);
         _statusPollInFlight = false;
-        scheduleNowPlayingPoll(nextDelay);
+        if (!_overlayWsPlaybackActive) scheduleNowPlayingPoll(nextDelay);
       }
     }
     refreshNowPlaying();
@@ -485,7 +502,12 @@
         event === 'ping' ? 'stream_ping' : (event || 'stream_event'),
         true
       );
+      if(kind === 'websocket' && event === 'playback_state'){
+        _overlayWsPlaybackActive = true;
+        stopNowPlayingPoll();
+      }
       if(event === 'toast') addToast(msg);
+      else if(event === 'playback_state') applyOverlayPlaybackState(msg);
     }
 
     function scheduleOverlayRealtimeRetry(){
@@ -504,6 +526,10 @@
       if(_overlayRealtimeTransport !== active || active.generation !== _overlayRealtimeGeneration) return;
       _overlayRealtimeTransport = null;
       _overlayRealtimeGeneration += 1;
+      if(active.kind === 'websocket'){
+        _overlayWsPlaybackActive = false;
+        scheduleNowPlayingPoll(2000);
+      }
       try{ active.handle.close(); }catch(_e){}
       _overlayRealtimePolicy.retire(active.kind, policyReason, active.websocketAttempt);
       reportOverlayState('retrying', reason, active.kind, reason, true);
@@ -560,7 +586,12 @@
         if(!accepted.payload.type) accepted.payload.type = accepted.event;
         dispatchOverlayRealtime(accepted.payload, 'websocket');
       };
-      socket.onerror = ()=>{};
+      socket.onerror = ()=>{
+        if(_overlayRealtimeTransport === active && active.generation === _overlayRealtimeGeneration){
+          _overlayWsPlaybackActive = false;
+          scheduleNowPlayingPoll(2000);
+        }
+      };
       socket.onclose = ()=>retireOverlayRealtime(active, 'websocket_closed', 'closed');
     }
 
@@ -588,7 +619,7 @@
     setInterval(()=>{
       const active = _overlayRealtimeTransport;
       if(!active) return;
-      if((Date.now() - _overlayLastEventTs) < 30000) return;
+      if((Date.now() - _overlayLastEventTs) < 15000) return;
       reportOverlayState('stale', 'stream_stale', active.kind, 'stream_stale', true);
       retireOverlayRealtime(active, 'stream_stale', 'stale');
     }, 10000);

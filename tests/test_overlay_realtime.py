@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Tests for UI static asset delivery, WebSocket channel isolation, and overlay realtime."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import subprocess
+import time
+
+from fastapi.testclient import TestClient
+import pytest
+
+from relaytv_app import routes, upload_store
+from relaytv_app.main import create_app
+from relaytv_app.realtime import OVERLAY_CHANNEL, UI_CHANNEL, realtime_hub
+
+
+@pytest.fixture
+def overlay_client(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(upload_store, "cleanup_uploads", lambda _settings: None)
+    with TestClient(create_app(testing=True)) as client:
+        yield client
+
+
+def test_ui_script_tags_are_all_served_with_http_200(overlay_client: TestClient) -> None:
+    ui_res = overlay_client.get("/ui")
+    assert ui_res.status_code == 200
+
+    script_srcs = re.findall(r'<script[^>]+src="(/static/ui/[^"]+)"', ui_res.text)
+    assert len(script_srcs) >= 6
+    api_client_srcs = [src for src in script_srcs if src.startswith("/static/ui/api_client.js")]
+    app_srcs = [src for src in script_srcs if src.startswith("/static/ui/app.js")]
+    assert len(api_client_srcs) == 1
+    assert len(app_srcs) == 1
+    assert script_srcs.index(api_client_srcs[0]) < script_srcs.index(app_srcs[0])
+
+    for src in script_srcs:
+        asset_res = overlay_client.get(src)
+        assert asset_res.status_code == 200, f"{src} returned {asset_res.status_code}"
+        assert asset_res.text.strip(), f"{src} returned empty body"
+        if src.startswith("/static/ui/api_client.js"):
+            assert "RelayTvApi" in asset_res.text
+
+
+def test_ui_websocket_never_receives_overlay_channel_sequence_or_playback_state(
+    overlay_client: TestClient,
+) -> None:
+    for i in range(500):
+        realtime_hub.publish(
+            OVERLAY_CHANNEL,
+            "playback_state",
+            {
+                "type": "playback_state",
+                "state": {"state": "idle", "playing": False, "seq_marker": i},
+            },
+        )
+    assert realtime_hub.current_sequence(OVERLAY_CHANNEL) >= 500
+
+    received: list[dict] = []
+    with overlay_client.websocket_connect(
+        "/ui/ws",
+        subprotocols=["relaytv.realtime.v1"],
+        headers={"origin": "http://testserver"},
+    ) as websocket:
+        hello = websocket.receive_json()
+        received.append(hello)
+        assert hello["event"] == "hello"
+        assert hello["sequence"] == 0
+
+        # Wait past the 50ms overlay initial snapshot delay to catch any accidental cross-channel leak.
+        time.sleep(0.12)
+
+        realtime_hub.publish(UI_CHANNEL, "playback", {"state": "playing", "playing": True})
+        for _ in range(5):
+            msg = websocket.receive_json()
+            received.append(msg)
+            if msg["event"] == "playback":
+                break
+        else:
+            pytest.fail(f"Did not receive UI_CHANNEL playback event; got {received}")
+
+    assert all(msg["event"] != "playback_state" for msg in received), received
+    non_hello = [msg for msg in received if msg["event"] != "hello"]
+    assert all(int(msg.get("sequence") or 0) < 500 for msg in non_hello), non_hello
+
+    node = shutil.which("node")
+    assert node is not None, "node is required to validate createSequenceTracker"
+    script = (
+        "const { createSequenceTracker } = require('./app/relaytv_app/static/ui/realtime_transport.js');\n"
+        f"const msgs = {json.dumps(received)};\n"
+        "const tracker = createSequenceTracker();\n"
+        "const results = msgs.map((m) => ({ event: m.event, seq: m.sequence, ...tracker.accept(m.event, m.sequence, m) }));\n"
+        "process.stdout.write(JSON.stringify(results));\n"
+    )
+    proc = subprocess.run([node, "-e", script], text=True, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    tracked = json.loads(proc.stdout)
+    playback_results = [r for r in tracked if r["event"] == "playback"]
+    assert len(playback_results) == 1
+    assert playback_results[0]["apply"] is True, tracked
+
+
+def test_overlay_websocket_receives_initial_and_live_playback_state_events(
+    overlay_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_state = {"playing": False}
+
+    def fake_snapshot() -> dict[str, object]:
+        playing = live_state["playing"]
+        return {
+            "state": "playing" if playing else "idle",
+            "playing": playing,
+            "paused": False,
+            "idle_dashboard_enabled": True,
+            "has_now_playing": playing,
+            "queue_length": 0,
+        }
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", fake_snapshot)
+
+    with overlay_client.websocket_connect(
+        "/x11/overlay/ws",
+        subprotocols=["relaytv.realtime.v1"],
+        headers={"origin": "http://testserver"},
+    ) as websocket:
+        hello = websocket.receive_json()
+        assert hello["event"] == "hello"
+
+        # Publish a synchronous toast before initial snapshot finishes: initial playback_state must still arrive.
+        realtime_hub.publish(OVERLAY_CHANNEL, "toast", {"type": "toast", "text": "Hello"})
+        toast = websocket.receive_json()
+        assert toast["event"] == "toast"
+
+        initial = websocket.receive_json()
+        assert initial["event"] == "playback_state"
+        assert initial["data"]["type"] == "playback_state"
+        assert initial["data"]["state"]["state"] == "idle"
+        assert initial["data"]["state"]["playing"] is False
+
+        live_state["playing"] = True
+        for _ in range(5):
+            pushed = websocket.receive_json()
+            if (
+                pushed["event"] == "playback_state"
+                and pushed.get("data", {}).get("state", {}).get("playing") is True
+            ):
+                break
+        else:
+            pytest.fail("Did not receive live playing playback_state update from sampler")
+        assert pushed["data"]["type"] == "playback_state"
+        assert pushed["data"]["state"]["state"] == "playing"
+
+
+def test_ui_snapshot_sampler_pushes_overlay_playback_state_changes_and_deduplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tick = {"n": 0}
+    publish_log: list[tuple[str, str, dict]] = []
+    real_publish = realtime_hub.publish
+
+    def spy_publish(channel: str, event: str, data: dict) -> int:
+        if channel == OVERLAY_CHANNEL:
+            publish_log.append((channel, event, dict(data)))
+        return real_publish(channel, event, data)
+
+    monkeypatch.setattr(realtime_hub, "publish", spy_publish)
+
+    def fast_snapshot() -> dict[str, object]:
+        tick["n"] += 1
+        # Ticks 1-2 attach ("idle"); tick 3 repeats "idle" with new ts (deduped); tick 4 -> "playing".
+        playing = tick["n"] >= 4
+        return {
+            "state": "playing" if playing else "idle",
+            "playing": playing,
+            "paused": False,
+            "has_now_playing": playing,
+            "queue_length": 0,
+            "ts": 1000 + tick["n"],
+        }
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", fast_snapshot)
+
+    async def scenario() -> None:
+        # Step 1: With NO overlay subscriber, sampler must NOT publish to or bump OVERLAY_CHANNEL.
+        overlay_seq_before = realtime_hub.current_sequence(OVERLAY_CHANNEL)
+        ui_sub = realtime_hub.subscribe(UI_CHANNEL, transport="websocket", maxsize=10)
+        stop_ui_only = asyncio.Event()
+        ui_task = asyncio.create_task(routes._ui_snapshot_sampler(stop_ui_only))
+        try:
+            await asyncio.wait_for(ui_sub.get(), timeout=2.0)
+            await asyncio.sleep(0.05)
+        finally:
+            stop_ui_only.set()
+            await ui_task
+            ui_sub.close()
+        assert realtime_hub.current_sequence(OVERLAY_CHANNEL) == overlay_seq_before
+
+        # Step 2: With overlay subscriber attached, sampler pushes initial attach + transitions, deduping noise.
+        tick["n"] = 0
+        sub = realtime_hub.subscribe(OVERLAY_CHANNEL, transport="websocket", maxsize=10)
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(routes._ui_snapshot_sampler(stop_event))
+        try:
+            first = await asyncio.wait_for(sub.get(), timeout=3.0)
+            assert first.event == "playback_state"
+            assert first.data["state"]["playing"] is False
+
+            second = await asyncio.wait_for(sub.get(), timeout=3.0)
+            assert second.event == "playback_state"
+            assert second.data["type"] == "playback_state"
+            assert second.data["state"]["playing"] is True
+        finally:
+            stop_event.set()
+            await task
+            sub.close()
+
+    asyncio.run(scenario())
+    assert [entry[2]["state"]["playing"] for entry in publish_log] == [False, True]
+    assert all(entry[0] == OVERLAY_CHANNEL and entry[1] == "playback_state" for entry in publish_log)

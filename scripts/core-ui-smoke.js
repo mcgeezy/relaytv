@@ -390,13 +390,13 @@ async function tokenChallenge(ctx, label) {
     return route.fulfill({ status: 401, headers: { 'WWW-Authenticate': 'Bearer' }, json: { detail: 'unauthorized' } });
   });
   await page.goto(`${BASE}/ui`, { waitUntil: 'domcontentloaded' });
-  const prompts = [];
-  page.on('dialog', async (dialog) => {
-    prompts.push(dialog.type());
-    await dialog.accept('smoke-token');
-  });
-  const status = await page.evaluate(async () => (await fetch('/clear', { method: 'POST' })).status);
-  check(prompts.length === 1 && prompts[0] === 'prompt', `${label}: expected one token prompt, saw ${JSON.stringify(prompts)}`);
+  const pendingFetch = page.evaluate(async () => (await fetch('/clear', { method: 'POST' })).status);
+  const modal = page.locator('#relaytvApiTokenModal');
+  await modal.waitFor({ timeout: 10000 });
+  await page.locator('#relaytvApiTokenModalInput').fill('smoke-token');
+  await page.locator('#relaytvApiTokenSubmitBtn').click();
+  await modal.waitFor({ state: 'detached', timeout: 10000 });
+  const status = await pendingFetch;
   check(status === 200, `${label}: retry with the entered token did not succeed (${status})`);
   check(seen.includes('Bearer smoke-token'), `${label}: retry did not send the bearer token`);
   const stored = await page.evaluate(() => localStorage.getItem('relaytv_api_token'));

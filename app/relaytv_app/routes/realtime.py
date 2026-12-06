@@ -147,6 +147,23 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
 
     receive_task: asyncio.Task | None = None
     event_task: asyncio.Task | None = None
+    initial_snapshot_task: asyncio.Task | None = None
+
+    async def _send_initial_overlay_playback_state() -> None:
+        await asyncio.sleep(0.05)
+        if subscription.closed:
+            return
+        fast_fn = _routes_seam("_playback_state_fast_snapshot", _playback_state_fast_snapshot)
+        fast = await asyncio.to_thread(fast_fn)
+        if subscription.closed:
+            return
+        snapshot_event = RealtimeEvent.create(
+            "playback_state",
+            realtime_hub.current_sequence(OVERLAY_CHANNEL),
+            _overlay_playback_state_payload(fast),
+        )
+        subscription.schedule(snapshot_event)
+
     try:
         hello = RealtimeEvent.create(
             "hello",
@@ -160,6 +177,7 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
         await websocket.send_json(hello.envelope())
         receive_task = asyncio.create_task(websocket.receive())
         event_task = asyncio.create_task(subscription.get())
+        initial_snapshot_task = asyncio.create_task(_send_initial_overlay_playback_state())
         while True:
             done, _pending = await asyncio.wait(
                 {receive_task, event_task},
@@ -194,11 +212,11 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
     finally:
         _ACTIVE_REALTIME_SUBSCRIPTIONS.discard(subscription)
         subscription.close()
-        for task in (receive_task, event_task):
+        for task in (receive_task, event_task, initial_snapshot_task):
             if task is not None and not task.done():
                 task.cancel()
         await asyncio.gather(
-            *(task for task in (receive_task, event_task) if task is not None),
+            *(task for task in (receive_task, event_task, initial_snapshot_task) if task is not None),
             return_exceptions=True,
         )
         try:
@@ -219,6 +237,20 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
 def _ui_event_push(event_name: str, event: dict) -> None:
     """Push a lightweight UI event to any connected /ui SSE clients."""
     realtime_hub.publish(UI_CHANNEL, event_name, event)
+
+
+def _overlay_playback_state_payload(
+    fast_snapshot: dict[str, object] | None = None,
+) -> dict[str, object]:
+    if fast_snapshot is None:
+        fast_fn = _routes_seam("_playback_state_fast_snapshot", _playback_state_fast_snapshot)
+        snapshot = dict(fast_fn())
+    else:
+        snapshot = dict(fast_snapshot)
+    return {
+        "type": "playback_state",
+        "state": snapshot,
+    }
 
 
 def _ui_event_push_queue(
@@ -347,6 +379,7 @@ def _snapshot_dedupe_json(
 
 async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
     last_fast_json = ""
+    last_overlay_fast_json = ""
     last_status_json = ""
     last_has_now_playing = None
     last_queue_length = None
@@ -359,8 +392,11 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             pass
 
     while not stop_event.is_set():
-        if realtime_hub.subscriber_count(UI_CHANNEL) <= 0:
+        ui_subscribers = realtime_hub.subscriber_count(UI_CHANNEL)
+        overlay_subscribers = realtime_hub.subscriber_count(OVERLAY_CHANNEL)
+        if ui_subscribers <= 0 and overlay_subscribers <= 0:
             last_fast_json = ""
+            last_overlay_fast_json = ""
             last_status_json = ""
             last_has_now_playing = None
             last_queue_length = None
@@ -375,16 +411,41 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             fast_json = _snapshot_dedupe_json(fast)
             queue_length = int(fast.get("queue_length") or 0)
             has_now_playing = bool(fast.get("has_now_playing"))
-            force_full = (
+            force_full = ui_subscribers > 0 and (
                 last_queue_length is None
                 or queue_length != last_queue_length
                 or has_now_playing != last_has_now_playing
                 or (now_ts - last_full_ts) >= 5.0
             )
 
-            if fast_json != last_fast_json:
-                last_fast_json = fast_json
-                realtime_hub.publish(UI_CHANNEL, "playback", fast)
+            if ui_subscribers > 0:
+                if fast_json != last_fast_json:
+                    last_fast_json = fast_json
+                    realtime_hub.publish(UI_CHANNEL, "playback", fast)
+            else:
+                last_fast_json = ""
+
+            if overlay_subscribers > 0:
+                if not last_overlay_fast_json:
+                    await _wait(0.05)
+                    if not stop_event.is_set() and realtime_hub.subscriber_count(OVERLAY_CHANNEL) > 0:
+                        fast = await asyncio.to_thread(fast_fn)
+                        fast_json = _snapshot_dedupe_json(fast)
+                        last_overlay_fast_json = fast_json
+                        realtime_hub.publish(
+                            OVERLAY_CHANNEL,
+                            "playback_state",
+                            _overlay_playback_state_payload(fast),
+                        )
+                elif fast_json != last_overlay_fast_json:
+                    last_overlay_fast_json = fast_json
+                    realtime_hub.publish(
+                        OVERLAY_CHANNEL,
+                        "playback_state",
+                        _overlay_playback_state_payload(fast),
+                    )
+            else:
+                last_overlay_fast_json = ""
 
             if force_full:
                 status_fn = _routes_seam("_status_payload", _status_payload)
@@ -460,6 +521,7 @@ async def _ui_websocket_session(websocket: WebSocket) -> None:
     _ACTIVE_REALTIME_SUBSCRIPTIONS.add(subscription)
     receive_task: asyncio.Task | None = None
     event_task: asyncio.Task | None = None
+
     try:
         hello = RealtimeEvent.create(
             "hello",

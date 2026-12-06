@@ -87,7 +87,10 @@
       final.headers = Object.assign({'Content-Type':'application/json'}, final.headers || {});
       final.body = JSON.stringify(final.body);
     }
-    const res = await fetch(path, final);
+    const fetcher = (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function')
+      ? window.RelayTvApi.fetch
+      : fetch;
+    const res = await fetcher(path, final);
     let body = {};
     try { body = await res.json(); } catch (_e) {}
     if (!res.ok) throw new Error(body.detail || _t('browse.iptv.request_failed', {status: res.status}, `Request failed (${res.status})`));
@@ -129,6 +132,17 @@
     if (status && Object.prototype.hasOwnProperty.call(status, 'iptv_channel_count')) {
       state.lastChannelCount = Number(status.iptv_channel_count || 0);
     }
+    const settingsBackdrop = $('settingsBackdrop');
+    const settingsOpen = !!(settingsBackdrop && settingsBackdrop.classList && !settingsBackdrop.classList.contains('hidden'));
+    if (
+      status
+      && Object.prototype.hasOwnProperty.call(status, 'iptv_enabled')
+      && $('setIptvEnabled')
+      && !settingsOpen
+      && !(typeof __settingsDirty === 'boolean' && __settingsDirty)
+    ) {
+      $('setIptvEnabled').checked = state.enabled;
+    }
     syncNowPlaying(status);
     const button = $('iptvOpenBtn');
     if (button) {
@@ -136,7 +150,7 @@
       button.disabled = !state.enabled;
       syncLaunchTitle();
     }
-    if (!state.enabled && state.visible) closeShell({fromNav:true, force:true});
+    if (!state.enabled && state.visible) closeShell({force:true});
   };
 
   function showShell(show){
@@ -171,12 +185,21 @@
   function closeShell(opts){
     const fromNav = !!(opts && opts.fromNav);
     const force = !!(opts && opts.force);
-    if (!fromNav && !force && state.visible && typeof __uiNavDepth === 'number' && __uiNavDepth > 0) {
+    const wasVisible = state.visible;
+    if (!fromNav && !force && wasVisible && typeof __uiNavDepth === 'number' && __uiNavDepth > 0) {
       try { history.back(); } catch (_e) {}
       return;
     }
     closeMenu();
     showShell(false);
+    if (!fromNav && force && wasVisible && typeof __uiNavDepth === 'number' && __uiNavDepth > 0) {
+      __uiNavDepth = Math.max(0, __uiNavDepth - 1);
+      const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
+      if (hasForcePopCounter) __uiNavPendingForcePops += 1;
+      try { history.back(); } catch (_e) {
+        if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
+      }
+    }
     const target = state.lastFocus && typeof state.lastFocus.focus === 'function' ? state.lastFocus : $('iptvOpenBtn');
     target?.focus();
   }
@@ -1031,7 +1054,24 @@
         window.RelayTVI18n.onChange(rerenderOnLocaleChange);
       }
     } catch (_e) {}
-    api('/settings').then((settings) => { const enabled = !!settings.iptv_enabled; if ($('setIptvEnabled')) $('setIptvEnabled').checked = enabled; window.iptvUpdateLaunch({iptv_enabled:enabled}); }).catch(() => {});
+    const applyBootIptvSettings = (settings) => {
+      if (!settings || typeof settings !== 'object') return;
+      const enabled = !!settings.iptv_enabled;
+      if ($('setIptvEnabled')) $('setIptvEnabled').checked = enabled;
+      window.iptvUpdateLaunch({iptv_enabled: enabled});
+    };
+    const sharedApi = (typeof window !== 'undefined' && window && window.RelayTvApi) ? window.RelayTvApi : null;
+    const cachedSettings = sharedApi && typeof sharedApi.peekBootSettings === 'function'
+      ? sharedApi.peekBootSettings()
+      : null;
+    if (cachedSettings) {
+      applyBootIptvSettings(cachedSettings);
+    } else if (!((typeof window !== 'undefined' && window && window.__relaytvAppManagesBoot) || typeof refresh === 'function')) {
+      const loader = sharedApi && typeof sharedApi.getBootSettings === 'function'
+        ? sharedApi.getBootSettings(() => api('/settings'))
+        : api('/settings');
+      loader.then(applyBootIptvSettings).catch(() => {});
+    }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bind);
