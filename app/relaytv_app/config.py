@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -506,6 +507,75 @@ def server_port() -> int:
     return max(1, min(65535, port))
 
 
+def _resolved_state_dir() -> str:
+    state_mod = sys.modules.get("relaytv_app.state")
+    if state_mod is not None:
+        candidate = str(getattr(state_mod, "STATE_DIR", "") or "").strip()
+        if candidate:
+            return candidate
+    return (
+        os.getenv("RELAYTV_STATE_DIR") or os.getenv("BRAVECAST_STATE_DIR") or "/data"
+    ).strip() or "/data"
+
+
+def youtube_cookie_target_path() -> str:
+    explicit = str(
+        os.getenv("RELAYTV_YTDLP_COOKIES_UPLOAD_PATH") or os.getenv("YTDLP_COOKIES") or ""
+    ).strip()
+    if explicit:
+        return explicit
+    return os.path.join(_resolved_state_dir(), "cookies.txt")
+
+
+def is_allowed_youtube_cookies_path(value: object) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return True
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        return False
+    norm = os.path.normpath(raw)
+    if not os.path.isabs(norm):
+        return False
+    if ".." in raw.replace("\\", "/").split("/"):
+        return False
+    allowed_files: set[str] = set()
+    for candidate in (
+        youtube_cookie_target_path(),
+        os.getenv("RELAYTV_YTDLP_COOKIES_UPLOAD_PATH") or "",
+        os.getenv("YTDLP_COOKIES") or "",
+        "/data/cookies.txt",
+    ):
+        cand = str(candidate or "").strip()
+        if cand:
+            allowed_files.add(os.path.abspath(cand))
+            allowed_files.add(os.path.realpath(cand))
+    abs_raw = os.path.abspath(raw)
+    real_raw = os.path.realpath(raw)
+    if abs_raw in allowed_files and real_raw in allowed_files:
+        return True
+    if not real_raw.lower().endswith((".txt", ".cookies")):
+        return False
+    allowed_roots = [
+        os.path.realpath(_resolved_state_dir()),
+        os.path.realpath("/data"),
+    ]
+    for root in allowed_roots:
+        if not root:
+            continue
+        try:
+            if os.path.commonpath([real_raw, root]) == root and real_raw != root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def has_operator_audio_device_env() -> bool:
+    """Return whether container/operator env pins a non-auto ``MPV_AUDIO_DEVICE``."""
+    raw = (os.getenv("MPV_AUDIO_DEVICE") or "").strip().lower()
+    return bool(raw) and raw != "auto"
+
+
 # The settings bus: variables the app itself writes to os.environ at runtime
 # (startup sync in main.py, settings apply in routes/settings.py, Jellyfin
 # track preference in routes/jellyfin.py, video-mode restart in player.py).
@@ -635,6 +705,18 @@ class SettingsSnapshot:
         return value
 
 
+def _mirror_to_env(name: str, text: str) -> None:
+    """Mirror only the pinned subprocess contract in ``MIRRORED_TO_ENV``.
+
+    The explicit ``RELAYTV_DEVICE_NAME`` branch keeps the subprocess write
+    statically visible to ``tests/test_env_inventory.py``.
+    """
+    if name == "RELAYTV_DEVICE_NAME":
+        os.environ["RELAYTV_DEVICE_NAME"] = text
+    elif name in MIRRORED_TO_ENV:
+        os.environ[name] = text
+
+
 class RuntimeConfig:
     """Single source of truth for settings-driven runtime configuration."""
 
@@ -647,8 +729,8 @@ class RuntimeConfig:
         """Capture the current process environment for all settings-bus vars.
 
         Startup-only in production (before the persisted-settings sync):
-        calling this after ``set_value`` writes discards them, because applied
-        values are no longer mirrored to the environment.
+        calling this after ``set_value`` / ``update_values`` writes discards
+        them, because applied values are no longer mirrored to the environment.
         """
         with self._lock:
             self._values = {
@@ -664,11 +746,26 @@ class RuntimeConfig:
         ``MIRRORED_TO_ENV``.
         """
         text = str(value)
-        if name in MIRRORED_TO_ENV:
-            os.environ[name] = text
         with self._lock:
+            _mirror_to_env(name, text)
             self._values[name] = text
             self._snapshot = SettingsSnapshot(MappingProxyType(dict(self._values)))
+
+    def update_values(self, updates: Mapping[str, str]) -> SettingsSnapshot:
+        """Atomically write multiple settings-bus variables in one snapshot update.
+
+        Mirrors to ``os.environ`` only for the pinned subprocess contract in
+        ``MIRRORED_TO_ENV``.
+        """
+        if not updates:
+            return self.snapshot()
+        normalized = {str(name): str(value) for name, value in updates.items()}
+        with self._lock:
+            for name, text in normalized.items():
+                _mirror_to_env(name, text)
+                self._values[name] = text
+            self._snapshot = SettingsSnapshot(MappingProxyType(dict(self._values)))
+            return self._snapshot
 
     def snapshot(self) -> SettingsSnapshot:
         with self._lock:

@@ -1,0 +1,746 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Revert-proof tests for the declarative settings registry, serialized settings apply,
+mDNS rename refresh, routes boundary cleanup, and locked telemetry globals.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+from pathlib import Path
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+
+from relaytv_app import config, discovery_mdns, player, routes, state, video_profile
+from relaytv_app.config import MIRRORED_TO_ENV, RuntimeConfig, runtime_config
+from relaytv_app.integrations import plex_auth
+from relaytv_app.main import create_app
+from relaytv_app.routes import settings as settings_routes
+from relaytv_app.settings_registry import sync_runtime_config_from_settings
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ_and_mdns():
+    env_snapshot = dict(os.environ)
+    yield
+    for key in set(os.environ) - set(env_snapshot):
+        del os.environ[key]
+    for key, value in env_snapshot.items():
+        if os.environ.get(key) != value:
+            os.environ[key] = value
+    runtime_config.refresh_from_env()
+
+
+# ---------------------------------------------------------------------------
+# 1. Atomic RuntimeConfig.update_values & startup sync parity
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_config_update_values_is_atomic_and_respects_mirror_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rc = RuntimeConfig()
+    monkeypatch.delenv("RELAYTV_DEVICE_NAME", raising=False)
+    monkeypatch.delenv("RELAYTV_LOCALE", raising=False)
+    monkeypatch.delenv("RELAYTV_QUALITY_CAP", raising=False)
+
+    before = rc.snapshot()
+    after = rc.update_values(
+        {
+            "RELAYTV_DEVICE_NAME": "Batch TV",
+            "RELAYTV_LOCALE": "es-419",
+            "RELAYTV_QUALITY_CAP": "",
+        }
+    )
+
+    assert before is not after
+    assert before.raw("RELAYTV_DEVICE_NAME") is None
+    assert after.raw("RELAYTV_DEVICE_NAME") == "Batch TV"
+    assert after.raw("RELAYTV_LOCALE") == "es-419"
+    assert after.raw("RELAYTV_QUALITY_CAP") == ""
+    assert rc.snapshot() is after
+
+    # Only MIRRORED_TO_ENV is mirrored to os.environ.
+    assert "RELAYTV_DEVICE_NAME" in MIRRORED_TO_ENV
+    assert os.environ.get("RELAYTV_DEVICE_NAME") == "Batch TV"
+    assert "RELAYTV_LOCALE" not in os.environ
+    assert "RELAYTV_QUALITY_CAP" not in os.environ
+
+
+def test_startup_sync_clears_stale_quality_cap_and_syncs_quality_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json", raising=False)
+    monkeypatch.setattr(state, "QUEUE_STATE_FILE", "queue.json", raising=False)
+    monkeypatch.setattr(state, "HISTORY_STATE_FILE", "history.json", raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE_FILE", "session.json", raising=False)
+    monkeypatch.setenv("RELAYTV_QUALITY_MODE", "manual")
+    monkeypatch.setenv("RELAYTV_QUALITY_CAP", "720")
+    monkeypatch.setattr("relaytv_app.upload_store.cleanup_uploads", lambda _s: None)
+    monkeypatch.setattr("relaytv_app.postlive_relay.sweep_spool_root", lambda: 0)
+
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "quality_mode": "auto_profile",
+                "quality_cap": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with TestClient(create_app(testing=True)):
+        snap = runtime_config.snapshot()
+        assert snap.raw("RELAYTV_QUALITY_MODE") == "auto_profile"
+        assert snap.raw("RELAYTV_QUALITY_CAP") == ""
+
+
+def test_clearing_audio_device_in_settings_survives_restart_with_container_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json", raising=False)
+    monkeypatch.setattr(state, "QUEUE_STATE_FILE", "queue.json", raising=False)
+    monkeypatch.setattr(state, "HISTORY_STATE_FILE", "history.json", raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE_FILE", "session.json", raising=False)
+    monkeypatch.setenv("MPV_AUDIO_DEVICE", "alsa/hdmi:CARD=vc4hdmi0")
+    monkeypatch.setattr("relaytv_app.upload_store.cleanup_uploads", lambda _s: None)
+    monkeypatch.setattr("relaytv_app.postlive_relay.sweep_spool_root", lambda: 0)
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "can_apply_live_runtime_settings", lambda: False)
+    monkeypatch.setattr(settings_routes.jellyfin_receiver, "set_device_identity", lambda _n: None)
+    monkeypatch.setattr(discovery_mdns, "refresh_advertise_async", lambda: {})
+
+    state.reset_persistence_health_for_tests()
+    state.load_settings()
+
+    # Case (a): Unchanged default full-form save (device_name changed, audio_device="")
+    # must preserve operator MPV_AUDIO_DEVICE both live and across restarts.
+    with TestClient(create_app(testing=True)) as client:
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "alsa/hdmi:CARD=vc4hdmi0"
+        unchanged_resp = client.post(
+            "/settings",
+            json={"device_name": "Den TV", "audio_device": ""},
+        )
+        assert unchanged_resp.status_code == 200
+        assert state.get_settings()["audio_device"] == ""
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "alsa/hdmi:CARD=vc4hdmi0"
+
+    with TestClient(create_app(testing=True)):
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "alsa/hdmi:CARD=vc4hdmi0"
+
+    # Case (b): Pinning an explicit sink and then clearing audio_device="" overrides
+    # operator MPV_AUDIO_DEVICE live, across restarts, and across subsequent full-form saves.
+    with TestClient(create_app(testing=True)) as client:
+        pin_resp = client.post("/settings", json={"audio_device": "alsa/usb"})
+        assert pin_resp.status_code == 200
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "alsa/usb"
+
+        clear_resp = client.post("/settings", json={"audio_device": ""})
+        assert clear_resp.status_code == 200
+        assert state.get_settings()["audio_device"] == "auto"
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "auto"
+
+        # Subsequent unrelated full-form UI save (dropdown serializes "auto" as "")
+        # keeps the explicit Auto override intact.
+        followup_resp = client.post(
+            "/settings",
+            json={"device_name": "Den TV 2", "audio_device": ""},
+        )
+        assert followup_resp.status_code == 200
+        assert state.get_settings()["audio_device"] == "auto"
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "auto"
+
+    with TestClient(create_app(testing=True)):
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "auto"
+        assert player._configured_explicit_audio_device() == ""
+        assert player._audio_device_explicitly_configured() is False
+
+    # Case (c): Explicitly submitting "auto" directly from default "" also overrides env.
+    state.update_settings({"audio_device": ""})
+    with TestClient(create_app(testing=True)) as client:
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "alsa/hdmi:CARD=vc4hdmi0"
+        auto_resp = client.post("/settings", json={"audio_device": "auto"})
+        assert auto_resp.status_code == 200
+        assert state.get_settings()["audio_device"] == "auto"
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "auto"
+
+    with TestClient(create_app(testing=True)):
+        assert runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") == "auto"
+        assert player._configured_explicit_audio_device() == ""
+
+
+def test_main_does_not_import_routes_settings_and_cookies_helper_lives_in_config() -> None:
+    assert settings_routes.is_allowed_youtube_cookies_path is config.is_allowed_youtube_cookies_path
+
+    main_path = REPO_ROOT / "app" / "relaytv_app" / "main.py"
+    tree = ast.parse(main_path.read_text(encoding="utf-8"), filename=str(main_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.module != "routes.settings", "main.py must not import routes.settings"
+            assert node.module != "relaytv_app.routes.settings"
+
+
+# ---------------------------------------------------------------------------
+# 2. Serialized POST /settings side effects & narrowed PLEX_LIFECYCLE_LOCK
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_post_settings_serialize_side_effects_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored: dict[str, object] = {"volume": 50.0}
+    applied_order: list[tuple[str, float]] = []
+    first_in_side_effect = threading.Event()
+    release_first = threading.Event()
+    second_entered_persist = threading.Event()
+
+    def fake_update_settings(patch: dict[str, object]) -> dict[str, object]:
+        if patch.get("volume") == 85.0:
+            second_entered_persist.set()
+        stored.update(patch)
+        return dict(stored)
+
+    def fake_mpv_set(prop: str, val: object) -> bool:
+        if prop == "volume" and float(val) == 25.0:
+            first_in_side_effect.set()
+            assert release_first.wait(timeout=2.0), "timed out waiting to release first request"
+        applied_order.append((prop, float(val)))
+        return True
+
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(stored))
+    monkeypatch.setattr(routes.state, "update_settings", fake_update_settings)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: True)
+    monkeypatch.setattr(routes.player, "mpv_set", fake_mpv_set)
+    monkeypatch.setattr(routes.player, "note_settings_volume_synced", lambda _v: None)
+
+    results: dict[str, dict[str, object]] = {}
+    errors: list[BaseException] = []
+
+    def run_req(label: str, vol: float) -> None:
+        try:
+            results[label] = settings_routes.update_settings(settings_routes.SettingsReq(volume=vol))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_req, args=("first", 25.0), daemon=True)
+    t2 = threading.Thread(target=run_req, args=("second", 85.0), daemon=True)
+    t1.start()
+    assert first_in_side_effect.wait(timeout=2.0), "first request never reached mpv_set"
+
+    t2.start()
+    # Second request must wait on _SETTINGS_APPLY_LOCK rather than racing through
+    # state persistence and mpv_set while first is still inside its side-effect tail.
+    assert not second_entered_persist.wait(timeout=0.15)
+
+    release_first.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+    assert results["first"]["ok"] is True
+    assert results["second"]["ok"] is True
+    assert applied_order == [("volume", 25.0), ("volume", 85.0)]
+    assert stored["volume"] == 85.0
+
+
+def test_non_plex_settings_do_not_block_on_plex_lock_and_plex_lock_not_held_across_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored: dict[str, object] = {
+        "plex_enabled": True,
+        "plex_playback_mode": "auto",
+        "jellyfin_enabled": False,
+        "jellyfin_server_url": "",
+    }
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(stored))
+    monkeypatch.setattr(
+        routes.state,
+        "update_settings",
+        lambda patch: stored.update(patch) or dict(stored),
+    )
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.player, "can_apply_live_runtime_settings", lambda: False)
+    monkeypatch.setattr(settings_routes.url_boundary, "has_forbidden_resolved_address", lambda _h: False)
+
+    # Part 1: Holding PLEX_LIFECYCLE_LOCK in another thread must NOT block non-Plex POST /settings.
+    plex_lock_acquired = threading.Event()
+    release_plex_lock = threading.Event()
+
+    def hold_plex_lock() -> None:
+        with plex_auth.PLEX_LIFECYCLE_LOCK:
+            plex_lock_acquired.set()
+            release_plex_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=hold_plex_lock, daemon=True)
+    holder.start()
+    assert plex_lock_acquired.wait(timeout=2.0)
+    try:
+        non_plex_done = threading.Event()
+        non_plex_res: list[dict[str, object]] = []
+
+        def run_non_plex() -> None:
+            non_plex_res.append(
+                settings_routes.update_settings(settings_routes.SettingsReq(volume=64.0))
+            )
+            non_plex_done.set()
+
+        worker = threading.Thread(target=run_non_plex, daemon=True)
+        worker.start()
+        assert non_plex_done.wait(timeout=1.0), "non-Plex settings blocked on PLEX_LIFECYCLE_LOCK"
+        worker.join(timeout=2.0)
+        assert non_plex_res[0]["ok"] is True
+    finally:
+        release_plex_lock.set()
+        holder.join(timeout=2.0)
+
+    # Part 2: Even when Plex keys ARE present, PLEX_LIFECYCLE_LOCK must NOT be held
+    # during unrelated side effects (such as Jellyfin reconnects).
+    plex_lock_free_during_jf_connect: list[bool] = []
+
+    def probe_plex_lock_from_other_thread() -> bool:
+        acquired = False
+
+        def _probe() -> None:
+            nonlocal acquired
+            if plex_auth.PLEX_LIFECYCLE_LOCK.acquire(blocking=False):
+                acquired = True
+                plex_auth.PLEX_LIFECYCLE_LOCK.release()
+
+        t = threading.Thread(target=_probe, daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+        return acquired
+
+    monkeypatch.setattr(
+        settings_routes.jellyfin_receiver,
+        "connect",
+        lambda **_kwargs: plex_lock_free_during_jf_connect.append(
+            probe_plex_lock_from_other_thread()
+        ),
+    )
+
+    resp = settings_routes.update_settings(
+        settings_routes.SettingsReq(
+            plex_playback_mode="direct",
+            jellyfin_enabled=True,
+            jellyfin_server_url="https://jf.example",
+            jellyfin_api_key="shared-key",
+        )
+    )
+    assert resp["ok"] is True
+    assert plex_lock_free_during_jf_connect == [True]
+
+
+# ---------------------------------------------------------------------------
+# 3. Live mDNS re-advertisement on device_name change
+# ---------------------------------------------------------------------------
+
+
+def test_device_name_change_refreshes_live_mdns_advertisement_without_stopping_browse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, str]] = []
+    teardown_started = threading.Event()
+    release_teardown = threading.Event()
+    registered_new = threading.Event()
+
+    class _FakeServiceInfo:
+        def __init__(self, *, type_, name, addresses, port, properties, server) -> None:
+            self.type = type_
+            self.name = name
+            self.addresses = addresses
+            self.port = port
+            self.properties = dict(properties)
+            self.server = server
+
+    class _FakeZeroconf:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def register_service(self, info) -> None:
+            events.append(("register", info.name))
+            if info.name.startswith("Theater TV."):
+                registered_new.set()
+
+        def unregister_service(self, info) -> None:
+            events.append(("unregister", info.name))
+            if info.name.startswith("Old TV."):
+                teardown_started.set()
+                assert release_teardown.wait(timeout=2.0)
+
+        def close(self) -> None:
+            self.closed = True
+            events.append(("close", "zc"))
+
+    stored: dict[str, object] = {"device_name": "Old TV"}
+    monkeypatch.setattr(routes.state, "get_settings", lambda: dict(stored))
+    monkeypatch.setattr(
+        routes.state,
+        "update_settings",
+        lambda patch: stored.update(patch) or dict(stored),
+    )
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(settings_routes.jellyfin_receiver, "set_device_identity", lambda _n: None)
+    monkeypatch.setenv("RELAYTV_MDNS_ENABLED", "1")
+    monkeypatch.delenv("RELAYTV_MDNS_INSTANCE_SUFFIX", raising=False)
+    monkeypatch.setattr(discovery_mdns, "Zeroconf", _FakeZeroconf)
+    monkeypatch.setattr(discovery_mdns, "ServiceInfo", _FakeServiceInfo)
+    monkeypatch.setattr(discovery_mdns, "_detect_ipv4", lambda: "127.0.0.1")
+    sync_runtime_config_from_settings(stored)
+
+    browse_sentinel = discovery_mdns._BrowseSession(99)
+    discovery_mdns.stop()
+    try:
+        with discovery_mdns._BROWSE_LOCK:
+            discovery_mdns._BROWSE_SESSION = browse_sentinel
+        discovery_mdns.start()
+        assert events == [("register", "Old TV._relaytv._tcp.local.")]
+
+        # POST /settings must return immediately without blocking on Zeroconf teardown!
+        resp = settings_routes.update_settings(
+            settings_routes.SettingsReq(device_name="Theater TV")
+        )
+        assert resp["ok"] is True
+        assert teardown_started.wait(timeout=2.0), "mDNS refresh thread did not begin teardown"
+        # Browse session must remain untouched during advertise refresh.
+        assert not browse_sentinel.stop.is_set()
+
+        release_teardown.set()
+        assert registered_new.wait(timeout=2.0), "mDNS refresh thread did not register new name"
+        refresh_thread = discovery_mdns._START_THREAD
+        if refresh_thread is not None:
+            refresh_thread.join(timeout=2.0)
+            assert not refresh_thread.is_alive()
+
+        assert ("unregister", "Old TV._relaytv._tcp.local.") in events
+        assert ("register", "Theater TV._relaytv._tcp.local.") in events
+        assert discovery_mdns._SERVICE_INFO is not None
+        assert discovery_mdns._SERVICE_INFO.name == "Theater TV._relaytv._tcp.local."
+        assert discovery_mdns._SERVICE_INFO.properties.get(b"name") == b"Theater TV"
+        assert not browse_sentinel.stop.is_set()
+
+        # Re-saving with unchanged device_name must NOT bounce mDNS again.
+        refresh_calls: list[bool] = []
+        monkeypatch.setattr(
+            discovery_mdns,
+            "refresh_advertise_async",
+            lambda: refresh_calls.append(True) or {},
+        )
+        settings_routes.update_settings(
+            settings_routes.SettingsReq(device_name="Theater TV", volume=55.0)
+        )
+        assert refresh_calls == []
+    finally:
+        with discovery_mdns._BROWSE_LOCK:
+            discovery_mdns._BROWSE_SESSION = None
+        release_teardown.set()
+        discovery_mdns.stop()
+
+
+def test_mdns_refresh_retires_cleanly_if_stop_races_during_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    register_entered = threading.Event()
+    release_register = threading.Event()
+    unregistered_names: list[str] = []
+
+    class _FakeServiceInfo:
+        def __init__(self, *, type_, name, addresses, port, properties, server) -> None:
+            self.name = name
+            self.properties = dict(properties)
+
+    class _FakeZeroconf:
+        def register_service(self, info) -> None:
+            if info.name.startswith("Renamed TV."):
+                register_entered.set()
+                assert release_register.wait(timeout=2.0)
+
+        def unregister_service(self, info) -> None:
+            unregistered_names.append(info.name)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setenv("RELAYTV_MDNS_ENABLED", "1")
+    monkeypatch.delenv("RELAYTV_MDNS_INSTANCE_SUFFIX", raising=False)
+    monkeypatch.setattr(state, "get_settings", lambda: {})
+    monkeypatch.setattr(discovery_mdns, "Zeroconf", _FakeZeroconf)
+    monkeypatch.setattr(discovery_mdns, "ServiceInfo", _FakeServiceInfo)
+    monkeypatch.setattr(discovery_mdns, "_detect_ipv4", lambda: "127.0.0.1")
+    sync_runtime_config_from_settings({"device_name": "Initial TV"})
+
+    discovery_mdns.stop()
+    try:
+        discovery_mdns.start()
+        sync_runtime_config_from_settings({"device_name": "Renamed TV"})
+        discovery_mdns.refresh_advertise_async()
+        assert register_entered.wait(timeout=2.0)
+
+        # stop() arrives while refresh is registering -> claims next generation.
+        refresh_thread = discovery_mdns._START_THREAD
+        discovery_mdns.stop()
+        release_register.set()
+        if refresh_thread is not None:
+            refresh_thread.join(timeout=2.0)
+            assert not refresh_thread.is_alive()
+
+        # Refresh must NOT publish after stop() and must tear down what it registered.
+        assert discovery_mdns._SERVICE_INFO is None
+        assert discovery_mdns._ZEROCONF is None
+        assert "Renamed TV._relaytv._tcp.local." in unregistered_names
+    finally:
+        release_register.set()
+        discovery_mdns.stop()
+
+
+# ---------------------------------------------------------------------------
+# 4. Route package bounds & public video_profile.invalidate_cache()
+# ---------------------------------------------------------------------------
+
+
+def test_settings_router_enforced_in_route_package_bounds_and_uses_public_cache_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import test_routes_package_bounds
+
+    assert "settings.py" not in test_routes_package_bounds.TEMPORARY_REVERSE_IMPORT_ALLOWLIST
+    test_routes_package_bounds.test_domain_routers_do_not_reverse_import_routes_init()
+
+    settings_src = (REPO_ROOT / "app" / "relaytv_app" / "routes" / "settings.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_CACHE_LOCK" not in settings_src
+    assert "_CACHE_PROFILE" not in settings_src
+
+    # Public invalidate_cache() is called on drm_connector/drm_mode changes.
+    invalidated: list[bool] = []
+    monkeypatch.setattr(video_profile, "invalidate_cache", lambda: invalidated.append(True))
+    monkeypatch.setattr(routes.state, "get_settings", lambda: {})
+    monkeypatch.setattr(routes.state, "update_settings", lambda patch: dict(patch))
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+
+    # Legacy monkeypatch on relaytv_app.routes still works through _routes_seam.
+    idle_syncs: list[bool] = []
+    monkeypatch.setattr(
+        routes, "_sync_idle_visual_surfaces_after_settings", lambda: idle_syncs.append(True)
+    )
+
+    resp = settings_routes.update_settings(
+        settings_routes.SettingsReq(drm_connector="HDMI-A-1", idle_dashboard_enabled=False)
+    )
+    assert resp["ok"] is True
+    assert invalidated == [True]
+    assert idle_syncs == [True]
+
+
+# ---------------------------------------------------------------------------
+# 5. Locked telemetry globals & get_now_playing() shallow copy
+# ---------------------------------------------------------------------------
+
+
+def test_playback_runtime_state_holds_session_lock_and_never_tears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(state, "persist_session", lambda: True)
+
+    # Part A (deterministic): holding SESSION_LOCK blocks both updates and reads.
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    writer_done = threading.Event()
+    reader_done = threading.Event()
+
+    def hold_session_lock() -> None:
+        with state.SESSION_LOCK:
+            lock_held.set()
+            release_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=hold_session_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+    try:
+        writer = threading.Thread(
+            target=lambda: (
+                state.update_playback_runtime_state("playing", "lock_probe"),
+                writer_done.set(),
+            ),
+            daemon=True,
+        )
+        reader = threading.Thread(
+            target=lambda: (state.get_playback_runtime_state_info(), reader_done.set()),
+            daemon=True,
+        )
+        writer.start()
+        reader.start()
+        assert not writer_done.wait(timeout=0.15)
+        assert not reader_done.wait(timeout=0.15)
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    writer.join(timeout=2.0)
+    reader.join(timeout=2.0)
+    assert writer_done.is_set() and reader_done.is_set()
+
+    # Part B: concurrent writer/reader pairs never observe a torn (state, reason) tuple.
+    coherent_pairs = {("buffering", "reason_alpha"), ("playing", "reason_beta")}
+    state.update_playback_runtime_state("buffering", "reason_alpha")
+    stop_flag = threading.Event()
+    torn: list[tuple[str, str]] = []
+
+    def writer_loop() -> None:
+        for i in range(400):
+            if i % 2 == 0:
+                state.update_playback_runtime_state("playing", "reason_beta")
+            else:
+                state.update_playback_runtime_state("buffering", "reason_alpha")
+        stop_flag.set()
+
+    def reader_loop() -> None:
+        while not stop_flag.is_set():
+            snap = state.get_playback_runtime_state_info()
+            pair = (snap["playback_runtime_state"], snap["playback_runtime_state_reason"])
+            if pair not in coherent_pairs:
+                torn.append(pair)
+                break
+            with state.SESSION_LOCK:
+                sess_pr = state._session_payload()["playback_runtime"]
+                sess_pair = (sess_pr["state"], sess_pr["reason"])
+            if sess_pair not in coherent_pairs:
+                torn.append(sess_pair)
+                break
+
+    tw = threading.Thread(target=writer_loop, daemon=True)
+    tr = threading.Thread(target=reader_loop, daemon=True)
+    tw.start()
+    tr.start()
+    tw.join(timeout=2.0)
+    stop_flag.set()
+    tr.join(timeout=2.0)
+    assert not tw.is_alive() and not tr.is_alive()
+    assert torn == []
+
+
+def test_overlay_delivery_state_holds_dedicated_lock_and_never_tears() -> None:
+    assert hasattr(state, "_OVERLAY_DELIVERY_LOCK")
+
+    # Part A (deterministic): holding _OVERLAY_DELIVERY_LOCK blocks both updates and reads.
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    writer_done = threading.Event()
+    reader_done = threading.Event()
+
+    def hold_overlay_lock() -> None:
+        with state._OVERLAY_DELIVERY_LOCK:
+            lock_held.set()
+            release_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=hold_overlay_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+    try:
+        writer = threading.Thread(
+            target=lambda: (
+                state.update_overlay_delivery_state("connected", "overlay_alpha"),
+                writer_done.set(),
+            ),
+            daemon=True,
+        )
+        reader = threading.Thread(
+            target=lambda: (state.get_overlay_delivery_state_info(), reader_done.set()),
+            daemon=True,
+        )
+        writer.start()
+        reader.start()
+        assert not writer_done.wait(timeout=0.15)
+        assert not reader_done.wait(timeout=0.15)
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    writer.join(timeout=2.0)
+    reader.join(timeout=2.0)
+    assert writer_done.is_set() and reader_done.is_set()
+
+    # Part B: concurrent writer/reader pairs never observe a torn (state, reason) tuple.
+    coherent_pairs = {("connected", "overlay_alpha"), ("displaying", "overlay_beta")}
+    state.update_overlay_delivery_state("connected", "overlay_alpha")
+    stop_flag = threading.Event()
+    torn: list[tuple[str, str]] = []
+
+    def writer_loop() -> None:
+        for i in range(400):
+            if i % 2 == 0:
+                state.update_overlay_delivery_state("displaying", "overlay_beta")
+            else:
+                state.update_overlay_delivery_state("connected", "overlay_alpha")
+        stop_flag.set()
+
+    def reader_loop() -> None:
+        while not stop_flag.is_set():
+            snap = state.get_overlay_delivery_state_info()
+            pair = (snap["overlay_delivery_state"], snap["overlay_delivery_reason"])
+            if pair not in coherent_pairs:
+                torn.append(pair)
+                break
+
+    tw = threading.Thread(target=writer_loop, daemon=True)
+    tr = threading.Thread(target=reader_loop, daemon=True)
+    tw.start()
+    tr.start()
+    tw.join(timeout=2.0)
+    stop_flag.set()
+    tr.join(timeout=2.0)
+    assert not tw.is_alive() and not tr.is_alive()
+    assert torn == []
+
+
+def test_get_now_playing_returns_shallow_copy_under_session_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(state, "persist_session", lambda: True)
+    original = {"provider": "youtube", "title": "Original Title"}
+    state.update_session(now_playing=original, persist=False)
+
+    snap = state.get_now_playing()
+    assert snap == original
+    assert snap is not state.NOW_PLAYING
+    assert snap is not None
+    snap["title"] = "Caller Mutated"
+    assert state.get_now_playing() == {"provider": "youtube", "title": "Original Title"}
+
+    # Verify get_now_playing() serializes on SESSION_LOCK.
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+    reader_done = threading.Event()
+
+    def hold_session_lock() -> None:
+        with state.SESSION_LOCK:
+            lock_held.set()
+            release_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=hold_session_lock, daemon=True)
+    holder.start()
+    assert lock_held.wait(timeout=2.0)
+    try:
+        reader = threading.Thread(
+            target=lambda: (state.get_now_playing(), reader_done.set()),
+            daemon=True,
+        )
+        reader.start()
+        assert not reader_done.wait(timeout=0.15)
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+    reader.join(timeout=2.0)
+    assert reader_done.is_set()
