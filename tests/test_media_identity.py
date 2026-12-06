@@ -231,7 +231,34 @@ def test_sentinel_builders_and_detection() -> None:
     plex_url = media_identity.build_plex_sentinel_url()
     assert plex_url == "https://plex.invalid/item"
     assert media_identity.is_sentinel_media_url(plex_url) == "plex"
-    assert media_identity.is_sentinel_media_url("https://jellyfin.invalid/item") == "jellyfin"
+
+    jf_url = media_identity.build_jellyfin_sentinel_url("jf-42")
+    assert jf_url == "https://jellyfin.invalid/item/jf-42"
+    assert media_identity.is_sentinel_media_url(jf_url) == "jellyfin"
+    assert media_identity.parse_jellyfin_sentinel_url(jf_url) == {
+        "item_id": "jf-42",
+        "server_id": "",
+        "media_source_id": "",
+    }
+    jf_srv_url = media_identity.build_jellyfin_sentinel_url(
+        "jf-42",
+        server_id="srv-home",
+        media_source_id="src-7",
+    )
+    assert jf_srv_url == "https://jellyfin.invalid/srv-home/jf-42?mediaSourceId=src-7"
+    assert media_identity.is_sentinel_media_url(jf_srv_url) == "jellyfin"
+    assert media_identity.parse_jellyfin_sentinel_url(jf_srv_url) == {
+        "item_id": "jf-42",
+        "server_id": "srv-home",
+        "media_source_id": "src-7",
+    }
+    assert media_identity.build_jellyfin_sentinel_url("") == "https://jellyfin.invalid/item"
+    assert media_identity.parse_jellyfin_sentinel_url("https://jellyfin.invalid/item") == {
+        "item_id": "",
+        "server_id": "",
+        "media_source_id": "",
+    }
+    assert media_identity.parse_jellyfin_sentinel_url("https://example.com/item/jf-42") is None
 
     assert media_identity.is_sentinel_media_url("rtsp://plex.invalid/item") is None
     assert media_identity.is_sentinel_media_url("https://sub.plex.invalid/item") is None
@@ -239,7 +266,9 @@ def test_sentinel_builders_and_detection() -> None:
 
     assert media_identity.classify_provider(iptv_url) == "iptv"
     assert media_identity.classify_provider(plex_url) == "plex"
+    assert media_identity.classify_provider(jf_url) == "jellyfin"
     assert peers.wire_item({"url": plex_url, "title": "Opaque Plex"}) is None
+    assert peers.wire_item({"url": jf_url, "title": "Opaque Jellyfin"}) is None
 
 
 @pytest.mark.parametrize(

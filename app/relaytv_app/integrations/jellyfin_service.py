@@ -26,7 +26,15 @@ from fastapi import HTTPException
 from typing import Any, Callable, Literal, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .. import playback_service, player, resolver, state, url_boundary, video_profile
+from .. import (
+    media_identity,
+    playback_service,
+    player,
+    resolver,
+    state,
+    url_boundary,
+    video_profile,
+)
 from ..config import (
     media_lang_aliases,
     media_lang_match_rank,
@@ -683,6 +691,9 @@ def extract_item_id_from_url(raw_url: str | None) -> str:
     u = str(raw_url or "").strip()
     if not u:
         return ""
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(u)
+    if parsed_sentinel is not None and parsed_sentinel.get("item_id"):
+        return canonical_item_id(parsed_sentinel["item_id"])
     try:
         if _is_non_http_scheme_url(u):
             return ""
@@ -1157,6 +1168,9 @@ def apply_media_source_param(url: str, *, media_source_id: str = "") -> str:
 
 
 def extract_media_source_id_from_url(url: str) -> str:
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(url)
+    if parsed_sentinel is not None and parsed_sentinel.get("media_source_id"):
+        return str(parsed_sentinel["media_source_id"] or "").strip()
     try:
         q = dict(parse_qsl(urlsplit(str(url or "").strip()).query, keep_blank_values=True))
         return _first_nonempty_str(
@@ -1196,6 +1210,9 @@ def extract_item_id_from_url_raw(raw_url: str | None) -> str:
     u = str(raw_url or "").strip()
     if not u:
         return ""
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(u)
+    if parsed_sentinel is not None and parsed_sentinel.get("item_id"):
+        return str(parsed_sentinel["item_id"]).strip()
     try:
         if _is_non_http_scheme_url(u):
             return ""
@@ -1293,6 +1310,11 @@ def _belongs_to_primary_jellyfin(
     if browse_sid and browse_sid != "jf_primary":
         return False
     raw_url = str(entry.get("url") or "").strip()
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(raw_url)
+    if parsed_sentinel is not None:
+        sentinel_sid = str(parsed_sentinel.get("server_id") or "").strip()
+        effective_sid = browse_sid or sentinel_sid
+        return not (effective_sid and effective_sid != "jf_primary")
     item_origin = url_origin(raw_url)
     if not item_origin:
         return True
@@ -1302,6 +1324,19 @@ def _belongs_to_primary_jellyfin(
     if cfg_origin and not _same_origin(item_origin, cfg_origin):
         return False
     return True
+
+
+def _is_custom_jellyfin_item(entry: dict | None) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    provider = str(entry.get("provider") or "").strip().lower()
+    if provider not in ("jellyfin", "emby"):
+        return False
+    browse_sid = str(entry.get("browse_server_id") or "").strip()
+    if not browse_sid:
+        parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(entry.get("url"))
+        browse_sid = str((parsed_sentinel or {}).get("server_id") or "").strip()
+    return bool(browse_sid and browse_sid not in ("jf_primary", "external"))
 
 
 def looks_like_media_url(url: str) -> bool:
@@ -1419,63 +1454,17 @@ def auto_prefers_transcode(
 ) -> tuple[bool, str]:
     detail = item_detail if isinstance(item_detail, dict) else {}
     vp = profile if isinstance(profile, dict) else {}
-    codec = str(detail.get("video_codec") or "").strip().lower()
-    try:
-        height = int(detail.get("video_height") or 0)
-    except Exception:
-        height = 0
-    try:
-        bit_depth = int(detail.get("video_bit_depth") or 0)
-    except Exception:
-        bit_depth = 0
-    try:
-        bitrate = int(detail.get("video_bitrate") or 0)
-    except Exception:
-        bitrate = 0
-
-    decode_profile = str(vp.get("decode_profile") or "").strip().lower()
-    av1_allowed = bool(vp.get("av1_allowed"))
-    raw_pi_gen = vp.get("pi_generation")
-    try:
-        pi_gen = int(raw_pi_gen) if raw_pi_gen is not None else None
-    except Exception:
-        pi_gen = None
-    try:
-        display_cap_height = int(vp.get("display_cap_height") or 0)
-    except Exception:
-        display_cap_height = 0
-
-    if codec in ("av1", "av01") and not av1_allowed:
-        return True, "av1_not_allowed"
-    if codec in ("av1", "av01") and height > 1080 and vp.get("av1_hwdec") is False:
-        return True, "av1_software_high_res"
-    if display_cap_height > 0 and height > 0 and height > display_cap_height:
-        return True, "exceeds_display_cap"
-    if decode_profile in ("software", "arm_safe"):
-        if decode_profile == "arm_safe" and pi_gen == 5:
-            if codec in ("hevc", "h265", "av1", "av01", "vp9") and height > 1080:
-                return True, "software_decode_high_cost"
-        else:
-            if codec in ("hevc", "h265", "av1", "av01", "vp9") and height >= 1080:
-                return True, "software_decode_high_cost"
-            if bit_depth > 8 and codec in ("hevc", "h265", "av1", "av01"):
-                return True, "software_decode_10bit"
-        if bitrate > 25_000_000:
-            return True, "software_decode_high_bitrate"
-    if codec in ("hevc", "h265") and bit_depth > 8:
-        hevc_10bit_ok = (
-            decode_profile
-            in (
-                "intel_amd64_qsv",
-                "intel_amd64_vaapi",
-                "nvidia_cuda",
-            )
-            or bool(vp.get("vaapi_hevc_10bit")) is True
-            or (decode_profile == "arm_safe" and pi_gen == 5 and height <= 1080)
-        )
-        if not hevc_10bit_ok:
-            return True, "limited_hevc_10bit_support"
-    return False, "direct_ok"
+    return video_profile.codec_requires_transcode(
+        video_codec=detail.get("video_codec"),
+        video_height=detail.get("video_height"),
+        video_bit_depth=detail.get("video_bit_depth"),
+        bitrate_bps=detail.get("video_bitrate"),
+        video_profile_name=detail.get("video_profile") or detail.get("profile") or "",
+        video_range=detail.get("video_range") or detail.get("videoRange") or "",
+        video_range_type=detail.get("video_range_type") or detail.get("videoRangeType") or "",
+        dv_profile=detail.get("dv_profile") if detail.get("dv_profile") is not None else detail.get("DvProfile"),
+        profile=vp,
+    )
 
 
 _IMAGE_SUBTITLE_CODECS = frozenset(
@@ -1827,6 +1816,177 @@ def resolve_playable_item(
             ]
         ),
     }
+
+
+def resolve_playback_item(
+    item: dict[str, object],
+    *,
+    start_pos: float | None = None,
+) -> dict[str, object]:
+    """Resolve a deferred primary ``jellyfin.invalid`` sentinel item into a playable URL."""
+    raw_url = str(item.get("url") or "").strip()
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(raw_url) or {}
+    item_id = _first_nonempty_str(
+        [
+            item.get("jellyfin_item_id"),
+            parsed_sentinel.get("item_id"),
+        ]
+    )
+    media_source_id = _first_nonempty_str(
+        [
+            item.get("jellyfin_media_source_id"),
+            parsed_sentinel.get("media_source_id"),
+        ]
+    )
+    if not item_id:
+        if media_identity.is_sentinel_media_url(raw_url) == "jellyfin":
+            raise ValueError("jellyfin sentinel item is missing jellyfin_item_id")
+        return dict(item)
+
+    try:
+        st = jellyfin_receiver.status() or {}
+    except Exception:
+        st = {}
+    server_url = str((st if isinstance(st, dict) else {}).get("server_url") or "").strip()
+    if not server_url:
+        raise RuntimeError("Jellyfin server URL is not configured")
+    auth_token = catalog_token()
+
+    try:
+        settings_snapshot = state.get_settings()
+    except Exception:
+        settings_snapshot = {}
+
+    raw_uid = _first_nonempty_str(
+        [
+            item.get("jellyfin_controlling_user_id"),
+            item.get("_jellyfin_metadata_user_id"),
+        ]
+    )
+    user_id_override = raw_uid if jellyfin_receiver.is_server_user_id(raw_uid) else ""
+
+    raw_audio = item.get("jellyfin_audio_stream_index")
+    raw_sub = item.get("jellyfin_subtitle_stream_index")
+    explicit_audio = (
+        str(raw_audio).strip() if raw_audio is not None and str(raw_audio).strip() != "" else ""
+    )
+    explicit_sub = (
+        str(raw_sub).strip() if raw_sub is not None and str(raw_sub).strip() != "" else ""
+    )
+    if explicit_audio == "" or explicit_sub == "":
+        pref_audio, pref_sub = _preferred_indices_for_item(
+            item_id,
+            user_id_override=user_id_override,
+            media_source_id=media_source_id,
+        )
+    else:
+        pref_audio, pref_sub = "", ""
+    audio_idx = explicit_audio if explicit_audio != "" else pref_audio
+    sub_idx = explicit_sub if explicit_sub != "" else pref_sub
+
+    source_url = build_item_stream_url(
+        item_id,
+        server_url=server_url,
+        api_key=auth_token,
+        media_source_id=media_source_id,
+        audio_stream_index=audio_idx,
+        subtitle_stream_index=sub_idx,
+    )
+    selected = select_playback_url(
+        item_id=item_id,
+        source_url=source_url,
+        server_url=server_url,
+        api_key=auth_token,
+        media_source_id=media_source_id,
+        audio_stream_index=audio_idx,
+        subtitle_stream_index=sub_idx,
+        settings=settings_snapshot if isinstance(settings_snapshot, dict) else {},
+        user_id_override=user_id_override,
+    )
+    resolved_url = normalize_source_url(
+        str(selected.get("url") or source_url),
+        server_url=server_url,
+        api_key=auth_token,
+    )
+    resolved_url = apply_stream_params(
+        resolved_url,
+        audio_stream_index=audio_idx,
+        subtitle_stream_index=sub_idx,
+    )
+    final_mid = _first_nonempty_str(
+        [
+            str(selected.get("media_source_id") or "").strip(),
+            extract_media_source_id_from_url(resolved_url),
+            media_source_id,
+        ]
+    )
+    resolved_url = apply_media_source_param(resolved_url, media_source_id=final_mid)
+    if not resolved_url or media_identity.is_sentinel_media_url(resolved_url) == "jellyfin":
+        raise RuntimeError("Jellyfin playback resolution did not produce a playable stream URL")
+    play_session_id = _first_nonempty_str(
+        [
+            selected.get("play_session_id"),
+            _extract_play_session_id_from_url(resolved_url),
+        ]
+    )
+
+    out = dict(item)
+    out.pop("_jellyfin_deferred_resolve", None)
+    out["url"] = resolved_url
+    out["provider"] = str(out.get("provider") or "jellyfin").strip().lower() or "jellyfin"
+    out["jellyfin_item_id"] = item_id
+    out["jellyfin_stream_mode"] = str(selected.get("mode") or "direct")
+    out["jellyfin_stream_reason"] = str(selected.get("reason") or "")
+    if final_mid:
+        out["jellyfin_media_source_id"] = final_mid
+    if play_session_id:
+        out["jellyfin_play_session_id"] = play_session_id
+    if audio_idx != "":
+        out["jellyfin_audio_stream_index"] = audio_idx
+    if sub_idx != "":
+        out["jellyfin_subtitle_stream_index"] = sub_idx
+
+    current_title = str(out.get("title") or "").strip()
+    if (
+        not current_title
+        or current_title == raw_url
+        or current_title.startswith("Jellyfin item ")
+    ):
+        try:
+            meta = jellyfin_receiver.get_item_metadata(
+                item_id,
+                token_override=auth_token,
+                server_url_override=server_url,
+                user_id_override=user_id_override,
+            )
+        except Exception:
+            meta = None
+        if isinstance(meta, dict):
+            m_title = str(meta.get("title") or "").strip()
+            m_channel = str(meta.get("channel") or "").strip()
+            m_thumb = str(meta.get("thumbnail") or "").strip()
+            if m_title:
+                out["title"] = m_title
+            if m_channel and not out.get("channel"):
+                out["channel"] = m_channel
+            if m_thumb and not out.get("thumbnail"):
+                out["thumbnail"] = m_thumb
+                try:
+                    attach_local_thumbnail(out)
+                except Exception:
+                    pass
+            if (
+                start_pos is None
+                and out.get("resume_pos") is None
+                and meta.get("resume_pos") is not None
+            ):
+                try:
+                    out["resume_pos"] = float(meta["resume_pos"])
+                except Exception:
+                    pass
+    if not str(out.get("title") or "").strip():
+        out["title"] = f"Jellyfin item {item_id}"
+    return out
 
 
 def validate_external_item(
@@ -2227,7 +2387,8 @@ def retarget_queue_stream_preferences() -> int:
             continue
         if not _belongs_to_primary_jellyfin(entry, configured_server_url=configured_server_url):
             continue
-        entry_origin = url_origin(raw_url)
+        is_sentinel_entry = media_identity.is_sentinel_media_url(raw_url) == "jellyfin"
+        entry_origin = "" if is_sentinel_entry else url_origin(raw_url)
         same_cfg_origin = not entry_origin or (
             bool(configured_server_url) and _same_origin(entry_origin, configured_server_url)
         )
@@ -2259,17 +2420,21 @@ def retarget_queue_stream_preferences() -> int:
         )
         if pref_audio_idx == "" and pref_sub_idx == "":
             continue
-        next_url = apply_stream_params(
-            raw_url,
-            audio_stream_index=pref_audio_idx,
-            subtitle_stream_index=pref_sub_idx,
-        )
-        next_url = apply_media_source_param(next_url, media_source_id=media_source_id)
+        if is_sentinel_entry:
+            next_url = raw_url
+        else:
+            next_url = apply_stream_params(
+                raw_url,
+                audio_stream_index=pref_audio_idx,
+                subtitle_stream_index=pref_sub_idx,
+            )
+            next_url = apply_media_source_param(next_url, media_source_id=media_source_id)
         next_mode = str(entry.get("jellyfin_stream_mode") or "").strip()
         next_reason = str(entry.get("jellyfin_stream_reason") or "").strip()
 
         if (
-            same_cfg_origin
+            not is_sentinel_entry
+            and same_cfg_origin
             and item_id
             and "static=true" in raw_url.lower()
             and mode in {"auto", "transcode"}
@@ -3113,6 +3278,7 @@ def emit_progress_hint() -> None:
     """Trigger an immediate best-effort progress push without blocking request paths."""
     global _OUTBOUND_REPORT_SEQ
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    is_custom = _is_custom_jellyfin_item(now)
     current_intent = _current_playback_intent_safe()
     with _OUTBOUND_REPORT_STATE_LOCK:
         if isinstance(now, dict) and _is_stopped_outbound_target_locked(
@@ -3130,6 +3296,8 @@ def emit_progress_hint() -> None:
         seq = _OUTBOUND_REPORT_SEQ
         ticket = _claim_outbound_ticket()
 
+    now_snapshot = dict(now) if isinstance(now, dict) else None
+
     def _run() -> None:
         with _outbound_report_turn(ticket):
             with _OUTBOUND_REPORT_STATE_LOCK:
@@ -3137,7 +3305,15 @@ def emit_progress_hint() -> None:
                     return
             _ACTIVE_PROGRESS_HINT_SEQ.seq = seq
             try:
-                jellyfin_receiver.send_progress_once()
+                if is_custom and isinstance(now_snapshot, dict):
+                    from . import browse_service
+
+                    custom_payload = _build_progress_payload_for_now(now_snapshot)
+                    browse_service.report_custom_jellyfin_playback_event(
+                        now_snapshot, "progress", custom_payload
+                    )
+                else:
+                    jellyfin_receiver.send_progress_once()
             except Exception:
                 pass
             finally:
@@ -3170,6 +3346,40 @@ def emit_playback_start_hint() -> None:
                 if _OUTBOUND_STOPPED_SEQ >= seq:
                     return
             now_snapshot = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+            if _is_custom_jellyfin_item(now_snapshot):
+                try:
+                    custom_payload = _build_progress_payload_for_now(now_snapshot)
+                except Exception:
+                    custom_payload = None
+                with _OUTBOUND_REPORT_STATE_LOCK:
+                    if _OUTBOUND_STOPPED_SEQ >= seq:
+                        return
+                if isinstance(now_snapshot, dict) and isinstance(custom_payload, dict) and custom_payload:
+                    try:
+                        from . import browse_service
+
+                        browse_service.report_custom_jellyfin_playback_event(
+                            now_snapshot, "start", custom_payload
+                        )
+                    except Exception:
+                        pass
+                with _OUTBOUND_REPORT_STATE_LOCK:
+                    if not _outbound_progress_seq_active_locked(seq):
+                        return
+                _ACTIVE_PROGRESS_HINT_SEQ.seq = seq
+                try:
+                    if isinstance(now_snapshot, dict):
+                        from . import browse_service
+
+                        tick_payload = _build_progress_payload_for_now(now_snapshot)
+                        browse_service.report_custom_jellyfin_playback_event(
+                            now_snapshot, "progress", tick_payload
+                        )
+                except Exception:
+                    pass
+                finally:
+                    _ACTIVE_PROGRESS_HINT_SEQ.seq = None
+                return
             try:
                 payload = progress_snapshot()
             except Exception:
@@ -3278,7 +3488,12 @@ def _restart_with_stream_params(
     settings_dict = settings_snapshot if isinstance(settings_snapshot, dict) else {}
     effective_mode = effective_playback_mode(settings_dict)
     configured_server_url = str(server_url or "").strip()
-    now_origin = url_origin(str(now.get("url") or ""))
+    now_raw_url = str(now.get("url") or "")
+    now_origin = (
+        ""
+        if media_identity.is_sentinel_media_url(now_raw_url) == "jellyfin"
+        else url_origin(now_raw_url)
+    )
     effective_server_url = configured_server_url or now_origin
     same_cfg_origin = not now_origin or (
         bool(configured_server_url) and _same_origin(now_origin, configured_server_url)
@@ -3881,15 +4096,20 @@ def played_percentage(pos_ticks: int, run_ticks: int | None = None) -> float | N
     return round(pct, 3)
 
 
-def stopped_snapshot_from_now(
+def _build_stopped_payload_for_now(
     now: dict | None,
     position_sec: float | None = None,
     duration_sec: float | None = None,
 ) -> dict | None:
     if not isinstance(now, dict):
         return None
-    item_id = str(now.get("jellyfin_item_id") or "").strip()
-    if not item_id or not _belongs_to_primary_jellyfin(now):
+    item_id = _first_nonempty_str(
+        [
+            now.get("jellyfin_item_id"),
+            extract_item_id_from_url_raw(str(now.get("url") or "")),
+        ]
+    )
+    if not item_id:
         return None
     pos_f = None
     if position_sec is not None:
@@ -3952,6 +4172,19 @@ def stopped_snapshot_from_now(
     return payload
 
 
+def stopped_snapshot_from_now(
+    now: dict | None,
+    position_sec: float | None = None,
+    duration_sec: float | None = None,
+) -> dict | None:
+    if not isinstance(now, dict):
+        return None
+    item_id = str(now.get("jellyfin_item_id") or "").strip()
+    if not item_id or not _belongs_to_primary_jellyfin(now):
+        return None
+    return _build_stopped_payload_for_now(now, position_sec, duration_sec)
+
+
 def stopped_snapshot(
     position_sec: float | None = None, duration_sec: float | None = None
 ) -> dict | None:
@@ -3992,6 +4225,16 @@ def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> No
 
     def _run() -> None:
         with _outbound_report_turn(ticket):
+            if _is_custom_jellyfin_item(now_snapshot):
+                try:
+                    from . import browse_service
+
+                    browse_service.report_custom_jellyfin_playback_event(
+                        now_snapshot, "stopped", payload
+                    )
+                except Exception:
+                    pass
+                return
             try:
                 jellyfin_receiver.send_progress_payload_once(payload)
             except Exception:
@@ -4018,8 +4261,12 @@ def emit_stopped_hint(position_sec: float | None = None, duration_sec: float | N
         player.remember_recent_jellyfin_stop(now_snapshot)
     except Exception:
         pass
+    if _is_custom_jellyfin_item(now_snapshot):
+        stopped_payload = _build_stopped_payload_for_now(now_snapshot, position_sec, duration_sec)
+    else:
+        stopped_payload = stopped_snapshot_from_now(now_snapshot, position_sec, duration_sec)
     emit_stopped_payload(
-        stopped_snapshot_from_now(now_snapshot, position_sec, duration_sec),
+        stopped_payload,
         now=now_snapshot,
     )
 
@@ -4034,12 +4281,16 @@ def play_method(now: dict | None) -> str:
     return "Transcode" if mode == "transcode" else "DirectStream"
 
 
-def progress_snapshot() -> dict | None:
-    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    if not now:
+def _build_progress_payload_for_now(now: dict | None) -> dict | None:
+    if not isinstance(now, dict) or not now:
         return None
-    item_id = str(now.get("jellyfin_item_id") or "").strip()
-    if not item_id or not _belongs_to_primary_jellyfin(now):
+    item_id = _first_nonempty_str(
+        [
+            now.get("jellyfin_item_id"),
+            extract_item_id_from_url_raw(str(now.get("url") or "")),
+        ]
+    )
+    if not item_id:
         return None
     is_playing = bool(player.is_playing())
     if not is_playing:
@@ -4120,6 +4371,16 @@ def progress_snapshot() -> dict | None:
         except Exception:
             pass
     return payload
+
+
+def progress_snapshot() -> dict | None:
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if not now:
+        return None
+    item_id = str(now.get("jellyfin_item_id") or "").strip()
+    if not item_id or not _belongs_to_primary_jellyfin(now):
+        return None
+    return _build_progress_payload_for_now(now)
 
 
 # Command ingress dedupe state (play debounce, command-id dedupe, UI action
@@ -4461,6 +4722,190 @@ def _playlist_entry_display_fields(
     return out
 
 
+class _QueueDedupeTracker:
+    """Track already-active and already-queued Jellyfin items/media-sources for queue dedupe."""
+
+    def __init__(self) -> None:
+        self.item_media: dict[str, set[str]] = {}
+        self.urls: set[str] = set()
+
+    @classmethod
+    def from_state(cls, now: object, queue: object) -> "_QueueDedupeTracker":
+        tracker = cls()
+        if isinstance(now, dict):
+            tracker.remember(
+                now.get("jellyfin_item_id"),
+                now.get("url"),
+                now.get("jellyfin_media_source_id"),
+            )
+        for existing in list(queue or ()):
+            if isinstance(existing, dict):
+                tracker.remember(
+                    existing.get("jellyfin_item_id"),
+                    existing.get("url"),
+                    existing.get("jellyfin_media_source_id"),
+                )
+            else:
+                tracker.remember("", existing, "")
+        return tracker
+
+    def remember(self, iid_raw: object, url_raw: object, mid_raw: object = "") -> None:
+        iid = canonical_item_id(iid_raw)
+        if not iid:
+            iid = extract_item_id_from_url(str(url_raw or ""))
+        mid = canonical_media_source_id(mid_raw)
+        if not mid:
+            mid = canonical_media_source_id(extract_media_source_id_from_url(str(url_raw or "")))
+        if iid:
+            self.item_media.setdefault(iid, set()).add(mid)
+        key = canonical_url_key(str(url_raw or ""))
+        if key:
+            self.urls.add(key)
+
+    def seen(self, iid_raw: object, url_raw: object, mid_raw: object = "") -> bool:
+        url_s = str(url_raw or "")
+        iid = canonical_item_id(iid_raw)
+        if not iid:
+            iid = extract_item_id_from_url(url_s)
+        mid = canonical_media_source_id(mid_raw)
+        if not mid:
+            mid = canonical_media_source_id(extract_media_source_id_from_url(url_s))
+        if iid:
+            seen_mids = self.item_media.get(iid)
+            if seen_mids:
+                # Allow distinct known media-source variants; blank collapses any variant.
+                if not mid or mid in seen_mids or "" in seen_mids:
+                    return True
+        key = canonical_url_key(url_s)
+        return bool(key and key in self.urls)
+
+
+def _build_deferred_jellyfin_queue_entries(
+    entries: list[dict[str, str]],
+    *,
+    dedupe: _QueueDedupeTracker,
+    server_url: str,
+    api_key: str,
+    command_user_id: str,
+    explicit_audio_idx: str,
+    explicit_sub_idx: str,
+    still_owned: Callable[[], bool] | None = None,
+    check_cancel: bool = False,
+) -> tuple[list[dict[str, object]], bool]:
+    """Build deduped deferred ``jellyfin.invalid`` queue entries without N+1 ``PlaybackInfo``."""
+    missing_ids: list[str] = []
+    seen_missing: set[str] = set()
+    for entry in entries:
+        iid = str(entry.get("id") or "").strip()
+        if not iid:
+            continue
+        q_mid = str(entry.get("media_source_id") or "").strip()
+        sentinel_url = media_identity.build_jellyfin_sentinel_url(iid, media_source_id=q_mid)
+        if dedupe.seen(iid, sentinel_url, q_mid):
+            continue
+        if not str(entry.get("title") or "").strip() and iid not in seen_missing:
+            seen_missing.add(iid)
+            missing_ids.append(iid)
+
+    batch_meta: dict[str, dict[str, object]] = {}
+    if missing_ids:
+        try:
+            fetched = jellyfin_receiver.get_items_metadata_batch(
+                missing_ids,
+                token_override=api_key,
+                server_url_override=server_url,
+                user_id_override=command_user_id,
+            )
+            if isinstance(fetched, dict):
+                batch_meta = fetched
+        except Exception:
+            batch_meta = {}
+
+    queued: list[dict[str, object]] = []
+    enrich_missing_titles = len(missing_ids) <= 4
+    for entry in entries:
+        if check_cancel and callable(still_owned):
+            if not still_owned():
+                return [], True
+            with playback_service.queue_commit():
+                pass
+        iid = str(entry.get("id") or "").strip()
+        if not iid:
+            continue
+        q_mid = str(entry.get("media_source_id") or "").strip()
+        sentinel_url = media_identity.build_jellyfin_sentinel_url(iid, media_source_id=q_mid)
+        if dedupe.seen(iid, sentinel_url, q_mid):
+            continue
+        if check_cancel and callable(still_owned):
+            if not still_owned():
+                return [], True
+            with playback_service.queue_commit():
+                pass
+        entry_title = str(entry.get("title") or "").strip()
+        meta = batch_meta.get(iid) if not entry_title else None
+        if entry_title:
+            q_display: dict[str, str] = {"title": entry_title}
+        elif isinstance(meta, dict) and meta:
+            m_mid = str(meta.get("media_source_id") or "").strip()
+            if not q_mid and m_mid:
+                q_mid = m_mid
+                sentinel_url = media_identity.build_jellyfin_sentinel_url(
+                    iid, media_source_id=q_mid
+                )
+                if dedupe.seen(iid, sentinel_url, q_mid):
+                    continue
+            m_title = str(meta.get("title") or "").strip()
+            m_channel = str(meta.get("channel") or "").strip()
+            m_thumb = str(meta.get("thumbnail") or "").strip()
+            q_display = {"title": m_title or f"Jellyfin item {iid}"}
+            if m_channel:
+                q_display["channel"] = m_channel
+            if m_thumb:
+                q_display["thumbnail"] = m_thumb
+        elif enrich_missing_titles:
+            q_display = _playlist_entry_display_fields(
+                entry,
+                iid,
+                api_key=api_key,
+                server_url=server_url,
+                user_id_override=command_user_id,
+            )
+        else:
+            q_display = {"title": f"Jellyfin item {iid}"}
+        queued.append(
+            {
+                "url": sentinel_url,
+                **q_display,
+                "provider": "jellyfin",
+                "jellyfin_item_id": iid,
+                "_jellyfin_deferred_resolve": True,
+                **(
+                    {"jellyfin_controlling_user_id": command_user_id}
+                    if command_user_id
+                    else {}
+                ),
+                **(
+                    {"_jellyfin_metadata_user_id": command_user_id}
+                    if command_user_id
+                    else {}
+                ),
+                **({"jellyfin_media_source_id": q_mid} if q_mid else {}),
+                **(
+                    {"jellyfin_audio_stream_index": explicit_audio_idx}
+                    if explicit_audio_idx is not None and str(explicit_audio_idx) != ""
+                    else {}
+                ),
+                **(
+                    {"jellyfin_subtitle_stream_index": explicit_sub_idx}
+                    if explicit_sub_idx is not None and str(explicit_sub_idx) != ""
+                    else {}
+                ),
+            }
+        )
+        dedupe.remember(iid, sentinel_url, q_mid)
+    return queued, False
+
+
 def handle_command(
     req: CommandReqLike,
     *,
@@ -4540,6 +4985,7 @@ def handle_command(
             pref_audio_idx = ""
             pref_sub_idx = ""
             resolved_detail: dict[str, object] = {}
+            is_queue_only_cmd = play_mode in ("playnext", "playlast") and bool(player.is_playing())
             if item_id:
                 resolved_item = resolve_playable_item(
                     item_id,
@@ -4574,26 +5020,179 @@ def handle_command(
                             "media_source_id": media_source_id
                             or str(playlist_items[0].get("media_source_id") or "").strip(),
                         }
-                pref_audio_idx, pref_sub_idx = _preferred_indices_for_item(
-                    item_id,
-                    user_id_override=command_user_id,
-                    media_source_id=media_source_id,
+                if not is_queue_only_cmd:
+                    pref_audio_idx, pref_sub_idx = _preferred_indices_for_item(
+                        item_id,
+                        user_id_override=command_user_id,
+                        media_source_id=media_source_id,
+                    )
+                    if not media_source_id:
+                        detail = resolved_detail if isinstance(resolved_detail, dict) else {}
+                        if not detail:
+                            try:
+                                detail = _get_item_detail_for_source(
+                                    item_id, user_id_override=command_user_id
+                                )
+                            except Exception:
+                                detail = {}
+                        media_source_id = _first_nonempty_str(
+                            [
+                                detail.get("media_source_id") if isinstance(detail, dict) else "",
+                                detail.get("MediaSourceId") if isinstance(detail, dict) else "",
+                            ]
+                        )
+
+            # If a play command explicitly asks to queue and we are already playing,
+            # enqueue deferred sentinel references without N+1 PlaybackInfo calls.
+            if is_queue_only_cmd:
+                server_base = str(st.get("server_url") or "").strip()
+                dedupe = _QueueDedupeTracker.from_state(state.NOW_PLAYING, state.QUEUE)
+                queued: list[dict[str, object]] = []
+                is_foreign_raw_url = bool(
+                    source_url
+                    and not _belongs_to_primary_jellyfin(
+                        {"url": source_url}, configured_server_url=server_base
+                    )
                 )
-                if not media_source_id:
-                    detail = resolved_detail if isinstance(resolved_detail, dict) else {}
-                    if not detail:
-                        try:
-                            detail = _get_item_detail_for_source(
-                                item_id, user_id_override=command_user_id
-                            )
-                        except Exception:
-                            detail = {}
-                    media_source_id = _first_nonempty_str(
+                if playlist_items and not is_foreign_raw_url:
+                    queued, _ = _build_deferred_jellyfin_queue_entries(
+                        playlist_items,
+                        dedupe=dedupe,
+                        server_url=server_base,
+                        api_key=auth_token,
+                        command_user_id=command_user_id,
+                        explicit_audio_idx=explicit_audio_idx,
+                        explicit_sub_idx=explicit_sub_idx,
+                    )
+                elif item_id and not is_foreign_raw_url:
+                    queued, _ = _build_deferred_jellyfin_queue_entries(
+                        [{"id": item_id, "title": "", "media_source_id": media_source_id}],
+                        dedupe=dedupe,
+                        server_url=server_base,
+                        api_key=auth_token,
+                        command_user_id=command_user_id,
+                        explicit_audio_idx=explicit_audio_idx,
+                        explicit_sub_idx=explicit_sub_idx,
+                    )
+                elif source_url:
+                    norm_src = normalize_source_url(
+                        source_url, server_url=server_base, api_key=auth_token
+                    )
+                    q_item = (
+                        smart_item_from_url(norm_src, user_id_override=command_user_id)
+                        if command_user_id
+                        else smart_item_from_url(norm_src)
+                    )
+                    q_title = str(q_item.get("title") or "") if isinstance(q_item, dict) else ""
+                    q_channel = str(q_item.get("channel") or "") if isinstance(q_item, dict) else ""
+                    src_mid = _first_nonempty_str(
                         [
-                            detail.get("media_source_id") if isinstance(detail, dict) else "",
-                            detail.get("MediaSourceId") if isinstance(detail, dict) else "",
+                            media_source_id,
+                            q_item.get("jellyfin_media_source_id")
+                            if isinstance(q_item, dict)
+                            else "",
+                            extract_media_source_id_from_url(norm_src),
                         ]
                     )
+                    if not dedupe.seen(item_id, norm_src, src_mid):
+                        queued.append(
+                            {
+                                "url": norm_src,
+                                "title": q_title
+                                or (f"Jellyfin item {item_id}" if item_id else "Jellyfin item"),
+                                "provider": "jellyfin",
+                                **({"channel": q_channel} if q_channel else {}),
+                                **(
+                                    {"thumbnail": q_item.get("thumbnail")}
+                                    if isinstance(q_item, dict) and q_item.get("thumbnail")
+                                    else {}
+                                ),
+                                **(
+                                    {"thumbnail_local": q_item.get("thumbnail_local")}
+                                    if isinstance(q_item, dict) and q_item.get("thumbnail_local")
+                                    else {}
+                                ),
+                                **({"jellyfin_item_id": item_id} if item_id else {}),
+                                **(
+                                    {"jellyfin_controlling_user_id": command_user_id}
+                                    if command_user_id
+                                    else {}
+                                ),
+                                **(
+                                    {"_jellyfin_metadata_user_id": command_user_id}
+                                    if command_user_id
+                                    else {}
+                                ),
+                                **({"jellyfin_media_source_id": src_mid} if src_mid else {}),
+                                **(
+                                    {"jellyfin_audio_stream_index": explicit_audio_idx}
+                                    if explicit_audio_idx is not None
+                                    and str(explicit_audio_idx) != ""
+                                    else {}
+                                ),
+                                **(
+                                    {"jellyfin_subtitle_stream_index": explicit_sub_idx}
+                                    if explicit_sub_idx is not None and str(explicit_sub_idx) != ""
+                                    else {}
+                                ),
+                            }
+                        )
+                        dedupe.remember(item_id, norm_src, src_mid)
+                if queued and not still_owned():
+                    logger.info(
+                        "jellyfin_command_discarded action=queue_only reason=session_retired"
+                    )
+                    return {"ok": False, "action": "queue_only", "reason": "session_retired"}
+                if queued:
+                    with playback_service.queue_commit():
+                        if play_mode == "playnext":
+                            state.QUEUE[:0] = queued
+                        else:
+                            state.QUEUE.extend(queued)
+                        qlen = len(state.QUEUE)
+                        queue_snapshot = list(state.QUEUE)
+                    try:
+                        state.persist_queue()
+                    except Exception:
+                        pass
+                    try:
+                        player.prime_mpv_up_next_from_queue(force=True)
+                    except Exception:
+                        pass
+                    try:
+                        lead = queued[0] if isinstance(queued[0], dict) else {}
+                        lead_title = str((lead or {}).get("title") or "").strip()
+                        queued_count = len(queued)
+                        if queued_count > 1:
+                            qtext = f"Queued {queued_count} items"
+                        else:
+                            qtext = f"Queued next: {lead_title or 'item'}"
+                        ui["toast"](
+                            text=qtext,
+                            duration=ui["notification_display_sec"](),
+                            level="info",
+                            icon="share",
+                            image_url=(lead.get("thumbnail") if isinstance(lead, dict) else None),
+                        )
+                    except Exception:
+                        pass
+                    emit_progress_hint()
+                    ui["queue_event"](
+                        "jellyfin_queue", queue=queue_snapshot, queue_length=qlen, source="jellyfin"
+                    )
+                    ui["jellyfin_event"](
+                        "queue_only",
+                        refresh_active_tab=True,
+                        refresh_status=True,
+                        reason=play_mode,
+                    )
+                    return {
+                        "ok": True,
+                        "action": "queue_only",
+                        "queue_mode": play_mode,
+                        "queued": len(queued),
+                        "queue_length": qlen,
+                    }
             audio_stream_index = explicit_audio_idx or pref_audio_idx
             subtitle_stream_index = explicit_sub_idx or pref_sub_idx
             if not source_url and item_id:
@@ -4684,300 +5283,6 @@ def handle_command(
                     "suppressed_duplicate": True,
                     "now_playing": state.NOW_PLAYING,
                 }
-            # If a play command explicitly asks to queue and we are already playing,
-            # add items to queue without interrupting current playback.
-            if play_mode in ("playnext", "playlast") and player.is_playing():
-                try:
-                    settings_snapshot = state.get_settings()
-                except Exception:
-                    settings_snapshot = {}
-                queued = []
-                existing_item_media: dict[str, set[str]] = {}
-                existing_urls: set[str] = set()
-
-                def _remember(iid_raw: object, url_raw: object, mid_raw: object = "") -> None:
-                    iid = canonical_item_id(iid_raw)
-                    if not iid:
-                        iid = extract_item_id_from_url(str(url_raw or ""))
-                    mid = canonical_media_source_id(mid_raw)
-                    if not mid:
-                        mid = canonical_media_source_id(
-                            extract_media_source_id_from_url(str(url_raw or ""))
-                        )
-                    if iid:
-                        mids = existing_item_media.setdefault(iid, set())
-                        mids.add(mid)
-                    qurl_existing = canonical_url_key(url_raw)
-                    if qurl_existing:
-                        existing_urls.add(qurl_existing)
-
-                _remember(
-                    (state.NOW_PLAYING or {}).get("jellyfin_item_id"),
-                    (state.NOW_PLAYING or {}).get("url"),
-                    (state.NOW_PLAYING or {}).get("jellyfin_media_source_id"),
-                )
-                for q in list(state.QUEUE):
-                    if isinstance(q, dict):
-                        _remember(
-                            q.get("jellyfin_item_id"),
-                            q.get("url"),
-                            q.get("jellyfin_media_source_id"),
-                        )
-                    else:
-                        _remember("", q, "")
-
-                def _seen(iid_raw: str, qurl_raw: str, mid_raw: str = "") -> bool:
-                    iid = canonical_item_id(iid_raw)
-                    if not iid:
-                        iid = extract_item_id_from_url(qurl_raw)
-                    mid = canonical_media_source_id(mid_raw)
-                    if not mid:
-                        mid = canonical_media_source_id(extract_media_source_id_from_url(qurl_raw))
-
-                    if iid:
-                        seen_mids = existing_item_media.get(iid)
-                        if seen_mids:
-                            # Allow different known media-source variants of the same item.
-                            # Unknown/blank media source is treated as duplicate-safe and blocks additional variants.
-                            if not mid:
-                                return True
-                            if mid in seen_mids or "" in seen_mids:
-                                return True
-
-                    qurl = canonical_url_key(qurl_raw)
-                    if qurl and qurl in existing_urls:
-                        return True
-                    return False
-
-                source_for_queue = source_url
-                if source_for_queue:
-                    selected_queue = select_playback_url(
-                        item_id=item_id,
-                        source_url=source_for_queue,
-                        server_url=str(st.get("server_url") or ""),
-                        api_key=auth_token,
-                        media_source_id=media_source_id,
-                        audio_stream_index=audio_stream_index,
-                        subtitle_stream_index=subtitle_stream_index,
-                        settings=settings_snapshot,
-                        user_id_override=command_user_id,
-                    )
-                    source_for_queue = normalize_source_url(
-                        str(selected_queue.get("url") or source_for_queue),
-                        server_url=str(st.get("server_url") or ""),
-                        api_key=auth_token,
-                    )
-                    q_item = (
-                        smart_item_from_url(source_for_queue, user_id_override=command_user_id)
-                        if command_user_id
-                        else smart_item_from_url(source_for_queue)
-                    )
-                    q_title = str(q_item.get("title") or "") if isinstance(q_item, dict) else ""
-                    q_channel = str(q_item.get("channel") or "") if isinstance(q_item, dict) else ""
-                    source_media_source_id = _first_nonempty_str(
-                        [
-                            media_source_id,
-                            q_item.get("jellyfin_media_source_id")
-                            if isinstance(q_item, dict)
-                            else "",
-                            extract_media_source_id_from_url(source_for_queue),
-                        ]
-                    )
-                    if not _seen(item_id, source_for_queue, source_media_source_id):
-                        queued.append(
-                            {
-                                "url": source_for_queue,
-                                "title": q_title
-                                or (f"Jellyfin item {item_id}" if item_id else "Jellyfin item"),
-                                "provider": "jellyfin",
-                                **({"channel": q_channel} if q_channel else {}),
-                                **(
-                                    {"thumbnail": q_item.get("thumbnail")}
-                                    if isinstance(q_item, dict) and q_item.get("thumbnail")
-                                    else {}
-                                ),
-                                **(
-                                    {"thumbnail_local": q_item.get("thumbnail_local")}
-                                    if isinstance(q_item, dict) and q_item.get("thumbnail_local")
-                                    else {}
-                                ),
-                                **({"jellyfin_item_id": item_id} if item_id else {}),
-                                **(
-                                    {"jellyfin_controlling_user_id": command_user_id}
-                                    if command_user_id
-                                    else {}
-                                ),
-                                **(
-                                    {"_jellyfin_metadata_user_id": command_user_id}
-                                    if command_user_id
-                                    else {}
-                                ),
-                                **(
-                                    {"jellyfin_media_source_id": source_media_source_id}
-                                    if source_media_source_id
-                                    else {}
-                                ),
-                                **(
-                                    {"jellyfin_audio_stream_index": audio_stream_index}
-                                    if audio_stream_index is not None
-                                    and str(audio_stream_index) != ""
-                                    else {}
-                                ),
-                                **(
-                                    {"jellyfin_subtitle_stream_index": subtitle_stream_index}
-                                    if subtitle_stream_index is not None
-                                    and str(subtitle_stream_index) != ""
-                                    else {}
-                                ),
-                                "jellyfin_stream_mode": str(selected_queue.get("mode") or ""),
-                                "jellyfin_stream_reason": str(selected_queue.get("reason") or ""),
-                            }
-                        )
-                        _remember(item_id, source_for_queue, source_media_source_id)
-                # Prefer rich playlist items when available.
-                for entry in playlist_items:
-                    iid = str(entry.get("id") or "").strip()
-                    if not iid:
-                        continue
-                    entry_mid = str(entry.get("media_source_id") or "").strip()
-                    q_audio_idx, q_sub_idx = _preferred_indices_for_item(
-                        iid,
-                        user_id_override=command_user_id,
-                        media_source_id=entry_mid,
-                    )
-                    if explicit_audio_idx:
-                        q_audio_idx = explicit_audio_idx
-                    if explicit_sub_idx:
-                        q_sub_idx = explicit_sub_idx
-                    qurl = build_item_stream_url(
-                        iid,
-                        server_url=str(st.get("server_url") or ""),
-                        api_key=auth_token,
-                        media_source_id=entry_mid,
-                        audio_stream_index=q_audio_idx,
-                        subtitle_stream_index=q_sub_idx,
-                    )
-                    if not qurl:
-                        continue
-                    selected_q = select_playback_url(
-                        item_id=iid,
-                        source_url=qurl,
-                        server_url=str(st.get("server_url") or ""),
-                        api_key=auth_token,
-                        media_source_id=str(entry.get("media_source_id") or "").strip(),
-                        audio_stream_index=q_audio_idx,
-                        subtitle_stream_index=q_sub_idx,
-                        settings=settings_snapshot,
-                        user_id_override=command_user_id,
-                    )
-                    qurl = normalize_source_url(
-                        str(selected_q.get("url") or qurl),
-                        server_url=str(st.get("server_url") or ""),
-                        api_key=auth_token,
-                    )
-                    if qurl == source_for_queue:
-                        continue
-                    q_media_source_id = str(entry.get("media_source_id") or "").strip()
-                    if _seen(iid, qurl, q_media_source_id):
-                        continue
-                    q_display = _playlist_entry_display_fields(
-                        entry,
-                        iid,
-                        api_key=auth_token,
-                        server_url=str(st.get("server_url") or ""),
-                        user_id_override=command_user_id,
-                    )
-                    queued.append(
-                        {
-                            "url": qurl,
-                            **q_display,
-                            "provider": "jellyfin",
-                            "jellyfin_item_id": iid,
-                            **(
-                                {"jellyfin_controlling_user_id": command_user_id}
-                                if command_user_id
-                                else {}
-                            ),
-                            **(
-                                {"_jellyfin_metadata_user_id": command_user_id}
-                                if command_user_id
-                                else {}
-                            ),
-                            **(
-                                {"jellyfin_media_source_id": q_media_source_id}
-                                if q_media_source_id
-                                else {}
-                            ),
-                            **(
-                                {"jellyfin_audio_stream_index": q_audio_idx}
-                                if q_audio_idx is not None and str(q_audio_idx) != ""
-                                else {}
-                            ),
-                            **(
-                                {"jellyfin_subtitle_stream_index": q_sub_idx}
-                                if q_sub_idx is not None and str(q_sub_idx) != ""
-                                else {}
-                            ),
-                            "jellyfin_stream_mode": str(selected_q.get("mode") or ""),
-                            "jellyfin_stream_reason": str(selected_q.get("reason") or ""),
-                        }
-                    )
-                    _remember(iid, qurl, q_media_source_id)
-                if queued and not still_owned():
-                    logger.info(
-                        "jellyfin_command_discarded action=queue_only reason=session_retired"
-                    )
-                    return {"ok": False, "action": "queue_only", "reason": "session_retired"}
-                if queued:
-                    with playback_service.queue_commit():
-                        if play_mode == "playnext":
-                            state.QUEUE[:0] = queued
-                        else:
-                            state.QUEUE.extend(queued)
-                        qlen = len(state.QUEUE)
-                        queue_snapshot = list(state.QUEUE)
-                    try:
-                        state.persist_queue()
-                    except Exception:
-                        pass
-                    try:
-                        player.prime_mpv_up_next_from_queue(force=True)
-                    except Exception:
-                        pass
-                    try:
-                        lead = queued[0] if isinstance(queued[0], dict) else {}
-                        lead_title = str((lead or {}).get("title") or "").strip()
-                        queued_count = len(queued)
-                        if queued_count > 1:
-                            qtext = f"Queued {queued_count} items"
-                        else:
-                            qtext = f"Queued next: {lead_title or 'item'}"
-                        ui["toast"](
-                            text=qtext,
-                            duration=ui["notification_display_sec"](),
-                            level="info",
-                            icon="share",
-                            image_url=(lead.get("thumbnail") if isinstance(lead, dict) else None),
-                        )
-                    except Exception:
-                        pass
-                    emit_progress_hint()
-                    ui["queue_event"](
-                        "jellyfin_queue", queue=queue_snapshot, queue_length=qlen, source="jellyfin"
-                    )
-                    ui["jellyfin_event"](
-                        "queue_only",
-                        refresh_active_tab=True,
-                        refresh_status=True,
-                        reason=play_mode,
-                    )
-                    return {
-                        "ok": True,
-                        "action": "queue_only",
-                        "queue_mode": play_mode,
-                        "queued": len(queued),
-                        "queue_length": qlen,
-                    }
             stopped_payload = None
             replaced_now = None
             if play_mode == "playnow":
@@ -5099,163 +5404,23 @@ def handle_command(
                     if len(playlist_items) > 1
                     else [{"id": iid, "title": "", "media_source_id": ""} for iid in item_ids[1:]]
                 )
-                queued = []
-                seen_item_media: dict[str, set[str]] = {}
-                seen_urls: set[str] = set()
-
-                def _remember_seen(iid_raw: object, url_raw: object, mid_raw: object = "") -> None:
-                    iid = canonical_item_id(iid_raw)
-                    if not iid:
-                        iid = extract_item_id_from_url(str(url_raw or ""))
-                    mid = canonical_media_source_id(mid_raw)
-                    if not mid:
-                        mid = canonical_media_source_id(
-                            extract_media_source_id_from_url(str(url_raw or ""))
-                        )
-                    if iid:
-                        seen_item_media.setdefault(iid, set()).add(mid)
-                    key = canonical_url_key(url_raw)
-                    if key:
-                        seen_urls.add(key)
-
-                def _seen(iid_raw: str, url_raw: str, mid_raw: str = "") -> bool:
-                    iid = canonical_item_id(iid_raw)
-                    if not iid:
-                        iid = extract_item_id_from_url(url_raw)
-                    mid = canonical_media_source_id(mid_raw)
-                    if not mid:
-                        mid = canonical_media_source_id(extract_media_source_id_from_url(url_raw))
-                    if iid:
-                        mids = seen_item_media.get(iid)
-                        if mids:
-                            if not mid:
-                                return True
-                            if mid in mids or "" in mids:
-                                return True
-                    key = canonical_url_key(url_raw)
-                    return bool(key and key in seen_urls)
-
-                _remember_seen(
-                    now.get("jellyfin_item_id") if isinstance(now, dict) else "",
-                    now.get("url") if isinstance(now, dict) else "",
-                    now.get("jellyfin_media_source_id") if isinstance(now, dict) else "",
-                )
-                for existing in list(state.QUEUE):
-                    if isinstance(existing, dict):
-                        _remember_seen(
-                            existing.get("jellyfin_item_id"),
-                            existing.get("url"),
-                            existing.get("jellyfin_media_source_id"),
-                        )
-                    else:
-                        _remember_seen("", existing, "")
-
+                dedupe = _QueueDedupeTracker.from_state(now, state.QUEUE)
                 try:
-                    for entry in extra_items:
-                        if not still_owned():
-                            cancelled_remaining = True
-                            queued = []
-                            break
-                        with playback_service.queue_commit():
-                            pass
-                        iid = str(entry.get("id") or "").strip()
-                        if not iid:
-                            continue
-                        q_media_source_id = str(entry.get("media_source_id") or "").strip()
-                        q_audio_idx, q_sub_idx = _preferred_indices_for_item(
-                            iid,
-                            user_id_override=command_user_id,
-                            media_source_id=q_media_source_id,
-                        )
-                        if explicit_audio_idx:
-                            q_audio_idx = explicit_audio_idx
-                        if explicit_sub_idx:
-                            q_sub_idx = explicit_sub_idx
-                        qurl = build_item_stream_url(
-                            iid,
-                            server_url=str(st.get("server_url") or ""),
-                            api_key=auth_token,
-                            media_source_id=q_media_source_id,
-                            audio_stream_index=q_audio_idx,
-                            subtitle_stream_index=q_sub_idx,
-                        )
-                        if not qurl:
-                            continue
-                        selected_q = select_playback_url(
-                            item_id=iid,
-                            source_url=qurl,
-                            server_url=str(st.get("server_url") or ""),
-                            api_key=auth_token,
-                            media_source_id=q_media_source_id,
-                            audio_stream_index=q_audio_idx,
-                            subtitle_stream_index=q_sub_idx,
-                            settings=settings_snapshot if isinstance(settings_snapshot, dict) else {},
-                            user_id_override=command_user_id,
-                        )
-                        qurl = normalize_source_url(
-                            str(selected_q.get("url") or qurl),
-                            server_url=str(st.get("server_url") or ""),
-                            api_key=auth_token,
-                        )
-                        q_media_source_id = _first_nonempty_str(
-                            [
-                                str(selected_q.get("media_source_id") or "").strip(),
-                                extract_media_source_id_from_url(qurl),
-                                q_media_source_id,
-                            ]
-                        )
-                        if _seen(iid, qurl, q_media_source_id):
-                            continue
-                        if not still_owned():
-                            cancelled_remaining = True
-                            queued = []
-                            break
-                        with playback_service.queue_commit():
-                            pass
-                        q_display = _playlist_entry_display_fields(
-                            entry,
-                            iid,
-                            api_key=auth_token,
-                            server_url=str(st.get("server_url") or ""),
-                            user_id_override=command_user_id,
-                        )
-                        queued.append(
-                            {
-                                "url": qurl,
-                                **q_display,
-                                "provider": "jellyfin",
-                                "jellyfin_item_id": iid,
-                                **(
-                                    {"jellyfin_controlling_user_id": command_user_id}
-                                    if command_user_id
-                                    else {}
-                                ),
-                                **(
-                                    {"_jellyfin_metadata_user_id": command_user_id}
-                                    if command_user_id
-                                    else {}
-                                ),
-                                **(
-                                    {"jellyfin_media_source_id": q_media_source_id}
-                                    if q_media_source_id
-                                    else {}
-                                ),
-                                **(
-                                    {"jellyfin_audio_stream_index": q_audio_idx}
-                                    if q_audio_idx is not None and str(q_audio_idx) != ""
-                                    else {}
-                                ),
-                                **(
-                                    {"jellyfin_subtitle_stream_index": q_sub_idx}
-                                    if q_sub_idx is not None and str(q_sub_idx) != ""
-                                    else {}
-                                ),
-                                "jellyfin_stream_mode": str(selected_q.get("mode") or ""),
-                                "jellyfin_stream_reason": str(selected_q.get("reason") or ""),
-                            }
-                        )
-                        _remember_seen(iid, qurl, q_media_source_id)
-                    if queued and not still_owned():
+                    queued, cancelled = _build_deferred_jellyfin_queue_entries(
+                        extra_items,
+                        dedupe=dedupe,
+                        server_url=str(st.get("server_url") or ""),
+                        api_key=auth_token,
+                        command_user_id=command_user_id,
+                        explicit_audio_idx=explicit_audio_idx,
+                        explicit_sub_idx=explicit_sub_idx,
+                        still_owned=still_owned,
+                        check_cancel=True,
+                    )
+                    if cancelled:
+                        cancelled_remaining = True
+                        queued = []
+                    elif queued and not still_owned():
                         cancelled_remaining = True
                         queued = []
                     if queued:

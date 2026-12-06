@@ -845,7 +845,9 @@ def test_custom_jellyfin_browse_isolation_from_primary_snapshots_and_queue_retar
     custom_item = queued_items[0]
     assert custom_item["browse_server_id"] == "srv_custom_emby"
     assert custom_item["browse_server_type"] == "emby"
-    assert "friend-api-key" in str(custom_item["url"])
+    assert custom_item["url"] == "https://jellyfin.invalid/srv_custom_emby/mov-77"
+    assert custom_item["_jellyfin_deferred_resolve"] is True
+    assert "friend-api-key" not in str(custom_item["url"])
 
     # Primary Jellyfin must NOT claim custom_item for progress, stopped reports, or queue retargeting.
     monkeypatch.setattr(
@@ -863,6 +865,7 @@ def test_custom_jellyfin_browse_isolation_from_primary_snapshots_and_queue_retar
 
     monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue([dict(custom_item)]))
     assert jellyfin_service.retarget_queue_stream_preferences() == 0
+    assert state.QUEUE[0]["url"] == custom_item["url"]
     assert "primary-jf-secret" not in str(state.QUEUE[0]["url"])
 
 
@@ -999,9 +1002,7 @@ def test_custom_plex_versions_stream_selection_bounded_starts_with_and_safe_brow
     assert resolved["plex_container"] == "mp4"
     assert resolved["audio_language"] == "jpn"
     assert resolved["subtitle_language"] == "eng"
-    assert put_calls == [
-        ("PUT /library/parts/2002", {"allParts": 1, "audioStreamID": "402", "subtitleStreamID": "501"})
-    ]
+    assert put_calls == []
 
     # 2) Bounded Plex starts_with pagination stops early instead of scanning all 50,000 items,
     #    and matches "The Blade Runner" under letter 'B' via sort title.

@@ -29,6 +29,7 @@ REQUIRED_CHECKED_ROUTERS = {
     "assets.py",
     "capabilities.py",
     "idle.py",
+    "jellyfin.py",
     "overlay.py",
     "peers.py",
     "playback.py",
@@ -44,7 +45,6 @@ REQUIRED_CHECKED_ROUTERS = {
 # still perform deferred ``from . import ...`` lookups into routes/__init__.py.
 TEMPORARY_REVERSE_IMPORT_ALLOWLIST = {
     "__init__.py",
-    "jellyfin.py",
 }
 
 

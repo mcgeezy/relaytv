@@ -460,7 +460,7 @@ class PlexCatalogService:
         if item_id.startswith(("ms2~", "ms~")):
             from .browse_service import resolve_custom_plex_playback_item
 
-            return resolve_custom_plex_playback_item(item)
+            return resolve_custom_plex_playback_item(item, start_pos=start_pos)
         session = self.auth_manager.selected_server_session()
         reference = self._resolve(session, item_id, expected_kind="item")
         raw = self._fetch_item_record(session, reference["path"])
@@ -735,41 +735,28 @@ class PlexCatalogService:
         codec = str(media.get("videoCodec") or video_stream.get("codec") or "").strip().lower()
         height = _integer(media.get("height") or video_stream.get("height"))
         bit_depth = _integer(video_stream.get("bitDepth") or media.get("bitDepth"))
-        bitrate = _integer(media.get("bitrate") or video_stream.get("bitrate"))
-        decode_profile = str(profile.get("decode_profile") or "").strip().lower()
-        display_cap_height = _integer(profile.get("display_cap_height"))
-        raw_pi_gen = profile.get("pi_generation")
-        try:
-            pi_gen = int(raw_pi_gen) if raw_pi_gen is not None else None
-        except Exception:
-            pi_gen = None
-
-        if codec in {"av1", "av01"} and not bool(profile.get("av1_allowed")):
-            return True
-        if codec in {"av1", "av01"} and height > 1080 and profile.get("av1_hwdec") is False:
-            return True
-        if display_cap_height > 0 and height > display_cap_height:
-            return True
-        if decode_profile in {"software", "arm_safe"}:
-            if decode_profile == "arm_safe" and pi_gen == 5:
-                if codec in {"hevc", "h265", "av1", "av01", "vp9"} and height > 1080:
-                    return True
-            else:
-                if codec in {"hevc", "h265", "av1", "av01", "vp9"} and height >= 1080:
-                    return True
-                if bit_depth > 8 and codec in {"hevc", "h265", "av1", "av01"}:
-                    return True
-            if bitrate > 25_000:
-                return True
-        if codec in {"hevc", "h265"} and bit_depth > 8:
-            hevc_10bit_ok = (
-                decode_profile in {"intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"}
-                or bool(profile.get("vaapi_hevc_10bit")) is True
-                or (decode_profile == "arm_safe" and pi_gen == 5 and height <= 1080)
-            )
-            if not hevc_10bit_ok:
-                return True
-        return False
+        bitrate_kbps = _integer(media.get("bitrate") or video_stream.get("bitrate"))
+        video_profile_name = str(video_stream.get("profile") or media.get("videoProfile") or "").strip()
+        color_trc = str(video_stream.get("colorTrc") or "").strip().lower()
+        dv_profile = _integer(video_stream.get("DOVIProfile")) or None
+        video_range_type = "dovi" if video_stream.get("DOVIPresent") is True else ""
+        video_range = str(video_stream.get("videoRange") or media.get("videoRange") or "").strip()
+        if not video_range and (
+            video_stream.get("DOVIPresent") is True or color_trc in {"smpte2084", "arib-std-b67"}
+        ):
+            video_range = "hdr"
+        transcode, _reason = video_profile.codec_requires_transcode(
+            video_codec=codec,
+            video_height=height,
+            video_bit_depth=bit_depth,
+            bitrate_bps=bitrate_kbps * 1000,
+            video_profile_name=video_profile_name,
+            video_range=video_range,
+            video_range_type=video_range_type,
+            dv_profile=dv_profile,
+            profile=profile,
+        )
+        return transcode
 
     def _transcode_query(
         self,
@@ -1433,6 +1420,13 @@ def _stream_id(value: object) -> str:
 
 
 def stop_transcode_stream(value: object) -> bool:
+    raw = str(value or "").strip()
+    if raw:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.path.startswith("/browse/stream/"):
+            from .browse_service import stop_custom_plex_transcode_stream
+
+            return stop_custom_plex_transcode_stream(raw)
     stream_id = _stream_id(value)
     if not stream_id:
         return False
@@ -1456,7 +1450,14 @@ def stop_all_transcodes() -> int:
         _TRANSCODE_SESSIONS.clear()
     for entry in entries:
         PlexCatalogService._stop_transcode(entry.session, entry.session_id)
-    return len(entries)
+    custom_stopped = 0
+    try:
+        from .browse_service import stop_all_custom_plex_transcodes
+
+        custom_stopped = stop_all_custom_plex_transcodes()
+    except Exception:
+        custom_stopped = 0
+    return len(entries) + custom_stopped
 
 
 def emit_timeline_hint(

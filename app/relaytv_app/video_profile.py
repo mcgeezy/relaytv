@@ -775,3 +775,145 @@ def warm_profile() -> None:
         get_profile(force_refresh=True)
     except Exception:
         pass
+
+
+_HDR_VIDEO_RANGES = frozenset(
+    {
+        "hdr",
+        "hdr10",
+        "hdr10+",
+        "hdr10plus",
+        "dovi",
+        "dolby vision",
+        "dolbyvision",
+        "hlg",
+        "pq",
+        "smpte2084",
+        "arib-std-b67",
+    }
+)
+_LEGACY_SW_ONLY_CODECS = frozenset({"vc1", "wmv3", "mpeg2video", "mpeg2"})
+_SOFTWARE_HEAVY_CODECS = frozenset({"hevc", "h265", "av1", "av01", "vp9"})
+_SOFTWARE_10BIT_HEAVY_CODECS = frozenset({"hevc", "h265", "av1", "av01"})
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value or 0)
+    except Exception:
+        return default
+
+
+def _is_hdr_video_range(
+    video_range: object,
+    codec: str,
+    stream_profile: str,
+    video_range_type: object = "",
+    dv_profile: object = None,
+) -> bool:
+    if codec in {"dvhe", "dvh1"} or _safe_int(dv_profile) > 0:
+        return True
+    for raw_range in (video_range, video_range_type):
+        vr = str(raw_range or "").strip().lower()
+        if (
+            vr in _HDR_VIDEO_RANGES
+            or ("hdr" in vr and vr != "sdr")
+            or "dovi" in vr
+            or "dolby" in vr
+        ):
+            return True
+    if "dolby" in stream_profile or "dovi" in stream_profile:
+        return True
+    return False
+
+
+def codec_requires_transcode(
+    *,
+    video_codec: object = "",
+    video_height: object = 0,
+    video_bit_depth: object = 0,
+    bitrate_bps: object = 0,
+    video_profile_name: object = "",
+    video_range: object = "",
+    video_range_type: object = "",
+    dv_profile: object = None,
+    profile: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Return ``(requires_transcode, reason)`` for a stream against the device video profile."""
+    if profile is None:
+        try:
+            vp = dict(get_profile() or {})
+        except Exception:
+            vp = {}
+    elif isinstance(profile, dict):
+        vp = dict(profile)
+    else:
+        vp = {}
+
+    codec = str(video_codec or "").strip().lower()
+    height = _safe_int(video_height)
+    bit_depth = _safe_int(video_bit_depth)
+    bitrate = _safe_int(bitrate_bps)
+    stream_profile = str(video_profile_name or "").strip().lower()
+    dv_prof = _safe_int(dv_profile)
+
+    decode_profile = str(vp.get("decode_profile") or "").strip().lower()
+    arch = str(vp.get("arch") or "").strip().lower()
+    av1_allowed = bool(vp.get("av1_allowed"))
+    raw_pi_gen = vp.get("pi_generation")
+    try:
+        pi_gen = int(raw_pi_gen) if raw_pi_gen is not None else None
+    except Exception:
+        pi_gen = None
+    display_cap_height = _safe_int(vp.get("display_cap_height"))
+    is_constrained_arm = decode_profile in {"arm_safe", "rpi_v4l2m2m"} or (
+        decode_profile == "software" and (arch.startswith(("arm", "aarch64")) or pi_gen is not None)
+    )
+
+    if codec in {"av1", "av01"} and not av1_allowed:
+        return True, "av1_not_allowed"
+    if codec in {"av1", "av01"} and height > 1080 and vp.get("av1_hwdec") is False:
+        return True, "av1_software_high_res"
+    if display_cap_height > 0 and height > 0 and height > display_cap_height:
+        return True, "exceeds_display_cap"
+    if (
+        is_constrained_arm
+        and codec in {"h264", "avc", "avc1"}
+        and (bit_depth > 8 or "high 10" in stream_profile or stream_profile == "high10")
+    ):
+        return True, "h264_10bit_unsupported"
+    if decode_profile in {"software", "arm_safe"} and codec in _LEGACY_SW_ONLY_CODECS:
+        return True, "legacy_codec_unsupported"
+    if _is_hdr_video_range(
+        video_range,
+        codec,
+        stream_profile,
+        video_range_type=video_range_type,
+        dv_profile=dv_prof,
+    ):
+        if codec in {"dvhe", "dvh1"} or "profile 5" in stream_profile or dv_prof == 5:
+            return True, "hdr_unsupported"
+        if decode_profile == "software" or (decode_profile == "arm_safe" and pi_gen != 5):
+            return True, "hdr_unsupported"
+
+    if decode_profile in {"software", "arm_safe"}:
+        if decode_profile == "arm_safe" and pi_gen == 5:
+            if codec in _SOFTWARE_HEAVY_CODECS and height > 1080:
+                return True, "software_decode_high_cost"
+        else:
+            if codec in _SOFTWARE_HEAVY_CODECS and height >= 1080:
+                return True, "software_decode_high_cost"
+            if bit_depth > 8 and codec in _SOFTWARE_10BIT_HEAVY_CODECS:
+                return True, "software_decode_10bit"
+        if bitrate > 25_000_000:
+            return True, "software_decode_high_bitrate"
+
+    if codec in {"hevc", "h265"} and bit_depth > 8:
+        hevc_10bit_ok = (
+            decode_profile in {"intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"}
+            or bool(vp.get("vaapi_hevc_10bit")) is True
+            or (decode_profile == "arm_safe" and pi_gen == 5 and height <= 1080)
+        )
+        if not hevc_10bit_ok:
+            return True, "limited_hevc_10bit_support"
+    return False, "direct_ok"

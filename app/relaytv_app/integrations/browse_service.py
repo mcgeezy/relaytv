@@ -6,6 +6,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
 import copy
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -19,7 +20,18 @@ from urllib import parse as _urlparse
 from urllib import request as _urlrequest
 import uuid
 
-from .. import config, playback_service, public_media, state, url_boundary
+from fastapi import HTTPException
+
+from .. import (
+    config,
+    device_identity,
+    media_identity,
+    playback_service,
+    public_media,
+    state,
+    url_boundary,
+    video_profile,
+)
 from ..debug import get_logger
 from ..thumb_cache import attach_local_thumbnail
 from . import jellyfin_receiver, jellyfin_service, plex_auth, plex_service
@@ -448,6 +460,35 @@ def _normalize_custom_server_url_and_origin(
     return normalized, _parsed_origin(parsed)
 
 
+def _custom_server_playback_active(server_id: str) -> bool:
+    sid = str(server_id or "").strip()
+    if not sid or sid in {"jf_primary", "plex_primary"}:
+        return False
+    with state.SESSION_LOCK:
+        session_state = str(getattr(state, "SESSION_STATE", "") or "").strip().lower()
+        if session_state not in {"playing", "paused"}:
+            return False
+        now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if not now:
+            return False
+        if str(now.get("browse_server_id") or "").strip() == sid:
+            return True
+        plex_iid = str(now.get("plex_item_id") or "").strip()
+        if plex_iid.startswith(("ms2~", "ms~")):
+            dec_srv, _dec_val = decode_item_id(plex_iid)
+            if dec_srv == sid:
+                return True
+        parsed_jf = media_identity.parse_jellyfin_sentinel_url(now.get("url"))
+        if isinstance(parsed_jf, dict) and str(parsed_jf.get("server_id") or "").strip() == sid:
+            return True
+        return False
+
+
+_RESERVED_CUSTOM_SERVER_IDS = frozenset(
+    {"item", "external", "jf_primary", "jellyfin_primary", "plex_primary"}
+)
+
+
 def upsert_custom_server(data: dict[str, Any]) -> dict[str, Any]:
     stype = str(data.get("type") or "jellyfin").strip().lower()
     if stype not in SERVER_TYPES:
@@ -455,6 +496,8 @@ def upsert_custom_server(data: dict[str, Any]) -> dict[str, Any]:
     server_url, new_origin = _normalize_custom_server_url_and_origin(data.get("server_url"))
     name = str(data.get("name") or "").strip() or f"{stype.title()} ({server_url})"
     sid = str(data.get("id") or "").strip()
+    if sid and sid.lower() in _RESERVED_CUSTOM_SERVER_IDS:
+        raise ValueError(f"Server id {sid!r} is reserved")
     enabled = bool(data.get("enabled", True))
 
     with _STORE_LOCK:
@@ -465,7 +508,7 @@ def upsert_custom_server(data: dict[str, Any]) -> dict[str, Any]:
             -1,
         )
         prev = servers[existing_idx] if existing_idx >= 0 else {}
-        if not sid or sid in {"jf_primary", "plex_primary"}:
+        if not sid:
             sid = f"srv_{uuid.uuid4().hex[:8]}"
 
         prev_origin = _try_url_origin(prev.get("server_url")) if existing_idx >= 0 else None
@@ -497,6 +540,23 @@ def upsert_custom_server(data: dict[str, Any]) -> dict[str, Any]:
             "machine_id": str(data.get("machine_id") if "machine_id" in data else prev.get("machine_id") or "").strip(),
         }
         if existing_idx >= 0:
+            destructive_change = bool(
+                origin_changed
+                or not enabled
+                or stype != str(prev.get("type") or "jellyfin").strip().lower()
+                or (bool(data.get("clear_password")) and bool(prev.get("password")))
+                or (bool(data.get("clear_api_key")) and bool(prev.get("api_key")))
+                or (bool(data.get("clear_token")) and bool(prev.get("token")))
+                or str(record.get("username") or "") != str(prev.get("username") or "")
+                or str(record.get("password") or "") != str(prev.get("password") or "")
+                or str(record.get("api_key") or "") != str(prev.get("api_key") or "")
+                or str(record.get("token") or "") != str(prev.get("token") or "")
+            )
+            if destructive_change and _custom_server_playback_active(sid):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Stop playback from this server before changing its connection or credentials",
+                )
             servers[existing_idx] = record
         else:
             servers.append(record)
@@ -517,12 +577,17 @@ def delete_custom_server(server_id: str) -> bool:
         return False
     with _STORE_LOCK:
         store = load_servers_store()
-        before = len(store.get("servers") or [])
-        store["servers"] = [
-            s for s in (store.get("servers") or []) if str(s.get("id") or "") != sid
-        ]
-        if len(store["servers"]) == before:
+        existing = list(store.get("servers") or [])
+        before = len(existing)
+        remaining = [s for s in existing if str(s.get("id") or "") != sid]
+        if len(remaining) == before:
             return False
+        if _custom_server_playback_active(sid):
+            raise HTTPException(
+                status_code=409,
+                detail="Stop playback from this server before deleting it",
+            )
+        store["servers"] = remaining
         save_servers_store(store)
     with _LATENCY_LOCK:
         _SERVER_METRICS.pop(sid, None)
@@ -532,13 +597,24 @@ def delete_custom_server(server_id: str) -> bool:
     return True
 
 
+def _custom_jf_device_id() -> str:
+    try:
+        raw_id = device_identity.device_id()
+    except Exception:
+        raw_id = ""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(raw_id or "")).strip("-")
+    return f"relaytv-browse-{cleaned}" if cleaned else "relaytv-browse"
+
+
 def _custom_jf_headers(token: str = "") -> dict[str, str]:
+    auth = (
+        f'MediaBrowser Client="RelayTV", Device="RelayTV", '
+        f'DeviceId="{_custom_jf_device_id()}", Version="1.0"'
+    )
     headers = {
         "Accept": "application/json",
-        "X-Emby-Authorization": (
-            'MediaBrowser Client="RelayTV", Device="RelayTV", '
-            'DeviceId="relaytv-browse", Version="1.0"'
-        ),
+        "Authorization": auth,
+        "X-Emby-Authorization": auth,
     }
     if token:
         headers["X-Emby-Token"] = token
@@ -588,6 +664,82 @@ def _custom_jf_get_json(url: str, *, token: str = "", timeout: float = 5.0) -> A
     return json.loads(raw) if raw.strip() else {}
 
 
+def _custom_jf_post_json(
+    url: str,
+    body: dict[str, Any] | None = None,
+    *,
+    token: str = "",
+    timeout: float = 5.0,
+) -> Any:
+    raw_body = json.dumps(body if isinstance(body, dict) else {}).encode("utf-8")
+    req = _urlrequest.Request(url, data=raw_body, method="POST")
+    for k, v in _custom_jf_headers(token).items():
+        req.add_header(k, v)
+    req.add_header("Content-Type", "application/json")
+    with _open_custom_jf_request(req, timeout=timeout) as resp:
+        raw = (resp.read() or b"").decode("utf-8", "ignore")
+    return json.loads(raw) if raw.strip() else {}
+
+
+_CUSTOM_REAUTH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _custom_server_reauth_lock(server_id: str) -> threading.Lock:
+    sid = str(server_id or "").strip() or "_default"
+    with _CUSTOM_AUTH_LOCK:
+        lock = _CUSTOM_REAUTH_LOCKS.get(sid)
+        if lock is None:
+            lock = threading.Lock()
+            _CUSTOM_REAUTH_LOCKS[sid] = lock
+        return lock
+
+
+def _invalidate_custom_jf_session(server_id: str) -> bool:
+    sid = str(server_id or "").strip()
+    if not sid:
+        return False
+    with _CUSTOM_AUTH_LOCK:
+        return _CUSTOM_JF_SESSIONS.pop(sid, None) is not None
+
+
+def _call_custom_jf_with_reauth(server: dict[str, Any], fn: Any) -> tuple[Any, str, str, str]:
+    """Call ``fn(base, token, uid)``; on HTTP 401 coalesce re-login per server and retry once."""
+    sid = str(server.get("id") or "").strip()
+    base, token, uid = _resolve_custom_jf_auth(server)
+    if not base:
+        return None, "", "", ""
+    try:
+        return fn(base, token, uid), base, token, uid
+    except _urlerror.HTTPError as exc:
+        if int(getattr(exc, "code", 0) or 0) != 401:
+            raise
+        reauth_lock = _custom_server_reauth_lock(sid)
+        with reauth_lock:
+            with _CUSTOM_AUTH_LOCK:
+                cached = _CUSTOM_JF_SESSIONS.get(sid)
+            if (
+                isinstance(cached, dict)
+                and cached.get("base") == base
+                and cached.get("token")
+                and str(cached.get("token") or "") != token
+            ):
+                base = str(cached.get("base") or base)
+                token = str(cached.get("token") or token)
+                uid = str(cached.get("user_id") or uid)
+            else:
+                had_cached = _invalidate_custom_jf_session(sid)
+                has_creds = bool(
+                    str(server.get("username") or "").strip()
+                    and str(server.get("password") or "")
+                )
+                if not (had_cached or has_creds):
+                    raise
+                base, token, uid = _resolve_custom_jf_auth(server)
+                if not base:
+                    raise
+        return fn(base, token, uid), base, token, uid
+
+
 def _resolve_custom_jf_auth(server: dict[str, Any]) -> tuple[str, str, str]:
     """Return (base_url, token, user_id) for a custom Jellyfin/Emby server."""
     sid = str(server.get("id") or "")
@@ -612,8 +764,8 @@ def _resolve_custom_jf_auth(server: dict[str, Any]) -> tuple[str, str, str]:
         req = _urlrequest.Request(auth_url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
         identity = (
-            'MediaBrowser Client="RelayTV", Device="RelayTV", '
-            'DeviceId="relaytv-browse", Version="1.0"'
+            f'MediaBrowser Client="RelayTV", Device="RelayTV", '
+            f'DeviceId="{_custom_jf_device_id()}", Version="1.0"'
         )
         req.add_header("Authorization", identity)
         req.add_header("X-Emby-Authorization", identity)
@@ -1295,36 +1447,43 @@ def _fetch_server_home_buckets(
             return buckets
 
         if stype in {"jellyfin", "emby"}:
-            base, token, uid = _resolve_custom_jf_auth(server)
-            if not base:
-                return buckets
             fields = (
                 "Overview,ImageTags,BackdropImageTags,ProductionYear,PremiereDate,"
                 "RunTimeTicks,UserData,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ProviderIds"
             )
             q_fields = _urlparse.quote(fields)
-            # Fetch Resume, Recent Movies, Recent TV
-            if uid:
-                res_url = f"{base}/Users/{_urlparse.quote(uid)}/Items/Resume?Limit={limit}&Fields={q_fields}"
-                raw_res = jellyfin_receiver._extract_items(
-                    _custom_jf_get_json(res_url, token=token, timeout=4.0)
+
+            def _fetch_buckets(base: str, token: str, uid: str):
+                if uid:
+                    res_url = (
+                        f"{base}/Users/{_urlparse.quote(uid)}/Items/Resume"
+                        f"?Limit={limit}&Fields={q_fields}"
+                    )
+                    res_rows = jellyfin_receiver._extract_items(
+                        _custom_jf_get_json(res_url, token=token, timeout=4.0)
+                    )
+                else:
+                    res_rows = []
+                mov_url = (
+                    f"{base}/Items?IncludeItemTypes=Movie&Recursive=true"
+                    f"&SortBy=DateCreated&SortOrder=Descending&Limit={limit}&Fields={q_fields}"
                 )
-            else:
-                raw_res = []
-            mov_url = (
-                f"{base}/Items?IncludeItemTypes=Movie&Recursive=true"
-                f"&SortBy=DateCreated&SortOrder=Descending&Limit={limit}&Fields={q_fields}"
-            )
-            tv_url = (
-                f"{base}/Items?IncludeItemTypes=Series,Episode&Recursive=true"
-                f"&SortBy=DateCreated&SortOrder=Descending&Limit={limit}&Fields={q_fields}"
-            )
-            raw_mov = jellyfin_receiver._extract_items(
-                _custom_jf_get_json(mov_url, token=token, timeout=4.0)
-            )
-            raw_tv = jellyfin_receiver._extract_items(
-                _custom_jf_get_json(tv_url, token=token, timeout=4.0)
-            )
+                tv_url = (
+                    f"{base}/Items?IncludeItemTypes=Series,Episode&Recursive=true"
+                    f"&SortBy=DateCreated&SortOrder=Descending&Limit={limit}&Fields={q_fields}"
+                )
+                mov_rows = jellyfin_receiver._extract_items(
+                    _custom_jf_get_json(mov_url, token=token, timeout=4.0)
+                )
+                tv_rows = jellyfin_receiver._extract_items(
+                    _custom_jf_get_json(tv_url, token=token, timeout=4.0)
+                )
+                return res_rows, mov_rows, tv_rows
+
+            fetched, base, token, _uid = _call_custom_jf_with_reauth(server, _fetch_buckets)
+            if not base or fetched is None:
+                return buckets
+            raw_res, raw_mov, raw_tv = fetched
             dt = (time.perf_counter() - t0) * 1000.0
             _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
 
@@ -1738,9 +1897,6 @@ def _fetch_server_catalog_items(
             return adapted, len(adapted) if starts_with else max(total_count, len(adapted))
 
         if stype in {"jellyfin", "emby"}:
-            base, token, uid = _resolve_custom_jf_auth(server)
-            if not base:
-                return [], 0
             sort_map: dict[str, tuple[str, str]] = {
                 "added": ("DateCreated", "Descending"),
                 "title_asc": ("SortName", "Ascending"),
@@ -1753,32 +1909,44 @@ def _fetch_server_catalog_items(
                 "Overview,ImageTags,BackdropImageTags,ProductionYear,PremiereDate,"
                 "RunTimeTicks,UserData,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ProviderIds"
             )
-            rows: list[dict[str, Any]] = []
-            total = 0
-            while len(rows) < fetch_count:
-                params: dict[str, str] = {
-                    "IncludeItemTypes": "Movie" if kind == "movie" else "Series",
-                    "Recursive": "true",
-                    "SortBy": sort_by,
-                    "SortOrder": sort_order,
-                    "StartIndex": str(len(rows)),
-                    "Limit": str(min(5000, fetch_count - len(rows))),
-                    "Fields": fields,
-                }
-                if starts_with:
-                    params["NameStartsWithOrGreater"] = starts_with[0].upper()
-                q = _urlparse.urlencode(params)
-                url = (
-                    f"{base}/Users/{_urlparse.quote(uid, safe='')}/Items?{q}"
-                    if uid
-                    else f"{base}/Items?{q}"
-                )
-                payload = _custom_jf_get_json(url, token=token, timeout=5.0)
-                page_rows = jellyfin_receiver._extract_items(payload)
-                total = jellyfin_receiver._extract_total_count(payload, len(rows) + len(page_rows))
-                rows.extend(page_rows)
-                if not page_rows or len(rows) >= total:
-                    break
+
+            def _fetch_catalog_pages(base: str, token: str, uid: str):
+                collected: list[dict[str, Any]] = []
+                total_found = 0
+                while len(collected) < fetch_count:
+                    params: dict[str, str] = {
+                        "IncludeItemTypes": "Movie" if kind == "movie" else "Series",
+                        "Recursive": "true",
+                        "SortBy": sort_by,
+                        "SortOrder": sort_order,
+                        "StartIndex": str(len(collected)),
+                        "Limit": str(min(5000, fetch_count - len(collected))),
+                        "Fields": fields,
+                    }
+                    if starts_with:
+                        params["NameStartsWithOrGreater"] = starts_with[0].upper()
+                    q = _urlparse.urlencode(params)
+                    url = (
+                        f"{base}/Users/{_urlparse.quote(uid, safe='')}/Items?{q}"
+                        if uid
+                        else f"{base}/Items?{q}"
+                    )
+                    payload = _custom_jf_get_json(url, token=token, timeout=5.0)
+                    page_rows = jellyfin_receiver._extract_items(payload)
+                    total_found = jellyfin_receiver._extract_total_count(
+                        payload, len(collected) + len(page_rows)
+                    )
+                    collected.extend(page_rows)
+                    if not page_rows or len(collected) >= total_found:
+                        break
+                return collected, total_found
+
+            res_pages, base, token, _uid = _call_custom_jf_with_reauth(
+                server, _fetch_catalog_pages
+            )
+            if not base or res_pages is None:
+                return [], 0
+            rows, total = res_pages
             dt = (time.perf_counter() - t0) * 1000.0
             _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
             items = [
@@ -2252,34 +2420,39 @@ def list_unified_series_episodes(
                                 adapted["season_number"] = s_num
                             all_episodes.append(adapted)
             elif stype in {"jellyfin", "emby"}:
-                base, token, uid = _resolve_custom_jf_auth(server)
-                if not base:
-                    continue
                 fields = (
                     "Overview,ImageTags,BackdropImageTags,ProductionYear,PremiereDate,"
                     "RunTimeTicks,UserData,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,"
                     "MediaStreams,DefaultAudioStreamIndex,DefaultSubtitleStreamIndex"
                 )
-                if wanted_season is not None:
-                    rows = jellyfin_receiver._fetch_series_episodes_for_season_number(
-                        base=base,
-                        series_id=raw_sid,
-                        season_number=int(wanted_season),
-                        user_id=uid,
-                        fields=fields,
-                        timeout=5.0,
-                        token=token,
-                    )
-                else:
+
+                def _fetch_episodes(base: str, token: str, uid: str):
+                    if wanted_season is not None:
+                        return jellyfin_receiver._fetch_series_episodes_for_season_number(
+                            base=base,
+                            series_id=raw_sid,
+                            season_number=int(wanted_season),
+                            user_id=uid,
+                            fields=fields,
+                            timeout=5.0,
+                            token=token,
+                        )
                     q_f = _urlparse.quote(fields)
-                    u = f"{base}/Shows/{_urlparse.quote(raw_sid, safe='')}/Episodes?Limit=5000&Fields={q_f}"
+                    u = (
+                        f"{base}/Shows/{_urlparse.quote(raw_sid, safe='')}/Episodes"
+                        f"?Limit=5000&Fields={q_f}"
+                    )
                     if raw_seas:
                         u += f"&SeasonId={_urlparse.quote(raw_seas, safe='')}"
                     if uid:
                         u += f"&UserId={_urlparse.quote(uid, safe='')}"
-                    rows = jellyfin_receiver._extract_items(
+                    return jellyfin_receiver._extract_items(
                         _custom_jf_get_json(u, token=token, timeout=5.0)
                     )
+
+                rows, base, token, _uid = _call_custom_jf_with_reauth(server, _fetch_episodes)
+                if not base or rows is None:
+                    continue
                 for r in rows:
                     norm = jellyfin_receiver._normalize_catalog_item(r, base=base, token=token)
                     tagged = _tag_item_source(norm, server, latency_ms=lat)
@@ -2362,9 +2535,6 @@ def search_unified_catalog(
                     if isinstance(it, dict) and str(it.get("type") or "").lower() != "season"
                 ]
             if stype in {"jellyfin", "emby"}:
-                base, token, uid = _resolve_custom_jf_auth(server)
-                if not base:
-                    return []
                 params = _urlparse.urlencode(
                     {
                         "SearchTerm": q,
@@ -2374,12 +2544,18 @@ def search_unified_catalog(
                         "Fields": "Overview,ImageTags,BackdropImageTags,ProductionYear,PremiereDate,RunTimeTicks,UserData,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ProviderIds",
                     }
                 )
-                url = (
-                    f"{base}/Users/{_urlparse.quote(uid)}/Items?{params}"
-                    if uid
-                    else f"{base}/Items?{params}"
-                )
-                payload = _custom_jf_get_json(url, token=token, timeout=5.0)
+
+                def _search_jf(base: str, token: str, uid: str):
+                    url = (
+                        f"{base}/Users/{_urlparse.quote(uid)}/Items?{params}"
+                        if uid
+                        else f"{base}/Items?{params}"
+                    )
+                    return _custom_jf_get_json(url, token=token, timeout=5.0)
+
+                payload, base, token, _uid = _call_custom_jf_with_reauth(server, _search_jf)
+                if not base:
+                    return []
                 dt = (time.perf_counter() - t0) * 1000.0
                 _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
                 rows = jellyfin_receiver._extract_items(payload)
@@ -2470,22 +2646,23 @@ def get_unified_item_detail(item_id: str, *, refresh: bool = False) -> dict[str,
         pitem = {**pitem, "id": raw_id}
         tagged = _adapt_plex_item(pitem, server, latency_ms=lat)
     elif stype in {"jellyfin", "emby"}:
-        base, token, uid = _resolve_custom_jf_auth(server)
-        if not base:
-            return None
         quoted = _urlparse.quote(raw_id, safe="")
         fields = (
             "Overview,ImageTags,BackdropImageTags,ProductionYear,PremiereDate,RunTimeTicks,"
             "UserData,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,MediaStreams,"
             "MediaSources,DefaultAudioStreamIndex,DefaultSubtitleStreamIndex,ProviderIds"
         )
-        url = (
-            f"{base}/Users/{_urlparse.quote(uid, safe='')}/Items/{quoted}?Fields={fields}"
-            if uid
-            else f"{base}/Items/{quoted}?Fields={fields}"
-        )
-        payload = _custom_jf_get_json(url, token=token, timeout=5.0)
-        if not isinstance(payload, dict) or not payload:
+
+        def _fetch_detail(base: str, token: str, uid: str):
+            url = (
+                f"{base}/Users/{_urlparse.quote(uid, safe='')}/Items/{quoted}?Fields={fields}"
+                if uid
+                else f"{base}/Items/{quoted}?Fields={fields}"
+            )
+            return _custom_jf_get_json(url, token=token, timeout=5.0)
+
+        payload, base, token, _uid = _call_custom_jf_with_reauth(server, _fetch_detail)
+        if not base or not isinstance(payload, dict) or not payload:
             return None
         norm = jellyfin_receiver._normalize_catalog_item(payload, base=base, token=token)
         tagged = _tag_item_source(norm, server, latency_ms=lat)
@@ -2633,9 +2810,6 @@ def perform_unified_action(
     thumb = str(detail.get("poster") or detail.get("thumbnail") or "").strip()
 
     if stype in {"jellyfin", "emby"}:
-        base, token, _uid = _resolve_custom_jf_auth(server)
-        if not base:
-            raise ValueError("Server URL not configured")
         mid = str(version_id or "").strip()
         aidx = jellyfin_service._normalize_optional_stream_index(
             audio_id, allow_off=False, field_name="audio_id"
@@ -2671,27 +2845,53 @@ def perform_unified_action(
                     sidx = jellyfin_service._select_preferred_stream_index(
                         detail_sub_streams, sub_tags
                     )
-        stream_url = f"{base}/Videos/{_urlparse.quote(raw_id, safe='')}/stream?static=true"
-        if token:
-            stream_url += f"&api_key={_urlparse.quote(token, safe='')}"
-        stream_url = jellyfin_service.apply_media_source_param(stream_url, media_source_id=mid)
-        stream_url = jellyfin_service.apply_stream_params(
-            stream_url,
-            audio_stream_index=aidx,
-            subtitle_stream_index=sidx,
-        )
-        queue_entry = {
-            "url": stream_url,
-            "title": display_title,
-            "provider": stype,
-            "thumbnail": thumb,
-            "jellyfin_item_id": raw_id,
-            "browse_server_id": sid,
-            "browse_server_type": stype,
-            **({"jellyfin_media_source_id": mid} if mid else {}),
-            **({"jellyfin_audio_stream_index": aidx} if aidx != "" else {}),
-            **({"jellyfin_subtitle_stream_index": sidx} if sidx != "" else {}),
-        }
+        if cmd in {"play_next", "play_last"}:
+            sentinel_url = media_identity.build_jellyfin_sentinel_url(
+                raw_id,
+                server_id=sid,
+                media_source_id=mid,
+            )
+            queue_entry = {
+                "url": sentinel_url,
+                "title": display_title,
+                "provider": stype,
+                "thumbnail": thumb,
+                "jellyfin_item_id": raw_id,
+                "browse_server_id": sid,
+                "browse_server_type": stype,
+                "_jellyfin_deferred_resolve": True,
+                **({"jellyfin_media_source_id": mid} if mid else {}),
+                **({"jellyfin_audio_stream_index": aidx} if aidx != "" else {}),
+                **({"jellyfin_subtitle_stream_index": sidx} if sidx != "" else {}),
+            }
+        else:
+            settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
+            selected_jf = _resolve_custom_jf_playback_url(
+                server,
+                raw_id,
+                detail=detail,
+                media_source_id=mid,
+                audio_stream_index=aidx,
+                subtitle_stream_index=sidx,
+                settings=settings_snapshot if isinstance(settings_snapshot, dict) else {},
+            )
+            resolved_mid = str(selected_jf.get("media_source_id") or mid).strip()
+            psid = str(selected_jf.get("play_session_id") or "").strip()
+            queue_entry = {
+                "url": str(selected_jf.get("url") or ""),
+                "title": display_title,
+                "provider": stype,
+                "thumbnail": thumb,
+                "jellyfin_item_id": raw_id,
+                "browse_server_id": sid,
+                "browse_server_type": stype,
+                "jellyfin_stream_mode": str(selected_jf.get("mode") or "direct"),
+                "jellyfin_stream_reason": str(selected_jf.get("reason") or ""),
+                **({"jellyfin_media_source_id": resolved_mid} if resolved_mid else {}),
+                **({"jellyfin_play_session_id": psid} if psid else {}),
+                **({"jellyfin_audio_stream_index": aidx} if aidx != "" else {}),
+                **({"jellyfin_subtitle_stream_index": sidx} if sidx != "" else {}),
+            }
     else:
         clean_version_id = str(version_id or "").strip()
         clean_audio_id = str(audio_id or "").strip()
@@ -2726,6 +2926,8 @@ def perform_unified_action(
             "provider": "plex",
             "thumbnail": thumb,
             "plex_item_id": encode_item_id(sid, raw_id),
+            "browse_server_id": sid,
+            "browse_server_type": "plex",
             **({"plex_part_id": clean_version_id} if clean_version_id else {}),
             **({"plex_audio_id": clean_audio_id} if clean_audio_id else {}),
             **({"plex_subtitle_id": clean_subtitle_id} if clean_subtitle_id else {}),
@@ -2826,6 +3028,452 @@ def _custom_plex_stream_signature(
     return hmac.new(_CUSTOM_STREAM_SECRET, msg, hashlib.sha256).hexdigest()
 
 
+def _extract_jf_video_detail(
+    detail: dict[str, Any] | None, *, media_source_id: str = ""
+) -> dict[str, Any]:
+    if not isinstance(detail, dict):
+        return {}
+    mid = str(media_source_id or "").strip()
+    src_detail = detail
+    if mid and isinstance(detail.get("media_sources"), list):
+        matched = next(
+            (
+                s
+                for s in detail["media_sources"]
+                if isinstance(s, dict) and str(s.get("id") or "").strip() == mid
+            ),
+            None,
+        )
+        if isinstance(matched, dict) and matched.get("video_codec"):
+            src_detail = matched
+    out: dict[str, Any] = {}
+    for key in (
+        "video_codec",
+        "video_height",
+        "video_bit_depth",
+        "video_bitrate",
+        "video_profile",
+        "video_range",
+        "video_range_type",
+        "dv_profile",
+    ):
+        if key in src_detail and src_detail.get(key) is not None:
+            out[key] = src_detail.get(key)
+    return out
+
+
+def _resolve_custom_jf_playback_url(
+    server: dict[str, Any],
+    item_id: str,
+    *,
+    detail: dict[str, Any] | None = None,
+    media_source_id: str = "",
+    audio_stream_index: str = "",
+    subtitle_stream_index: str = "",
+    settings: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    iid = str(item_id or "").strip()
+    mid = str(media_source_id or "").strip()
+    aidx = str(audio_stream_index or "").strip()
+    sidx = str(subtitle_stream_index or "").strip()
+    settings_snap = settings if isinstance(settings, dict) else {}
+    mode = jellyfin_service.effective_playback_mode(settings_snap)
+    try:
+        profile = dict(video_profile.get_profile() or {})
+    except Exception:
+        profile = {}
+
+    video_meta = _extract_jf_video_detail(detail, media_source_id=mid)
+    prefer_transcode = False
+    reason = "direct_mode"
+    if mode == "transcode":
+        prefer_transcode = True
+        reason = "forced_transcode_mode"
+    elif mode == "auto":
+        if jellyfin_service.native_auto_transcode_guard_active(profile=profile):
+            prefer_transcode = True
+            reason = "native_auto_transcode"
+        elif video_meta.get("video_codec"):
+            prefer_transcode, reason = video_profile.codec_requires_transcode(
+                video_codec=video_meta.get("video_codec"),
+                video_height=video_meta.get("video_height"),
+                video_bit_depth=video_meta.get("video_bit_depth"),
+                bitrate_bps=video_meta.get("video_bitrate"),
+                video_profile_name=video_meta.get("video_profile") or "",
+                video_range=video_meta.get("video_range") or "",
+                video_range_type=video_meta.get("video_range_type") or "",
+                dv_profile=video_meta.get("dv_profile"),
+                profile=profile,
+            )
+            if not prefer_transcode and isinstance(detail, dict):
+                sub_tc, sub_reason = jellyfin_service._subtitle_requires_transcode(detail, sidx)
+                if sub_tc:
+                    prefer_transcode = True
+                    reason = sub_reason
+        else:
+            reason = "direct_ok"
+
+    if not prefer_transcode:
+        base, token, _uid = _resolve_custom_jf_auth(server)
+        if not base:
+            raise ValueError("Server URL not configured")
+        stream_url = f"{base}/Videos/{_urlparse.quote(iid, safe='')}/stream?static=true"
+        if token:
+            stream_url += f"&api_key={_urlparse.quote(token, safe='')}"
+        stream_url = jellyfin_service.apply_media_source_param(stream_url, media_source_id=mid)
+        stream_url = jellyfin_service.apply_stream_params(
+            stream_url,
+            audio_stream_index=aidx,
+            subtitle_stream_index=sidx,
+        )
+        return {
+            "url": stream_url,
+            "mode": "direct",
+            "reason": reason,
+            "media_source_id": mid,
+            "play_session_id": "",
+        }
+
+    cap_height = _safe_int(profile.get("display_cap_height")) or 0
+    target_bitrate = jellyfin_service.target_max_streaming_bitrate(
+        profile=profile, settings=settings_snap
+    )
+
+    def _post_playback_info(base: str, token: str, uid: str) -> Any:
+        endpoint = f"{base}/Items/{_urlparse.quote(iid, safe='')}/PlaybackInfo"
+        if uid:
+            endpoint += f"?UserId={_urlparse.quote(uid, safe='')}"
+        pb_body: dict[str, Any] = {
+            "UserId": uid or None,
+            "EnableDirectPlay": False,
+            "EnableDirectStream": False,
+            "EnableTranscoding": True,
+        }
+        if mid:
+            pb_body["MediaSourceId"] = mid
+        if aidx != "":
+            try:
+                pb_body["AudioStreamIndex"] = int(aidx)
+            except Exception:
+                pass
+        if sidx != "":
+            try:
+                pb_body["SubtitleStreamIndex"] = int(sidx)
+            except Exception:
+                pass
+        if cap_height > 0:
+            pb_body["MaxHeight"] = cap_height
+        if target_bitrate > 0:
+            pb_body["MaxStreamingBitrate"] = target_bitrate
+        return _custom_jf_post_json(endpoint, pb_body, token=token, timeout=5.0)
+
+    data: dict[str, Any] = {}
+    base = ""
+    token = ""
+    try:
+        raw_pb, base, token, _uid = _call_custom_jf_with_reauth(server, _post_playback_info)
+        if isinstance(raw_pb, dict):
+            data = raw_pb
+    except Exception:
+        base, token, _uid = _resolve_custom_jf_auth(server)
+    if not base:
+        raise ValueError("Server URL not configured")
+
+    media_sources = (
+        data.get("MediaSources") if isinstance(data.get("MediaSources"), list) else []
+    )
+    dict_sources = [s for s in media_sources if isinstance(s, dict)]
+    matched_src = next(
+        (
+            src
+            for src in dict_sources
+            if mid
+            and (
+                str(src.get("Id") or "").strip() == mid
+                or str(src.get("MediaSourceId") or "").strip() == mid
+            )
+        ),
+        None,
+    )
+    selected_src = (
+        matched_src
+        if matched_src is not None
+        else next((s for s in dict_sources if s.get("TranscodingUrl")), dict_sources[0] if dict_sources else {})
+    )
+    rel_url = str((selected_src or {}).get("TranscodingUrl") or "").strip()
+    if rel_url.startswith("/"):
+        rel_url = f"{base}{rel_url}"
+    out_mid = str(
+        (selected_src or {}).get("Id") or (selected_src or {}).get("MediaSourceId") or mid
+    ).strip()
+    psid = str(data.get("PlaySessionId") or "").strip() or jellyfin_service._extract_play_session_id_from_url(rel_url)
+    if not rel_url:
+        rel_url = jellyfin_service.build_item_transcode_url(
+            iid,
+            server_url=base,
+            api_key=token,
+            media_source_id=out_mid,
+            audio_stream_index=aidx,
+            subtitle_stream_index=sidx,
+            max_height=(cap_height if cap_height > 0 else None),
+            max_streaming_bitrate=target_bitrate,
+        )
+        if not psid:
+            psid = jellyfin_service._extract_play_session_id_from_url(rel_url)
+    rel_url = jellyfin_service.normalize_source_url(rel_url, server_url=base, api_key=token)
+    rel_url = jellyfin_service.apply_stream_params(
+        rel_url, audio_stream_index=aidx, subtitle_stream_index=sidx
+    )
+    rel_url = jellyfin_service.apply_media_source_param(rel_url, media_source_id=out_mid)
+    return {
+        "url": rel_url,
+        "mode": "transcode",
+        "reason": reason,
+        "media_source_id": out_mid,
+        "play_session_id": psid,
+    }
+
+
+def resolve_playback_item(
+    item: dict[str, Any],
+    *,
+    start_pos: float | None = None,
+) -> dict[str, Any]:
+    """Resolve a deferred custom-server ``jellyfin.invalid`` sentinel into a playable URL."""
+    raw_url = str(item.get("url") or "").strip()
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(raw_url) or {}
+    sid = str(item.get("browse_server_id") or parsed_sentinel.get("server_id") or "").strip()
+    raw_id = str(item.get("jellyfin_item_id") or parsed_sentinel.get("item_id") or "").strip()
+    if not raw_id:
+        if media_identity.is_sentinel_media_url(raw_url) == "jellyfin":
+            raise ValueError("Custom Jellyfin sentinel item is missing jellyfin_item_id")
+        return dict(item)
+    server = _find_server_by_id(sid)
+    stype = str((server or {}).get("type") or "").strip().lower()
+    if not server or stype not in {"jellyfin", "emby"}:
+        raise RuntimeError(f"Custom Jellyfin server {sid!r} not found")
+
+    mid = str(item.get("jellyfin_media_source_id") or parsed_sentinel.get("media_source_id") or "").strip()
+    try:
+        detail = get_unified_item_detail(encode_item_id(sid, raw_id), refresh=False) or {}
+    except Exception:
+        detail = {}
+    if not mid and isinstance(detail, dict):
+        mid = str(detail.get("media_source_id") or "").strip()
+
+    raw_audio = item.get("jellyfin_audio_stream_index")
+    raw_sub = item.get("jellyfin_subtitle_stream_index")
+    aidx = str(raw_audio).strip() if raw_audio is not None and str(raw_audio).strip() != "" else ""
+    sidx = str(raw_sub).strip() if raw_sub is not None and str(raw_sub).strip() != "" else ""
+    if (aidx == "" or sidx == "") and isinstance(detail, dict):
+        detail_audio_streams = detail.get("audio_streams")
+        detail_sub_streams = detail.get("subtitle_streams")
+        if mid and isinstance(detail.get("media_sources"), list):
+            matched_src = next(
+                (
+                    src
+                    for src in detail["media_sources"]
+                    if isinstance(src, dict) and str(src.get("id") or "").strip() == mid
+                ),
+                None,
+            )
+            if isinstance(matched_src, dict):
+                detail_audio_streams = matched_src.get("audio_streams", detail_audio_streams)
+                detail_sub_streams = matched_src.get("subtitle_streams", detail_sub_streams)
+        if aidx == "":
+            audio_tags = jellyfin_service._effective_audio_lang_list()
+            aidx = jellyfin_service._select_preferred_stream_index(
+                detail_audio_streams, audio_tags
+            )
+        if sidx == "":
+            sub_tags, sub_off = jellyfin_service._effective_sub_lang_pref()
+            if sub_off:
+                sidx = "-1"
+            elif sub_tags:
+                sidx = jellyfin_service._select_preferred_stream_index(
+                    detail_sub_streams, sub_tags
+                )
+
+    settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
+    selected = _resolve_custom_jf_playback_url(
+        server,
+        raw_id,
+        detail=detail if isinstance(detail, dict) else None,
+        media_source_id=mid,
+        audio_stream_index=aidx,
+        subtitle_stream_index=sidx,
+        settings=settings_snapshot if isinstance(settings_snapshot, dict) else {},
+    )
+    resolved_url = str(selected.get("url") or "").strip()
+    if not resolved_url or media_identity.is_sentinel_media_url(resolved_url) == "jellyfin":
+        raise RuntimeError("Custom Jellyfin playback resolution did not produce a stream URL")
+
+    out = dict(item)
+    out.pop("_jellyfin_deferred_resolve", None)
+    out["url"] = resolved_url
+    out["provider"] = stype
+    out["jellyfin_item_id"] = raw_id
+    out["browse_server_id"] = sid
+    out["browse_server_type"] = stype
+    out["jellyfin_stream_mode"] = str(selected.get("mode") or "direct")
+    out["jellyfin_stream_reason"] = str(selected.get("reason") or "")
+    final_mid = str(selected.get("media_source_id") or mid).strip()
+    if final_mid:
+        out["jellyfin_media_source_id"] = final_mid
+    psid = str(selected.get("play_session_id") or "").strip()
+    if psid:
+        out["jellyfin_play_session_id"] = psid
+    if aidx != "":
+        out["jellyfin_audio_stream_index"] = aidx
+    if sidx != "":
+        out["jellyfin_subtitle_stream_index"] = sidx
+    current_title = str(out.get("title") or "").strip()
+    if (
+        (not current_title or current_title == raw_url or current_title.startswith("Jellyfin item "))
+        and isinstance(detail, dict)
+        and detail.get("title")
+    ):
+        d_title = str(detail.get("title") or "").strip()
+        d_sub = str(detail.get("subtitle") or "").strip()
+        out["title"] = f"{d_title} — {d_sub}" if d_sub and detail.get("type") == "episode" else d_title
+    if not out.get("thumbnail") and isinstance(detail, dict):
+        d_thumb = str(detail.get("poster") or detail.get("thumbnail") or "").strip()
+        if d_thumb:
+            out["thumbnail"] = d_thumb
+            try:
+                attach_local_thumbnail(out)
+            except Exception:
+                pass
+    if start_pos is None and out.get("resume_pos") is None and isinstance(detail, dict):
+        if detail.get("resume_pos") is not None:
+            try:
+                out["resume_pos"] = float(detail["resume_pos"])
+            except Exception:
+                pass
+    return out
+
+
+_CUSTOM_JF_EVENT_PATHS = {
+    "start": "/Sessions/Playing",
+    "progress": "/Sessions/Playing/Progress",
+    "stopped": "/Sessions/Playing/Stopped",
+}
+
+CUSTOM_JF_PROGRESS_INTERVAL_SEC = 10.0
+_CUSTOM_JF_PROGRESS_LOCK = threading.Lock()
+_CUSTOM_JF_PROGRESS_STOP: threading.Event | None = None
+_CUSTOM_JF_PROGRESS_THREAD: threading.Thread | None = None
+
+
+def ensure_custom_jf_progress_ticker(interval_sec: float | None = None) -> None:
+    """Start the demand-driven periodic progress thread while custom Jellyfin playback is active."""
+    global _CUSTOM_JF_PROGRESS_STOP, _CUSTOM_JF_PROGRESS_THREAD
+    with _CUSTOM_JF_PROGRESS_LOCK:
+        if _CUSTOM_JF_PROGRESS_THREAD is not None and _CUSTOM_JF_PROGRESS_THREAD.is_alive():
+            return
+        stop_ev = threading.Event()
+        wait_sec = max(
+            0.05,
+            float(CUSTOM_JF_PROGRESS_INTERVAL_SEC if interval_sec is None else interval_sec),
+        )
+
+        def _worker() -> None:
+            global _CUSTOM_JF_PROGRESS_STOP, _CUSTOM_JF_PROGRESS_THREAD
+            try:
+                while not stop_ev.wait(wait_sec):
+                    try:
+                        res = report_active_custom_jf_progress()
+                    except Exception:
+                        res = None
+                    if not isinstance(res, dict) or not res.get("handled"):
+                        break
+            finally:
+                with _CUSTOM_JF_PROGRESS_LOCK:
+                    if _CUSTOM_JF_PROGRESS_THREAD is threading.current_thread():
+                        _CUSTOM_JF_PROGRESS_THREAD = None
+                        _CUSTOM_JF_PROGRESS_STOP = None
+
+        thread = threading.Thread(
+            target=_worker,
+            daemon=True,
+            name="relaytv-custom-jf-progress",
+        )
+        _CUSTOM_JF_PROGRESS_STOP = stop_ev
+        _CUSTOM_JF_PROGRESS_THREAD = thread
+        thread.start()
+
+
+def stop_background_workers(timeout: float = 1.0) -> None:
+    """Stop custom-server background ticker threads cleanly (shutdown / test isolation)."""
+    global _CUSTOM_JF_PROGRESS_STOP, _CUSTOM_JF_PROGRESS_THREAD
+    with _CUSTOM_JF_PROGRESS_LOCK:
+        stop_ev = _CUSTOM_JF_PROGRESS_STOP
+        thread = _CUSTOM_JF_PROGRESS_THREAD
+        _CUSTOM_JF_PROGRESS_STOP = None
+        _CUSTOM_JF_PROGRESS_THREAD = None
+        if stop_ev is not None:
+            stop_ev.set()
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=max(0.05, float(timeout)))
+
+
+def report_custom_jellyfin_playback_event(
+    now: dict[str, Any] | None,
+    event: str,
+    payload: dict[str, Any] | None = None,
+) -> bool:
+    """Report playback start/progress/stopped back to a custom Jellyfin/Emby server."""
+    if not isinstance(now, dict) or not isinstance(payload, dict) or not payload:
+        return False
+    event_norm = str(event or "").strip().lower()
+    epath = _CUSTOM_JF_EVENT_PATHS.get(event_norm)
+    if not epath:
+        return False
+    if event_norm == "stopped":
+        with _CUSTOM_JF_PROGRESS_LOCK:
+            if _CUSTOM_JF_PROGRESS_STOP is not None:
+                _CUSTOM_JF_PROGRESS_STOP.set()
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(now.get("url")) or {}
+    sid = str(now.get("browse_server_id") or parsed_sentinel.get("server_id") or "").strip()
+    if not sid or sid in {"jf_primary", "plex_primary", "external"}:
+        return False
+    server = _find_server_by_id(sid)
+    if (
+        not server
+        or not server.get("enabled", True)
+        or str(server.get("type") or "").strip().lower() not in {"jellyfin", "emby"}
+    ):
+        return False
+    try:
+        def _send(base: str, token: str, _uid: str) -> Any:
+            return _custom_jf_post_json(f"{base}{epath}", payload, token=token, timeout=3.0)
+
+        _call_custom_jf_with_reauth(server, _send)
+        if event_norm == "start":
+            ensure_custom_jf_progress_ticker()
+        return True
+    except Exception as exc:
+        logger.debug("custom_jf_report_failed server=%s event=%s err=%s", sid, event, exc)
+        return False
+
+
+def report_active_custom_jf_progress() -> dict[str, object]:
+    """Report periodic progress for active custom Jellyfin/Emby playback if applicable."""
+    with state.SESSION_LOCK:
+        now = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+    if not now or not jellyfin_service._is_custom_jellyfin_item(now):
+        return {"handled": False}
+    payload = jellyfin_service._build_progress_payload_for_now(now)
+    if not isinstance(payload, dict) or not payload:
+        return {"handled": True, "ok": False, "reason": "not_playing"}
+    ok = report_custom_jellyfin_playback_event(now, "progress", payload)
+    return {
+        "handled": True,
+        "ok": ok,
+        "custom_server_id": str(now.get("browse_server_id") or ""),
+    }
+
+
 def _select_custom_plex_version_entry(
     server_id: str,
     versions: list[dict[str, Any]],
@@ -2890,7 +3538,11 @@ def _select_custom_plex_raw_part(
     raise PlexError("plex_media_unavailable", "Requested Plex media version not found", status_code=404)
 
 
-def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
+def resolve_custom_plex_playback_item(
+    item: dict[str, Any],
+    *,
+    start_pos: float | None = None,
+) -> dict[str, Any]:
     server, path = _custom_plex_item_source(str(item.get("plex_item_id") or ""))
     sid = str(server["id"])
     client = _custom_plex_client(server)
@@ -2906,13 +3558,18 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
 
     audio_id = str(item.get("plex_audio_id") or "").strip()
     subtitle_id = str(item.get("plex_subtitle_id") or "").strip()
-    stream_select_query: dict[str, object] = {}
-    selected_audio_lang = ""
-    selected_sub_lang = ""
+    selected_audio_lang = str(item.get("audio_language") or "").strip()
+    selected_sub_lang = str(item.get("subtitle_language") or "").strip()
     streams = part.get("Stream") if isinstance(part.get("Stream"), list) else []
     settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
     if not isinstance(settings_snapshot, dict):
         settings_snapshot = {}
+
+    matched_audio: dict[str, Any] | None = None
+    matched_sub: dict[str, Any] | None = None
+    eff_audio_id = ""
+    eff_sub_id = ""
+
     if audio_id:
         matched_audio = next(
             (
@@ -2930,10 +3587,8 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
                 "The selected Plex audio track is unavailable",
                 status_code=409,
             )
-        stream_select_query["audioStreamID"] = audio_id
-        selected_audio_lang = str(
-            matched_audio.get("languageCode") or matched_audio.get("language") or ""
-        ).strip()
+        eff_audio_id = audio_id
+        selected_audio_lang = plex_service.PlexCatalogService._stream_language_label(matched_audio)
     else:
         audio_tags, _ = config.parse_media_lang_priority(
             settings_snapshot.get("audio_lang"), allow_off=False
@@ -2942,15 +3597,16 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
             part, audio_tags, stream_type=2
         )
         if matched_audio is not None:
-            selected_audio_lang = str(
-                matched_audio.get("languageCode")
-                or matched_audio.get("languageTag")
-                or matched_audio.get("language")
-                or ""
-            ).strip()
+            selected_audio_lang = plex_service.PlexCatalogService._stream_language_label(
+                matched_audio
+            )
+            if not plex_service.PlexCatalogService._is_default_stream(
+                part, matched_audio, stream_type=2
+            ):
+                eff_audio_id = str(matched_audio.get("id") or "").strip()
+
     if subtitle_id:
         if subtitle_id in {"-1", "0", "off"}:
-            stream_select_query["subtitleStreamID"] = 0
             selected_sub_lang = "off"
         else:
             matched_sub = next(
@@ -2969,10 +3625,8 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
                     "The selected Plex subtitle track is unavailable",
                     status_code=409,
                 )
-            stream_select_query["subtitleStreamID"] = subtitle_id
-            selected_sub_lang = str(
-                matched_sub.get("languageCode") or matched_sub.get("language") or ""
-            ).strip()
+            eff_sub_id = subtitle_id
+            selected_sub_lang = plex_service.PlexCatalogService._stream_language_label(matched_sub)
     else:
         sub_tags, sub_off = config.parse_media_lang_priority(
             settings_snapshot.get("sub_lang"), allow_off=True
@@ -2984,33 +3638,130 @@ def resolve_custom_plex_playback_item(item: dict[str, Any]) -> dict[str, Any]:
                 part, sub_tags, stream_type=3
             )
             if matched_sub is not None:
-                selected_sub_lang = str(
-                    matched_sub.get("languageCode")
-                    or matched_sub.get("languageTag")
-                    or matched_sub.get("language")
-                    or ""
-                ).strip()
-    part_num_id = str(part.get("id") or "").strip()
-    if stream_select_query and re.fullmatch(r"\d+", part_num_id):
+                selected_sub_lang = plex_service.PlexCatalogService._stream_language_label(
+                    matched_sub
+                )
+                eff_sub_id = str(matched_sub.get("id") or "").strip()
+
+    configured_mode = str(settings_snapshot.get("plex_playback_mode") or "auto").strip().lower()
+    playback_mode = (
+        configured_mode if configured_mode in plex_service.PLEX_PLAYBACK_MODES else "auto"
+    )
+    max_bitrate = _safe_int(settings_snapshot.get("plex_max_bitrate")) or 0
+    if max_bitrate not in {4000, 8000, 12000, 20000}:
+        max_bitrate = 0
+
+    profile_requires_transcode = (
+        playback_mode == "auto"
+        and plex_service.PlexCatalogService._profile_requires_transcode(media, part)
+    )
+    needs_transcode = playback_mode == "transcode" or profile_requires_transcode
+
+    stream_mode = "direct"
+    signed_target_path = part_path
+    transcode_session_id = ""
+    if needs_transcode:
+        media_list = records[0].get("Media") if isinstance(records[0].get("Media"), list) else []
+        media_index = 0
+        part_index = 0
+        for mi, m_entry in enumerate(media_list):
+            if m_entry is media or (
+                isinstance(m_entry, dict) and str(m_entry.get("id") or "") == str(media.get("id") or "")
+            ):
+                media_index = mi
+                p_list = m_entry.get("Part") if isinstance(m_entry.get("Part"), list) else []
+                for pi, p_entry in enumerate(p_list):
+                    if p_entry is part or (
+                        isinstance(p_entry, dict) and str(p_entry.get("key") or "") == str(part.get("key") or "")
+                    ):
+                        part_index = pi
+                        break
+                break
+        item_key = plex_service._safe_upstream_path(records[0].get("key") or path) or path
+        session_id = str(uuid.uuid4())
+        decision_query = plex_service.catalog_service._transcode_query(
+            item_key,
+            media_index=media_index,
+            part_index=part_index,
+            session_id=session_id,
+            start_pos=start_pos,
+            direct_play=False,
+            media=media,
+            max_bitrate=max_bitrate,
+            audio_stream_id=eff_audio_id,
+            subtitle_stream_id=eff_sub_id,
+        )
         try:
-            client.request_no_content(
-                "PUT",
-                f"/library/parts/{part_num_id}",
-                query={"allParts": 1, **stream_select_query},
+            decision_payload = client.get(
+                plex_service.TRANSCODE_DECISION_PATH, query=decision_query
             )
+            mc = (
+                decision_payload.get("MediaContainer")
+                if isinstance(decision_payload, dict)
+                and isinstance(decision_payload.get("MediaContainer"), dict)
+                else {}
+            )
+            dec_recs = mc.get("Metadata") or mc.get("Video") or []
+            dec_media = (
+                dec_recs[0].get("Media")
+                if isinstance(dec_recs, list) and dec_recs and isinstance(dec_recs[0], dict)
+                else []
+            )
+            dec_parts = (
+                dec_media[0].get("Part")
+                if isinstance(dec_media, list) and dec_media and isinstance(dec_media[0], dict)
+                else []
+            )
+            stream_decisions = {
+                str(s.get("decision") or "").lower()
+                for s in (
+                    dec_parts[0].get("Stream")
+                    if isinstance(dec_parts, list) and dec_parts and isinstance(dec_parts[0], dict)
+                    else []
+                )
+                if isinstance(s, dict) and _safe_int(s.get("streamType")) in {1, 2}
+            }
+            stream_mode = (
+                "remux" if stream_decisions and stream_decisions <= {"copy"} else "transcode"
+            )
+            signed_target_path = (
+                f"{plex_service.TRANSCODE_START_PATH}?{_urlparse.urlencode(decision_query)}"
+            )
+            transcode_session_id = session_id
+        except PlexError:
+            if playback_mode == "transcode":
+                raise
         except Exception:
-            pass
+            if playback_mode == "transcode":
+                raise PlexError(
+                    "plex_media_incompatible",
+                    "Plex could not prepare this item for transcode playback",
+                    status_code=502,
+                ) from None
+
+    if transcode_session_id:
+        with _CUSTOM_PLEX_TRANSCODE_LOCK:
+            _sweep_unopened_custom_plex_transcodes_locked(time.time())
+            _CUSTOM_PLEX_TRANSCODE_SESSIONS[(sid, transcode_session_id)] = (
+                _CustomPlexTranscodeEntry(
+                    server_id=sid,
+                    session_id=transcode_session_id,
+                    created_at=time.time(),
+                )
+            )
 
     exp = int(time.time()) + CUSTOM_STREAM_TTL_SEC
-    sig = _custom_plex_stream_signature(server, part_path, exp)
+    sig = _custom_plex_stream_signature(server, signed_target_path, exp)
     url = (
         f"http://127.0.0.1:{config.server_port()}/browse/stream/{_urlparse.quote(sid, safe='')}"
-        f"?path={_urlparse.quote(part_path, safe='')}&exp={exp}&sig={sig}"
+        f"?path={_urlparse.quote(signed_target_path, safe='')}&exp={exp}&sig={sig}"
     )
     resolved: dict[str, Any] = {
         **item,
         "url": url,
-        "plex_stream_mode": "direct",
+        "browse_server_id": sid,
+        "browse_server_type": "plex",
+        "plex_stream_mode": stream_mode,
         "plex_container": str(media.get("container") or part.get("container") or ""),
         "plex_video_codec": str(media.get("videoCodec") or ""),
         "plex_audio_codec": str(media.get("audioCodec") or ""),
@@ -3161,6 +3912,100 @@ def fetch_custom_plex_artwork(server_id: str, path: str) -> PlexBinaryResponse:
     return PlexBinaryResponse(body=artwork.body, content_type=media_type)
 
 
+CUSTOM_PLEX_TRANSCODE_UNOPENED_TTL_SEC = 300.0
+_CUSTOM_PLEX_TRANSCODE_UUID_RE = re.compile(r"[0-9a-fA-F-]{36}")
+
+
+@dataclass
+class _CustomPlexTranscodeEntry:
+    server_id: str
+    session_id: str
+    created_at: float
+    opened: bool = False
+
+
+_CUSTOM_PLEX_TRANSCODE_LOCK = threading.RLock()
+_CUSTOM_PLEX_TRANSCODE_SESSIONS: dict[tuple[str, str], _CustomPlexTranscodeEntry] = {}
+
+
+def _sweep_unopened_custom_plex_transcodes_locked(now: float) -> list[tuple[str, str]]:
+    stale = [
+        key
+        for key, entry in _CUSTOM_PLEX_TRANSCODE_SESSIONS.items()
+        if not entry.opened and (now - entry.created_at) > CUSTOM_PLEX_TRANSCODE_UNOPENED_TTL_SEC
+    ]
+    for key in stale:
+        _CUSTOM_PLEX_TRANSCODE_SESSIONS.pop(key, None)
+    return stale
+
+
+def _stop_custom_plex_transcode_session(server_id: str, session_id: str) -> bool:
+    sid = str(server_id or "").strip()
+    clean_sess = str(session_id or "").strip()
+    if not sid or not clean_sess:
+        return False
+    with _CUSTOM_PLEX_TRANSCODE_LOCK:
+        entry = _CUSTOM_PLEX_TRANSCODE_SESSIONS.pop((sid, clean_sess), None)
+    if entry is None:
+        return False
+    server = _find_server_by_id(sid)
+    if not server or str(server.get("type") or "").strip().lower() != "plex":
+        return True
+    try:
+        client = _custom_plex_client(server)
+        client.request_no_content(
+            "GET",
+            plex_service.TRANSCODE_STOP_PATH,
+            query={"session": clean_sess},
+        )
+    except Exception:
+        pass
+    return True
+
+
+def stop_custom_plex_transcode_stream(value: object) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    parsed = _urlparse.urlsplit(raw)
+    if not parsed.path.startswith("/browse/stream/"):
+        return False
+    sid = _urlparse.unquote(parsed.path[len("/browse/stream/") :].split("/", 1)[0]).strip()
+    if not sid:
+        return False
+    outer_q = _urlparse.parse_qs(parsed.query, keep_blank_values=True)
+    inner_path = str((outer_q.get("path") or [""])[0] or "").strip()
+    if not inner_path:
+        return False
+    inner_parts = _urlparse.urlsplit(inner_path)
+    if inner_parts.path != plex_service.TRANSCODE_START_PATH:
+        return False
+    inner_q = _urlparse.parse_qs(inner_parts.query, keep_blank_values=True)
+    session_id = str((inner_q.get("session") or [""])[0] or "").strip()
+    if not session_id:
+        return False
+    return _stop_custom_plex_transcode_session(sid, session_id)
+
+
+def stop_all_custom_plex_transcodes() -> int:
+    with _CUSTOM_PLEX_TRANSCODE_LOCK:
+        entries = list(_CUSTOM_PLEX_TRANSCODE_SESSIONS.values())
+        _CUSTOM_PLEX_TRANSCODE_SESSIONS.clear()
+    for entry in entries:
+        server = _find_server_by_id(entry.server_id)
+        if not server or str(server.get("type") or "").strip().lower() != "plex":
+            continue
+        try:
+            _custom_plex_client(server).request_no_content(
+                "GET",
+                plex_service.TRANSCODE_STOP_PATH,
+                query={"session": entry.session_id},
+            )
+        except Exception:
+            pass
+    return len(entries)
+
+
 def open_custom_plex_stream(
     server_id: str,
     path: str,
@@ -3172,16 +4017,28 @@ def open_custom_plex_stream(
     server = _find_server_by_id(server_id)
     if not server or str(server.get("type") or "").lower() != "plex":
         raise PlexError("plex_not_found", "Plex server not found", status_code=404)
+    sid = str(server.get("id") or server_id).strip()
     parts = url_boundary.parse_url(path)
     safe_path = plex_service._safe_upstream_path(path)
+    is_direct_part = bool(
+        safe_path
+        and parts is not None
+        and not parts.query
+        and safe_path.startswith("/library/parts/")
+    )
+    is_transcode_stream = bool(
+        safe_path
+        and parts is not None
+        and bool(parts.query)
+        and parts.path == plex_service.TRANSCODE_START_PATH
+    )
     if (
         parts is None
         or parts.scheme
         or parts.raw_netloc
-        or parts.query
         or parts.fragment
         or not safe_path
-        or not safe_path.startswith("/library/parts/")
+        or not (is_direct_part or is_transcode_stream)
     ):
         raise PlexError("plex_invalid_reference", "Invalid stream path", status_code=400)
     exp_int = _safe_int(exp)
@@ -3198,4 +4055,35 @@ def open_custom_plex_stream(
     if not hmac.compare_digest(sig_clean, expected_sig):
         raise PlexError("plex_stream_forbidden", "Invalid stream signature", status_code=403)
     client = _custom_plex_client(server)
+    if is_transcode_stream:
+        transcode_query = dict(_urlparse.parse_qsl(parts.query, keep_blank_values=True))
+        session_id = str(transcode_query.get("session") or "").strip()
+        if not _CUSTOM_PLEX_TRANSCODE_UUID_RE.fullmatch(session_id):
+            raise PlexError("plex_invalid_reference", "Invalid transcode session", status_code=400)
+        with _CUSTOM_PLEX_TRANSCODE_LOCK:
+            key = (sid, session_id)
+            registered = _CUSTOM_PLEX_TRANSCODE_SESSIONS.get(key)
+            if registered is None:
+                raise PlexError(
+                    "plex_stream_expired",
+                    "The Plex transcoded stream has expired",
+                    status_code=404,
+                )
+            if registered.opened:
+                raise PlexError(
+                    "plex_stream_expired",
+                    "The Plex transcoded stream has already been opened",
+                    status_code=404,
+                )
+            registered.opened = True
+        try:
+            return client.open_stream(
+                parts.path,
+                query=transcode_query,
+                on_close=lambda: _stop_custom_plex_transcode_session(sid, session_id),
+                allow_incomplete_read=True,
+            )
+        except Exception:
+            _stop_custom_plex_transcode_session(sid, session_id)
+            raise
     return client.open_stream(safe_path, range_header=range_header)

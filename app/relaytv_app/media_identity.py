@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote, unquote
 
 from . import url_boundary
 
@@ -35,6 +35,7 @@ IPTV_SENTINEL_HOST = "iptv.invalid"
 PLEX_SENTINEL_HOST = "plex.invalid"
 JELLYFIN_SENTINEL_HOST = "jellyfin.invalid"
 PLEX_SENTINEL_URL = f"https://{PLEX_SENTINEL_HOST}/item"
+JELLYFIN_SENTINEL_URL = f"https://{JELLYFIN_SENTINEL_HOST}/item"
 
 _UPLOAD_URL_PREFIX = "/media/uploads/"
 
@@ -461,6 +462,64 @@ def build_iptv_sentinel_url(source_id: str, channel_id: str) -> str:
 def build_plex_sentinel_url() -> str:
     """Build the durable placeholder URL for a Plex catalog item."""
     return PLEX_SENTINEL_URL
+
+
+def build_jellyfin_sentinel_url(
+    item_id: object = "",
+    *,
+    server_id: object = "",
+    media_source_id: object = "",
+) -> str:
+    """Build the credential-free persistence sentinel URL for a Jellyfin/Emby item."""
+    iid = str(item_id or "").strip()
+    sid = str(server_id or "").strip()
+    msid = str(media_source_id or "").strip()
+    if not iid:
+        return JELLYFIN_SENTINEL_URL
+    encoded_iid = quote(iid, safe="")
+    if sid and sid.lower() != "item":
+        base = f"https://{JELLYFIN_SENTINEL_HOST}/{quote(sid, safe='')}/{encoded_iid}"
+    else:
+        base = f"{JELLYFIN_SENTINEL_URL}/{encoded_iid}"
+    if msid:
+        return f"{base}?mediaSourceId={quote(msid, safe='')}"
+    return base
+
+
+def parse_jellyfin_sentinel_url(url: object) -> dict[str, str] | None:
+    """Parse a ``jellyfin.invalid`` sentinel URL into ``item_id``, ``server_id``, and ``media_source_id``."""
+    if is_sentinel_media_url(url) != "jellyfin":
+        return None
+    parsed = url_boundary.parse_url(url)
+    if parsed is None:
+        return None
+    segments = [unquote(seg) for seg in parsed.path.split("/") if seg]
+    server_id = ""
+    item_id = ""
+    if len(segments) >= 2:
+        first, second = segments[0], segments[1]
+        if first.lower() == "item":
+            item_id = second
+        else:
+            server_id = first
+            item_id = second
+    elif len(segments) == 1 and segments[0].lower() != "item":
+        item_id = segments[0]
+    media_source_id = ""
+    if parsed.query:
+        try:
+            q = parse_qs(parsed.query)
+        except Exception:
+            q = {}
+        for key, vals in q.items():
+            if key.lower() == "mediasourceid" and vals and str(vals[0] or "").strip():
+                media_source_id = str(vals[0]).strip()
+                break
+    return {
+        "item_id": item_id.strip(),
+        "server_id": server_id.strip(),
+        "media_source_id": media_source_id,
+    }
 
 
 def _default_is_upload_url(url: object) -> bool:
