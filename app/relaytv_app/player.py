@@ -2356,6 +2356,16 @@ def _qt_shell_runtime_snapshot(*, max_age_sec: float = 3.0) -> dict[str, Any] | 
     return data
 
 
+_QT_SHELL_FD_DIAG_LOCK = threading.Lock()
+_QT_SHELL_FD_DIAG_TTL_SEC = 5.0
+_QT_SHELL_FD_DIAG_CACHE: dict[tuple[int, int, int, int, int], tuple[float, dict[str, Any]]] = {}
+
+
+def _reset_qt_shell_fd_diagnostics_cache() -> None:
+    with _QT_SHELL_FD_DIAG_LOCK:
+        _QT_SHELL_FD_DIAG_CACHE.clear()
+
+
 def _qt_shell_fd_diagnostics(pid: object) -> dict[str, Any]:
     try:
         pid_val = int(pid or 0)
@@ -2388,8 +2398,18 @@ def _qt_shell_fd_diagnostics(pid: object) -> dict[str, Any]:
     }
     if pid_val <= 1:
         return out
+    listdir_fn = os.listdir
+    cache_key = (pid_val, id(listdir_fn), fd_limit, warn_threshold, critical_threshold)
+    now_mono = time.monotonic()
+    with _QT_SHELL_FD_DIAG_LOCK:
+        cached = _QT_SHELL_FD_DIAG_CACHE.get(cache_key)
+        if cached is not None:
+            cached_mono, cached_out = cached
+            age = now_mono - cached_mono
+            if 0.0 <= age < _QT_SHELL_FD_DIAG_TTL_SEC:
+                return dict(cached_out)
     try:
-        fd_count = len(os.listdir(f"/proc/{pid_val}/fd"))
+        fd_count = len(listdir_fn(f"/proc/{pid_val}/fd"))
     except Exception:
         return out
     out["qt_shell_fd_count"] = fd_count
@@ -2406,6 +2426,13 @@ def _qt_shell_fd_diagnostics(pid: object) -> dict[str, Any]:
         out["qt_shell_fd_warning_level"] = "warn"
     else:
         out["qt_shell_fd_warning_level"] = "ok"
+    store_mono = time.monotonic()
+    with _QT_SHELL_FD_DIAG_LOCK:
+        if len(_QT_SHELL_FD_DIAG_CACHE) >= 8:
+            for k, (ts, _) in list(_QT_SHELL_FD_DIAG_CACHE.items()):
+                if (store_mono - ts) >= _QT_SHELL_FD_DIAG_TTL_SEC or k[0] != pid_val:
+                    _QT_SHELL_FD_DIAG_CACHE.pop(k, None)
+        _QT_SHELL_FD_DIAG_CACHE[cache_key] = (store_mono, dict(out))
     return out
 
 
@@ -8720,13 +8747,31 @@ def _playback_runtime_idle_or_ended() -> bool:
     return True
 
 
-def _autoplay_next_worker():
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _worker_wait(stop_event: threading.Event, interval: float) -> bool:
+    """Wait up to ``interval`` seconds, waking early when ``stop_event`` is set.
+
+    Preserves tests that monkeypatch ``player.time.sleep`` to step worker loops.
+    """
+    if stop_event.is_set():
+        return True
+    if time.sleep is not _REAL_TIME_SLEEP:
+        time.sleep(interval)
+        return stop_event.is_set()
+    return stop_event.wait(interval)
+
+
+def _autoplay_next_worker(stop_event: threading.Event | None = None):
     """
     Background thread: when mpv ends and queue has items, play next.
     """
     global _SESSION_RESTORE_ATTEMPTED
-    while True:
-        time.sleep(0.25)
+    ev = stop_event if stop_event is not None else threading.Event()
+    while not ev.is_set():
+        if _worker_wait(ev, 0.25):
+            break
         if not _SESSION_RESTORE_ATTEMPTED:
             if _startup_session_restore_waiting_for_qt_runtime():
                 continue
@@ -8751,13 +8796,21 @@ def _autoplay_next_worker():
 
 _AUTOPLAY_THREAD_STARTED = False
 _AUTOPLAY_THREAD_LOCK = threading.Lock()
+_AUTOPLAY_THREAD: threading.Thread | None = None
+_AUTOPLAY_STOP_EVENT: threading.Event | None = None
 _SESSION_TRACKER_THREAD_STARTED = False
 _SESSION_TRACKER_THREAD_LOCK = threading.Lock()
+_SESSION_TRACKER_THREAD: threading.Thread | None = None
+_SESSION_TRACKER_STOP_EVENT: threading.Event | None = None
 _QT_AUDIO_WATCHDOG_THREAD_STARTED = False
 _QT_AUDIO_WATCHDOG_THREAD_LOCK = threading.Lock()
+_QT_AUDIO_WATCHDOG_THREAD: threading.Thread | None = None
+_QT_AUDIO_WATCHDOG_STOP_EVENT: threading.Event | None = None
 _QT_AUDIO_RECOVERY_LAST_TS = 0.0
 _QT_SHELL_SUPERVISOR_THREAD_STARTED = False
 _QT_SHELL_SUPERVISOR_THREAD_LOCK = threading.Lock()
+_QT_SHELL_SUPERVISOR_THREAD: threading.Thread | None = None
+_QT_SHELL_SUPERVISOR_STOP_EVENT: threading.Event | None = None
 _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC = 0.0
 _QT_SHELL_DISPLAY_READY_MONOTONIC = 0.0
 _QT_SHELL_DISPLAY_READY_WALL = 0.0
@@ -9511,10 +9564,12 @@ def _session_tracker_tick() -> None:
     _prime_mpv_up_next_from_queue()
 
 
-def _session_tracker_worker() -> None:
+def _session_tracker_worker(stop_event: threading.Event | None = None) -> None:
     """Continuously persist playback position/state so reboots can resume accurately."""
-    while True:
-        time.sleep(2)
+    ev = stop_event if stop_event is not None else threading.Event()
+    while not ev.is_set():
+        if _worker_wait(ev, 2.0):
+            break
         try:
             _session_tracker_tick()
         except Exception:
@@ -10046,13 +10101,15 @@ def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
     return False
 
 
-def _qt_shell_supervisor_worker() -> None:
-    while True:
+def _qt_shell_supervisor_worker(stop_event: threading.Event | None = None) -> None:
+    ev = stop_event if stop_event is not None else threading.Event()
+    while not ev.is_set():
         try:
             interval = max(0.5, float(os.getenv("RELAYTV_QT_SHELL_SUPERVISOR_INTERVAL", "3.0")))
         except Exception:
             interval = 3.0
-        time.sleep(interval)
+        if _worker_wait(ev, interval):
+            break
         try:
             _qt_shell_supervisor_tick()
         except Exception as exc:
@@ -10087,13 +10144,15 @@ def _qt_audio_watchdog_tick(now_ts: float | None = None) -> bool:
     return True
 
 
-def _qt_audio_watchdog_worker() -> None:
-    while True:
+def _qt_audio_watchdog_worker(stop_event: threading.Event | None = None) -> None:
+    ev = stop_event if stop_event is not None else threading.Event()
+    while not ev.is_set():
         try:
             interval = max(0.25, float(os.getenv("RELAYTV_QT_AUDIO_WATCHDOG_INTERVAL", "2.0")))
         except Exception:
             interval = 2.0
-        time.sleep(interval)
+        if _worker_wait(ev, interval):
+            break
         try:
             _qt_audio_watchdog_tick()
         except Exception:
@@ -10101,51 +10160,152 @@ def _qt_audio_watchdog_worker() -> None:
 
 
 def start_qt_audio_watchdog_worker() -> None:
-    global _QT_AUDIO_WATCHDOG_THREAD_STARTED
+    global _QT_AUDIO_WATCHDOG_THREAD_STARTED, _QT_AUDIO_WATCHDOG_THREAD, _QT_AUDIO_WATCHDOG_STOP_EVENT
     with _QT_AUDIO_WATCHDOG_THREAD_LOCK:
         if _QT_AUDIO_WATCHDOG_THREAD_STARTED:
             return
-        threading.Thread(target=_qt_audio_watchdog_worker, daemon=True).start()
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=_qt_audio_watchdog_worker,
+            args=(stop_ev,),
+            name="relaytv-qt-audio-watchdog",
+            daemon=True,
+        )
+        _QT_AUDIO_WATCHDOG_STOP_EVENT = stop_ev
+        _QT_AUDIO_WATCHDOG_THREAD = thread
         _QT_AUDIO_WATCHDOG_THREAD_STARTED = True
+        thread.start()
 
 
 def start_qt_shell_supervisor_worker() -> None:
-    global _QT_SHELL_SUPERVISOR_THREAD_STARTED
+    global _QT_SHELL_SUPERVISOR_THREAD_STARTED, _QT_SHELL_SUPERVISOR_THREAD, _QT_SHELL_SUPERVISOR_STOP_EVENT
     with _QT_SHELL_SUPERVISOR_THREAD_LOCK:
         if _QT_SHELL_SUPERVISOR_THREAD_STARTED:
             return
-        threading.Thread(target=_qt_shell_supervisor_worker, daemon=True).start()
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=_qt_shell_supervisor_worker,
+            args=(stop_ev,),
+            name="relaytv-qt-shell-supervisor",
+            daemon=True,
+        )
+        _QT_SHELL_SUPERVISOR_STOP_EVENT = stop_ev
+        _QT_SHELL_SUPERVISOR_THREAD = thread
         _QT_SHELL_SUPERVISOR_THREAD_STARTED = True
         _qt_shell_supervisor_set(running=True)
+        thread.start()
 
 
 def start_autoplay_worker() -> None:
-    global _AUTOPLAY_THREAD_STARTED
+    global _AUTOPLAY_THREAD_STARTED, _AUTOPLAY_THREAD, _AUTOPLAY_STOP_EVENT
     with _AUTOPLAY_THREAD_LOCK:
         if _AUTOPLAY_THREAD_STARTED:
             return
-        threading.Thread(target=_autoplay_next_worker, daemon=True).start()
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=_autoplay_next_worker,
+            args=(stop_ev,),
+            name="relaytv-autoplay",
+            daemon=True,
+        )
+        _AUTOPLAY_STOP_EVENT = stop_ev
+        _AUTOPLAY_THREAD = thread
         _AUTOPLAY_THREAD_STARTED = True
+        thread.start()
 
 
 def start_session_tracker_worker() -> None:
-    global _SESSION_TRACKER_THREAD_STARTED
+    global _SESSION_TRACKER_THREAD_STARTED, _SESSION_TRACKER_THREAD, _SESSION_TRACKER_STOP_EVENT
     with _SESSION_TRACKER_THREAD_LOCK:
         if _SESSION_TRACKER_THREAD_STARTED:
             return
-        threading.Thread(target=_session_tracker_worker, daemon=True).start()
+        stop_ev = threading.Event()
+        thread = threading.Thread(
+            target=_session_tracker_worker,
+            args=(stop_ev,),
+            name="relaytv-session-tracker",
+            daemon=True,
+        )
+        _SESSION_TRACKER_STOP_EVENT = stop_ev
+        _SESSION_TRACKER_THREAD = thread
         _SESSION_TRACKER_THREAD_STARTED = True
+        thread.start()
+
+
+def stop_background_workers(timeout: float = 2.0) -> None:
+    """Signal all background player workers to exit and join them.
+
+    Each worker keeps a private reference to its generation's stop Event so
+    restarting workers after a stop never un-signals a still-draining thread.
+    """
+    global _AUTOPLAY_THREAD_STARTED, _AUTOPLAY_THREAD, _AUTOPLAY_STOP_EVENT
+    global _SESSION_TRACKER_THREAD_STARTED, _SESSION_TRACKER_THREAD, _SESSION_TRACKER_STOP_EVENT
+    global _QT_AUDIO_WATCHDOG_THREAD_STARTED, _QT_AUDIO_WATCHDOG_THREAD, _QT_AUDIO_WATCHDOG_STOP_EVENT
+    global _QT_SHELL_SUPERVISOR_THREAD_STARTED, _QT_SHELL_SUPERVISOR_THREAD, _QT_SHELL_SUPERVISOR_STOP_EVENT
+
+    threads: list[threading.Thread] = []
+
+    with _AUTOPLAY_THREAD_LOCK:
+        if _AUTOPLAY_STOP_EVENT is not None:
+            _AUTOPLAY_STOP_EVENT.set()
+        if _AUTOPLAY_THREAD is not None:
+            threads.append(_AUTOPLAY_THREAD)
+        _AUTOPLAY_STOP_EVENT = None
+        _AUTOPLAY_THREAD = None
+        _AUTOPLAY_THREAD_STARTED = False
+
+    with _SESSION_TRACKER_THREAD_LOCK:
+        if _SESSION_TRACKER_STOP_EVENT is not None:
+            _SESSION_TRACKER_STOP_EVENT.set()
+        if _SESSION_TRACKER_THREAD is not None:
+            threads.append(_SESSION_TRACKER_THREAD)
+        _SESSION_TRACKER_STOP_EVENT = None
+        _SESSION_TRACKER_THREAD = None
+        _SESSION_TRACKER_THREAD_STARTED = False
+
+    with _QT_AUDIO_WATCHDOG_THREAD_LOCK:
+        if _QT_AUDIO_WATCHDOG_STOP_EVENT is not None:
+            _QT_AUDIO_WATCHDOG_STOP_EVENT.set()
+        if _QT_AUDIO_WATCHDOG_THREAD is not None:
+            threads.append(_QT_AUDIO_WATCHDOG_THREAD)
+        _QT_AUDIO_WATCHDOG_STOP_EVENT = None
+        _QT_AUDIO_WATCHDOG_THREAD = None
+        _QT_AUDIO_WATCHDOG_THREAD_STARTED = False
+
+    with _QT_SHELL_SUPERVISOR_THREAD_LOCK:
+        if _QT_SHELL_SUPERVISOR_STOP_EVENT is not None:
+            _QT_SHELL_SUPERVISOR_STOP_EVENT.set()
+        if _QT_SHELL_SUPERVISOR_THREAD is not None:
+            threads.append(_QT_SHELL_SUPERVISOR_THREAD)
+        _QT_SHELL_SUPERVISOR_STOP_EVENT = None
+        _QT_SHELL_SUPERVISOR_THREAD = None
+        _QT_SHELL_SUPERVISOR_THREAD_STARTED = False
+        _qt_shell_supervisor_set(running=False)
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    current_thread = threading.current_thread()
+    for thread in threads:
+        if thread is current_thread or not thread.is_alive():
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        thread.join(timeout=remaining)
 
 
 def restart_current(apply_mode: str | None = None) -> dict | None:
     """Restart current playback to apply settings. Best-effort."""
+    global _PLAYBACK_INTENT
+    prepared_relay_stream = ""
+    relay_handed_off = False
+    handoff_intent: int | None = None
     try:
-        sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
-        if sess not in ("playing", "paused"):
+        with _INTENT_LOCK:
+            expected_intent = _PLAYBACK_INTENT
+            sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
+            raw_now = state.NOW_PLAYING
+            current = dict(raw_now) if isinstance(raw_now, dict) else None
+        if sess not in ("playing", "paused") or not current:
             return None
-        if not state.NOW_PLAYING:
-            return None
-        current = dict(state.NOW_PLAYING)
+        identity = tuple(current.get(k) for k in ("history_id", "started", "url"))
         inp = (current.get("input") or current.get("url") or "").strip()
         provider = str(current.get("provider") or "").strip().lower()
         plex_restart = provider == "plex" and bool(str(current.get("plex_item_id") or "").strip())
@@ -10161,7 +10321,7 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
             # Plex identity or races the old response's cleanup and returns a
             # 404. Keep the durable encrypted catalog references and let
             # play_item resolve a fresh stream before replacing the old one.
-            target = current
+            target = dict(current)
             plex_sentinel = media_identity.build_plex_sentinel_url()
             target["input"] = plex_sentinel
             target["url"] = plex_sentinel
@@ -10201,12 +10361,18 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
             # current playback running instead of tearing it down to idle.
             item: dict[str, Any] = {"url": inp}
             for key in ("title", "thumbnail"):
-                val = state.NOW_PLAYING.get(key)
+                val = current.get(key)
                 if val:
                     item[key] = val
             try:
-                result = resolve_streams(inp)
+                with resolve_cancel_scope(lambda: not playback_intent_current(expected_intent)):
+                    result = resolve_streams(inp)
+            except ResolverCancelledError:
+                logger.info("restart_current_cancelled_superseded")
+                return None
             except Exception as resolve_exc:
+                if not playback_intent_current(expected_intent):
+                    return None
                 if isinstance(resolve_exc, YouTubePostLiveProcessingError):
                     _notify_post_live_processing(item)
                     logger.info(
@@ -10234,6 +10400,8 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                     )
                 logger.warning("restart_current_resolve_failed error=%s", resolve_exc)
                 return None
+            if not playback_intent_current(expected_intent):
+                return None
             if str(getattr(result, "live_status", "") or "").strip().lower() == "post_live":
                 # Spawn the relay session BEFORE stopping playback, same
                 # principle as resolving first: if the relay is disabled or
@@ -10244,12 +10412,15 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                 # captured position.
                 relay_stream = _post_live_relay_source(item, result)
                 if relay_stream is None:
+                    if not playback_intent_current(expected_intent):
+                        return None
                     _notify_post_live_processing(item)
                     logger.info(
                         "restart_current_skipped_post_live_processing title=%s",
                         str(item.get("title") or inp)[:120],
                     )
                     return None
+                prepared_relay_stream = relay_stream
                 item["_prepared_post_live_relay"] = {"stream": relay_stream}
             else:
                 _stream, _audio, ytdl_format, ytdl_raw = _resolved_playback_source(
@@ -10261,30 +10432,73 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                         "raw_options": ytdl_raw or "",
                     }
             target = item
-        # capture position if possible (skip live RTSP feeds so restart joins live edge)
+
+        # Fence teardown, video-mode mutation, and handoff claim against any
+        # concurrent Stop/Close or newer Play that arrived during resolution.
         pos = None
-        if media_identity.provider_allows_start_pos(
-            provider
-        ) and media_identity.provider_allows_start_pos(provider_from_url(inp)):
-            try:
-                if is_playing():
-                    pos = mpv_get("time-pos")
-            except Exception:
-                pos = None
-        if not plex_restart:
-            stop_mpv()
-        # Use settings-driven video mode by default; apply_mode can force x11/drm.
-        if apply_mode:
-            runtime_config.set_value("RELAYTV_VIDEO_MODE", apply_mode)
-        now = play_item(
-            target,
-            use_resolver=not iptv_restart,
-            cec=False,
-            clear_queue=False,
-            mode="resume",
-            start_pos=(float(pos) if pos is not None else None),
-        )
+        with MPV_LOCK:
+            with _INTENT_LOCK:
+                cur_now = state.NOW_PLAYING
+                cur_sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
+                still_owned = (
+                    expected_intent == _PLAYBACK_INTENT
+                    and cur_sess in ("playing", "paused")
+                    and isinstance(cur_now, dict)
+                    and tuple(cur_now.get(k) for k in ("history_id", "started", "url")) == identity
+                )
+                if not still_owned:
+                    return None
+                _PLAYBACK_INTENT += 1
+                handoff_intent = _PLAYBACK_INTENT
+            # capture position if possible (skip live RTSP feeds so restart joins live edge)
+            if media_identity.provider_allows_start_pos(
+                provider
+            ) and media_identity.provider_allows_start_pos(provider_from_url(inp)):
+                try:
+                    if is_playing():
+                        pos = mpv_get("time-pos")
+                except Exception:
+                    pos = None
+            if not plex_restart:
+                stop_mpv(restart_splash=False)
+            # Use settings-driven video mode by default; apply_mode can force x11/drm.
+            if apply_mode:
+                if not playback_intent_current(handoff_intent):
+                    return None
+                runtime_config.set_value("RELAYTV_VIDEO_MODE", apply_mode)
+
+        if not playback_intent_current(handoff_intent):
+            return None
+        try:
+            now = play_item(
+                target,
+                use_resolver=not iptv_restart,
+                cec=False,
+                clear_queue=False,
+                mode="resume",
+                start_pos=(float(pos) if pos is not None else None),
+                playback_intent=handoff_intent,
+                raise_on_superseded=True,
+            )
+        except _PlaybackSuperseded:
+            logger.info("restart_current_superseded_on_handoff intent=%d", handoff_intent)
+            return None
+        relay_handed_off = True
         return now
     except Exception as e:
         logger.warning("restart_current_failed error=%s", e)
         return None
+    finally:
+        if prepared_relay_stream and not relay_handed_off:
+            with _INTENT_LOCK:
+                published_this_handoff = (
+                    handoff_intent is not None
+                    and _PLAYBACK_PUBLISHED_INTENT == handoff_intent
+                )
+            if not published_this_handoff:
+                tok = _relay_token_from_url(prepared_relay_stream)
+                if tok:
+                    try:
+                        postlive_relay.close_session(tok, reason="restart_current superseded")
+                    except Exception:
+                        pass

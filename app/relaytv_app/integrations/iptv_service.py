@@ -319,6 +319,16 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
     pending: dict[str, object] | None = None
 
     attr_re_findall = _ATTR_RE.findall
+    resolved_forbidden_cache: dict[str, bool] = {}
+
+    def _has_forbidden_resolved(hostname: str) -> bool:
+        key = hostname.strip().lower().rstrip(".")
+        cached = resolved_forbidden_cache.get(key)
+        if cached is not None:
+            return cached
+        verdict = bool(url_boundary.has_forbidden_resolved_address(hostname))
+        resolved_forbidden_cache[key] = verdict
+        return verdict
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -337,7 +347,7 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
                 or logo_parsed.scheme not in {"http", "https"}
                 or not logo_parsed.hostname
                 or url_boundary.is_forbidden_ip_literal(logo_parsed.hostname)
-                or url_boundary.has_forbidden_resolved_address(logo_parsed.hostname)
+                or _has_forbidden_resolved(logo_parsed.hostname)
             ):
                 safe_logo = ""
             else:
@@ -375,7 +385,7 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
             or parsed.scheme not in {"http", "https"}
             or not parsed.hostname
             or url_boundary.is_forbidden_ip_literal(parsed.hostname)
-            or url_boundary.has_forbidden_resolved_address(parsed.hostname)
+            or _has_forbidden_resolved(parsed.hostname)
         ):
             pending = None
             continue
