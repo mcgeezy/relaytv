@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.15.0](https://github.com/mcgeezy/relaytv/compare/v0.14.0...v0.15.0) (2026-12-06)
+
+
+### Features
+
+* revise Settings menu for operability, live-apply safety, and cohesiveness ([#197](https://github.com/mcgeezy/relaytv/issues/197)) ([d09f08a](https://github.com/mcgeezy/relaytv/commit/d09f08aec2af4ef60c8c6ca75f7bd206022dc2ed))
+
+
+### Bug Fixes
+
+* avoid post-live relay IPv6 blackholes, unblock async teardown, and prevent stale position bleed ([#198](https://github.com/mcgeezy/relaytv/issues/198)) ([1121f9a](https://github.com/mcgeezy/relaytv/commit/1121f9a4f3e26311d06e3cffdbd5e70578a163de))
+* deduplicate realtime snapshots, lock status session reconciliation, and fix UI state races ([#201](https://github.com/mcgeezy/relaytv/issues/201)) ([c069dbf](https://github.com/mcgeezy/relaytv/commit/c069dbf3b6d304447524c404be4da9e12b1e2c80))
+* eliminate Jellyfin AB-BA lock inversion, fence restart_current, add worker shutdown, and memoize FD/IPTV lookups ([#199](https://github.com/mcgeezy/relaytv/issues/199)) ([b178c8a](https://github.com/mcgeezy/relaytv/commit/b178c8af541086c02f0537347a3ea3d2e2f4aef6))
+* harden container supervision, non-blocking yt-dlp startup, worker shutdown, and dependency parity ([#200](https://github.com/mcgeezy/relaytv/issues/200)) ([9c6d609](https://github.com/mcgeezy/relaytv/commit/9c6d609a9a3175277d99e456869c8bc9b785c998))
+* harden Qt shell runtime, ARM engine parity, and supervisor lifecycle ([#193](https://github.com/mcgeezy/relaytv/issues/193)) ([b655b6f](https://github.com/mcgeezy/relaytv/commit/b655b6f72ad5c50ddb9a545c907fecc7d3472c36))
+* harden resolver strategy finality, coalesced cancellation, and atomic yt-dlp updates ([#195](https://github.com/mcgeezy/relaytv/issues/195)) ([0d17928](https://github.com/mcgeezy/relaytv/commit/0d17928e61dcb60adc556a07b26d02137aa5bba7))
+* harden runtime GPU decode probing, enable default mpv hwdec, and cache device discovery ([#196](https://github.com/mcgeezy/relaytv/issues/196)) ([605ef2c](https://github.com/mcgeezy/relaytv/commit/605ef2c60d6623c811bd8af1f65eecbfd0ada2d4))
+
 ## [0.14.0](https://github.com/mcgeezy/relaytv/compare/v0.13.2...v0.14.0) (2026-12-04)
 
 
