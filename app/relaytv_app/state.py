@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import inspect
 import os
 import json
 import threading
@@ -7,6 +8,7 @@ import re
 import platform
 import tempfile
 import uuid
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .config import (
     env_bool as _env_bool,
     normalize_drm_connector as _normalize_drm_connector,
@@ -20,7 +22,12 @@ from .i18n import (
     normalize_clock_format as _normalize_clock_format,
     normalize_locale_setting as _normalize_locale,
 )
-from .media_identity import build_iptv_sentinel_url, build_plex_sentinel_url
+from .media_identity import (
+    build_iptv_sentinel_url,
+    build_jellyfin_sentinel_url,
+    build_plex_sentinel_url,
+    is_sentinel_media_url,
+)
 from .resolver import provider_from_url
 from .settings_registry import (
     ALLOWED_SETTING_KEYS as _ALLOWED_SETTING_KEYS,
@@ -208,7 +215,7 @@ _FORWARD_BACKUP_CHECKED_LOCK = threading.Lock()
 _FORWARD_BACKUP_CHECKED_PATHS: set[str] = set()
 
 
-def _atomic_write_json(path: str, obj) -> bool:
+def _atomic_write_json(path: str, obj, *, fsync: bool = False) -> bool:
     """Best-effort atomic write (same filesystem). Returns True on success.
 
     Used to return None and swallow every failure into a log line, which meant
@@ -247,6 +254,9 @@ def _atomic_write_json(path: str, obj) -> bool:
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=2)
+            if fsync:
+                f.flush()
+                os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         tmp = None
@@ -355,6 +365,17 @@ def reset_persistence_health_for_tests() -> None:
         _FORWARD_BACKUP_CHECKED_PATHS.clear()
 
 
+def _supports_fsync_kwarg(fn: object) -> bool:
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return "fsync" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class _Publisher:
     """Serializes writes to one state file and drops superseded snapshots.
 
@@ -368,11 +389,20 @@ class _Publisher:
     called while a store lock is held, so it must never wait on disk I/O.
     """
 
-    __slots__ = ("_name", "_path_getter", "_counter_lock", "_write_lock", "_version", "_written")
+    __slots__ = (
+        "_name",
+        "_path_getter",
+        "_fsync",
+        "_counter_lock",
+        "_write_lock",
+        "_version",
+        "_written",
+    )
 
-    def __init__(self, name: str, path_getter) -> None:
+    def __init__(self, name: str, path_getter, *, fsync: bool = False) -> None:
         self._name = name
         self._path_getter = path_getter
+        self._fsync = bool(fsync)
         self._counter_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._version = 0
@@ -397,7 +427,10 @@ class _Publisher:
                     )
                     return False
             path = self._path_getter()
-            ok = _atomic_write_json(path, payload)
+            if self._fsync and _supports_fsync_kwarg(_atomic_write_json):
+                ok = _atomic_write_json(path, payload, fsync=True)
+            else:
+                ok = _atomic_write_json(path, payload)
             if ok:
                 _record_write_success(path)
                 with self._counter_lock:
@@ -414,7 +447,7 @@ class _Publisher:
 _QUEUE_PUBLISHER = _Publisher("queue", lambda: _state_path(QUEUE_STATE_FILE))
 _HISTORY_PUBLISHER = _Publisher("history", lambda: _state_path(HISTORY_STATE_FILE))
 _SESSION_PUBLISHER = _Publisher("session", lambda: _state_path(SESSION_STATE_FILE))
-_SETTINGS_PUBLISHER = _Publisher("settings", lambda: _state_path(SETTINGS_STATE_FILE))
+_SETTINGS_PUBLISHER = _Publisher("settings", lambda: _state_path(SETTINGS_STATE_FILE), fsync=True)
 
 
 def _is_safe_thumb_filename(fn: str) -> bool:
@@ -436,6 +469,27 @@ def _sanitize_thumb_for_persist(item: dict):
     return _sanitize_thumb_ref(th)
 
 
+_SENSITIVE_THUMB_QUERY_KEYS = frozenset(
+    {"api_key", "x-emby-token", "x-mediabrowser-token", "x-plex-token"}
+)
+
+
+def _strip_sensitive_thumb_query(th: str) -> str:
+    try:
+        parsed = urlsplit(th)
+    except Exception:
+        return th
+    if not parsed.query:
+        return th
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    filtered = [(k, v) for k, v in pairs if str(k).strip().lower() not in _SENSITIVE_THUMB_QUERY_KEYS]
+    if len(filtered) == len(pairs):
+        return th
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(filtered), parsed.fragment)
+    )
+
+
 def _sanitize_thumb_ref(th: object) -> str | None:
     """Return a safe thumbnail URL/path reference for persisted state."""
     if not th:
@@ -443,7 +497,7 @@ def _sanitize_thumb_ref(th: object) -> str | None:
     th = str(th)
 
     if th.startswith("http://") or th.startswith("https://"):
-        return th
+        return _strip_sensitive_thumb_query(th)
 
     if th.startswith("/thumbs/"):
         fn = th[len("/thumbs/") :]
@@ -506,19 +560,37 @@ def _persistable_queue_item(item: dict) -> dict | None:
     )
     iptv_source_id = str(item.get("iptv_source_id") or "").strip()
     iptv_channel_id = str(item.get("iptv_channel_id") or "").strip()
+    jf_item_id = str(item.get("jellyfin_item_id") or "").strip()
+    browse_server_id = str(item.get("browse_server_id") or "").strip()
+    is_external_jf = browse_server_id.lower() == "external"
+    provider_norm = str(provider).strip().lower()
     persisted_url = url
-    if str(provider).strip().lower() == "iptv" and iptv_source_id and iptv_channel_id:
+    if provider_norm == "iptv" and iptv_source_id and iptv_channel_id:
         # IPTV stream URLs can contain path or query credentials. Persist only
         # opaque catalog references; player.play_item resolves them at use time.
         persisted_url = build_iptv_sentinel_url(iptv_source_id, iptv_channel_id)
-    if str(provider).strip().lower() == "plex" and str(item.get("plex_item_id") or "").strip():
+    elif provider_norm == "plex" and str(item.get("plex_item_id") or "").strip():
         persisted_url = build_plex_sentinel_url()
+    elif provider_norm in ("jellyfin", "emby") and jf_item_id and not is_external_jf:
+        # Jellyfin/Emby playback URLs contain api_key and single-use PlaySessionId
+        # parameters. Persist a sentinel reference and resolve JIT before playback.
+        persisted_url = build_jellyfin_sentinel_url(
+            jf_item_id,
+            server_id=browse_server_id,
+            media_source_id=str(item.get("jellyfin_media_source_id") or "").strip(),
+        )
+    is_jf_sentinel = is_sentinel_media_url(persisted_url) == "jellyfin"
+    fallback_title = (
+        "IPTV channel"
+        if provider_norm == "iptv"
+        else (persisted_url if persisted_url != url else url)
+    )
     out: dict[str, object] = {
         "url": persisted_url,
         "title": (
             item.get("title")
             if isinstance(item.get("title"), str) and str(item.get("title")).strip()
-            else ("IPTV channel" if str(provider).strip().lower() == "iptv" else url)
+            else fallback_title
         ),
         "provider": provider,
     }
@@ -532,7 +604,6 @@ def _persistable_queue_item(item: dict) -> dict | None:
         "history_id",
         "jellyfin_item_id",
         "jellyfin_media_source_id",
-        "jellyfin_play_session_id",
         "jellyfin_stream_mode",
         "jellyfin_stream_reason",
         "browse_server_id",
@@ -597,9 +668,14 @@ def _persistable_queue_item(item: dict) -> dict | None:
         except Exception:
             pass
 
+    if not is_jf_sentinel:
+        play_session_val = item.get("jellyfin_play_session_id")
+        if isinstance(play_session_val, str) and play_session_val.strip():
+            out["jellyfin_play_session_id"] = play_session_val.strip()
+
     resolved_source = str(item.get("_resolved_source_url") or "").strip()
     resolved_stream = str(item.get("_resolved_stream") or "").strip()
-    if resolved_source == url and resolved_stream:
+    if persisted_url == url and not is_jf_sentinel and resolved_source == url and resolved_stream:
         out["_resolved_source_url"] = resolved_source
         out["_resolved_stream"] = resolved_stream
         resolved_audio = str(item.get("_resolved_audio") or "").strip()
@@ -970,19 +1046,32 @@ SESSION_LOCK = threading.RLock()
 def _session_payload() -> dict:
     """Build the session snapshot. Caller must hold SESSION_LOCK."""
     persisted_now = NOW_PLAYING
-    if isinstance(NOW_PLAYING, dict) and str(NOW_PLAYING.get("provider") or "").lower() == "iptv":
-        # Do not duplicate credential-bearing IPTV stream URLs into session
-        # JSON. The opaque catalog reference is resolved again on resume.
-        persisted_now = _persistable_history_item(NOW_PLAYING)
-    elif isinstance(NOW_PLAYING, dict) and "jellyfin_controlling_user_id" in NOW_PLAYING:
-        persisted_now = dict(NOW_PLAYING)
-        clean_uid = _normalize_jellyfin_controlling_user_id(
-            persisted_now.get("jellyfin_controlling_user_id")
+    if isinstance(NOW_PLAYING, dict):
+        now_provider = str(NOW_PLAYING.get("provider") or "").strip().lower()
+        has_jf_item_id = bool(str(NOW_PLAYING.get("jellyfin_item_id") or "").strip())
+        is_external_jf = (
+            str(NOW_PLAYING.get("browse_server_id") or "").strip().lower() == "external"
         )
-        if clean_uid:
-            persisted_now["jellyfin_controlling_user_id"] = clean_uid
-        else:
-            persisted_now.pop("jellyfin_controlling_user_id", None)
+        if now_provider == "iptv" or (
+            now_provider in ("jellyfin", "emby") and has_jf_item_id and not is_external_jf
+        ):
+            # Do not duplicate credential-bearing stream URLs or PlaySessionId tokens
+            # into session JSON. Opaque catalog references resolve again on resume.
+            persisted_now = _persistable_history_item(NOW_PLAYING)
+            if isinstance(persisted_now, dict):
+                if NOW_PLAYING.get("closed") is True:
+                    persisted_now["closed"] = True
+                if NOW_PLAYING.get("closed_at") is not None:
+                    persisted_now["closed_at"] = NOW_PLAYING.get("closed_at")
+        elif "jellyfin_controlling_user_id" in NOW_PLAYING:
+            persisted_now = dict(NOW_PLAYING)
+            clean_uid = _normalize_jellyfin_controlling_user_id(
+                persisted_now.get("jellyfin_controlling_user_id")
+            )
+            if clean_uid:
+                persisted_now["jellyfin_controlling_user_id"] = clean_uid
+            else:
+                persisted_now.pop("jellyfin_controlling_user_id", None)
     return {
         "session_state": SESSION_STATE,
         "pause_reason": SESSION_PAUSE_REASON,

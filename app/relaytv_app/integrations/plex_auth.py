@@ -39,14 +39,22 @@ PLEX_LIFECYCLE_LOCK = threading.RLock()
 
 
 def playback_active() -> bool:
-    """Return whether the published session currently depends on Plex auth."""
+    """Return whether the published session currently depends on primary Plex auth."""
     with state.SESSION_LOCK:
         now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-        return bool(
+        if not (
             str(state.SESSION_STATE or "").strip().lower() in {"playing", "paused"}
             and now
             and str(now.get("provider") or "").strip().lower() == "plex"
-        )
+        ):
+            return False
+        browse_sid = str(now.get("browse_server_id") or "").strip()
+        if browse_sid and browse_sid != "plex_primary":
+            return False
+        plex_item_id = str(now.get("plex_item_id") or "").strip()
+        if plex_item_id.startswith(("ms2~", "ms~")):
+            return False
+        return True
 
 
 def _b64url(raw: bytes) -> str:

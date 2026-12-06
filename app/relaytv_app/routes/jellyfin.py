@@ -1,12 +1,40 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
+import time
+
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .. import playback_service, state
 from ..integrations import browse_service, jellyfin_receiver, jellyfin_service
-from . import settings as settings_routes
+from ._shared import (
+    _first_nonempty_str as _shared_first_nonempty_str,
+    _routes_seam,
+    _seek_relative_result as _shared_seek_relative_result,
+)
+from .overlay import (
+    _playback_notification_display_sec as _overlay_playback_notification_display_sec,
+    _push_overlay_toast as _overlay_push_overlay_toast,
+)
+from .playback import (
+    MuteReq,
+    SeekAbsReq,
+    VolumeReq,
+    mute as _playback_mute,
+    next_track as _playback_next_track,
+    pause as _playback_pause,
+    previous as _playback_previous,
+    resume as _playback_resume,
+    seek_abs as _playback_seek_abs,
+    stop as _playback_stop,
+    volume as _playback_volume,
+)
+from .realtime import (
+    _ui_event_push as _realtime_ui_event_push,
+    _ui_event_push_queue as _realtime_ui_event_push_queue,
+)
+from .settings import clear_repointed_receiver_credentials
 
 
 router = APIRouter()
@@ -52,9 +80,22 @@ class JellyfinConnectReq(BaseModel):
 
 
 def _ui_event_push_jellyfin(event: str, **payload) -> None:
-    from . import _ui_event_push_jellyfin as push_jellyfin_event
-
-    push_jellyfin_event(event, **payload)
+    push_jellyfin_event = _routes_seam("_ui_event_push_jellyfin", None)
+    if callable(push_jellyfin_event) and push_jellyfin_event is not _ui_event_push_jellyfin:
+        push_jellyfin_event(event, **payload)
+        return
+    _routes_seam("_ui_event_push", _realtime_ui_event_push)(
+        "jellyfin",
+        {
+            "type": "jellyfin",
+            "action": str(event or "").strip() or "refresh",
+            "reason": str(payload.get("reason") or "").strip(),
+            "refresh_active_tab": bool(payload.get("refresh_active_tab")),
+            "refresh_settings": bool(payload.get("refresh_settings")),
+            "refresh_status": bool(payload.get("refresh_status", True)),
+            "ts": time.time(),
+        },
+    )
 
 
 def _require_jellyfin_catalog_ready() -> dict[str, object]:
@@ -69,60 +110,64 @@ def _require_jellyfin_catalog_ready() -> dict[str, object]:
 
 
 def _require_jellyfin_catalog_ready_for_playback() -> dict[str, object]:
-    from . import _require_jellyfin_catalog_ready as require
-
+    require = _routes_seam("_require_jellyfin_catalog_ready", _require_jellyfin_catalog_ready)
     return require()
 
 
 def _first_nonempty_str(values: list[str]) -> str:
-    from . import _first_nonempty_str as helper
-
+    helper = _routes_seam("_first_nonempty_str", _shared_first_nonempty_str)
     return helper(values)
 
 
 def _extract_jellyfin_item_id_from_url_raw(raw_url: str | None) -> str:
-    from . import _extract_jellyfin_item_id_from_url_raw as helper
-
+    helper = _routes_seam(
+        "_extract_jellyfin_item_id_from_url_raw", jellyfin_service.extract_item_id_from_url_raw
+    )
     return helper(raw_url)
 
 
 def _extract_jellyfin_audio_stream_index_from_url(url: str) -> str:
-    from . import _extract_jellyfin_audio_stream_index_from_url as helper
-
+    helper = _routes_seam(
+        "_extract_jellyfin_audio_stream_index_from_url",
+        jellyfin_service.extract_audio_stream_index_from_url,
+    )
     return helper(url)
 
 
 def _extract_jellyfin_subtitle_stream_index_from_url(url: str) -> str:
-    from . import _extract_jellyfin_subtitle_stream_index_from_url as helper
-
+    helper = _routes_seam(
+        "_extract_jellyfin_subtitle_stream_index_from_url",
+        jellyfin_service.extract_subtitle_stream_index_from_url,
+    )
     return helper(url)
 
 
 def _jellyfin_runtime_selected_audio_stream(
     audio_streams: list[dict[str, object]],
 ) -> tuple[int | None, str]:
-    from . import _jellyfin_runtime_selected_audio_stream as helper
-
+    helper = _routes_seam(
+        "_jellyfin_runtime_selected_audio_stream", jellyfin_service.runtime_selected_audio_stream
+    )
     return helper(audio_streams)
 
 
 def _jellyfin_runtime_selected_subtitle_stream(
     subtitle_streams: list[dict[str, object]],
 ) -> tuple[int | None, str, bool]:
-    from . import _jellyfin_runtime_selected_subtitle_stream as helper
-
+    helper = _routes_seam(
+        "_jellyfin_runtime_selected_subtitle_stream",
+        jellyfin_service.runtime_selected_subtitle_stream,
+    )
     return helper(subtitle_streams)
 
 
 def _jellyfin_command_req(**kwargs):
-    from . import JellyfinCommandReq
-
-    return JellyfinCommandReq(**kwargs)
+    req_cls = _routes_seam("JellyfinCommandReq", JellyfinCommandReq)
+    return req_cls(**kwargs)
 
 
 def _jellyfin_integration_command(req, *, guard=None) -> dict[str, object]:
-    from . import jellyfin_integration_command as command
-
+    command = _routes_seam("jellyfin_integration_command", jellyfin_integration_command)
     if command is not jellyfin_integration_command:
         return command(req)
     return _jellyfin_integration_command_impl(req, guard=guard)
@@ -131,25 +176,63 @@ def _jellyfin_integration_command(req, *, guard=None) -> dict[str, object]:
 def _jellyfin_should_suppress_duplicate_ui_action(
     command: str, item_id: str, resume_pos: float | None
 ) -> bool:
-    from . import _jellyfin_should_suppress_duplicate_ui_action as helper
-
+    helper = _routes_seam(
+        "_jellyfin_should_suppress_duplicate_ui_action",
+        jellyfin_service.should_suppress_duplicate_ui_action,
+    )
     return helper(command, item_id, resume_pos)
 
 
 def _reset_jellyfin_command_state() -> None:
-    from . import _reset_jellyfin_command_state as reset
-
+    reset = _routes_seam("_reset_jellyfin_command_state", jellyfin_service.reset_command_state)
     reset()
 
 
 def _jellyfin_integration_command_impl(
     req: JellyfinCommandReq, *, guard=None, command_source: str = "http_api"
 ) -> dict[str, object]:
-    from . import _jellyfin_integration_command_impl as command
-
-    if command_source == "http_api":
-        return command(req, guard=guard)
-    return command(req, guard=guard, command_source=command_source)
+    command = _routes_seam("_jellyfin_integration_command_impl", None)
+    if callable(command) and command is not _jellyfin_integration_command_impl:
+        if command_source == "http_api":
+            return command(req, guard=guard)
+        return command(req, guard=guard, command_source=command_source)
+    kwargs = {} if command_source == "http_api" else {"command_source": command_source}
+    return jellyfin_service.handle_command(
+        req,
+        guard=guard,
+        controls={
+            "stop": lambda: _routes_seam("stop", _playback_stop)(),
+            "pause": lambda: _routes_seam("pause", _playback_pause)(),
+            "resume": lambda: _routes_seam("resume", _playback_resume)(),
+            "seek": lambda sec: _routes_seam("seek_abs", _playback_seek_abs)(
+                _routes_seam("SeekAbsReq", SeekAbsReq)(sec=float(sec))
+            ),
+            "seek_relative": lambda delta: _routes_seam(
+                "_seek_relative_result", _shared_seek_relative_result
+            )(float(delta)),
+            "next": lambda: _routes_seam("next_track", _playback_next_track)(),
+            "previous": lambda: _routes_seam("previous", _playback_previous)(),
+            "set_volume": lambda vol: _routes_seam("volume", _playback_volume)(
+                _routes_seam("VolumeReq", VolumeReq)(set=vol)
+            ),
+            "mute": lambda muted: _routes_seam("mute", _playback_mute)(
+                _routes_seam("MuteReq", MuteReq)(set=muted)
+            ),
+        },
+        ui={
+            "toast": lambda **kw: _routes_seam("_push_overlay_toast", _overlay_push_overlay_toast)(
+                **kw
+            ),
+            "notification_display_sec": lambda: _routes_seam(
+                "_playback_notification_display_sec", _overlay_playback_notification_display_sec
+            )(),
+            "queue_event": lambda event, **kw: _routes_seam(
+                "_ui_event_push_queue", _realtime_ui_event_push_queue
+            )(event, **kw),
+            "jellyfin_event": lambda event, **kw: _ui_event_push_jellyfin(event, **kw),
+        },
+        **kwargs,
+    )
 
 
 def _jellyfin_socket_command(
@@ -179,14 +262,12 @@ jellyfin_receiver.register_command_sink(_jellyfin_socket_command)
 
 
 def _jellyfin_progress_snapshot() -> dict | None:
-    from . import _jellyfin_progress_snapshot as snapshot
-
+    snapshot = _routes_seam("_jellyfin_progress_snapshot", jellyfin_service.progress_snapshot)
     return snapshot()
 
 
 def _jellyfin_stopped_snapshot() -> dict | None:
-    from . import _jellyfin_stopped_snapshot as snapshot
-
+    snapshot = _routes_seam("_jellyfin_stopped_snapshot", jellyfin_service.stopped_snapshot)
     return snapshot()
 
 
@@ -224,7 +305,7 @@ def jellyfin_integration_connect(req: JellyfinConnectReq):
         ).strip()
     except Exception:
         settings_name = ""
-    settings_routes.clear_repointed_receiver_credentials(
+    clear_repointed_receiver_credentials(
         server_url,
         clear_api_key=(req.api_key is None),
     )

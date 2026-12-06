@@ -18,7 +18,7 @@ from urllib import request as _urlrequest
 from urllib import error as _urlerror
 from urllib import parse as _urlparse
 import platform
-from .. import device_identity, url_boundary
+from .. import device_identity, media_identity, url_boundary
 from ..debug import get_logger
 from ..thumb_cache import attach_local_thumbnail
 
@@ -1588,6 +1588,9 @@ def extract_item_id_from_url(url: str | None) -> str:
     u = str(url or "").strip()
     if not u:
         return ""
+    parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(u)
+    if parsed_sentinel is not None and parsed_sentinel.get("item_id"):
+        return str(parsed_sentinel["item_id"]).strip()
     try:
         if _is_non_http_scheme_url(u):
             return ""
@@ -1657,6 +1660,107 @@ def _build_emby_headers(*, token: str = "") -> dict[str, str]:
     )
 
 
+def _format_item_metadata_record(
+    data: dict[str, object],
+    *,
+    item_id_fallback: str = "",
+    base: str,
+    token: str,
+) -> dict[str, object]:
+    iid = str(data.get("Id") or data.get("id") or item_id_fallback or "").strip()
+    name = str(data.get("Name") or "").strip()
+    item_type = str(data.get("Type") or "").strip().lower()
+    series_name = str(data.get("SeriesName") or "").strip()
+    season_name = str(data.get("SeasonName") or "").strip()
+    try:
+        season_num = (
+            int(data.get("ParentIndexNumber"))
+            if data.get("ParentIndexNumber") is not None
+            else None
+        )
+    except Exception:
+        season_num = None
+    try:
+        episode_num = (
+            int(data.get("IndexNumber")) if data.get("IndexNumber") is not None else None
+        )
+    except Exception:
+        episode_num = None
+    year = ""
+    try:
+        py = data.get("ProductionYear")
+        if py is not None:
+            year = str(int(py))
+    except Exception:
+        year = ""
+    if not year:
+        premiere = str(data.get("PremiereDate") or "").strip()
+        if len(premiere) >= 4 and premiere[:4].isdigit():
+            year = premiere[:4]
+
+    display_title = name
+    display_channel = ""
+    if item_type == "episode":
+        display_title = series_name or name or "Episode"
+        ep_parts: list[str] = []
+        if season_num is not None and episode_num is not None:
+            ep_parts.append(f"S{season_num:02d}E{episode_num:02d}")
+        elif episode_num is not None:
+            ep_parts.append(f"E{episode_num}")
+        if name and name != display_title:
+            ep_parts.append(name)
+        elif season_name and season_name != display_title:
+            ep_parts.append(season_name)
+        display_channel = " · ".join([p for p in ep_parts if p])
+    elif item_type == "movie":
+        display_title = name or "Movie"
+        display_channel = f"Movie · {year}" if year else "Movie"
+    elif item_type:
+        display_title = name or item_type.title()
+        display_channel = item_type.title()
+
+    image_tags = data.get("ImageTags") if isinstance(data.get("ImageTags"), dict) else {}
+    primary_tag = str(image_tags.get("Primary") or "").strip()
+    thumb = f"{base}/Items/{_urlparse.quote(iid)}/Images/Primary" if iid and base else ""
+    q: dict[str, str] = {}
+    if primary_tag:
+        q["tag"] = primary_tag
+    if token:
+        q["api_key"] = token
+    if thumb and q:
+        thumb = f"{thumb}?{_urlparse.urlencode(q)}"
+    user_data = data.get("UserData") if isinstance(data.get("UserData"), dict) else {}
+    pos_ticks = user_data.get("PlaybackPositionTicks")
+    try:
+        resume = float(pos_ticks) / 10_000_000.0 if pos_ticks is not None else None
+    except Exception:
+        resume = None
+    run_ticks = data.get("RunTimeTicks")
+    try:
+        duration = float(run_ticks) / 10_000_000.0 if run_ticks is not None else None
+    except Exception:
+        duration = None
+    _audio_streams, _subtitle_streams, audio_language, subtitle_language = (
+        _extract_stream_languages(data)
+    )
+    media_source_id = _extract_media_source_id(data)
+    out: dict[str, object] = {
+        "item_id": iid,
+        "title": display_title,
+        "channel": display_channel,
+        "thumbnail": thumb,
+        "resume_pos": resume,
+        "duration": duration,
+        "type": item_type,
+        "year": year,
+        "audio_language": audio_language,
+        "subtitle_language": subtitle_language,
+    }
+    if media_source_id:
+        out["media_source_id"] = media_source_id
+    return out
+
+
 def get_item_metadata(
     item_id: str,
     *,
@@ -1718,93 +1822,9 @@ def get_item_metadata(
             data = json.loads(raw) if raw.strip() else {}
             if not isinstance(data, dict):
                 continue
-            name = str(data.get("Name") or "").strip()
-            item_type = str(data.get("Type") or "").strip().lower()
-            series_name = str(data.get("SeriesName") or "").strip()
-            season_name = str(data.get("SeasonName") or "").strip()
-            try:
-                season_num = (
-                    int(data.get("ParentIndexNumber"))
-                    if data.get("ParentIndexNumber") is not None
-                    else None
-                )
-            except Exception:
-                season_num = None
-            try:
-                episode_num = (
-                    int(data.get("IndexNumber")) if data.get("IndexNumber") is not None else None
-                )
-            except Exception:
-                episode_num = None
-            year = ""
-            try:
-                py = data.get("ProductionYear")
-                if py is not None:
-                    year = str(int(py))
-            except Exception:
-                year = ""
-            if not year:
-                premiere = str(data.get("PremiereDate") or "").strip()
-                if len(premiere) >= 4 and premiere[:4].isdigit():
-                    year = premiere[:4]
-
-            display_title = name
-            display_channel = ""
-            if item_type == "episode":
-                display_title = series_name or name or "Episode"
-                ep_parts: list[str] = []
-                if season_num is not None and episode_num is not None:
-                    ep_parts.append(f"S{season_num:02d}E{episode_num:02d}")
-                elif episode_num is not None:
-                    ep_parts.append(f"E{episode_num}")
-                if name and name != display_title:
-                    ep_parts.append(name)
-                elif season_name and season_name != display_title:
-                    ep_parts.append(season_name)
-                display_channel = " · ".join([p for p in ep_parts if p])
-            elif item_type == "movie":
-                display_title = name or "Movie"
-                display_channel = f"Movie · {year}" if year else "Movie"
-            elif item_type:
-                display_title = name or item_type.title()
-                display_channel = item_type.title()
-
-            image_tags = data.get("ImageTags") if isinstance(data.get("ImageTags"), dict) else {}
-            primary_tag = str(image_tags.get("Primary") or "").strip()
-            thumb = f"{base}/Items/{_urlparse.quote(iid)}/Images/Primary"
-            q: dict[str, str] = {}
-            if primary_tag:
-                q["tag"] = primary_tag
-            if token:
-                q["api_key"] = token
-            if q:
-                thumb = f"{thumb}?{_urlparse.urlencode(q)}"
-            user_data = data.get("UserData") if isinstance(data.get("UserData"), dict) else {}
-            pos_ticks = user_data.get("PlaybackPositionTicks")
-            try:
-                resume = float(pos_ticks) / 10_000_000.0 if pos_ticks is not None else None
-            except Exception:
-                resume = None
-            run_ticks = data.get("RunTimeTicks")
-            try:
-                duration = float(run_ticks) / 10_000_000.0 if run_ticks is not None else None
-            except Exception:
-                duration = None
-            _audio_streams, _subtitle_streams, audio_language, subtitle_language = (
-                _extract_stream_languages(data)
+            out = _format_item_metadata_record(
+                data, item_id_fallback=iid, base=base, token=token
             )
-            out = {
-                "item_id": iid,
-                "title": display_title,
-                "channel": display_channel,
-                "thumbnail": thumb,
-                "resume_pos": resume,
-                "duration": duration,
-                "type": item_type,
-                "year": year,
-                "audio_language": audio_language,
-                "subtitle_language": subtitle_language,
-            }
             _catalog_cache_set(cache_key, dict(out), ttl_sec=_catalog_ttl_sec("metadata"))
             _mark_catalog_ok()
             return _attach_thumb(out)
@@ -1815,6 +1835,105 @@ def get_item_metadata(
     if last_err:
         mark_error(last_err)
     return {}
+
+
+_ORIG_GET_ITEM_METADATA = get_item_metadata
+
+
+def get_items_metadata_batch(
+    item_ids: list[str],
+    *,
+    token_override: str = "",
+    server_url_override: str = "",
+    user_id_override: str = "",
+) -> dict[str, dict[str, object]]:
+    """Fetch metadata for many items in one batched ``GET /Items?Ids=...`` request."""
+    clean_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_id in item_ids or ():
+        iid = str(raw_id or "").strip()
+        if iid and iid not in seen_ids:
+            seen_ids.add(iid)
+            clean_ids.append(iid)
+    context = _request_context()
+    base = str(server_url_override or context.server_url or "").strip().rstrip("/")
+    if not clean_ids or not base:
+        return {}
+    same_origin = not server_url_override or _same_server_origin(base, context.server_url)
+    token = str(
+        token_override or (context.catalog_token if same_origin else "") or ""
+    ).strip()
+    user_id = str(
+        user_id_override or (context.catalog_user_id if same_origin else "") or ""
+    ).strip()
+    token_key = hashlib.sha1(token.encode("utf-8", "ignore")).hexdigest()[:12] if token else "-"
+
+    results: dict[str, dict[str, object]] = {}
+    uncached_ids: list[str] = []
+    for iid in clean_ids:
+        cache_key = f"meta:{base}:{user_id}:{iid}:{token_key}"
+        cached = _catalog_cache_get(cache_key)
+        if isinstance(cached, dict):
+            results[iid] = _attach_thumb(dict(cached))
+        else:
+            uncached_ids.append(iid)
+    if not uncached_ids:
+        _mark_catalog_ok()
+        return results
+    if get_item_metadata is not _ORIG_GET_ITEM_METADATA and _urlrequest.urlopen is _ORIG_URLOPEN:
+        return results
+
+    device_id = _catalog_device_id(context, token)
+    headers = _emby_identity_headers(
+        token=token,
+        client_name=context.client_name,
+        device_name=context.device_name,
+        device_id=device_id,
+        client_version=context.client_version,
+    )
+    timeout_sec = float(os.getenv("RELAYTV_JELLYFIN_ITEM_TIMEOUT_SEC", "5"))
+    fields = "MediaSources,Overview,PrimaryImageAspectRatio"
+
+    for offset in range(0, len(uncached_ids), 100):
+        chunk = uncached_ids[offset : offset + 100]
+        query = _urlparse.urlencode({"Ids": ",".join(chunk), "Fields": fields})
+        urls: list[str] = []
+        if user_id:
+            urls.append(f"{base}/Users/{_urlparse.quote(user_id)}/Items?{query}")
+        urls.append(f"{base}/Items?{query}")
+        for url in urls:
+            req = _urlrequest.Request(url, method="GET")
+            for k, v in headers.items():
+                req.add_header(k, v)
+            try:
+                with _open_http(
+                    req,
+                    timeout=timeout_sec,
+                    generation=context.generation,
+                    token_used=token,
+                    invalidate_on_401=same_origin,
+                ) as resp:
+                    raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+                data = json.loads(raw) if raw.strip() else {}
+                rows = _extract_items(data)
+                for row in rows:
+                    row_iid = str(row.get("Id") or row.get("id") or "").strip()
+                    if not row_iid:
+                        continue
+                    out = _format_item_metadata_record(
+                        row, item_id_fallback=row_iid, base=base, token=token
+                    )
+                    cache_key = f"meta:{base}:{user_id}:{row_iid}:{token_key}"
+                    _catalog_cache_set(
+                        cache_key, dict(out), ttl_sec=_catalog_ttl_sec("metadata")
+                    )
+                    results[row_iid] = _attach_thumb(out)
+                _mark_catalog_ok()
+                break
+            except Exception as e:
+                _mark_catalog_error(_format_http_error(e))
+                continue
+    return results
 
 
 def _get_json(url: str, *, timeout: float = 5.0, token: str = "") -> object:
@@ -1888,6 +2007,9 @@ def _extract_video_stream_fields(streams: object) -> dict[str, object]:
     video_bit_depth: int | None = None
     video_fps: float | None = None
     video_bitrate: int | None = None
+    video_range = ""
+    video_range_type = ""
+    dv_profile: int | None = None
     if isinstance(streams, list):
         for stream in streams:
             if not isinstance(stream, dict):
@@ -1906,6 +2028,9 @@ def _extract_video_stream_fields(streams: object) -> dict[str, object]:
             except Exception:
                 video_fps = None
             video_bitrate = _safe_int(stream.get("BitRate"))
+            video_range = str(stream.get("VideoRange") or "").strip()
+            video_range_type = str(stream.get("VideoRangeType") or "").strip()
+            dv_profile = _safe_int(stream.get("DvProfile"))
             break
     return {
         "video_codec": video_codec,
@@ -1915,6 +2040,9 @@ def _extract_video_stream_fields(streams: object) -> dict[str, object]:
         "video_bit_depth": video_bit_depth,
         "video_fps": video_fps,
         "video_bitrate": video_bitrate,
+        "video_range": video_range,
+        "video_range_type": video_range_type,
+        "dv_profile": dv_profile,
     }
 
 

@@ -646,14 +646,16 @@ def test_custom_plex_does_not_mutate_server_parts_on_auto_preferences_and_ranks_
     )
     assert matched_sub is not None and matched_sub["id"] == "302"
 
-    # Explicit per-play audio_id / subtitle_id STILL updates /library/parts/77.
-    browse_service.resolve_custom_plex_playback_item(
+    # Explicit per-play audio_id / subtitle_id must NOT issue global PUT /library/parts/77 mutations.
+    explicit_resolved = browse_service.resolve_custom_plex_playback_item(
         {
             "plex_item_id": "ms~p_custom~/library/metadata/10",
             "plex_audio_id": "202",
             "plex_subtitle_id": "off",
         }
     )
-    assert puts == [
-        ("PUT /library/parts/77", {"allParts": 1, "audioStreamID": "202", "subtitleStreamID": 0})
-    ]
+    assert puts == []
+    assert explicit_resolved["plex_stream_mode"] == "direct"
+    assert explicit_resolved["plex_container"] == "mkv"
+    assert explicit_resolved["audio_language"] == "por"
+    assert explicit_resolved["subtitle_language"] == "off"

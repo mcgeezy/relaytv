@@ -240,10 +240,20 @@ def test_server_ws_cast_persists_user_strips_public_payloads_and_syncs_watch_sta
 
     public_queue = public_media.public_media_items(state.QUEUE)
     assert all("jellyfin_controlling_user_id" not in it for it in public_queue)
-    wire = peers.wire_item(state.QUEUE[0])
-    assert wire is not None
-    assert "jellyfin_controlling_user_id" not in wire
-    assert ALICE_UID not in json.dumps(wire)
+    assert state.QUEUE[0]["url"].startswith("https://jellyfin.invalid/")
+    assert peers.wire_item(state.QUEUE[0]) is None
+
+    direct_wire = peers.wire_item(
+        {
+            "url": "http://jellyfin.local:8096/Videos/ep-1/stream?Static=true",
+            "provider": "jellyfin",
+            "title": "Ep 1",
+            "jellyfin_controlling_user_id": ALICE_UID,
+        }
+    )
+    assert direct_wire is not None
+    assert "jellyfin_controlling_user_id" not in direct_wire
+    assert ALICE_UID not in json.dumps(direct_wire)
 
     # Background queue preference retargeting threads jellyfin_controlling_user_id.
     retarget_users: list[str] = []

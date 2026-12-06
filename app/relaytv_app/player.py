@@ -7578,6 +7578,28 @@ def _play_item_owned(
             start_pos=start_pos,
         )
 
+    from . import media_identity
+
+    if media_identity.is_sentinel_media_url(item.get("url")) == "jellyfin":
+        _parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(item.get("url")) or {}
+        _jf_server_id = str(
+            item.get("browse_server_id") or _parsed_sentinel.get("server_id") or ""
+        ).strip()
+        if _jf_server_id.lower() == "external":
+            item.pop("_jellyfin_deferred_resolve", None)
+        elif _jf_server_id and _jf_server_id.lower() not in {"jf_primary", "jellyfin_primary"}:
+            from .integrations import browse_service
+
+            item = browse_service.resolve_playback_item(item, start_pos=start_pos)
+            item.pop("_jellyfin_deferred_resolve", None)
+        else:
+            from .integrations import jellyfin_service
+
+            item = jellyfin_service.resolve_playback_item(item, start_pos=start_pos)
+            item.pop("_jellyfin_deferred_resolve", None)
+    else:
+        item.pop("_jellyfin_deferred_resolve", None)
+
     # make_item and catalog resolution may block. Nothing below may touch
     # device or queue state until the result is known to belong to the
     # still-current Play.
