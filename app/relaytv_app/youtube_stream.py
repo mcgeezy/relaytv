@@ -80,6 +80,22 @@ def proxy_url(url: str | None) -> str | None:
     return f"http://127.0.0.1:{config.server_port()}/youtube-stream/{token}"
 
 
+def peek_proxy_url(source_url: str | None) -> str | None:
+    """Return an existing non-expired proxy URL without mutating registry state."""
+    if not source_url:
+        return None
+    now = time.monotonic()
+    matched_token: str | None = None
+    with _LOCK:
+        for token, source in _SOURCES.items():
+            if source.url == source_url and source.expires_at > now:
+                matched_token = token
+                break
+    if matched_token is None:
+        return None
+    return f"http://127.0.0.1:{config.server_port()}/youtube-stream/{matched_token}"
+
+
 def get_source(token: str) -> StreamSource | None:
     with _LOCK:
         source = _SOURCES.get(token)
