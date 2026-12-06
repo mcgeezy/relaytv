@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ast
 import ctypes
-import inspect
 import json
 from pathlib import Path
 import socket
@@ -136,10 +135,11 @@ class _FakeRunningProc:
 
 
 def _extract_main_classes(*names: str) -> dict[str, ast.ClassDef]:
-    tree = ast.parse(inspect.getsource(qt_shell_app.main))
+    widgets_path = Path(qt_shell_app.__file__).with_name("qt_shell_widgets.py")
+    tree = ast.parse(widgets_path.read_text(encoding="utf-8"))
     found = {
         node.name: node
-        for node in tree.body[0].body
+        for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name in set(names)
     }
     assert set(found) == set(names)
@@ -900,6 +900,7 @@ def test_libmpv_render_context_update_callback_and_gl_widget_coalescing(
     ns = dict(qt_shell_app.__dict__)
     ns.update(
         {
+            "ctypes": ctypes,
             "QObject": _FakeQObject,
             "Signal": _FakeSignalDescriptor,
             "QOpenGLWidget": _FakeGLWidget,

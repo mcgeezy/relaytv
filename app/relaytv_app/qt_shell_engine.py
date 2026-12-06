@@ -20,6 +20,17 @@ import time
 from typing import Any, Callable, Mapping
 
 from .debug import get_logger
+from .mpv_options import (
+    LIBMPV_PROTECTED_OPTIONS,
+    PROTECTED_STRUCTURAL_OPTIONS,  # noqa: F401
+    SINGLETON_MPV_OPTIONS,  # noqa: F401
+    compute_load_stream_property_updates,
+    dedupe_mpv_args,
+    filter_protected_extra_args,
+    format_mpv_lang_list,  # noqa: F401
+    has_opt,
+    iter_libmpv_extra_options,
+)
 
 logger = get_logger("qt_shell_engine")
 
@@ -87,36 +98,6 @@ STAGEABLE_MPV_PROPERTIES: frozenset[str] = frozenset(
     }
 )
 
-SINGLETON_MPV_OPTIONS: tuple[str, ...] = (
-    "--input-ipc-server",
-    "--audio-file",
-    "--audio-device",
-    "--volume",
-    "--mute",
-    "--sub-auto",
-    "--slang",
-    "--osd-level",
-    "--osd-playing-msg",
-    "--term-playing-msg",
-    "--osc",
-    "--log-file",
-    "--load-scripts",
-    "--msg-level",
-    "--profile",
-    "--ytdl",
-    "--script-opts",
-    "--ytdl-format",
-    "--ytdl-raw-options",
-    "--user-agent",
-    "--referrer",
-    "--rtsp-transport",
-    "--hwdec",
-    "--hwdec-codecs",
-    "--start",
-    "--alang",
-    "--sid",
-)
-
 
 def effective_mpv_hwdec(
     hwdec: str | None = None,
@@ -165,11 +146,6 @@ def optional_bool(value: object) -> bool | None:
     if text in ("0", "false", "no", "off"):
         return False
     return None
-
-
-def has_opt(args: list[str], opt: str) -> bool:
-    neg = f"--no-{opt[2:]}" if opt.startswith("--") and len(opt) > 2 else ""
-    return any(a == opt or a.startswith(opt + "=") or (neg and a == neg) for a in args)
 
 
 def atomic_write_json(path: str, payload: dict[str, object]) -> None:
@@ -233,54 +209,6 @@ def format_loadfile_opt(name: str, value: object) -> str:
     return f"{name}={text}"
 
 
-def _singleton_option_key(token: str) -> str | None:
-    for prefix in SINGLETON_MPV_OPTIONS:
-        if token == prefix or token.startswith(prefix + "="):
-            return prefix
-        if prefix.startswith("--") and len(prefix) > 2 and token == f"--no-{prefix[2:]}":
-            return prefix
-    return None
-
-
-def dedupe_mpv_args(base: list[str], extra: list[str] | None = None) -> list[str]:
-    """Deduplicate singleton mpv options while letting operator ``extra`` win over ``base``."""
-    extra_tokens = list(extra or [])
-    extra_keys: set[str] = set()
-    for token in extra_tokens:
-        key = _singleton_option_key(token)
-        if key is not None:
-            extra_keys.add(key)
-
-    # First pass over base: skip any singleton overridden by extra, keep first of remaining.
-    seen_base: set[str] = set()
-    filtered_base: list[str] = []
-    for token in base:
-        key = _singleton_option_key(token)
-        if key is None:
-            filtered_base.append(token)
-            continue
-        if key in extra_keys or key in seen_base:
-            continue
-        seen_base.add(key)
-        filtered_base.append(token)
-
-    # Pass over extra: last occurrence of a duplicate singleton wins (matching mpv CLI).
-    last_extra_idx: dict[str, int] = {}
-    for idx, token in enumerate(extra_tokens):
-        key = _singleton_option_key(token)
-        if key is not None:
-            last_extra_idx[key] = idx
-
-    filtered_extra: list[str] = []
-    for idx, token in enumerate(extra_tokens):
-        key = _singleton_option_key(token)
-        if key is not None and last_extra_idx.get(key) != idx:
-            continue
-        filtered_extra.append(token)
-
-    return filtered_base + filtered_extra
-
-
 def build_mpv_args(
     stream: str,
     wid: int,
@@ -310,7 +238,7 @@ def build_mpv_args(
     hwdec: str | None = None,
     log_file: str = "/tmp/mpv.log",
 ) -> list[str]:
-    extra_tokens = list(extra or [])
+    extra_tokens = filter_protected_extra_args(extra)
     arch = (machine if machine is not None else (platform.machine() or "")).strip().lower()
     args = [
         "mpv",
@@ -567,83 +495,6 @@ def build_runtime_snapshot(
         "mpv_runtime_playback_started": playback_started,
         "mpv_runtime_sample_detail": str(sample_detail or ""),
     }
-
-
-def compute_load_stream_property_updates(
-    options: dict[str, object] | None,
-    *,
-    sub_forced_off: bool = False,
-) -> tuple[list[tuple[str, object]], bool]:
-    """Translate an atomic ``load_stream`` options dict into ordered mpv property sets.
-
-    Returns ``(property_updates, next_sub_forced_off)``.
-    """
-    if not isinstance(options, dict) or not options:
-        return [], bool(sub_forced_off)
-
-    updates: list[tuple[str, object]] = []
-    next_sub_off = bool(sub_forced_off)
-
-    if "user_agent" in options and options["user_agent"] is not None:
-        updates.append(("user-agent", str(options["user_agent"])))
-    if "referrer" in options and options["referrer"] is not None:
-        updates.append(("referrer", str(options["referrer"])))
-    if "ytdl_format" in options and options["ytdl_format"] is not None:
-        updates.append(("ytdl-format", str(options["ytdl_format"])))
-    if "ytdl_raw_options" in options and options["ytdl_raw_options"] is not None:
-        updates.append(("ytdl-raw-options", str(options["ytdl_raw_options"])))
-    if "audio_lang" in options and options["audio_lang"] is not None:
-        updates.append(("alang", str(options["audio_lang"])))
-
-    has_sub_off = "sub_off" in options and options["sub_off"] is not None
-    has_sub_lang = "sub_lang" in options and options["sub_lang"] is not None
-    sub_off_val = bool(options["sub_off"]) if has_sub_off else None
-    sub_lang_str = str(options.get("sub_lang") or "").strip() if has_sub_lang else ""
-
-    if sub_off_val is True:
-        updates.append(("sub-auto", "no"))
-        updates.append(("slang", ""))
-        updates.append(("sid", "no"))
-        next_sub_off = True
-    elif sub_off_val is False:
-        if sub_lang_str:
-            updates.append(("sub-auto", "fuzzy"))
-            updates.append(("slang", sub_lang_str))
-            if next_sub_off:
-                updates.append(("sid", "auto"))
-        else:
-            updates.append(("slang", ""))
-            if next_sub_off:
-                updates.append(("sub-auto", "exact"))
-                updates.append(("sid", "auto"))
-        next_sub_off = False
-    elif has_sub_lang:
-        if sub_lang_str:
-            updates.append(("sub-auto", "fuzzy"))
-            updates.append(("slang", sub_lang_str))
-            if next_sub_off:
-                updates.append(("sid", "auto"))
-            next_sub_off = False
-        else:
-            updates.append(("slang", ""))
-            if next_sub_off:
-                updates.append(("sub-auto", "exact"))
-                updates.append(("sid", "auto"))
-                next_sub_off = False
-
-    if "audio_device" in options and options["audio_device"] is not None:
-        audio_dev = str(options["audio_device"]).strip()
-        updates.append(("audio-device", audio_dev if audio_dev else "auto"))
-    if "volume" in options and options["volume"] is not None:
-        vol = optional_float(options["volume"])
-        if vol is not None:
-            updates.append(("volume", vol))
-    if "mute" in options and options["mute"] is not None:
-        mute_val = optional_bool(options["mute"])
-        if mute_val is not None:
-            updates.append(("mute", mute_val))
-
-    return updates, next_sub_off
 
 
 @dataclass
@@ -1288,6 +1139,11 @@ class LibMpvEngine:
             else bool(self._default_arm_fast_profile)
         )
         eff_extra = list(self._default_extra_args if extra_args is None else extra_args)
+        accepted_extra, dropped_extra = iter_libmpv_extra_options(
+            eff_extra,
+            protected=LIBMPV_PROTECTED_OPTIONS,
+        )
+        accepted_flags = [f"--{name}" for name, _value in accepted_extra]
         eff_hwdec = effective_mpv_hwdec(
             hwdec if hwdec is not None else getattr(self, "_default_hwdec", None)
         )
@@ -1295,7 +1151,7 @@ class LibMpvEngine:
         # Ensure libmpv renders into our Qt OpenGL context, not a native window.
         self._set_opt("vo", "libmpv")
         self._set_opt_best_effort("gpu-api", "opengl")
-        if eff_hwdec and not has_opt(eff_extra, "--hwdec"):
+        if eff_hwdec and not has_opt(accepted_flags, "--hwdec"):
             self._set_opt_best_effort("hwdec", eff_hwdec)
         self._set_opt_best_effort("keep-open", "no")
         self._set_opt_best_effort("idle", "yes")
@@ -1351,45 +1207,13 @@ class LibMpvEngine:
         else:
             self._set_opt_best_effort("ytdl", "no")
 
-        if not has_opt(eff_extra, "--load-scripts"):
+        if not has_opt(accepted_flags, "--load-scripts"):
             self._set_opt_best_effort("load-scripts", "no")
-        blocked_extra = {
-            "wid",
-            "vo",
-            "gpu-context",
-            "gpu-api",
-            "wayland-display",
-            "x11-display",
-        }
-        for tok in eff_extra:
-            t = str(tok or "").strip()
-            if not t.startswith("--"):
-                continue
-            body = t[2:]
-            if not body:
-                continue
-            if "=" in body:
-                k, v = body.split("=", 1)
-                if k in blocked_extra:
-                    if self.debug:
-                        logger.info("libmpv ignoring extra arg --%s=...", k)
-                    continue
-                if k:
-                    self._set_opt_best_effort(k, v)
-                continue
-            if body.startswith("no-") and len(body) > 3:
-                k = body[3:]
-                if k in blocked_extra:
-                    if self.debug:
-                        logger.info("libmpv ignoring extra arg --no-%s", k)
-                    continue
-                self._set_opt_best_effort(k, "no")
-                continue
-            if body in blocked_extra:
-                if self.debug:
-                    logger.info("libmpv ignoring extra arg --%s", body)
-                continue
-            self._set_opt_best_effort(body, "yes")
+        if self.debug:
+            for tok in dropped_extra:
+                logger.info("libmpv ignoring extra arg %s", tok)
+        for opt_name, opt_value in accepted_extra:
+            self._set_opt_best_effort(opt_name, opt_value)
 
         rc = int(self._lib.mpv_initialize(self._handle))
         if rc < 0:

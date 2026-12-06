@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import ast
-import inspect
+import base64
 import json
 import locale as posix_locale
 import re
@@ -629,7 +629,8 @@ def test_qt_shell_qlocale_bridge_and_weather_signature_invalidation(
     assert qt_shell_app._native_toast_image_fallback("en") == "[image]"
     assert qt_shell_app._native_toast_image_fallback("de") == "[Bild]"
 
-    qt_source = Path(qt_shell_app.__file__).read_text(encoding="utf-8")
+    qt_widgets_path = Path(qt_shell_app.__file__).with_name("qt_shell_widgets.py")
+    qt_source = qt_widgets_path.read_text(encoding="utf-8")
     assert "rail.setMaximumWidth(680)" in qt_source
     assert "self._date_label.setWordWrap(True)" in qt_source
 
@@ -638,10 +639,11 @@ def test_qt_native_idle_and_toast_layers_apply_rtl_and_live_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Instantiate _NativeToastLayer and _NativeIdleLayer with lightweight Qt stubs."""
-    tree = ast.parse(inspect.getsource(qt_shell_app.main))
+    qt_widgets_path = Path(qt_shell_app.__file__).with_name("qt_shell_widgets.py")
+    tree = ast.parse(qt_widgets_path.read_text(encoding="utf-8"))
     class_defs = {
         node.name: node
-        for node in tree.body[0].body
+        for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name in ("_NativeToastLayer", "_NativeIdleLayer")
     }
     assert set(class_defs) == {"_NativeToastLayer", "_NativeIdleLayer"}
@@ -869,6 +871,7 @@ def test_qt_native_idle_and_toast_layers_apply_rtl_and_live_settings(
     ns = dict(qt_shell_app.__dict__)
     ns.update(
         {
+            "base64": base64,
             "QWidget": FakeWidget,
             "QFrame": FakeWidget,
             "QLabel": FakeLabel,
@@ -1165,6 +1168,7 @@ def test_all_referenced_tv_i18n_keys_exist_in_en_catalog() -> None:
 
     target_files = [
         REPO_ROOT / "app" / "relaytv_app" / "qt_shell_app.py",
+        REPO_ROOT / "app" / "relaytv_app" / "qt_shell_widgets.py",
         REPO_ROOT / "app" / "relaytv_app" / "routes" / "__init__.py",
         REPO_ROOT / "app" / "relaytv_app" / "routes" / "playback.py",
         REPO_ROOT / "app" / "relaytv_app" / "routes" / "queue.py",

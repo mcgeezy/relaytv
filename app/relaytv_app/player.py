@@ -2073,8 +2073,9 @@ def _split_env_args(name: str) -> list[str]:
 
 
 def _has_opt(args: list[str], opt: str) -> bool:
-    neg = f"--no-{opt[2:]}" if opt.startswith("--") and len(opt) > 2 else ""
-    return any(a == opt or a.startswith(opt + "=") or (neg and a == neg) for a in args)
+    from . import mpv_options
+
+    return mpv_options.has_opt(args, opt)
 
 
 def _first_wins_dedupe(args: list[str]) -> list[str]:
@@ -2083,53 +2084,9 @@ def _first_wins_dedupe(args: list[str]) -> list[str]:
     This prevents stale/conflicting MPV_ARGS from overriding app-selected safe
     defaults (e.g. switching hwdec from v4l2m2m-copy to unsupported v4l2m2m).
     """
-    singletons = (
-        "--vo",
-        "--ao",
-        "--gpu-context",
-        "--drm-device",
-        "--drm-connector",
-        "--drm-mode",
-        "--hwdec",
-        "--hwdec-codecs",
-        "--video-sync",
-        "--framedrop",
-        "--cache",
-        "--cache-secs",
-        "--demuxer-readahead-secs",
-        "--demuxer-seekable-cache",
-        "--demuxer-max-back-bytes",
-        "--force-seekable",
-        "--rtsp-transport",
-        "--load-scripts",
-        "--msg-level",
-        "--osd-level",
-        "--osd-playing-msg",
-        "--term-playing-msg",
-        "--ytdl-format",
-        "--user-agent",
-        "--referrer",
-        "--start",
-        "--alang",
-        "--slang",
-        "--sid",
-    )
-    seen: set[str] = set()
-    out: list[str] = []
-    for a in args:
-        key = None
-        for p in singletons:
-            if a == p or a.startswith(p + "="):
-                key = p
-                break
-        if key is None:
-            out.append(a)
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(a)
-    return out
+    from . import mpv_options
+
+    return mpv_options.first_wins_dedupe(args)
 
 
 def _normalize_start_pos(start_pos: float | None) -> float | None:
@@ -3362,28 +3319,13 @@ _LANG_ISO_MAP: dict[str, list[str]] = {
 
 def _format_mpv_lang_list(raw: str) -> str:
     """Format a comma-separated list of language tags for mpv's --alang / --slang options."""
-    normalized = normalize_media_lang_list(raw, allow_off=False)
-    if not normalized:
-        return ""
-    tags: list[str] = []
-    seen: set[str] = set()
-    for token in normalized.split(","):
-        tok = token.strip().lower().replace("_", "-")
-        if not tok or tok in seen:
-            continue
-        seen.add(tok)
-        tags.append(tok)
-        if "-" in tok:
-            base_stem = tok.split("-", 1)[0]
-            if base_stem and base_stem not in seen:
-                seen.add(base_stem)
-                tags.append(base_stem)
-            tok = base_stem
-        for eq in _LANG_ISO_MAP.get(tok, []):
-            if eq not in seen:
-                seen.add(eq)
-                tags.append(eq)
-    return ",".join(tags)
+    from . import mpv_options
+
+    return mpv_options.format_mpv_lang_list(
+        raw,
+        iso_map=_LANG_ISO_MAP,
+        normalize_fn=normalize_media_lang_list,
+    )
 
 
 def _is_jellyfin_provider(provider: str | None) -> bool:
@@ -3483,9 +3425,11 @@ def _build_mpv_args(
     Keep mpv mostly default-driven and only set options required for RelayTV
     control/session behavior.
     """
+    from . import mpv_options
+
     settings = getattr(state, "get_settings", lambda: {})()
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
-    extra = _split_env_args("MPV_ARGS")
+    extra = mpv_options.filter_protected_extra_args(_split_env_args("MPV_ARGS"))
     # Keep auto-tune opt-in so default playback args do not force decode
     # profile/hwdec choices unless explicitly requested by environment policy.
     tune_enabled = _env_bool("RELAYTV_MPV_AUTO_TUNE", False)
@@ -3668,9 +3612,9 @@ def _build_mpv_args(
         formatted_audio = _format_mpv_lang_list(audio_lang)
         if formatted_audio:
             mpv_args.append(f"--alang={formatted_audio}")
-    # Append user args, then sanitize duplicate singleton options.
-    mpv_args += extra
-    mpv_args = _first_wins_dedupe(mpv_args)
+    # Keep base-wins cold-start precedence (matching warm reuse in _load_stream_in_existing_mpv);
+    # protected structural flags were already stripped from extra above.
+    mpv_args = _first_wins_dedupe(mpv_args + extra)
     if file_opts:
         if str(stream_url).startswith("-"):
             mpv_args.extend(["--{", *file_opts, "--", stream_url, "--}"])
@@ -3838,6 +3782,8 @@ def _sync_mpv_language_preferences(
 ) -> None:
     """Apply effective provider-scoped audio/subtitle language preferences to live mpv."""
     global _LAST_MPV_SUB_FORCED_OFF
+    from . import mpv_options
+
     if settings is None:
         settings = getattr(state, "get_settings", lambda: {})()
     audio_lang = _effective_audio_lang(settings, provider=provider)
@@ -3868,75 +3814,53 @@ def _sync_mpv_language_preferences(
 
     prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
     prev_sub = _ACTIVE_LANG_OVERRIDES.get("sub_lang", "")
+    lang_opts: dict[str, object] = {}
 
     if audio_lang:
         formatted_audio = _format_mpv_lang_list(audio_lang)
         if formatted_audio and (not reset_when_unset or audio_lang != prev_audio):
-            try:
-                mpv_set("alang", formatted_audio)
-            except Exception:
-                pass
+            lang_opts["audio_lang"] = formatted_audio
         _ACTIVE_LANG_OVERRIDES["audio_lang"] = audio_lang
     elif reset_when_unset and prev_audio:
-        try:
-            mpv_set("alang", "")
-        except Exception:
-            pass
+        lang_opts["audio_lang"] = ""
         _ACTIVE_LANG_OVERRIDES.pop("audio_lang", None)
 
+    sub_forced_for_compute = _LAST_MPV_SUB_FORCED_OFF if reset_when_unset else False
     if sub_lang == "off":
         if not reset_when_unset or prev_sub != "off" or not _LAST_MPV_SUB_FORCED_OFF:
-            try:
-                mpv_set("sub-auto", "no")
-            except Exception:
-                pass
-            try:
-                mpv_set("slang", "")
-            except Exception:
-                pass
-            try:
-                mpv_set("sid", "no")
-            except Exception:
-                pass
+            lang_opts["sub_off"] = True
+            lang_opts["sub_lang"] = ""
         _ACTIVE_LANG_OVERRIDES["sub_lang"] = "off"
         _LAST_MPV_SUB_FORCED_OFF = True
     elif sub_lang:
         formatted_sub = _format_mpv_lang_list(sub_lang)
         if formatted_sub and (not reset_when_unset or sub_lang != prev_sub or _LAST_MPV_SUB_FORCED_OFF):
-            try:
-                mpv_set("sub-auto", "fuzzy")
-            except Exception:
-                pass
-            try:
-                mpv_set("slang", formatted_sub)
-            except Exception:
-                pass
-        if reset_when_unset and _LAST_MPV_SUB_FORCED_OFF:
-            try:
-                mpv_set("sid", "auto")
-            except Exception:
-                pass
+            lang_opts["sub_off"] = False
+            lang_opts["sub_lang"] = formatted_sub
+        elif reset_when_unset and _LAST_MPV_SUB_FORCED_OFF:
+            lang_opts["sub_off"] = False
+            lang_opts["sub_lang"] = formatted_sub
         _ACTIVE_LANG_OVERRIDES["sub_lang"] = sub_lang
         _LAST_MPV_SUB_FORCED_OFF = False
     elif reset_when_unset and (prev_sub or _LAST_MPV_SUB_FORCED_OFF):
-        try:
-            mpv_set("slang", "")
-        except Exception:
-            pass
-        if _LAST_MPV_SUB_FORCED_OFF:
-            try:
-                mpv_set("sub-auto", "exact")
-            except Exception:
-                pass
-            try:
-                mpv_set("sid", "auto")
-            except Exception:
-                pass
+        lang_opts["sub_off"] = False
+        lang_opts["sub_lang"] = ""
         _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
         _LAST_MPV_SUB_FORCED_OFF = False
     else:
         _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
         _LAST_MPV_SUB_FORCED_OFF = False
+
+    if lang_opts:
+        updates, _ = mpv_options.compute_load_stream_property_updates(
+            lang_opts,
+            sub_forced_off=sub_forced_for_compute,
+        )
+        for prop, value in updates:
+            try:
+                mpv_set(prop, value)
+            except Exception:
+                pass
 
 
 def _apply_startup_mpv_runtime_settings(
@@ -4053,105 +3977,114 @@ def _load_stream_in_existing_mpv(
     headers = http_headers or {}
     _sync_active_runtime_owner()
     use_qt_control = _qt_shell_runtime_accepts_mpv_commands()
-    if use_qt_control:
+    if use_qt_control and (
+        (ytdl_format_override is not None or ytdl_raw_options_override is not None)
+        and _qt_shell_backend_enabled()
+        and (not _qt_runtime_uses_external_mpv())
+        and (not os.path.exists(IPC_PATH))
+    ):
+        idle_snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
         if (
-            (ytdl_format_override is not None or ytdl_raw_options_override is not None)
-            and _qt_shell_backend_enabled()
-            and (not _qt_runtime_uses_external_mpv())
-            and (not os.path.exists(IPC_PATH))
+            isinstance(idle_snap, dict)
+            and idle_snap.get("alive") is True
+            and idle_snap.get("mpv_runtime_initialized") is None
+            and "mpv_runtime_core_idle" not in idle_snap
+            and not str(idle_snap.get("mpv_runtime_sample_detail") or "").strip()
         ):
-            idle_snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
-            if (
-                isinstance(idle_snap, dict)
-                and idle_snap.get("alive") is True
-                and idle_snap.get("mpv_runtime_initialized") is None
-                and "mpv_runtime_core_idle" not in idle_snap
-                and not str(idle_snap.get("mpv_runtime_sample_detail") or "").strip()
-            ):
-                _ACTIVE_YTDL_OVERRIDES.clear()
-                _ACTIVE_LANG_OVERRIDES.clear()
-                _clear_active_audio_volume_state()
-                return False
+            _ACTIVE_YTDL_OVERRIDES.clear()
+            _ACTIVE_LANG_OVERRIDES.clear()
+            _clear_active_audio_volume_state()
+            return False
 
-        load_options: dict[str, Any] = {}
-        next_ytdl_overrides: dict[str, str] | None = None
-        clear_ytdl_overrides = False
-        if ytdl_format_override is not None or ytdl_raw_options_override is not None:
-            next_ytdl_overrides = {
-                "ytdl-format": ytdl_format_override or "",
-                "ytdl-raw-options": ytdl_raw_options_override or "",
-            }
-            load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
-            load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
-        elif _ACTIVE_YTDL_OVERRIDES:
-            settings = getattr(state, "get_settings", lambda: {})()
-            provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
-            default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
-            default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
-            load_options["ytdl_format"] = default_ytdl_format
-            load_options["ytdl_raw_options"] = default_ytdl_raw
-            clear_ytdl_overrides = True
+    from . import mpv_options
 
-        update_http_headers = False
-        if headers or _ACTIVE_HTTP_HEADERS:
-            load_options["user_agent"] = headers.get("User-Agent", "")
-            load_options["referrer"] = headers.get("Referer", "")
-            update_http_headers = True
+    load_options: dict[str, Any] = {}
+    next_ytdl_overrides: dict[str, str] | None = None
+    clear_ytdl_overrides = False
+    if ytdl_format_override is not None or ytdl_raw_options_override is not None:
+        next_ytdl_overrides = {
+            "ytdl-format": ytdl_format_override or "",
+            "ytdl-raw-options": ytdl_raw_options_override or "",
+        }
+        load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
+        load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
+    elif _ACTIVE_YTDL_OVERRIDES:
+        settings = getattr(state, "get_settings", lambda: {})()
+        provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
+        default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
+        default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
+        load_options["ytdl_format"] = default_ytdl_format
+        load_options["ytdl_raw_options"] = default_ytdl_raw
+        clear_ytdl_overrides = True
 
-        stream_url = youtube_stream.proxy_url(stream_url)
-        audio_url = youtube_stream.proxy_url(audio_url)
-        load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
-            stream_url, fallback_now_playing=False
-        )
-        lang_settings = getattr(state, "get_settings", lambda: {})()
-        audio_lang = _effective_audio_lang(lang_settings, provider=load_provider)
-        sub_lang = _effective_sub_lang(lang_settings, provider=load_provider)
-        prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
-        prev_sub = _ACTIVE_LANG_OVERRIDES.get("sub_lang", "")
-        formatted_audio = _format_mpv_lang_list(audio_lang) if audio_lang else ""
-        sub_off = sub_lang == "off"
-        formatted_sub = "" if (not sub_lang or sub_off) else _format_mpv_lang_list(sub_lang)
-        audio_needs_sync = bool(
-            (formatted_audio and audio_lang != prev_audio) or (not audio_lang and prev_audio)
-        )
-        sub_needs_sync = bool(
-            (sub_off and (prev_sub != "off" or not _LAST_MPV_SUB_FORCED_OFF))
-            or (
-                sub_lang
-                and not sub_off
-                and (
-                    (formatted_sub and (sub_lang != prev_sub or _LAST_MPV_SUB_FORCED_OFF))
-                    or _LAST_MPV_SUB_FORCED_OFF
-                )
+    update_http_headers = False
+    if headers or _ACTIVE_HTTP_HEADERS:
+        load_options["user_agent"] = headers.get("User-Agent", "")
+        load_options["referrer"] = headers.get("Referer", "")
+        update_http_headers = True
+
+    stream_url = youtube_stream.proxy_url(stream_url)
+    audio_url = youtube_stream.proxy_url(audio_url)
+    load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
+        stream_url, fallback_now_playing=False
+    )
+    lang_settings = getattr(state, "get_settings", lambda: {})()
+    audio_lang = _effective_audio_lang(lang_settings, provider=load_provider)
+    sub_lang = _effective_sub_lang(lang_settings, provider=load_provider)
+    prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
+    prev_sub = _ACTIVE_LANG_OVERRIDES.get("sub_lang", "")
+    formatted_audio = _format_mpv_lang_list(audio_lang) if audio_lang else ""
+    sub_off = sub_lang == "off"
+    formatted_sub = "" if (not sub_lang or sub_off) else _format_mpv_lang_list(sub_lang)
+    audio_needs_sync = bool(
+        (formatted_audio and audio_lang != prev_audio) or (not audio_lang and prev_audio)
+    )
+    sub_needs_sync = bool(
+        (sub_off and (prev_sub != "off" or not _LAST_MPV_SUB_FORCED_OFF))
+        or (
+            sub_lang
+            and not sub_off
+            and (
+                (formatted_sub and (sub_lang != prev_sub or _LAST_MPV_SUB_FORCED_OFF))
+                or _LAST_MPV_SUB_FORCED_OFF
             )
-            or (not sub_lang and (prev_sub or _LAST_MPV_SUB_FORCED_OFF))
         )
-        if audio_needs_sync or sub_needs_sync:
+        or (not sub_lang and (prev_sub or _LAST_MPV_SUB_FORCED_OFF))
+    )
+    if audio_needs_sync or sub_needs_sync:
+        if use_qt_control:
             load_options["audio_lang"] = formatted_audio
             load_options["sub_lang"] = formatted_sub
             load_options["sub_off"] = sub_off
-
-        current_audio_key = _audio_settings_key(lang_settings)
-        explicit_audio = current_audio_key[0]
-        if _LAST_SYNCED_AUDIO_SETTINGS_KEY is not None:
-            need_audio_device_sync = current_audio_key != _LAST_SYNCED_AUDIO_SETTINGS_KEY
-        elif _ACTIVE_AUDIO_DEVICE is not None:
-            need_audio_device_sync = _ACTIVE_AUDIO_DEVICE != (explicit_audio or "auto")
         else:
-            need_audio_device_sync = bool(explicit_audio)
-        desired_audio = "auto"
-        if need_audio_device_sync:
-            effective_audio = (_effective_audio_device(lang_settings) or "").strip()
-            desired_audio = effective_audio or "auto"
-            load_options["audio_device"] = desired_audio
+            if audio_needs_sync:
+                load_options["audio_lang"] = formatted_audio
+            if sub_needs_sync:
+                load_options["sub_lang"] = formatted_sub
+                load_options["sub_off"] = sub_off
 
-        target_volume = _configured_start_volume()
-        need_volume_sync = (_LAST_SYNCED_SETTINGS_VOLUME is not None) and (
-            abs(float(_LAST_SYNCED_SETTINGS_VOLUME) - float(target_volume)) > 1e-6
-        )
-        if need_volume_sync:
-            load_options["volume"] = target_volume
+    current_audio_key = _audio_settings_key(lang_settings)
+    explicit_audio = current_audio_key[0]
+    if _LAST_SYNCED_AUDIO_SETTINGS_KEY is not None:
+        need_audio_device_sync = current_audio_key != _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    elif _ACTIVE_AUDIO_DEVICE is not None:
+        need_audio_device_sync = _ACTIVE_AUDIO_DEVICE != (explicit_audio or "auto")
+    else:
+        need_audio_device_sync = bool(explicit_audio)
+    desired_audio = "auto"
+    if need_audio_device_sync:
+        effective_audio = (_effective_audio_device(lang_settings) or "").strip()
+        desired_audio = effective_audio or "auto"
+        load_options["audio_device"] = desired_audio
 
+    target_volume = _configured_start_volume()
+    need_volume_sync = (_LAST_SYNCED_SETTINGS_VOLUME is not None) and (
+        abs(float(_LAST_SYNCED_SETTINGS_VOLUME) - float(target_volume)) > 1e-6
+    )
+    if need_volume_sync:
+        load_options["volume"] = target_volume
+
+    if use_qt_control:
         load_kwargs: dict[str, Any] = {}
         if _normalize_start_pos(start_pos) is not None:
             load_kwargs["start_pos"] = start_pos
@@ -4207,93 +4140,53 @@ def _load_stream_in_existing_mpv(
             _ACTIVE_VOLUME = target_volume
             _LAST_SYNCED_SETTINGS_VOLUME = target_volume
     else:
-        if ytdl_format_override is not None or ytdl_raw_options_override is not None:
-            next_ytdl_overrides = {
-                "ytdl-format": ytdl_format_override or "",
-                "ytdl-raw-options": ytdl_raw_options_override or "",
-            }
-            for prop, value in next_ytdl_overrides.items():
-                try:
-                    response = mpv_command(["set_property", prop, value])
-                except Exception:
-                    return False
-                if not isinstance(response, dict) or response.get("error") != "success":
-                    return False
-                _ACTIVE_YTDL_OVERRIDES[prop] = value
-        elif _ACTIVE_YTDL_OVERRIDES:
-            settings = getattr(state, "get_settings", lambda: {})()
-            provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
-            default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
-            default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
-            for prop, value in (
-                ("ytdl-format", default_ytdl_format),
-                ("ytdl-raw-options", default_ytdl_raw),
-            ):
-                try:
-                    response = mpv_command(["set_property", prop, value])
-                except Exception:
-                    return False
-                if not isinstance(response, dict) or response.get("error") != "success":
-                    return False
-                _ACTIVE_YTDL_OVERRIDES.pop(prop, None)
-            _ACTIVE_YTDL_OVERRIDES.clear()
-
-        if headers or _ACTIVE_HTTP_HEADERS:
-            for prop, value in (
-                ("user-agent", headers.get("User-Agent", "")),
-                ("referrer", headers.get("Referer", "")),
-            ):
-                try:
-                    response = mpv_command(["set_property", prop, value])
-                except Exception:
-                    return False
-                if not isinstance(response, dict) or response.get("error") != "success":
-                    return False
-            _ACTIVE_HTTP_HEADERS = dict(headers)
-
-        stream_url = youtube_stream.proxy_url(stream_url)
-        audio_url = youtube_stream.proxy_url(audio_url)
-        load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
-            stream_url, fallback_now_playing=False
+        prop_updates, next_sub_off = mpv_options.compute_load_stream_property_updates(
+            load_options,
+            sub_forced_off=_LAST_MPV_SUB_FORCED_OFF,
         )
-        lang_settings = getattr(state, "get_settings", lambda: {})()
-        current_audio_key = _audio_settings_key(lang_settings)
-        explicit_audio = current_audio_key[0]
-        if _LAST_SYNCED_AUDIO_SETTINGS_KEY is not None:
-            need_audio_device_sync = current_audio_key != _LAST_SYNCED_AUDIO_SETTINGS_KEY
-        elif _ACTIVE_AUDIO_DEVICE is not None:
-            need_audio_device_sync = _ACTIVE_AUDIO_DEVICE != (explicit_audio or "auto")
-        else:
-            need_audio_device_sync = bool(explicit_audio)
-        if need_audio_device_sync:
-            effective_audio = (_effective_audio_device(lang_settings) or "").strip()
-            desired_audio = effective_audio or "auto"
+        lang_props = {"alang", "slang", "sid", "sub-auto", "sub-visibility"}
+        for prop, value in prop_updates:
+            if prop in lang_props:
+                try:
+                    mpv_set(prop, value)
+                except Exception:
+                    pass
+                continue
             try:
-                response = mpv_command(["set_property", "audio-device", desired_audio])
+                response = mpv_command(["set_property", prop, value])
             except Exception:
                 return False
             if not isinstance(response, dict) or response.get("error") != "success":
                 return False
+            if prop in ("ytdl-format", "ytdl-raw-options"):
+                if next_ytdl_overrides is not None:
+                    _ACTIVE_YTDL_OVERRIDES[prop] = str(value)
+                elif clear_ytdl_overrides:
+                    _ACTIVE_YTDL_OVERRIDES.pop(prop, None)
+
+        if clear_ytdl_overrides:
+            _ACTIVE_YTDL_OVERRIDES.clear()
+        if update_http_headers:
+            _ACTIVE_HTTP_HEADERS = dict(headers)
+        if audio_needs_sync or sub_needs_sync:
+            if audio_lang:
+                _ACTIVE_LANG_OVERRIDES["audio_lang"] = audio_lang
+            else:
+                _ACTIVE_LANG_OVERRIDES.pop("audio_lang", None)
+            if sub_off:
+                _ACTIVE_LANG_OVERRIDES["sub_lang"] = "off"
+            elif sub_lang:
+                _ACTIVE_LANG_OVERRIDES["sub_lang"] = sub_lang
+            else:
+                _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
+            _LAST_MPV_SUB_FORCED_OFF = next_sub_off
+        if need_audio_device_sync:
             _ACTIVE_AUDIO_DEVICE = desired_audio
             _LAST_SYNCED_AUDIO_SETTINGS_KEY = current_audio_key
-
-        target_volume = _configured_start_volume()
-        need_volume_sync = (_LAST_SYNCED_SETTINGS_VOLUME is not None) and (
-            abs(float(_LAST_SYNCED_SETTINGS_VOLUME) - float(target_volume)) > 1e-6
-        )
         if need_volume_sync:
-            try:
-                response = mpv_command(["set_property", "volume", target_volume])
-            except Exception:
-                return False
-            if not isinstance(response, dict) or response.get("error") != "success":
-                return False
             _ACTIVE_VOLUME = target_volume
             _LAST_SYNCED_SETTINGS_VOLUME = target_volume
 
-        _sync_mpv_language_preferences(
-            lang_settings, provider=load_provider, reset_when_unset=True
-        )
         cmd: list[object] = ["loadfile", str(stream_url), "replace"]
         start_value = _mpv_start_option_value(start_pos)
         loadfile_opts: list[str] = []
@@ -4881,19 +4774,17 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
         return {}
     prefer_host = _qt_shell_runtime_preferred()
     live_ipc_required = _qt_shell_runtime_requires_live_mpv_ipc(normalized)
-    subprocess_live_ipc = False
+    fresh_live_ipc = False
     if fresh and prefer_host and not live_ipc_required:
         snap = _qt_shell_runtime_snapshot()
-        if isinstance(snap, dict):
+        if isinstance(snap, dict) and snap.get("mpv_runtime_initialized") is True:
             detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
-            subprocess_live_ipc = detail.startswith("subprocess_runtime") and (
-                snap.get("mpv_runtime_initialized") is True
-            )
+            fresh_live_ipc = detail.startswith("subprocess_runtime") or os.path.exists(IPC_PATH)
     host = _host_runtime_mpv_properties(normalized) if prefer_host else {}
     if (
         prefer_host
         and (not live_ipc_required)
-        and (not subprocess_live_ipc)
+        and (not fresh_live_ipc)
         and all(host.get(p) is not None for p in normalized)
     ):
         _mpv_cache_update(host)
@@ -4965,7 +4856,7 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
             out[p] = None
     if prefer_host:
         for p in normalized:
-            if host.get(p) is not None and (not subprocess_live_ipc or out.get(p) is None):
+            if host.get(p) is not None and (not fresh_live_ipc or out.get(p) is None):
                 out[p] = host.get(p)
         _mpv_cache_update(out)
         return _project_plex_conversion_properties(out)
@@ -6268,7 +6159,7 @@ def _telemetry_matches_active_playback_path(runtime_path: str, now_item: dict | 
             continue
         candidates.add(raw_val)
         try:
-            proxied = str(youtube_stream.proxy_url(raw_val) or "").strip()
+            proxied = str(youtube_stream.peek_proxy_url(raw_val) or "").strip()
             if proxied:
                 candidates.add(proxied)
         except Exception:
