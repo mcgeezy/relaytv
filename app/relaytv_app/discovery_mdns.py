@@ -196,16 +196,22 @@ def _teardown(zc, info) -> None:
     _close_zeroconf(zc)
 
 
-def start() -> dict[str, object]:
+def _start_owned(expected_generation: int | None = None) -> dict[str, object]:
     global _ZEROCONF, _SERVICE_INFO, _LAST_ERROR
     generation: int | None = None
     with _LOCK:
-        if not _enabled() or (_SERVICE_INFO is not None and _ZEROCONF is not None):
+        if expected_generation is not None and expected_generation != _GENERATION:
+            pass
+        elif not _enabled() or (_SERVICE_INFO is not None and _ZEROCONF is not None):
             pass
         elif Zeroconf is None or ServiceInfo is None:
             _LAST_ERROR = "zeroconf dependency unavailable"
         else:
-            generation = _claim_generation()
+            generation = (
+                expected_generation
+                if expected_generation is not None
+                else _claim_generation()
+            )
 
     # status() takes _LOCK itself. Every early return used to call it from
     # inside the non-reentrant lock above, permanently wedging discovery when
@@ -257,21 +263,43 @@ def start() -> dict[str, object]:
     return status()
 
 
+def start() -> dict[str, object]:
+    return _start_owned()
+
+
 def start_async() -> dict[str, object]:
     """Start mDNS registration in a background thread so app startup cannot block."""
     global _START_THREAD
+    t: threading.Thread | None = None
     with _LOCK:
-        if _START_THREAD is None or not _START_THREAD.is_alive():
-            t = threading.Thread(target=start, daemon=True, name="relaytv-mdns-start")
+        if (
+            (_START_THREAD is None or not _START_THREAD.is_alive())
+            and _enabled()
+            and not (_SERVICE_INFO is not None and _ZEROCONF is not None)
+        ):
+            generation = _claim_generation()
+            t = threading.Thread(
+                target=_start_owned,
+                args=(generation,),
+                daemon=True,
+                name="relaytv-mdns-start",
+            )
             _START_THREAD = t
+    if t is not None:
+        try:
             t.start()
+        except Exception:
+            with _LOCK:
+                if _START_THREAD is t:
+                    _START_THREAD = None
+            raise
     # Do not call status() while _LOCK is held; the duplicate-start path used
     # to self-deadlock here for the same reason as start()'s early returns.
     return status()
 
 
 def stop() -> dict[str, object]:
-    global _ZEROCONF, _SERVICE_INFO
+    global _ZEROCONF, _SERVICE_INFO, _START_THREAD
     stop_browse()
     with _LOCK:
         # Retires any registration still in flight: it will find it no longer
@@ -281,6 +309,7 @@ def stop() -> dict[str, object]:
         info = _SERVICE_INFO
         _ZEROCONF = None
         _SERVICE_INFO = None
+        _START_THREAD = None
     _teardown(zc, info)
     return status()
 
@@ -465,11 +494,11 @@ def _resolve_worker(session: "_BrowseSession") -> None:
             item = session.queue.get(timeout=0.5)
         except Exception:
             item = None
+        if session.stop.is_set():
+            return
         zc = session.zeroconf
         if zc is None:
             continue
-        if session.stop.is_set():
-            return
         if item is not None:
             queued_type, name = item
             _resolve_service(
@@ -650,6 +679,10 @@ def stop_browse() -> dict[str, object]:
         # session that is already being torn down.
         if session is not None:
             session.stop.set()
+            try:
+                session.queue.put_nowait(None)
+            except Exception:
+                pass
 
     # Network teardown and the join stay outside the lock and stay bounded.
     try:

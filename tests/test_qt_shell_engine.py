@@ -1055,8 +1055,26 @@ def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
         def __init__(self, *_a) -> None:
             pass
 
+        def fill(self, *_a) -> None:
+            pass
+
         def isNull(self) -> bool:  # noqa: N802
             return True
+
+    class _FakePainter:
+        Antialiasing = 1
+
+        def __init__(self, *_a) -> None:
+            pass
+
+        def setRenderHint(self, *_a) -> None:  # noqa: N802
+            pass
+
+        def fillRect(self, *_a) -> None:  # noqa: N802
+            pass
+
+        def end(self) -> None:
+            pass
 
     info_logs: list[str] = []
     ns = dict(qt_shell_app.__dict__)
@@ -1076,7 +1094,7 @@ def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
             "QUrl": lambda s: s,
             "QTimer": _FakeTimer,
             "QPixmap": _FakePixmap,
-            "QPainter": SimpleNamespace,
+            "QPainter": _FakePainter,
             "Qt": SimpleNamespace(
                 WA_TranslucentBackground=1,
                 WA_TransparentForMouseEvents=2,

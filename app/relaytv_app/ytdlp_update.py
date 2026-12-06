@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Settings-driven yt-dlp auto-update worker.
 
-The container entrypoint runs one env-gated check at startup; this worker
-makes the toggle a live setting (Settings -> YouTube) and keeps long-running
-containers current without a restart. The pip-upgrade mechanics and the
-interval gate (shared state file) live in container_entrypoint so both
-callers follow one schedule.
+The container entrypoint runs fast local pruning pre-boot; this worker owns the
+initial post-startup check (when enabled) and keeps long-running containers
+current without blocking server startup or requiring a restart. The pip-upgrade
+mechanics and the interval gate (shared state file) live in container_entrypoint
+so both callers follow one schedule.
 """
 
 import os
@@ -103,7 +103,7 @@ def _worker_loop(gen: int, stop_ev: threading.Event, wake_ev: threading.Event) -
     global _FORCE_PENDING
     while not stop_ev.is_set():
         with _LOCK:
-            if _WORKER_GENERATION != gen:
+            if _WORKER_GENERATION != gen or stop_ev.is_set():
                 return
             force_now = _FORCE_PENDING
             _FORCE_PENDING = False
@@ -116,6 +116,9 @@ def _worker_loop(gen: int, stop_ev: threading.Event, wake_ev: threading.Event) -
             logger.warning("ytdlp_update_worker_failed error=%s", exc)
         if stop_ev.is_set():
             return
+        with _LOCK:
+            if _WORKER_GENERATION != gen:
+                return
         wake_ev.wait(timeout=_poll_interval_sec())
 
 

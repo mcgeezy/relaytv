@@ -44,6 +44,8 @@ from . import video_profile
 from . import upload_store
 from . import ytdlp_update
 from . import youtube_playlist
+from . import player
+from . import thumb_cache
 from .debug import (
     configure_logging,
     get_logger,
@@ -300,10 +302,18 @@ def create_app(*, testing: bool = False) -> FastAPI:
             jellyfin_receiver.stop()
             iptv_service.stop_worker()
             ytdlp_update.stop_worker()
+            thumb_cache.stop_worker()
+            upload_store.stop_cleanup_worker()
             discovery_mdns.stop()
             stop_x11_overlay()
             stop_splash_screen()
             if workers_enabled:
+                stop_player_workers = getattr(player, "stop_background_workers", None)
+                if callable(stop_player_workers):
+                    try:
+                        stop_player_workers()
+                    except Exception:
+                        pass
                 try:
                     stop_mpv(restart_splash=False)
                 except Exception:
