@@ -55,8 +55,9 @@ writers are deliberate, pinned exceptions
   implementation and `routes/jellyfin.py`'s track-switch writes were
   extracted in Phase 4 (M4/M6) and now go through `playback_service`
   commands (`update_now_playing`, `mark_paused`).
-- `routes/queue.py`, `routes/uploads.py`, `upload_store.py`: queue CRUD and
+- `routes/queue.py`, `upload_store.py`: queue CRUD and
   upload retention — queue content management, not playback transitions.
+  (`routes/uploads.py` enqueues now go through `playback_service.queue_item`.)
 - `integrations/jellyfin_service.py`: queue URL retargeting after Jellyfin
   language preference changes (Phase 4 M4) and command-ingress playlist
   enqueues (Phase 4 M6) — queue content management; its playback transitions
@@ -94,9 +95,9 @@ The five Phase 3 review scenarios and where they are guarded at phase start:
 | Transition global | Writers outside `state.py` (write sites) |
 | --- | --- |
 | `AUTO_NEXT_SUPPRESS_UNTIL` | `playback_service.py` (2) |
-| `NOW_PLAYING` | `playback_service.py` (12)<br>`player.py` (11) |
-| `QUEUE` | `integrations/jellyfin_service.py` (4)<br>`playback_service.py` (13)<br>`player.py` (5)<br>`routes/queue.py` (7)<br>`routes/uploads.py` (1)<br>`upload_store.py` (1) |
-| `SESSION_POSITION` | `playback_service.py` (10)<br>`player.py` (10) |
+| `NOW_PLAYING` | `playback_service.py` (12)<br>`player.py` (13) |
+| `QUEUE` | `integrations/jellyfin_service.py` (4)<br>`playback_service.py` (13)<br>`player.py` (5)<br>`routes/queue.py` (7)<br>`upload_store.py` (1) |
+| `SESSION_POSITION` | `playback_service.py` (10)<br>`player.py` (11) |
 | `SESSION_STATE` | `playback_service.py` (14)<br>`player.py` (13) |
 | `_TEMP_PLAYBACK_STACK` | `playback_service.py` (8)<br>`routes/__init__.py` (2)<br>`routes/playback.py` (2) |
 <!-- END GENERATED TRANSITION TABLE -->

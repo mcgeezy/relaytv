@@ -87,7 +87,7 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `MPV_DEBUG` | `player.py`<br>`qt_shell_app.py` | - | child process input |
 | `MPV_EXTRA_ARGS` | `player.py` | - | static env |
 | `MPV_IPC_PATH` | `player.py`<br>`qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
-| `MPV_LOG_FILE` | `player.py`<br>`qt_shell_app.py` | - | child process input |
+| `MPV_LOG_FILE` | `mpv_ipc.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_ACCESS_LOG` | `debug.py` | - | static env |
 | `RELAYTV_ACCESS_LOG_HOT_PATHS` | `debug.py` | - | static env |
 | `RELAYTV_ACCESS_LOG_LEVEL` | `debug.py` | - | static env |
@@ -98,12 +98,12 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_AUDIO_LANG` | `config.py`<br>`player.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
 | `RELAYTV_AUTO_STREAM_PROFILE` | `ytdlp_format_policy.py` | - | static env |
 | `RELAYTV_BANNER_PATH` | `qt_shell_app.py`<br>`routes/assets.py` | - | child process input |
-| `RELAYTV_CEC` | `config.py`<br>`player.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
-| `RELAYTV_CEC_ALLOW_REQUEST_OVERRIDE` | `player.py` | - | static env |
-| `RELAYTV_CEC_AUTO_ON_SWITCH` | `player.py` | - | static env |
-| `RELAYTV_CEC_ENABLED` | `config.py`<br>`player.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
-| `RELAYTV_CEC_MONITOR` | `player.py` | - | static env |
-| `RELAYTV_CEC_PHYS_ADDR` | `player.py` | - | static env |
+| `RELAYTV_CEC` | `cec_controller.py`<br>`config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
+| `RELAYTV_CEC_ALLOW_REQUEST_OVERRIDE` | `cec_controller.py` | - | static env |
+| `RELAYTV_CEC_AUTO_ON_SWITCH` | `cec_controller.py` | - | static env |
+| `RELAYTV_CEC_ENABLED` | `cec_controller.py`<br>`config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
+| `RELAYTV_CEC_MONITOR` | `cec_controller.py` | - | static env |
+| `RELAYTV_CEC_PHYS_ADDR` | `cec_controller.py` | - | static env |
 | `RELAYTV_CLOCK_FORMAT` | `config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
 | `RELAYTV_CURSOR_MODE` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_DEBUG` | `debug.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input |
@@ -212,11 +212,11 @@ direct-reader set (`state.py` defaults, child processes, entrypoint,
 | `RELAYTV_MODE` | `container_entrypoint.py`<br>`player.py`<br>`routes/capabilities.py` | `container_entrypoint.py` | entrypoint input |
 | `RELAYTV_MPV_AUTO_TUNE` | `player.py` | - | static env |
 | `RELAYTV_MPV_HWDEC` | `player.py`<br>`qt_shell_engine.py` | - | static env |
-| `RELAYTV_MPV_IPC_RETRIES` | `player.py` | - | static env |
-| `RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC` | `player.py` | - | static env |
-| `RELAYTV_MPV_POLL_CACHE_SEC` | `player.py` | - | static env |
-| `RELAYTV_MPV_POLL_CACHE_STALE_SEC` | `player.py` | - | static env |
-| `RELAYTV_MPV_POLL_IPC_TIMEOUT_SEC` | `player.py` | - | static env |
+| `RELAYTV_MPV_IPC_RETRIES` | `mpv_ipc.py` | - | static env |
+| `RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC` | `mpv_ipc.py` | - | static env |
+| `RELAYTV_MPV_POLL_CACHE_SEC` | `mpv_ipc.py` | - | static env |
+| `RELAYTV_MPV_POLL_CACHE_STALE_SEC` | `mpv_ipc.py` | - | static env |
+| `RELAYTV_MPV_POLL_IPC_TIMEOUT_SEC` | `mpv_ipc.py` | - | static env |
 | `RELAYTV_MPV_SEAMLESS_REPLACE` | `player.py` | - | static env |
 | `RELAYTV_MPV_STARTUP_TIMEOUT` | `player.py` | - | static env |
 | `RELAYTV_MPV_UPNEXT_CONSUME_MAX_TIMEPOS_SEC` | `player.py` | - | static env |
