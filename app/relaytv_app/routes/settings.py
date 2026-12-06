@@ -2,12 +2,14 @@
 import os
 import re
 import tempfile
+import threading
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from .. import (
     devices,
+    discovery_mdns,
     i18n,
     player,
     public_media,
@@ -20,21 +22,38 @@ from .. import (
 from ..config import (
     JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES,
     SEERR_REQUEST_MODES,
+    has_operator_audio_device_env,
+    is_allowed_youtube_cookies_path as is_allowed_youtube_cookies_path,
     normalize_drm_connector,
     normalize_drm_mode,
-    normalize_jellyfin_cast_watch_attribution,
     normalize_media_lang_list,
-    normalize_seerr_request_mode,
     normalize_video_mode,
     runtime_config,
+    youtube_cookie_target_path as _youtube_cookie_target_path,
 )
 from ..debug import get_logger
 from ..integrations import jellyfin_receiver, plex_auth, seerr_sessions
 from ..integrations.seerr_client import normalize_server_url
+from ..settings_registry import (
+    DIRECT_STREAM_RESTART_KEYS as DIRECT_STREAM_RESTART_KEYS,
+    JELLYFIN_CORE_AUTH_KEYS,
+    JELLYFIN_PLAYBACK_RESTART_KEYS as JELLYFIN_PLAYBACK_RESTART_KEYS,
+    PLEX_SETTING_KEYS as PLEX_SETTING_KEYS,
+    RESTART_SENSITIVE_KEYS,
+    UNIVERSAL_PLAYBACK_RESTART_KEYS as UNIVERSAL_PLAYBACK_RESTART_KEYS,
+    redact_settings_for_client,
+    settings_flag as _settings_flag,
+    sync_runtime_config_from_settings,
+)
+from ._shared import _routes_seam
+from .overlay import (
+    _sync_idle_visual_surfaces_after_settings as _overlay_sync_idle_visual_surfaces_after_settings,
+)
 
 
 router = APIRouter()
 logger = get_logger("routes.settings")
+_SETTINGS_APPLY_LOCK = threading.RLock()
 
 
 class SettingsReq(BaseModel):
@@ -100,134 +119,7 @@ class YouTubeCookiesUploadReq(BaseModel):
 
 def _settings_for_client(raw: dict | None) -> dict:
     """Return a UI-safe settings view without exposing secret values."""
-    out = dict(raw or {})
-    has_jf_pw = bool(str(out.get("jellyfin_password") or "").strip())
-    has_seerr_key = bool(str(out.get("seerr_api_key") or "").strip())
-    has_jf_api_key = bool(str(out.get("jellyfin_api_key") or "").strip())
-    yt_cookie_path = str(out.get("youtube_cookies_path") or "").strip()
-    has_yt_cookies = bool(yt_cookie_path) and os.path.exists(yt_cookie_path)
-    out["jellyfin_password"] = ""
-    out["jellyfin_api_key"] = ""
-    out["jellyfin_password_configured"] = has_jf_pw
-    out["seerr_api_key"] = ""
-    out["seerr_api_key_configured"] = has_seerr_key
-    out["jellyfin_api_key_configured"] = has_jf_api_key
-    out["youtube_cookies_path"] = ""
-    out["youtube_cookies_configured"] = has_yt_cookies
-    out["youtube_use_invidious"] = bool(out.get("youtube_use_invidious"))
-    out["youtube_invidious_base"] = str(out.get("youtube_invidious_base") or "").strip()
-    out["ytdlp_auto_update_enabled"] = bool(out.get("ytdlp_auto_update_enabled"))
-    out["idle_dashboard_enabled"] = bool(out.get("idle_dashboard_enabled", True))
-    out["idle_notifications_enabled"] = bool(out.get("idle_notifications_enabled", True))
-    out["iptv_enabled"] = bool(out.get("iptv_enabled", False))
-    out["plex_enabled"] = bool(out.get("plex_enabled", False))
-    out["plex_playback_mode"] = str(out.get("plex_playback_mode") or "auto")
-    out["plex_max_bitrate"] = int(out.get("plex_max_bitrate") or 0)
-    out["seerr_enabled"] = bool(out.get("seerr_enabled", False))
-    out["seerr_shared_requests_enabled"] = bool(out.get("seerr_shared_requests_enabled", False))
-    request_mode = normalize_seerr_request_mode(
-        out.get("seerr_request_mode"),
-        shared_requests_enabled=out["seerr_shared_requests_enabled"],
-    )
-    out["seerr_request_mode"] = request_mode
-    out["seerr_shared_requests_enabled"] = request_mode == "shared_admin"
-    out["locale"] = i18n.normalize_locale_setting(out.get("locale"))
-    out["clock_format"] = i18n.normalize_clock_format(out.get("clock_format"))
-    out["video_mode"] = normalize_video_mode(out.get("video_mode"), strict=False)
-    out["drm_connector"] = normalize_drm_connector(out.get("drm_connector"), strict=False)
-    out["drm_mode"] = normalize_drm_mode(out.get("drm_mode"), strict=False)
-    out["audio_lang"] = normalize_media_lang_list(out.get("audio_lang"), allow_off=False)
-    out["sub_lang"] = normalize_media_lang_list(out.get("sub_lang"), allow_off=True)
-    out["jellyfin_audio_lang"] = normalize_media_lang_list(
-        out.get("jellyfin_audio_lang"), allow_off=False
-    )
-    out["jellyfin_sub_lang"] = normalize_media_lang_list(
-        out.get("jellyfin_sub_lang"), allow_off=True
-    )
-    out["jellyfin_cast_watch_attribution"] = normalize_jellyfin_cast_watch_attribution(
-        out.get("jellyfin_cast_watch_attribution")
-    )
-    return out
-
-
-def _settings_flag(value: object, default: bool = False) -> bool:
-    if value is None:
-        return bool(default)
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in ("1", "true", "yes", "on")
-
-
-def _sync_upload_env_from_settings(updated: dict | None) -> None:
-    payload = updated if isinstance(updated, dict) else {}
-    uploads = payload.get("uploads") if isinstance(payload.get("uploads"), dict) else {}
-    try:
-        max_size_gb = float(uploads.get("max_size_gb", 5.0))
-    except Exception:
-        max_size_gb = 5.0
-    try:
-        retention_hours = int(uploads.get("retention_hours", 24))
-    except Exception:
-        retention_hours = 24
-    runtime_config.set_value(
-        "RELAYTV_UPLOAD_MAX_SIZE_GB", str(max(0.25, min(500.0, round(max_size_gb, 2))))
-    )
-    runtime_config.set_value(
-        "RELAYTV_UPLOAD_RETENTION_HOURS", str(max(1, min(24 * 90, retention_hours)))
-    )
-
-
-def _youtube_cookie_target_path() -> str:
-    explicit = str(
-        os.getenv("RELAYTV_YTDLP_COOKIES_UPLOAD_PATH") or os.getenv("YTDLP_COOKIES") or ""
-    ).strip()
-    if explicit:
-        return explicit
-    state_dir = str(getattr(state, "STATE_DIR", "/data") or "/data").strip() or "/data"
-    return os.path.join(state_dir, "cookies.txt")
-
-
-def is_allowed_youtube_cookies_path(value: object) -> bool:
-    raw = str(value or "").strip()
-    if not raw:
-        return True
-    if "\x00" in raw or "\n" in raw or "\r" in raw:
-        return False
-    norm = os.path.normpath(raw)
-    if not os.path.isabs(norm):
-        return False
-    if ".." in raw.replace("\\", "/").split("/"):
-        return False
-    allowed_files: set[str] = set()
-    for candidate in (
-        _youtube_cookie_target_path(),
-        os.getenv("RELAYTV_YTDLP_COOKIES_UPLOAD_PATH") or "",
-        os.getenv("YTDLP_COOKIES") or "",
-        "/data/cookies.txt",
-    ):
-        cand = str(candidate or "").strip()
-        if cand:
-            allowed_files.add(os.path.abspath(cand))
-            allowed_files.add(os.path.realpath(cand))
-    abs_raw = os.path.abspath(raw)
-    real_raw = os.path.realpath(raw)
-    if abs_raw in allowed_files and real_raw in allowed_files:
-        return True
-    if not real_raw.lower().endswith((".txt", ".cookies")):
-        return False
-    allowed_roots = [
-        os.path.realpath(str(getattr(state, "STATE_DIR", "/data") or "/data")),
-        os.path.realpath("/data"),
-    ]
-    for root in allowed_roots:
-        if not root:
-            continue
-        try:
-            if os.path.commonpath([real_raw, root]) == root and real_raw != root:
-                return True
-        except ValueError:
-            continue
-    return False
+    return redact_settings_for_client(raw)
 
 
 def _validate_netscape_cookies_text(normalized: str) -> None:
@@ -290,42 +182,46 @@ def clear_repointed_receiver_credentials(
     new_server_url: str, *, clear_api_key: bool = True
 ) -> bool:
     """Clear stored receiver credentials when repointed to a different server origin."""
-    settings_snapshot: dict[str, object] = {}
-    try:
-        raw_settings = state.get_settings() if hasattr(state, "get_settings") else {}
-        if isinstance(raw_settings, dict):
-            settings_snapshot = raw_settings
-    except Exception:
-        settings_snapshot = {}
-    try:
-        prev_status_url = str((jellyfin_receiver.status() or {}).get("server_url") or "").strip()
-    except Exception:
-        prev_status_url = ""
-    prev_url = (
-        prev_status_url
-        or str(settings_snapshot.get("jellyfin_server_url") or "").strip()
-        or str(runtime_config.snapshot().raw("RELAYTV_JELLYFIN_SERVER_URL") or "").strip()
-    )
-    if not prev_url or _server_origin(prev_url) == _server_origin(new_server_url):
-        return False
-    runtime_config.set_value("RELAYTV_JELLYFIN_USERNAME", "")
-    runtime_config.set_value("RELAYTV_JELLYFIN_PASSWORD", "")
-    runtime_config.set_value("RELAYTV_JELLYFIN_USER_ID", "")
-    if clear_api_key:
-        runtime_config.set_value("RELAYTV_JELLYFIN_API_KEY", "")
-    if hasattr(state, "update_settings"):
+    with _SETTINGS_APPLY_LOCK:
+        settings_snapshot: dict[str, object] = {}
         try:
-            clear_patch: dict[str, object] = {
-                "jellyfin_username": "",
-                "jellyfin_password": "",
-                "jellyfin_user_id": "",
-            }
-            if clear_api_key:
-                clear_patch["jellyfin_api_key"] = ""
-            state.update_settings(clear_patch)
+            raw_settings = state.get_settings() if hasattr(state, "get_settings") else {}
+            if isinstance(raw_settings, dict):
+                settings_snapshot = raw_settings
         except Exception:
-            pass
-    return True
+            settings_snapshot = {}
+        try:
+            prev_status_url = str((jellyfin_receiver.status() or {}).get("server_url") or "").strip()
+        except Exception:
+            prev_status_url = ""
+        prev_url = (
+            prev_status_url
+            or str(settings_snapshot.get("jellyfin_server_url") or "").strip()
+            or str(runtime_config.snapshot().raw("RELAYTV_JELLYFIN_SERVER_URL") or "").strip()
+        )
+        if not prev_url or _server_origin(prev_url) == _server_origin(new_server_url):
+            return False
+        bus_clear = {
+            "RELAYTV_JELLYFIN_USERNAME": "",
+            "RELAYTV_JELLYFIN_PASSWORD": "",
+            "RELAYTV_JELLYFIN_USER_ID": "",
+        }
+        if clear_api_key:
+            bus_clear["RELAYTV_JELLYFIN_API_KEY"] = ""
+        runtime_config.update_values(bus_clear)
+        if hasattr(state, "update_settings"):
+            try:
+                clear_patch: dict[str, object] = {
+                    "jellyfin_username": "",
+                    "jellyfin_password": "",
+                    "jellyfin_user_id": "",
+                }
+                if clear_api_key:
+                    clear_patch["jellyfin_api_key"] = ""
+                state.update_settings(clear_patch)
+            except Exception:
+                pass
+        return True
 
 
 def _validate_configured_server_url(value: object, *, label: str) -> str:
@@ -374,11 +270,11 @@ def _normalize_invidious_base(value: object) -> str:
 
 
 def _sync_idle_visual_surfaces_after_settings() -> None:
-    from . import (
-        _sync_idle_visual_surfaces_after_settings as sync_idle_visual_surfaces_after_settings,
+    sync_fn = _routes_seam(
+        "_sync_idle_visual_surfaces_after_settings",
+        _overlay_sync_idle_visual_surfaces_after_settings,
     )
-
-    sync_idle_visual_surfaces_after_settings()
+    sync_fn()
 
 
 @router.get("/settings")
@@ -426,12 +322,13 @@ def upload_youtube_cookies(req: YouTubeCookiesUploadReq):
             except OSError:
                 pass
 
-    updated = (
-        state.update_settings({"youtube_cookies_path": target})
-        if hasattr(state, "update_settings")
-        else {"youtube_cookies_path": target}
-    )
-    runtime_config.set_value("RELAYTV_YTDLP_COOKIES", target)
+    with _SETTINGS_APPLY_LOCK:
+        updated = (
+            state.update_settings({"youtube_cookies_path": target})
+            if hasattr(state, "update_settings")
+            else {"youtube_cookies_path": target}
+        )
+        sync_runtime_config_from_settings(updated, keys={"youtube_cookies_path"})
     return {
         "ok": True,
         "settings": _settings_for_client(updated),
@@ -440,63 +337,25 @@ def upload_youtube_cookies(req: YouTubeCookiesUploadReq):
 
 @router.post("/settings/youtube/cookies/clear")
 def clear_youtube_cookies():
-    target = _youtube_cookie_target_path()
-    if target and is_allowed_youtube_cookies_path(target):
-        try:
-            os.unlink(target)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            logger.warning("youtube_cookies_clear_unlink_failed error=%s", type(exc).__name__)
-    updated = (
-        state.update_settings({"youtube_cookies_path": ""})
-        if hasattr(state, "update_settings")
-        else {"youtube_cookies_path": ""}
-    )
-    runtime_config.set_value("RELAYTV_YTDLP_COOKIES", "")
+    with _SETTINGS_APPLY_LOCK:
+        target = _youtube_cookie_target_path()
+        if target and is_allowed_youtube_cookies_path(target):
+            try:
+                os.unlink(target)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("youtube_cookies_clear_unlink_failed error=%s", type(exc).__name__)
+        updated = (
+            state.update_settings({"youtube_cookies_path": ""})
+            if hasattr(state, "update_settings")
+            else {"youtube_cookies_path": ""}
+        )
+        sync_runtime_config_from_settings(updated, keys={"youtube_cookies_path"})
     return {
         "ok": True,
         "settings": _settings_for_client(updated),
     }
-
-
-PLEX_SETTING_KEYS = {
-    "plex_enabled",
-    "plex_server_machine_id",
-    "plex_playback_mode",
-    "plex_max_bitrate",
-}
-
-UNIVERSAL_PLAYBACK_RESTART_KEYS = {
-    "video_mode",
-    "drm_connector",
-    "drm_mode",
-    "volume",
-    "audio_device",
-    "audio_lang",
-    "sub_lang",
-    "quality_mode",
-    "quality_cap",
-    "ytdlp_format",
-}
-
-JELLYFIN_PLAYBACK_RESTART_KEYS = {
-    "jellyfin_enabled",
-    "jellyfin_server_url",
-    "jellyfin_api_key",
-    "jellyfin_auth_mode",
-    "jellyfin_username",
-    "jellyfin_password",
-    "jellyfin_playback_mode",
-    "jellyfin_audio_lang",
-    "jellyfin_sub_lang",
-}
-
-DIRECT_STREAM_RESTART_KEYS = {
-    "youtube_use_invidious",
-    "youtube_invidious_base",
-    "youtube_cookies_path",
-}
 
 
 def _should_restart_active_playback(
@@ -535,25 +394,15 @@ def _should_restart_active_playback(
 
 @router.post("/settings")
 def update_settings(req: SettingsReq):
-    requested_fields = getattr(req, "model_fields_set", None)
-    if requested_fields is None:
-        requested_fields = getattr(req, "__fields_set__", set())
-    requested = set(requested_fields)
-    if requested.intersection(PLEX_SETTING_KEYS):
-        with plex_auth.PLEX_LIFECYCLE_LOCK:
-            if req.plex_enabled is False and plex_auth.playback_active():
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "plex_playback_active",
-                        "message": "Stop Plex playback before disabling Plex",
-                    },
-                )
-            return _update_settings(req)
     return _update_settings(req)
 
 
 def _update_settings(req: SettingsReq):
+    with _SETTINGS_APPLY_LOCK:
+        return _update_settings_locked(req)
+
+
+def _update_settings_locked(req: SettingsReq):
     if hasattr(req, "model_dump"):
         patch = req.model_dump(exclude_unset=True)
     else:
@@ -688,6 +537,31 @@ def _update_settings(req: SettingsReq):
             patch["drm_mode"] = normalize_drm_mode(patch.get("drm_mode"), strict=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+    if "audio_device" in requested_keys and patch.get("audio_device") is not None:
+        raw_audio_device = str(patch.get("audio_device") or "").strip()
+        prev_audio_device = str((existing or {}).get("audio_device") or "").strip()
+        if raw_audio_device.lower() == "auto":
+            patch["audio_device"] = "auto"
+        elif not raw_audio_device:
+            if has_operator_audio_device_env():
+                if prev_audio_device and prev_audio_device.lower() != "auto":
+                    # User explicitly cleared a previously pinned sink back to Auto
+                    # while an operator MPV_AUDIO_DEVICE env var is set.
+                    patch["audio_device"] = "auto"
+                elif prev_audio_device.lower() == "auto":
+                    # Preserve an existing explicit Auto override across full-form
+                    # UI saves (the dropdown serializes "auto" as "").
+                    patch["audio_device"] = "auto"
+                    requested_keys.discard("audio_device")
+                else:
+                    # Unchanged default "" form round-trip: preserve operator
+                    # MPV_AUDIO_DEVICE both live and across restarts.
+                    patch["audio_device"] = ""
+                    requested_keys.discard("audio_device")
+            else:
+                patch["audio_device"] = ""
+        else:
+            patch["audio_device"] = raw_audio_device
     if "audio_lang" in requested_keys:
         patch["audio_lang"] = normalize_media_lang_list(patch.get("audio_lang"), allow_off=False)
     if "sub_lang" in requested_keys:
@@ -701,7 +575,23 @@ def _update_settings(req: SettingsReq):
             patch.get("jellyfin_sub_lang"), allow_off=True
         )
 
-    updated = state.update_settings(patch) if hasattr(state, "update_settings") else patch
+    # Hold PLEX_LIFECYCLE_LOCK strictly around the active-playback guard and
+    # settings persistence when Plex settings are present, never across
+    # unrelated DNS checks, upload cleanup, Jellyfin reconnects, or playback restarts.
+    if requested_keys.intersection(PLEX_SETTING_KEYS):
+        with plex_auth.PLEX_LIFECYCLE_LOCK:
+            if patch.get("plex_enabled") is False and plex_auth.playback_active():
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "plex_playback_active",
+                        "message": "Stop Plex playback before disabling Plex",
+                    },
+                )
+            updated = state.update_settings(patch) if hasattr(state, "update_settings") else patch
+    else:
+        updated = state.update_settings(patch) if hasattr(state, "update_settings") else patch
+
     previous_seerr_identity = (
         bool((existing or {}).get("seerr_enabled")),
         str((existing or {}).get("seerr_server_url") or "").strip(),
@@ -714,121 +604,38 @@ def _update_settings(req: SettingsReq):
     )
     if previous_seerr_identity != updated_seerr_identity:
         seerr_sessions.retire_all()
-    if "quality_mode" in requested_keys and updated.get("quality_mode") is not None:
-        runtime_config.set_value(
-            "RELAYTV_QUALITY_MODE", str(updated.get("quality_mode") or "").strip()
+
+    was_ytdlp_auto_update_on = (
+        ytdlp_update.enabled()
+        if (
+            "ytdlp_auto_update_enabled" in requested_keys
+            and updated.get("ytdlp_auto_update_enabled") is not None
         )
-    if "quality_cap" in requested_keys and updated.get("quality_cap") is not None:
-        runtime_config.set_value(
-            "RELAYTV_QUALITY_CAP", str(updated.get("quality_cap") or "").strip()
-        )
-    if requested_keys.intersection({"ytdlp_format", "quality_mode"}):
-        if "quality_mode" in requested_keys:
-            qmode = str(updated.get("quality_mode") or "").strip().lower()
-        elif "ytdlp_format" in requested_keys:
-            qmode = "manual"
-        else:
-            qmode = (
-                str(
-                    updated.get("quality_mode")
-                    or runtime_config.snapshot().raw("RELAYTV_QUALITY_MODE")
-                    or ""
-                )
-                .strip()
-                .lower()
-            )
-        if qmode in ("auto", "auto_profile", "profile"):
-            runtime_config.set_value("YTDLP_FORMAT", "")
-        elif updated.get("ytdlp_format") is not None:
-            runtime_config.set_value("YTDLP_FORMAT", str(updated.get("ytdlp_format") or ""))
-    if "youtube_cookies_path" in requested_keys and updated.get("youtube_cookies_path") is not None:
-        runtime_config.set_value(
-            "RELAYTV_YTDLP_COOKIES", str(updated.get("youtube_cookies_path") or "").strip()
-        )
-    if requested_keys.intersection({"youtube_use_invidious", "youtube_invidious_base"}):
-        use_invid = bool(updated.get("youtube_use_invidious"))
-        invid_base = str(updated.get("youtube_invidious_base") or "").strip()
-        runtime_config.set_value("USE_INVIDIOUS", "true" if use_invid else "false")
-        runtime_config.set_value("INVIDIOUS_BASE", invid_base)
+        else False
+    )
+
+    sync_runtime_config_from_settings(updated, keys=requested_keys)
+
     if (
         "ytdlp_auto_update_enabled" in requested_keys
         and updated.get("ytdlp_auto_update_enabled") is not None
     ):
         auto_update_on = bool(updated.get("ytdlp_auto_update_enabled"))
-        was_on = ytdlp_update.enabled()
-        runtime_config.set_value("RELAYTV_YTDLP_AUTO_UPDATE", "1" if auto_update_on else "0")
-        if auto_update_on and not was_on:
+        if auto_update_on and not was_ytdlp_auto_update_on:
             try:
                 ytdlp_update.kick_async(force=True)
             except Exception as exc:
                 logger.warning("ytdlp_auto_update_kick_failed error=%s", exc)
     if "uploads" in requested_keys:
-        _sync_upload_env_from_settings(updated)
         upload_store.cleanup_uploads(updated)
-    if "audio_device" in requested_keys and updated.get("audio_device") is not None:
-        configured_audio = str(updated.get("audio_device") or "").strip()
-        if not configured_audio:
-            runtime_config.set_value("MPV_AUDIO_DEVICE", "")
-        else:
-            runtime_config.set_value("MPV_AUDIO_DEVICE", configured_audio)
-    if "video_mode" in requested_keys and updated.get("video_mode") is not None:
-        runtime_config.set_value(
-            "RELAYTV_VIDEO_MODE", normalize_video_mode(updated.get("video_mode"), strict=False)
-        )
-    if "device_name" in requested_keys and updated.get("device_name") is not None:
-        clean_name = str(updated.get("device_name") or "RelayTV")
-        runtime_config.set_value("RELAYTV_DEVICE_NAME", clean_name)
-        runtime_config.set_value("RELAYTV_JELLYFIN_DEVICE_NAME", clean_name)
-        runtime_config.set_value("RELAYTV_JELLYFIN_CLIENT_NAME", clean_name)
-    if "locale" in requested_keys and updated.get("locale") is not None:
-        runtime_config.set_value(
-            "RELAYTV_LOCALE", i18n.normalize_locale_setting(updated.get("locale"))
-        )
-    if "clock_format" in requested_keys and updated.get("clock_format") is not None:
-        runtime_config.set_value(
-            "RELAYTV_CLOCK_FORMAT", i18n.normalize_clock_format(updated.get("clock_format"))
-        )
-    if "drm_connector" in requested_keys and updated.get("drm_connector") is not None:
-        runtime_config.set_value(
-            "RELAYTV_DRM_CONNECTOR",
-            normalize_drm_connector(updated.get("drm_connector"), strict=False),
-        )
-    if "drm_mode" in requested_keys and updated.get("drm_mode") is not None:
-        runtime_config.set_value(
-            "RELAYTV_DRM_MODE",
-            normalize_drm_mode(updated.get("drm_mode"), strict=False),
-        )
     if "drm_connector" in requested_keys or "drm_mode" in requested_keys:
         for mod in (video_profile, devices):
-            inv = getattr(mod, "invalidate_cache", None)
-            if callable(inv):
-                try:
-                    inv()
-                except Exception:
-                    pass
-        if not callable(getattr(video_profile, "invalidate_cache", None)) and hasattr(
-            video_profile, "_CACHE_LOCK"
-        ):
             try:
-                with video_profile._CACHE_LOCK:
-                    video_profile._CACHE_PROFILE = None
-                    video_profile._CACHE_TS = 0.0
+                mod.invalidate_cache()
             except Exception:
                 pass
-    if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
-        runtime_config.set_value(
-            "RELAYTV_AUDIO_LANG",
-            normalize_media_lang_list(updated.get("audio_lang"), allow_off=False),
-        )
-    if "sub_lang" in requested_keys and updated.get("sub_lang") is not None:
-        runtime_config.set_value(
-            "RELAYTV_SUB_LANG",
-            normalize_media_lang_list(updated.get("sub_lang"), allow_off=True),
-        )
     if "cec_enabled" in requested_keys and updated.get("cec_enabled") is not None:
         cec_on = _settings_flag(updated.get("cec_enabled"))
-        runtime_config.set_value("RELAYTV_CEC", "1" if cec_on else "0")
-        runtime_config.set_value("RELAYTV_CEC_ENABLED", "1" if cec_on else "0")
         try:
             if cec_on:
                 player.start_cec_monitor()
@@ -836,127 +643,6 @@ def _update_settings(req: SettingsReq):
                 player.stop_cec_monitor()
         except Exception as exc:
             logger.warning("cec_monitor_settings_apply_failed error=%s", exc)
-    if (
-        "idle_dashboard_enabled" in requested_keys
-        and updated.get("idle_dashboard_enabled") is not None
-    ):
-        runtime_config.set_value(
-            "RELAYTV_IDLE_DASHBOARD_ENABLED",
-            "1" if bool(updated.get("idle_dashboard_enabled")) else "0",
-        )
-    if (
-        "idle_notifications_enabled" in requested_keys
-        and updated.get("idle_notifications_enabled") is not None
-    ):
-        runtime_config.set_value(
-            "RELAYTV_IDLE_NOTIFICATIONS_ENABLED",
-            "1" if bool(updated.get("idle_notifications_enabled")) else "0",
-        )
-    if "idle_qr_enabled" in requested_keys and updated.get("idle_qr_enabled") is not None:
-        runtime_config.set_value(
-            "RELAYTV_IDLE_QR_ENABLED", "1" if bool(updated.get("idle_qr_enabled")) else "0"
-        )
-    if "idle_qr_size" in requested_keys and updated.get("idle_qr_size") is not None:
-        runtime_config.set_value("RELAYTV_IDLE_QR_SIZE", str(int(updated.get("idle_qr_size"))))
-    if "jellyfin_enabled" in requested_keys and updated.get("jellyfin_enabled") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_ENABLED", "1" if bool(updated.get("jellyfin_enabled")) else "0"
-        )
-    if "iptv_enabled" in requested_keys and updated.get("iptv_enabled") is not None:
-        runtime_config.set_value(
-            "RELAYTV_IPTV_ENABLED", "1" if bool(updated.get("iptv_enabled")) else "0"
-        )
-    if "seerr_enabled" in requested_keys and updated.get("seerr_enabled") is not None:
-        runtime_config.set_value(
-            "RELAYTV_SEERR_ENABLED", "1" if bool(updated.get("seerr_enabled")) else "0"
-        )
-    if "seerr_server_url" in requested_keys:
-        runtime_config.set_value(
-            "RELAYTV_SEERR_SERVER_URL", str(updated.get("seerr_server_url") or "").strip()
-        )
-    if "seerr_api_key" in requested_keys:
-        runtime_config.set_value(
-            "RELAYTV_SEERR_API_KEY", str(updated.get("seerr_api_key") or "").strip()
-        )
-    if "seerr_shared_requests_enabled" in requested_keys:
-        runtime_config.set_value(
-            "RELAYTV_SEERR_SHARED_REQUESTS_ENABLED",
-            "1" if bool(updated.get("seerr_shared_requests_enabled")) else "0",
-        )
-    if "seerr_request_mode" in requested_keys:
-        runtime_config.set_value(
-            "RELAYTV_SEERR_REQUEST_MODE",
-            str(updated.get("seerr_request_mode") or "disabled").strip(),
-        )
-    if "seerr_request_user_id" in requested_keys:
-        runtime_config.set_value(
-            "RELAYTV_SEERR_REQUEST_USER_ID",
-            str(updated.get("seerr_request_user_id") or "").strip(),
-        )
-    if "jellyfin_server_url" in requested_keys and updated.get("jellyfin_server_url") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_SERVER_URL", str(updated.get("jellyfin_server_url") or "").strip()
-        )
-    if "jellyfin_api_key" in requested_keys and updated.get("jellyfin_api_key") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_API_KEY", str(updated.get("jellyfin_api_key") or "").strip()
-        )
-    if "jellyfin_username" in requested_keys and updated.get("jellyfin_username") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_USERNAME", str(updated.get("jellyfin_username") or "").strip()
-        )
-    if "jellyfin_password" in requested_keys and updated.get("jellyfin_password") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_PASSWORD", str(updated.get("jellyfin_password") or "").strip()
-        )
-    if "jellyfin_user_id" in requested_keys and updated.get("jellyfin_user_id") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_USER_ID", str(updated.get("jellyfin_user_id") or "").strip()
-        )
-    if "jellyfin_audio_lang" in requested_keys and updated.get("jellyfin_audio_lang") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_AUDIO_LANG",
-            normalize_media_lang_list(updated.get("jellyfin_audio_lang"), allow_off=False),
-        )
-    if "jellyfin_sub_lang" in requested_keys and updated.get("jellyfin_sub_lang") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_SUB_LANG",
-            normalize_media_lang_list(updated.get("jellyfin_sub_lang"), allow_off=True),
-        )
-    if (
-        "jellyfin_playback_mode" in requested_keys
-        and updated.get("jellyfin_playback_mode") is not None
-    ):
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_PLAYBACK_MODE",
-            str(updated.get("jellyfin_playback_mode") or "auto").strip().lower(),
-        )
-    if (
-        "jellyfin_cast_watch_attribution" in requested_keys
-        and updated.get("jellyfin_cast_watch_attribution") is not None
-    ):
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_CAST_WATCH_ATTRIBUTION",
-            normalize_jellyfin_cast_watch_attribution(
-                updated.get("jellyfin_cast_watch_attribution")
-            ),
-        )
-    if "jellyfin_server_type" in requested_keys and updated.get("jellyfin_server_type") is not None:
-        runtime_config.set_value(
-            "RELAYTV_JELLYFIN_SERVER_TYPE",
-            str(updated.get("jellyfin_server_type") or "jellyfin").strip().lower(),
-        )
-    if requested_keys.intersection(
-        {
-            "jellyfin_enabled",
-            "jellyfin_server_url",
-            "jellyfin_api_key",
-            "jellyfin_auth_mode",
-            "jellyfin_username",
-            "jellyfin_password",
-        }
-    ):
-        runtime_config.set_value("RELAYTV_JELLYFIN_AUTH_ENABLED", "1")
 
     live_applied: list[str] = []
     live_apply_failed: list[str] = []
@@ -1006,8 +692,11 @@ def _update_settings(req: SettingsReq):
             live_apply_failed.append("volume")
         try:
             if "audio_device" in requested_keys and updated.get("audio_device") is not None:
-                cur_audio = devices.normalize_audio_device_for_mpv(
-                    str(runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") or "").strip()
+                raw_audio = str(runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") or "").strip()
+                cur_audio = (
+                    ""
+                    if raw_audio.lower() == "auto"
+                    else devices.normalize_audio_device_for_mpv(raw_audio)
                 )
                 if not cur_audio:
                     try:
@@ -1178,11 +867,18 @@ def _update_settings(req: SettingsReq):
         except Exception:
             live_apply_failed.append("ytdlp_format")
     if "device_name" in requested_keys and updated.get("device_name") is not None:
+        new_device_name = str(updated.get("device_name") or "RelayTV").strip() or "RelayTV"
+        prev_device_name = str((existing or {}).get("device_name") or "").strip()
         try:
-            jellyfin_receiver.set_device_identity(str(updated.get("device_name") or "RelayTV"))
+            jellyfin_receiver.set_device_identity(new_device_name)
             live_applied.append("device_name")
         except Exception:
             live_apply_failed.append("device_name")
+        if prev_device_name != new_device_name:
+            try:
+                discovery_mdns.refresh_advertise_async()
+            except Exception as exc:
+                logger.warning("mdns_refresh_after_rename_failed error=%s", exc)
     if "jellyfin_server_type" in requested_keys and updated.get("jellyfin_server_type") is not None:
         try:
             server_type = str(updated.get("jellyfin_server_type") or "jellyfin").strip().lower()
@@ -1190,15 +886,7 @@ def _update_settings(req: SettingsReq):
             live_applied.append("jellyfin_server_type")
         except Exception:
             live_apply_failed.append("jellyfin_server_type")
-    jellyfin_setting_keys = {
-        "jellyfin_enabled",
-        "jellyfin_server_url",
-        "jellyfin_api_key",
-        "jellyfin_auth_mode",
-        "jellyfin_username",
-        "jellyfin_password",
-    }
-    if requested_keys.intersection(jellyfin_setting_keys):
+    if requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS):
         try:
             jf_enabled = bool(updated.get("jellyfin_enabled"))
             jf_server = str(updated.get("jellyfin_server_url") or "").strip()
@@ -1219,14 +907,14 @@ def _update_settings(req: SettingsReq):
                 )
                 live_applied.extend(
                     k
-                    for k in sorted(requested_keys.intersection(jellyfin_setting_keys))
+                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
                     if k not in live_applied
                 )
             elif jf_enabled and not jf_server:
                 jellyfin_receiver.disconnect()
                 live_apply_failed.extend(
                     k
-                    for k in sorted(requested_keys.intersection(jellyfin_setting_keys))
+                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
                     if k not in live_apply_failed
                 )
                 jellyfin_receiver.mark_error("jellyfin_server_url_required")
@@ -1234,7 +922,7 @@ def _update_settings(req: SettingsReq):
                 jellyfin_receiver.disconnect()
                 live_apply_failed.extend(
                     k
-                    for k in sorted(requested_keys.intersection(jellyfin_setting_keys))
+                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
                     if k not in live_apply_failed
                 )
                 jellyfin_receiver.mark_error("jellyfin_credentials_required")
@@ -1242,13 +930,13 @@ def _update_settings(req: SettingsReq):
                 jellyfin_receiver.disconnect()
                 live_applied.extend(
                     k
-                    for k in sorted(requested_keys.intersection(jellyfin_setting_keys))
+                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
                     if k not in live_applied
                 )
         except Exception:
             live_apply_failed.extend(
                 k
-                for k in sorted(requested_keys.intersection(jellyfin_setting_keys))
+                for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
                 if k not in live_apply_failed
             )
     if "jellyfin_user_id" in requested_keys:
@@ -1291,9 +979,8 @@ def _update_settings(req: SettingsReq):
             now = player.restart_current()
             apply_succeeded = now is not None
 
-    restart_sensitive_keys = {"video_mode", "drm_connector", "drm_mode"}
     restart_sensitive_pending = (
-        [] if apply_performed else sorted(k for k in requested_keys if k in restart_sensitive_keys)
+        [] if apply_performed else sorted(k for k in requested_keys if k in RESTART_SENSITIVE_KEYS)
     )
     restart_recommended = (not apply_performed) and playing_now and bool(restart_sensitive_pending)
 

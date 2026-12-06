@@ -13,8 +13,6 @@ from .config import (
     normalize_drm_mode as _normalize_drm_mode,
     normalize_jellyfin_cast_watch_attribution as _normalize_jellyfin_cast_watch_attribution,
     normalize_media_lang_list as _normalize_media_lang_list,
-    normalize_optional_positive_int as _normalize_optional_positive_int,
-    normalize_seerr_request_mode as _normalize_seerr_request_mode,
     normalize_video_mode as _normalize_video_mode,
     seerr_settings_from_env,
 )
@@ -24,7 +22,26 @@ from .i18n import (
 )
 from .media_identity import build_iptv_sentinel_url, build_plex_sentinel_url
 from .resolver import provider_from_url
-from . import url_boundary
+from .settings_registry import (
+    ALLOWED_SETTING_KEYS as _ALLOWED_SETTING_KEYS,
+    default_idle_panels as _default_idle_panels,
+    default_upload_settings as _default_upload_settings,  # noqa: F401
+    default_weather_settings as _default_weather_settings,
+    normalize_idle_panels as _normalize_idle_panels,  # noqa: F401
+    normalize_idle_qr_size as _normalize_idle_qr_size,
+    normalize_invidious_base as _normalize_invidious_base,
+    normalize_jellyfin_auth_mode as _normalize_jellyfin_auth_mode,
+    normalize_jellyfin_playback_mode as _normalize_jellyfin_playback_mode,
+    normalize_jellyfin_server_type as _normalize_jellyfin_server_type,
+    normalize_plex_max_bitrate as _normalize_plex_max_bitrate,  # noqa: F401
+    normalize_plex_playback_mode as _normalize_plex_playback_mode,  # noqa: F401
+    normalize_quality_cap as _normalize_quality_cap,
+    normalize_quality_mode as _normalize_quality_mode,
+    normalize_settings_values as _normalize_settings_values,
+    normalize_upload_settings as _normalize_upload_settings,
+    normalize_volume as _normalize_volume,
+    normalize_weather_settings as _normalize_weather_settings,  # noqa: F401
+)
 from . import ytdlp_format_policy
 from .debug import get_logger
 from .state_schema import (
@@ -114,115 +131,6 @@ def _normalize_ytdlp_format(v: str | None) -> str:
     out = s
     if "/best" not in out:
         out = f"{out}/best"
-    return out
-
-
-def _normalize_quality_mode(v: str | None) -> str:
-    s = str(v or "").strip().lower()
-    if s in ("auto", "auto_profile", "profile"):
-        return "auto_profile"
-    if s == "manual":
-        return "manual"
-    auto_env = _env_bool("RELAYTV_AUTO_STREAM_PROFILE", True)
-    return "auto_profile" if auto_env else "manual"
-
-
-def _normalize_quality_cap(v: object) -> str:
-    raw = str(v or "").strip().lower()
-    if not raw or raw == "auto":
-        return ""
-    if raw == "worst":
-        return ""
-    try:
-        cap = int(float(raw))
-    except Exception:
-        return ""
-    if cap not in (360, 480, 720, 1080, 1440, 2160):
-        return ""
-    return str(cap)
-
-
-def _normalize_jellyfin_playback_mode(v: object) -> str:
-    s = str(v or "").strip().lower()
-    if s in ("direct", "transcode", "auto"):
-        return s
-    return "auto"
-
-
-def _normalize_plex_playback_mode(v: object) -> str:
-    s = str(v or "").strip().lower()
-    if s in ("direct", "transcode", "auto"):
-        return s
-    return "auto"
-
-
-def _normalize_plex_max_bitrate(v: object) -> int:
-    try:
-        value = int(v or 0)
-    except (TypeError, ValueError):
-        return 0
-    return value if value in {0, 4000, 8000, 12000, 20000} else 0
-
-
-def _normalize_jellyfin_auth_mode(v: object, *, api_key_configured: bool = False) -> str:
-    s = str(v or "").strip().lower()
-    if s in ("shared_api_key", "user_login"):
-        return s
-    return "shared_api_key" if api_key_configured else "user_login"
-
-
-def _normalize_jellyfin_server_type(v: object) -> str:
-    s = str(v or "").strip().lower()
-    if s in ("jellyfin", "emby"):
-        return s
-    return "jellyfin"
-
-
-def _normalize_invidious_base(v: object) -> str:
-    s = str(v or "").strip()
-    if not s:
-        return ""
-    s = s.rstrip("/")
-    parsed = url_boundary.parse_url(s)
-    if (
-        parsed is None
-        or parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or "@" in parsed.raw_netloc
-        or parsed.query
-        or parsed.fragment
-        or url_boundary.is_forbidden_ip_literal(parsed.hostname)
-    ):
-        return ""
-    path = parsed.path.rstrip("/")
-    return f"{parsed.scheme}://{parsed.netloc}{path}"
-
-
-def _normalize_volume(v, default: float = 100.0) -> float:
-    """Clamp persisted/default volume to mpv's expected 0-200 range."""
-    try:
-        out = float(v)
-    except Exception:
-        return float(default)
-    if out < 0.0:
-        return 0.0
-    if out > 200.0:
-        return 200.0
-    return out
-
-
-def _normalize_idle_qr_size(v: object, default: int = 168) -> int:
-    """Clamp idle QR code size (CSS pixels)."""
-    try:
-        out = int(float(v))
-    except Exception:
-        out = int(default)
-    if out < 96:
-        return 96
-    if out > 280:
-        return 280
     return out
 
 
@@ -974,6 +882,7 @@ PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION: str = ""
 PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX: float = 0.0
 
 # Explicit overlay delivery-state diagnostics (runtime-only; not persisted).
+_OVERLAY_DELIVERY_LOCK = threading.Lock()
 OVERLAY_DELIVERY_STATE: str = (
     "disconnected"  # headless|disconnected|connected|displaying|stale|retrying|draining
 )
@@ -1255,74 +1164,75 @@ def _load_persisted_session() -> None:
         return
     sdata = sdecoded.payload
     try:
-        ss = sdata.get("session_state")
-        if isinstance(ss, str) and ss:
-            SESSION_STATE = ss
-        pr = sdata.get("pause_reason")
-        SESSION_PAUSE_REASON = pr if isinstance(pr, str) and pr else None
-        sp = sdata.get("session_position")
-        SESSION_POSITION = float(sp) if sp is not None else None
         np = sdata.get("now_playing")
+        prepared_np: dict | None = None
         if isinstance(np, dict):
             from .thumb_cache import sync_local_thumbnail
 
-            np = dict(np)
-            if "jellyfin_controlling_user_id" in np:
+            prepared_np = dict(np)
+            if "jellyfin_controlling_user_id" in prepared_np:
                 clean_uid = _normalize_jellyfin_controlling_user_id(
-                    np.get("jellyfin_controlling_user_id")
+                    prepared_np.get("jellyfin_controlling_user_id")
                 )
                 if clean_uid:
-                    np["jellyfin_controlling_user_id"] = clean_uid
+                    prepared_np["jellyfin_controlling_user_id"] = clean_uid
                 else:
-                    np.pop("jellyfin_controlling_user_id", None)
-            sync_local_thumbnail(np)
-            NOW_PLAYING = np
-        else:
-            NOW_PLAYING = None
-        pr = sdata.get("playback_runtime")
-        if isinstance(pr, dict):
-            state_val = pr.get("state")
-            if isinstance(state_val, str) and state_val.strip():
-                PLAYBACK_RUNTIME_STATE = state_val.strip()
-            reason_val = pr.get("reason")
-            if isinstance(reason_val, str):
-                PLAYBACK_RUNTIME_STATE_REASON = reason_val.strip()
-            prev_state_val = pr.get("previous_state")
-            if isinstance(prev_state_val, str):
-                PLAYBACK_RUNTIME_PREVIOUS_STATE = prev_state_val.strip()
-            prev_reason_val = pr.get("previous_reason")
-            if isinstance(prev_reason_val, str):
-                PLAYBACK_RUNTIME_PREVIOUS_REASON = prev_reason_val.strip()
-            try:
-                PLAYBACK_RUNTIME_STATE_SINCE_UNIX = float(
-                    pr.get("state_since_unix") or PLAYBACK_RUNTIME_STATE_SINCE_UNIX
-                )
-            except Exception:
-                pass
-            try:
-                PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX = float(
-                    pr.get("last_transition_unix") or PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX
-                )
-            except Exception:
-                pass
-            failure_class_val = pr.get("last_failure_class")
-            if isinstance(failure_class_val, str):
-                PLAYBACK_RUNTIME_LAST_FAILURE_CLASS = failure_class_val.strip()
-            try:
-                PLAYBACK_RUNTIME_LAST_FAILURE_UNIX = float(
-                    pr.get("last_failure_unix") or PLAYBACK_RUNTIME_LAST_FAILURE_UNIX
-                )
-            except Exception:
-                pass
-            recovery_action_val = pr.get("last_recovery_action")
-            if isinstance(recovery_action_val, str):
-                PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION = recovery_action_val.strip()
-            try:
-                PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX = float(
-                    pr.get("last_recovery_unix") or PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX
-                )
-            except Exception:
-                pass
+                    prepared_np.pop("jellyfin_controlling_user_id", None)
+            sync_local_thumbnail(prepared_np)
+
+        with SESSION_LOCK:
+            ss = sdata.get("session_state")
+            if isinstance(ss, str) and ss:
+                SESSION_STATE = ss
+            pr = sdata.get("pause_reason")
+            SESSION_PAUSE_REASON = pr if isinstance(pr, str) and pr else None
+            sp = sdata.get("session_position")
+            SESSION_POSITION = float(sp) if sp is not None else None
+            NOW_PLAYING = prepared_np
+            pr = sdata.get("playback_runtime")
+            if isinstance(pr, dict):
+                state_val = pr.get("state")
+                if isinstance(state_val, str) and state_val.strip():
+                    PLAYBACK_RUNTIME_STATE = state_val.strip()
+                reason_val = pr.get("reason")
+                if isinstance(reason_val, str):
+                    PLAYBACK_RUNTIME_STATE_REASON = reason_val.strip()
+                prev_state_val = pr.get("previous_state")
+                if isinstance(prev_state_val, str):
+                    PLAYBACK_RUNTIME_PREVIOUS_STATE = prev_state_val.strip()
+                prev_reason_val = pr.get("previous_reason")
+                if isinstance(prev_reason_val, str):
+                    PLAYBACK_RUNTIME_PREVIOUS_REASON = prev_reason_val.strip()
+                try:
+                    PLAYBACK_RUNTIME_STATE_SINCE_UNIX = float(
+                        pr.get("state_since_unix") or PLAYBACK_RUNTIME_STATE_SINCE_UNIX
+                    )
+                except Exception:
+                    pass
+                try:
+                    PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX = float(
+                        pr.get("last_transition_unix") or PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX
+                    )
+                except Exception:
+                    pass
+                failure_class_val = pr.get("last_failure_class")
+                if isinstance(failure_class_val, str):
+                    PLAYBACK_RUNTIME_LAST_FAILURE_CLASS = failure_class_val.strip()
+                try:
+                    PLAYBACK_RUNTIME_LAST_FAILURE_UNIX = float(
+                        pr.get("last_failure_unix") or PLAYBACK_RUNTIME_LAST_FAILURE_UNIX
+                    )
+                except Exception:
+                    pass
+                recovery_action_val = pr.get("last_recovery_action")
+                if isinstance(recovery_action_val, str):
+                    PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION = recovery_action_val.strip()
+                try:
+                    PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX = float(
+                        pr.get("last_recovery_unix") or PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX
+                    )
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -1362,7 +1272,8 @@ def set_pause_reason(reason: str | None) -> None:
 
 
 def get_pause_reason() -> str | None:
-    return SESSION_PAUSE_REASON
+    with SESSION_LOCK:
+        return SESSION_PAUSE_REASON
 
 
 def set_session_position(pos: float | None) -> None:
@@ -1374,43 +1285,11 @@ def set_now_playing(now: dict | None) -> None:
 
 
 def get_now_playing() -> dict | None:
-    return NOW_PLAYING
+    with SESSION_LOCK:
+        return dict(NOW_PLAYING) if isinstance(NOW_PLAYING, dict) else NOW_PLAYING
 
 
-def update_playback_runtime_state(next_state: str, reason: str = "") -> dict:
-    global PLAYBACK_RUNTIME_STATE, PLAYBACK_RUNTIME_STATE_REASON
-    global PLAYBACK_RUNTIME_PREVIOUS_STATE, PLAYBACK_RUNTIME_PREVIOUS_REASON
-    global PLAYBACK_RUNTIME_STATE_SINCE_UNIX, PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX
-    global PLAYBACK_RUNTIME_LAST_FAILURE_CLASS, PLAYBACK_RUNTIME_LAST_FAILURE_UNIX
-    global PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION, PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX
-
-    state_val = str(next_state or "idle").strip().lower() or "idle"
-    reason_val = str(reason or "").strip().lower()
-    now_ts = time.time()
-    previous_state = PLAYBACK_RUNTIME_STATE
-    changed = state_val != PLAYBACK_RUNTIME_STATE or reason_val != PLAYBACK_RUNTIME_STATE_REASON
-    if changed:
-        PLAYBACK_RUNTIME_PREVIOUS_STATE = PLAYBACK_RUNTIME_STATE
-        PLAYBACK_RUNTIME_PREVIOUS_REASON = PLAYBACK_RUNTIME_STATE_REASON
-        PLAYBACK_RUNTIME_STATE = state_val
-        PLAYBACK_RUNTIME_STATE_REASON = reason_val
-        PLAYBACK_RUNTIME_STATE_SINCE_UNIX = now_ts
-        PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX = now_ts
-        if state_val == "degraded":
-            PLAYBACK_RUNTIME_LAST_FAILURE_CLASS = reason_val or "degraded"
-            PLAYBACK_RUNTIME_LAST_FAILURE_UNIX = now_ts
-        elif previous_state == "degraded" and state_val != "degraded":
-            PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION = reason_val or f"recovered_to_{state_val}"
-            PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX = now_ts
-        elif previous_state == "buffering" and state_val in ("playing", "paused"):
-            PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION = reason_val or f"buffering_to_{state_val}"
-            PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX = now_ts
-        persist_session()
-    return get_playback_runtime_state_info(now_ts=now_ts)
-
-
-def get_playback_runtime_state_info(*, now_ts: float | None = None) -> dict:
-    now_val = float(now_ts if now_ts is not None else time.time())
+def _playback_runtime_state_info_locked(now_val: float) -> dict:
     since = float(PLAYBACK_RUNTIME_STATE_SINCE_UNIX or 0.0)
     last_transition = float(PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX or since or now_val)
     return {
@@ -1428,56 +1307,50 @@ def get_playback_runtime_state_info(*, now_ts: float | None = None) -> dict:
     }
 
 
-def update_overlay_delivery_state(
-    next_state: str,
-    reason: str = "",
-    *,
-    client_event: str | None = None,
-    client_reason: str | None = None,
-) -> dict:
-    global OVERLAY_DELIVERY_STATE, OVERLAY_DELIVERY_STATE_REASON
-    global OVERLAY_DELIVERY_PREVIOUS_STATE, OVERLAY_DELIVERY_PREVIOUS_REASON
-    global OVERLAY_DELIVERY_STATE_SINCE_UNIX, OVERLAY_DELIVERY_LAST_TRANSITION_UNIX
-    global OVERLAY_DELIVERY_LAST_FAILURE_CLASS, OVERLAY_DELIVERY_LAST_FAILURE_UNIX
-    global OVERLAY_DELIVERY_LAST_RECOVERY_ACTION, OVERLAY_DELIVERY_LAST_RECOVERY_UNIX
-    global OVERLAY_DELIVERY_LAST_CLIENT_EVENT, OVERLAY_DELIVERY_LAST_CLIENT_REASON
-    global OVERLAY_DELIVERY_LAST_CLIENT_EVENT_UNIX
+def update_playback_runtime_state(next_state: str, reason: str = "") -> dict:
+    global PLAYBACK_RUNTIME_STATE, PLAYBACK_RUNTIME_STATE_REASON
+    global PLAYBACK_RUNTIME_PREVIOUS_STATE, PLAYBACK_RUNTIME_PREVIOUS_REASON
+    global PLAYBACK_RUNTIME_STATE_SINCE_UNIX, PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX
+    global PLAYBACK_RUNTIME_LAST_FAILURE_CLASS, PLAYBACK_RUNTIME_LAST_FAILURE_UNIX
+    global PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION, PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX
 
-    state_val = str(next_state or "disconnected").strip().lower() or "disconnected"
+    state_val = str(next_state or "idle").strip().lower() or "idle"
     reason_val = str(reason or "").strip().lower()
-    event_val = str(client_event or "").strip().lower()
-    client_reason_val = str(client_reason or reason_val).strip().lower()
     now_ts = time.time()
-    previous_state = OVERLAY_DELIVERY_STATE
-    changed = state_val != OVERLAY_DELIVERY_STATE or reason_val != OVERLAY_DELIVERY_STATE_REASON
+    with SESSION_LOCK:
+        previous_state = PLAYBACK_RUNTIME_STATE
+        changed = (
+            state_val != PLAYBACK_RUNTIME_STATE or reason_val != PLAYBACK_RUNTIME_STATE_REASON
+        )
+        if changed:
+            PLAYBACK_RUNTIME_PREVIOUS_STATE = PLAYBACK_RUNTIME_STATE
+            PLAYBACK_RUNTIME_PREVIOUS_REASON = PLAYBACK_RUNTIME_STATE_REASON
+            PLAYBACK_RUNTIME_STATE = state_val
+            PLAYBACK_RUNTIME_STATE_REASON = reason_val
+            PLAYBACK_RUNTIME_STATE_SINCE_UNIX = now_ts
+            PLAYBACK_RUNTIME_LAST_TRANSITION_UNIX = now_ts
+            if state_val == "degraded":
+                PLAYBACK_RUNTIME_LAST_FAILURE_CLASS = reason_val or "degraded"
+                PLAYBACK_RUNTIME_LAST_FAILURE_UNIX = now_ts
+            elif previous_state == "degraded" and state_val != "degraded":
+                PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION = reason_val or f"recovered_to_{state_val}"
+                PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX = now_ts
+            elif previous_state == "buffering" and state_val in ("playing", "paused"):
+                PLAYBACK_RUNTIME_LAST_RECOVERY_ACTION = reason_val or f"buffering_to_{state_val}"
+                PLAYBACK_RUNTIME_LAST_RECOVERY_UNIX = now_ts
+        info = _playback_runtime_state_info_locked(now_ts)
     if changed:
-        OVERLAY_DELIVERY_PREVIOUS_STATE = OVERLAY_DELIVERY_STATE
-        OVERLAY_DELIVERY_PREVIOUS_REASON = OVERLAY_DELIVERY_STATE_REASON
-        OVERLAY_DELIVERY_STATE = state_val
-        OVERLAY_DELIVERY_STATE_REASON = reason_val
-        OVERLAY_DELIVERY_STATE_SINCE_UNIX = now_ts
-        OVERLAY_DELIVERY_LAST_TRANSITION_UNIX = now_ts
-        if state_val in ("headless", "disconnected", "stale", "retrying"):
-            OVERLAY_DELIVERY_LAST_FAILURE_CLASS = reason_val or state_val
-            OVERLAY_DELIVERY_LAST_FAILURE_UNIX = now_ts
-        elif previous_state in ("headless", "disconnected", "stale", "retrying") and state_val in (
-            "connected",
-            "displaying",
-            "draining",
-        ):
-            OVERLAY_DELIVERY_LAST_RECOVERY_ACTION = (
-                reason_val or f"overlay_recovered_to_{state_val}"
-            )
-            OVERLAY_DELIVERY_LAST_RECOVERY_UNIX = now_ts
-    if event_val or client_reason is not None:
-        OVERLAY_DELIVERY_LAST_CLIENT_EVENT = event_val
-        OVERLAY_DELIVERY_LAST_CLIENT_REASON = client_reason_val
-        OVERLAY_DELIVERY_LAST_CLIENT_EVENT_UNIX = now_ts
-    return get_overlay_delivery_state_info(now_ts=now_ts)
+        persist_session()
+    return info
 
 
-def get_overlay_delivery_state_info(*, now_ts: float | None = None) -> dict:
+def get_playback_runtime_state_info(*, now_ts: float | None = None) -> dict:
     now_val = float(now_ts if now_ts is not None else time.time())
+    with SESSION_LOCK:
+        return _playback_runtime_state_info_locked(now_val)
+
+
+def _overlay_delivery_state_info_locked(now_val: float) -> dict:
     since = float(OVERLAY_DELIVERY_STATE_SINCE_UNIX or 0.0)
     last_transition = float(OVERLAY_DELIVERY_LAST_TRANSITION_UNIX or since or now_val)
     last_client_event_unix = float(OVERLAY_DELIVERY_LAST_CLIENT_EVENT_UNIX or 0.0)
@@ -1502,6 +1375,63 @@ def get_overlay_delivery_state_info(*, now_ts: float | None = None) -> dict:
             else None
         ),
     }
+
+
+def update_overlay_delivery_state(
+    next_state: str,
+    reason: str = "",
+    *,
+    client_event: str | None = None,
+    client_reason: str | None = None,
+) -> dict:
+    global OVERLAY_DELIVERY_STATE, OVERLAY_DELIVERY_STATE_REASON
+    global OVERLAY_DELIVERY_PREVIOUS_STATE, OVERLAY_DELIVERY_PREVIOUS_REASON
+    global OVERLAY_DELIVERY_STATE_SINCE_UNIX, OVERLAY_DELIVERY_LAST_TRANSITION_UNIX
+    global OVERLAY_DELIVERY_LAST_FAILURE_CLASS, OVERLAY_DELIVERY_LAST_FAILURE_UNIX
+    global OVERLAY_DELIVERY_LAST_RECOVERY_ACTION, OVERLAY_DELIVERY_LAST_RECOVERY_UNIX
+    global OVERLAY_DELIVERY_LAST_CLIENT_EVENT, OVERLAY_DELIVERY_LAST_CLIENT_REASON
+    global OVERLAY_DELIVERY_LAST_CLIENT_EVENT_UNIX
+
+    state_val = str(next_state or "disconnected").strip().lower() or "disconnected"
+    reason_val = str(reason or "").strip().lower()
+    event_val = str(client_event or "").strip().lower()
+    client_reason_val = str(client_reason or reason_val).strip().lower()
+    now_ts = time.time()
+    with _OVERLAY_DELIVERY_LOCK:
+        previous_state = OVERLAY_DELIVERY_STATE
+        changed = (
+            state_val != OVERLAY_DELIVERY_STATE or reason_val != OVERLAY_DELIVERY_STATE_REASON
+        )
+        if changed:
+            OVERLAY_DELIVERY_PREVIOUS_STATE = OVERLAY_DELIVERY_STATE
+            OVERLAY_DELIVERY_PREVIOUS_REASON = OVERLAY_DELIVERY_STATE_REASON
+            OVERLAY_DELIVERY_STATE = state_val
+            OVERLAY_DELIVERY_STATE_REASON = reason_val
+            OVERLAY_DELIVERY_STATE_SINCE_UNIX = now_ts
+            OVERLAY_DELIVERY_LAST_TRANSITION_UNIX = now_ts
+            if state_val in ("headless", "disconnected", "stale", "retrying"):
+                OVERLAY_DELIVERY_LAST_FAILURE_CLASS = reason_val or state_val
+                OVERLAY_DELIVERY_LAST_FAILURE_UNIX = now_ts
+            elif previous_state in ("headless", "disconnected", "stale", "retrying") and state_val in (
+                "connected",
+                "displaying",
+                "draining",
+            ):
+                OVERLAY_DELIVERY_LAST_RECOVERY_ACTION = (
+                    reason_val or f"overlay_recovered_to_{state_val}"
+                )
+                OVERLAY_DELIVERY_LAST_RECOVERY_UNIX = now_ts
+        if event_val or client_reason is not None:
+            OVERLAY_DELIVERY_LAST_CLIENT_EVENT = event_val
+            OVERLAY_DELIVERY_LAST_CLIENT_REASON = client_reason_val
+            OVERLAY_DELIVERY_LAST_CLIENT_EVENT_UNIX = now_ts
+        return _overlay_delivery_state_info_locked(now_ts)
+
+
+def get_overlay_delivery_state_info(*, now_ts: float | None = None) -> dict:
+    now_val = float(now_ts if now_ts is not None else time.time())
+    with _OVERLAY_DELIVERY_LOCK:
+        return _overlay_delivery_state_info_locked(now_val)
 
 
 def update_tv_state(**patch) -> dict:
@@ -1541,107 +1471,6 @@ def history_contains(history_id: str) -> bool:
 
 SETTINGS_LOCK = threading.Lock()
 SETTINGS: dict = {}
-
-
-def _default_idle_panels() -> dict:
-    """Default idle dashboard panel configuration.
-
-    Only currently implemented idle dashboard panels are exposed.
-    """
-    return {
-        "weather": {"enabled": True, "layout": "split"},
-    }
-
-
-def _normalize_idle_panels(value: object) -> dict:
-    defaults = _default_idle_panels()
-    if not isinstance(value, dict):
-        return defaults
-    out = _default_idle_panels()
-    for key, panel in value.items():
-        if key not in out or not isinstance(panel, dict):
-            continue
-        enabled = panel.get("enabled")
-        layout = panel.get("layout")
-        out[key] = {
-            "enabled": bool(enabled) if enabled is not None else bool(out[key].get("enabled")),
-            "layout": str(layout or out[key].get("layout") or "default").strip() or "default",
-        }
-    return out
-
-
-def _default_weather_settings() -> dict:
-    return {
-        "latitude": 40.7128,
-        "longitude": -74.0060,
-        "location_name": "New York, NY",
-        "units": "imperial",  # imperial|metric
-        "forecast_days": 7,  # 1|3|7
-    }
-
-
-def _normalize_weather_settings(value: object) -> dict:
-    out = _default_weather_settings()
-    if not isinstance(value, dict):
-        return out
-    try:
-        lat = float(value.get("latitude", out["latitude"]))
-    except Exception:
-        lat = out["latitude"]
-    try:
-        lon = float(value.get("longitude", out["longitude"]))
-    except Exception:
-        lon = out["longitude"]
-    units = str(value.get("units", out["units"]) or out["units"]).strip().lower()
-    if units not in ("imperial", "metric"):
-        units = out["units"]
-    location_name = str(
-        value.get("location_name", out["location_name"]) or out["location_name"]
-    ).strip()
-    if len(location_name) > 120:
-        location_name = location_name[:120].strip()
-    if not location_name:
-        location_name = out["location_name"]
-    try:
-        days = int(value.get("forecast_days", out["forecast_days"]))
-    except Exception:
-        days = out["forecast_days"]
-    if days not in (1, 3, 7):
-        days = out["forecast_days"]
-    out.update(
-        {
-            "latitude": max(-90.0, min(90.0, lat)),
-            "longitude": max(-180.0, min(180.0, lon)),
-            "location_name": location_name,
-            "units": units,
-            "forecast_days": days,
-        }
-    )
-    return out
-
-
-def _default_upload_settings() -> dict:
-    return {
-        "max_size_gb": 5.0,
-        "retention_hours": 24,
-    }
-
-
-def _normalize_upload_settings(value: object) -> dict:
-    out = _default_upload_settings()
-    if not isinstance(value, dict):
-        return out
-    try:
-        max_size_gb = float(value.get("max_size_gb", out["max_size_gb"]))
-    except Exception:
-        max_size_gb = out["max_size_gb"]
-    try:
-        retention_hours = int(value.get("retention_hours", out["retention_hours"]))
-    except Exception:
-        retention_hours = out["retention_hours"]
-    out["max_size_gb"] = max(0.25, min(500.0, round(float(max_size_gb), 2)))
-    out["retention_hours"] = max(1, min(24 * 90, int(retention_hours)))
-    return out
 
 
 def _default_settings() -> dict:
@@ -1743,70 +1572,13 @@ def load_settings() -> None:
                 None,
                 api_key_configured=bool(str(defaults.get("jellyfin_api_key") or "").strip()),
             )
-    defaults["locale"] = _normalize_locale(defaults.get("locale"))
-    defaults["clock_format"] = _normalize_clock_format(defaults.get("clock_format"))
-    defaults["video_mode"] = _normalize_video_mode(defaults.get("video_mode"), strict=False)
-    defaults["drm_connector"] = _normalize_drm_connector(
-        defaults.get("drm_connector"), strict=False
+    normalized = _normalize_settings_values(
+        defaults,
+        ytdlp_format_normalizer=_normalize_ytdlp_format,
+        volume_default=_normalize_volume(defaults.get("volume"), 100.0),
     )
-    defaults["drm_mode"] = _normalize_drm_mode(defaults.get("drm_mode"), strict=False)
-    defaults["ytdlp_format"] = _normalize_ytdlp_format(defaults.get("ytdlp_format"))
-    defaults["quality_mode"] = _normalize_quality_mode(defaults.get("quality_mode"))
-    defaults["quality_cap"] = _normalize_quality_cap(defaults.get("quality_cap"))
-    defaults["youtube_cookies_path"] = str(defaults.get("youtube_cookies_path") or "").strip()
-    defaults["youtube_use_invidious"] = bool(defaults.get("youtube_use_invidious"))
-    defaults["youtube_invidious_base"] = _normalize_invidious_base(
-        defaults.get("youtube_invidious_base")
-    )
-    defaults["ytdlp_auto_update_enabled"] = bool(defaults.get("ytdlp_auto_update_enabled"))
-    defaults["audio_lang"] = _normalize_media_lang_list(
-        defaults.get("audio_lang"), allow_off=False
-    )
-    defaults["sub_lang"] = _normalize_media_lang_list(defaults.get("sub_lang"), allow_off=True)
-    defaults["jellyfin_audio_lang"] = _normalize_media_lang_list(
-        defaults.get("jellyfin_audio_lang"), allow_off=False
-    )
-    defaults["jellyfin_sub_lang"] = _normalize_media_lang_list(
-        defaults.get("jellyfin_sub_lang"), allow_off=True
-    )
-    defaults["volume"] = _normalize_volume(defaults.get("volume"), defaults.get("volume", 100.0))
-    defaults["idle_dashboard_enabled"] = bool(defaults.get("idle_dashboard_enabled"))
-    defaults["idle_notifications_enabled"] = bool(defaults.get("idle_notifications_enabled", True))
-    defaults["idle_qr_size"] = _normalize_idle_qr_size(defaults.get("idle_qr_size"), 168)
-    defaults["idle_panels"] = _normalize_idle_panels(defaults.get("idle_panels"))
-    defaults["weather"] = _normalize_weather_settings(defaults.get("weather"))
-    defaults["uploads"] = _normalize_upload_settings(defaults.get("uploads"))
-    defaults["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
-        defaults.get("jellyfin_playback_mode")
-    )
-    defaults["jellyfin_cast_watch_attribution"] = _normalize_jellyfin_cast_watch_attribution(
-        defaults.get("jellyfin_cast_watch_attribution")
-    )
-    defaults["jellyfin_auth_mode"] = _normalize_jellyfin_auth_mode(
-        defaults.get("jellyfin_auth_mode"),
-        api_key_configured=bool(str(defaults.get("jellyfin_api_key") or "").strip()),
-    )
-    defaults["jellyfin_server_type"] = _normalize_jellyfin_server_type(
-        defaults.get("jellyfin_server_type")
-    )
-    defaults["seerr_enabled"] = bool(defaults.get("seerr_enabled"))
-    defaults["plex_enabled"] = bool(defaults.get("plex_enabled"))
-    defaults["plex_server_machine_id"] = str(defaults.get("plex_server_machine_id") or "").strip()
-    defaults["plex_playback_mode"] = _normalize_plex_playback_mode(
-        defaults.get("plex_playback_mode")
-    )
-    defaults["plex_max_bitrate"] = _normalize_plex_max_bitrate(defaults.get("plex_max_bitrate"))
-    defaults["seerr_server_url"] = str(defaults.get("seerr_server_url") or "").strip()
-    defaults["seerr_api_key"] = str(defaults.get("seerr_api_key") or "").strip()
-    defaults["seerr_shared_requests_enabled"] = bool(defaults.get("seerr_shared_requests_enabled"))
-    defaults["seerr_request_mode"] = _normalize_seerr_request_mode(
-        defaults.get("seerr_request_mode"),
-        shared_requests_enabled=defaults["seerr_shared_requests_enabled"],
-    )
-    defaults["seerr_shared_requests_enabled"] = defaults["seerr_request_mode"] == "shared_admin"
-    defaults["seerr_request_user_id"] = _normalize_optional_positive_int(
-        defaults.get("seerr_request_user_id")
-    )
+    # Preserve any extra non-registry keys loaded from disk if present.
+    defaults.update(normalized)
     with SETTINGS_LOCK:
         SETTINGS = defaults
 
@@ -1825,185 +1597,11 @@ def get_settings() -> dict:
 
 def update_settings(patch: dict) -> dict:
     """Update settings with patch dict, persist, return updated."""
-    allowed = {
-        "device_name",
-        "locale",
-        "clock_format",
-        "video_mode",
-        "drm_connector",
-        "drm_mode",
-        "audio_device",
-        "quality_mode",
-        "quality_cap",
-        "ytdlp_format",
-        "youtube_cookies_path",
-        "youtube_use_invidious",
-        "youtube_invidious_base",
-        "ytdlp_auto_update_enabled",
-        "audio_lang",
-        "sub_lang",
-        "cec_enabled",
-        "tv_takeover_enabled",
-        "tv_pause_on_input_change",
-        "tv_auto_resume_on_return",
-        "volume",
-        "idle_dashboard_enabled",
-        "idle_notifications_enabled",
-        "idle_qr_enabled",
-        "idle_qr_size",
-        "idle_panels",
-        "weather",
-        "uploads",
-        "jellyfin_enabled",
-        "jellyfin_server_url",
-        "jellyfin_api_key",
-        "jellyfin_auth_mode",
-        "jellyfin_auth_enabled",
-        "jellyfin_username",
-        "jellyfin_password",
-        "jellyfin_user_id",
-        "jellyfin_audio_lang",
-        "jellyfin_sub_lang",
-        "jellyfin_playback_mode",
-        "jellyfin_cast_watch_attribution",
-        "jellyfin_server_type",
-        "iptv_enabled",
-        "plex_enabled",
-        "plex_server_machine_id",
-        "plex_playback_mode",
-        "plex_max_bitrate",
-        "seerr_enabled",
-        "seerr_server_url",
-        "seerr_api_key",
-        "seerr_shared_requests_enabled",
-        "seerr_request_mode",
-        "seerr_request_user_id",
-    }
-    clean = {k: v for k, v in (patch or {}).items() if k in allowed}
-    if "device_name" in clean:
-        name = str(clean.get("device_name") or "").strip() or "RelayTV"
-        if len(name) > 80:
-            name = name[:80].strip() or "RelayTV"
-        clean["device_name"] = name
-    if "locale" in clean:
-        clean["locale"] = _normalize_locale(clean.get("locale"))
-    if "clock_format" in clean:
-        clean["clock_format"] = _normalize_clock_format(clean.get("clock_format"))
-    if "video_mode" in clean:
-        clean["video_mode"] = _normalize_video_mode(clean.get("video_mode"), strict=False)
-    if "drm_connector" in clean:
-        clean["drm_connector"] = _normalize_drm_connector(clean.get("drm_connector"), strict=False)
-    if "drm_mode" in clean:
-        clean["drm_mode"] = _normalize_drm_mode(clean.get("drm_mode"), strict=False)
-    if "ytdlp_format" in clean:
-        clean["ytdlp_format"] = _normalize_ytdlp_format(clean.get("ytdlp_format"))
-    if "quality_mode" in clean:
-        clean["quality_mode"] = _normalize_quality_mode(clean.get("quality_mode"))
-    if "quality_cap" in clean:
-        clean["quality_cap"] = _normalize_quality_cap(clean.get("quality_cap"))
-    if "youtube_cookies_path" in clean:
-        clean["youtube_cookies_path"] = str(clean.get("youtube_cookies_path") or "").strip()
-    if "youtube_use_invidious" in clean:
-        clean["youtube_use_invidious"] = bool(clean.get("youtube_use_invidious"))
-    if "ytdlp_auto_update_enabled" in clean:
-        clean["ytdlp_auto_update_enabled"] = bool(clean.get("ytdlp_auto_update_enabled"))
-    if "youtube_invidious_base" in clean:
-        clean["youtube_invidious_base"] = _normalize_invidious_base(
-            clean.get("youtube_invidious_base")
-        )
-    if "volume" in clean:
-        clean["volume"] = _normalize_volume(clean.get("volume"), 100.0)
-    if "idle_dashboard_enabled" in clean:
-        clean["idle_dashboard_enabled"] = bool(clean.get("idle_dashboard_enabled"))
-    if "idle_notifications_enabled" in clean:
-        clean["idle_notifications_enabled"] = bool(clean.get("idle_notifications_enabled"))
-    if "idle_qr_enabled" in clean:
-        clean["idle_qr_enabled"] = bool(clean.get("idle_qr_enabled"))
-    if "idle_qr_size" in clean:
-        clean["idle_qr_size"] = _normalize_idle_qr_size(clean.get("idle_qr_size"), 168)
-    if "idle_panels" in clean:
-        clean["idle_panels"] = _normalize_idle_panels(clean.get("idle_panels"))
-    if "weather" in clean:
-        clean["weather"] = _normalize_weather_settings(clean.get("weather"))
-    if "uploads" in clean:
-        clean["uploads"] = _normalize_upload_settings(clean.get("uploads"))
-    if "jellyfin_enabled" in clean:
-        clean["jellyfin_enabled"] = bool(clean.get("jellyfin_enabled"))
-    if "iptv_enabled" in clean:
-        clean["iptv_enabled"] = bool(clean.get("iptv_enabled"))
-    if "plex_enabled" in clean:
-        clean["plex_enabled"] = bool(clean.get("plex_enabled"))
-    if "plex_server_machine_id" in clean:
-        clean["plex_server_machine_id"] = str(clean.get("plex_server_machine_id") or "").strip()[
-            :128
-        ]
-    if "plex_playback_mode" in clean:
-        clean["plex_playback_mode"] = _normalize_plex_playback_mode(clean.get("plex_playback_mode"))
-    if "plex_max_bitrate" in clean:
-        clean["plex_max_bitrate"] = _normalize_plex_max_bitrate(clean.get("plex_max_bitrate"))
-    if "seerr_enabled" in clean:
-        clean["seerr_enabled"] = bool(clean.get("seerr_enabled"))
-    if "seerr_server_url" in clean:
-        clean["seerr_server_url"] = str(clean.get("seerr_server_url") or "").strip()
-    if "seerr_api_key" in clean:
-        clean["seerr_api_key"] = str(clean.get("seerr_api_key") or "").strip()
-    if "seerr_shared_requests_enabled" in clean:
-        clean["seerr_shared_requests_enabled"] = bool(clean.get("seerr_shared_requests_enabled"))
-        if "seerr_request_mode" not in clean:
-            clean["seerr_request_mode"] = (
-                "shared_admin" if clean["seerr_shared_requests_enabled"] else "disabled"
-            )
-    if "seerr_request_mode" in clean:
-        clean["seerr_request_mode"] = _normalize_seerr_request_mode(
-            clean.get("seerr_request_mode"),
-            shared_requests_enabled=bool(clean.get("seerr_shared_requests_enabled")),
-        )
-        clean["seerr_shared_requests_enabled"] = clean["seerr_request_mode"] == "shared_admin"
-    if "seerr_request_user_id" in clean:
-        clean["seerr_request_user_id"] = _normalize_optional_positive_int(
-            clean.get("seerr_request_user_id")
-        )
-    if "jellyfin_auth_enabled" in clean:
-        clean["jellyfin_auth_enabled"] = bool(clean.get("jellyfin_auth_enabled"))
-    if "jellyfin_server_url" in clean:
-        clean["jellyfin_server_url"] = str(clean.get("jellyfin_server_url") or "").strip()
-    if "jellyfin_api_key" in clean:
-        clean["jellyfin_api_key"] = str(clean.get("jellyfin_api_key") or "").strip()
-    if "jellyfin_auth_mode" in clean:
-        clean["jellyfin_auth_mode"] = _normalize_jellyfin_auth_mode(
-            clean.get("jellyfin_auth_mode"),
-            api_key_configured=bool(str(clean.get("jellyfin_api_key") or "").strip()),
-        )
-    if "jellyfin_username" in clean:
-        clean["jellyfin_username"] = str(clean.get("jellyfin_username") or "").strip()
-    if "jellyfin_password" in clean:
-        clean["jellyfin_password"] = str(clean.get("jellyfin_password") or "").strip()
-    if "jellyfin_user_id" in clean:
-        clean["jellyfin_user_id"] = str(clean.get("jellyfin_user_id") or "").strip()
-    if "audio_lang" in clean:
-        clean["audio_lang"] = _normalize_media_lang_list(clean.get("audio_lang"), allow_off=False)
-    if "sub_lang" in clean:
-        clean["sub_lang"] = _normalize_media_lang_list(clean.get("sub_lang"), allow_off=True)
-    if "jellyfin_audio_lang" in clean:
-        clean["jellyfin_audio_lang"] = _normalize_media_lang_list(
-            clean.get("jellyfin_audio_lang"), allow_off=False
-        )
-    if "jellyfin_sub_lang" in clean:
-        clean["jellyfin_sub_lang"] = _normalize_media_lang_list(
-            clean.get("jellyfin_sub_lang"), allow_off=True
-        )
-    if "jellyfin_playback_mode" in clean:
-        clean["jellyfin_playback_mode"] = _normalize_jellyfin_playback_mode(
-            clean.get("jellyfin_playback_mode")
-        )
-    if "jellyfin_cast_watch_attribution" in clean:
-        clean["jellyfin_cast_watch_attribution"] = _normalize_jellyfin_cast_watch_attribution(
-            clean.get("jellyfin_cast_watch_attribution")
-        )
-    if "jellyfin_server_type" in clean:
-        clean["jellyfin_server_type"] = _normalize_jellyfin_server_type(
-            clean.get("jellyfin_server_type")
-        )
+    clean = _normalize_settings_values(
+        {k: v for k, v in (patch or {}).items() if k in _ALLOWED_SETTING_KEYS},
+        ytdlp_format_normalizer=_normalize_ytdlp_format,
+        volume_default=100.0,
+    )
     with SETTINGS_LOCK:
         SETTINGS.update(clean)
         version = _SETTINGS_PUBLISHER.reserve()

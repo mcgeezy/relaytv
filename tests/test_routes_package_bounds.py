@@ -34,6 +34,7 @@ REQUIRED_CHECKED_ROUTERS = {
     "playback.py",
     "queue.py",
     "realtime.py",
+    "settings.py",
     "status.py",
     "ui.py",
     "uploads.py",
@@ -44,7 +45,6 @@ REQUIRED_CHECKED_ROUTERS = {
 TEMPORARY_REVERSE_IMPORT_ALLOWLIST = {
     "__init__.py",
     "jellyfin.py",
-    "settings.py",
 }
 
 

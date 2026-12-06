@@ -670,3 +670,82 @@ def reset_browse_for_tests() -> None:
     with _BROWSE_LOCK:
         _DISCOVERED.clear()
         _BROWSE_LAST_ERROR = None
+
+
+def refresh_advertise_async() -> dict[str, object]:
+    """Re-register the mDNS service advertisement in the background (e.g. after rename).
+
+    Detaches only the advertising Zeroconf/ServiceInfo pair without touching the
+    browse session, and registers directly under the already-claimed generation
+    on a daemon thread so a concurrent ``stop()`` always retires the refresh
+    cleanly and callers like ``POST /settings`` never block on Zeroconf I/O.
+    """
+    global _ZEROCONF, _SERVICE_INFO, _START_THREAD
+    with _LOCK:
+        start_in_flight = _START_THREAD is not None and _START_THREAD.is_alive()
+        active = _SERVICE_INFO is not None or _ZEROCONF is not None
+        if _enabled() and (active or start_in_flight):
+            generation = _claim_generation()
+            old_zc = _ZEROCONF
+            old_info = _SERVICE_INFO
+            _ZEROCONF = None
+            _SERVICE_INFO = None
+
+            def _run_refresh(
+                expected_gen: int = generation,
+                prev_zc=old_zc,
+                prev_info=old_info,
+            ) -> None:
+                global _ZEROCONF, _SERVICE_INFO, _LAST_ERROR
+                _teardown(prev_zc, prev_info)
+                with _LOCK:
+                    if not _owns(expected_gen) or not _enabled():
+                        return
+                    if Zeroconf is None or ServiceInfo is None:
+                        _LAST_ERROR = "zeroconf dependency unavailable"
+                        return
+                zc = None
+                info = None
+                try:
+                    stype = _service_type()
+                    name = _instance_name()
+                    ip = _detect_ipv4()
+                    info = ServiceInfo(
+                        type_=stype,
+                        name=f"{name}.{stype}",
+                        addresses=[socket.inet_aton(ip)],
+                        port=_service_port(),
+                        properties=_props(),
+                        server=(
+                            os.getenv("RELAYTV_MDNS_SERVER") or f"{socket.gethostname()}.local."
+                        ).strip(),
+                    )
+                    zc = Zeroconf()
+                    zc.register_service(info)
+                except Exception as exc:
+                    _teardown(zc, info)
+                    with _LOCK:
+                        if _owns(expected_gen):
+                            _LAST_ERROR = str(exc)
+                            _ZEROCONF = None
+                            _SERVICE_INFO = None
+                    return
+
+                with _LOCK:
+                    published = _owns(expected_gen) and _enabled()
+                    if published:
+                        _ZEROCONF = zc
+                        _SERVICE_INFO = info
+                        _LAST_ERROR = None
+                if not published:
+                    logger.info("mdns_refresh_retired generation=%d", expected_gen)
+                    _teardown(zc, info)
+
+            thread = threading.Thread(
+                target=_run_refresh,
+                daemon=True,
+                name=f"relaytv-mdns-refresh-{generation}",
+            )
+            _START_THREAD = thread
+            thread.start()
+    return status()
