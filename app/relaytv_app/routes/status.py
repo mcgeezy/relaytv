@@ -8,7 +8,7 @@ import time
 
 from fastapi import APIRouter
 
-from .. import discovery_mdns, player, public_media, state
+from .. import discovery_mdns, playback_service, player, public_media, state
 from ..integrations import browse_service, iptv_service, jellyfin_receiver, jellyfin_service
 from ._shared import _annotate_queue_items, _annotate_upload_item, _routes_seam
 from .capabilities import _runtime_capabilities
@@ -451,72 +451,14 @@ def _status_payload() -> dict[str, object]:
         if isinstance(native_qt_paused, bool):
             paused = native_qt_paused
     # Lightweight session state (Phase 1 UX)
-    if playing:
-        sess = "paused" if paused else "playing"
-        state.set_session_state(sess)
-    elif sess not in ("closed",):
-        if bool(getattr(player, "startup_session_restore_pending", lambda: False)()):
-            # UI/status polling begins before the display runtime is ready.
-            # Preserve the persisted candidate until the autoplay worker can
-            # restore it instead of demoting it to idle and losing resume.
-            paused = sess == "paused"
-        elif sess == "paused" and isinstance(state.NOW_PLAYING, dict):
-            # Preserve an explicit paused session during runtime telemetry gaps.
-            # The autoplay worker treats idle as a natural end, so status/SSE
-            # must not demote a resumable current item back to idle.
-            playing = True
-            paused = True
-            state.set_session_state("paused")
-        elif (
-            sess == "playing"
-            and isinstance(state.NOW_PLAYING, dict)
-            and not (
-                bool(getattr(player, "native_qt_playback_explicitly_ended", lambda: False)())
-                and bool(
-                    getattr(player, "_runtime_gap_completion_plausible", lambda _n: False)(
-                        state.NOW_PLAYING
-                    )
-                )
-            )
-            and (
-                str(state.NOW_PLAYING.get("provider") or "").strip().lower() == "iptv"
-                or player._item_looks_like_live_stream(state.NOW_PLAYING)
-            )
-        ):
-            # Runtime telemetry can briefly disappear while a live stream
-            # buffers. Keep only live/IPTV sessions open; ordinary VOD falls
-            # through so a crashed player still demotes to idle instead of
-            # sticking in a stale playing/buffering session.
-            pass
-        else:
-            native_active = False
-            try:
-                native_active = bool(
-                    getattr(player, "_qt_runtime_active", lambda **_: False)(
-                        require_active_session=False
-                    )
-                )
-            except Exception:
-                native_active = False
-            if native_active and isinstance(state.NOW_PLAYING, dict):
-                sess = "playing"
-                state.set_session_state(sess)
-            else:
-                sess = "idle"
-                state.set_session_state(sess)
-    now_playing = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else state.NOW_PLAYING
-    # Cleanup stale resumable-close markers when session is no longer "closed".
-    if (
-        (not playing)
-        and sess != "closed"
-        and isinstance(now_playing, dict)
-        and bool(now_playing.get("closed"))
-    ):
-        now_playing = None
-        try:
-            state.set_now_playing(None)
-        except Exception:
-            pass
+    sess, now_playing, playing, paused = playback_service.reconcile_status_session(
+        sess=sess,
+        playing=bool(playing),
+        paused=bool(paused),
+        explicit_stop_hold=explicit_stop_hold,
+        natural_idle_hold=natural_idle_hold,
+        has_queue=bool(q),
+    )
     resume_avail = (sess == "closed") and bool(state.NOW_PLAYING)
     vol = props.get("volume") if playing else None
     mute = props.get("mute") if playing else None

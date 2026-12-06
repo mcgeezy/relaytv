@@ -1489,3 +1489,131 @@ def temporary_watchdog(frame_id: str, timeout_sec: float | None) -> None:
         if not player.is_playing():
             complete_temporary_playback(frame_id, reason="ended")
             return
+
+
+def reconcile_status_session(
+    *,
+    sess: str,
+    playing: bool,
+    paused: bool,
+    explicit_stop_hold: bool = False,
+    natural_idle_hold: bool = False,
+    has_queue: bool = False,
+) -> tuple[str, object, bool, bool]:
+    """Reconcile stale session state on status read when no playback transition is active."""
+    mpv_lock = getattr(player, "MPV_LOCK", None)
+    acquired = mpv_lock.acquire(blocking=False) if mpv_lock is not None else True
+    if not acquired:
+        live_sess = getattr(state, "SESSION_STATE", sess)
+        now_playing = state.NOW_PLAYING
+        if not playing and live_sess == "paused" and isinstance(now_playing, dict):
+            playing = True
+            paused = True
+        elif (
+            not playing
+            and live_sess not in ("closed",)
+            and bool(getattr(player, "startup_session_restore_pending", lambda: False)())
+        ):
+            paused = live_sess == "paused"
+        return live_sess, now_playing, playing, paused
+
+    try:
+        live_sess = getattr(state, "SESSION_STATE", sess)
+        live_now = state.NOW_PLAYING
+        intent_loading = bool(getattr(player, "playback_any_intent_loading", lambda: False)())
+        manual_transition = bool(getattr(player, "playback_transitioning", lambda: False)())
+        queue_handoff_transition = (
+            (live_sess in ("playing", "paused")) or isinstance(live_now, dict)
+        ) and bool(getattr(player, "auto_next_transitioning", lambda: False)())
+        if intent_loading or manual_transition or queue_handoff_transition:
+            if not playing and live_sess == "paused" and isinstance(live_now, dict):
+                playing = True
+                paused = True
+            elif (
+                not playing
+                and live_sess not in ("closed",)
+                and bool(getattr(player, "startup_session_restore_pending", lambda: False)())
+            ):
+                paused = live_sess == "paused"
+            return live_sess, live_now, playing, paused
+
+        sess = live_sess
+        if not playing:
+            hold_suppresses_playing = (
+                (explicit_stop_hold and str(sess or "idle").strip().lower() == "closed")
+                or (
+                    explicit_stop_hold
+                    and (not isinstance(live_now, dict))
+                    and (not has_queue)
+                    and str(sess or "idle").strip().lower() in ("idle", "closed")
+                )
+                or (
+                    natural_idle_hold
+                    and (not isinstance(live_now, dict))
+                    and (not has_queue)
+                    and str(sess or "idle").strip().lower() in ("idle", "closed")
+                )
+            )
+            if not hold_suppresses_playing and bool(player.is_playing()):
+                playing = True
+                paused = sess == "paused"
+
+        if playing:
+            sess = "paused" if paused else "playing"
+            state.set_session_state(sess)
+        elif sess not in ("closed",):
+            if bool(getattr(player, "startup_session_restore_pending", lambda: False)()):
+                paused = sess == "paused"
+            elif sess == "paused" and isinstance(state.NOW_PLAYING, dict):
+                playing = True
+                paused = True
+                state.set_session_state("paused")
+            elif (
+                sess == "playing"
+                and isinstance(state.NOW_PLAYING, dict)
+                and not (
+                    bool(getattr(player, "native_qt_playback_explicitly_ended", lambda: False)())
+                    and bool(
+                        getattr(player, "_runtime_gap_completion_plausible", lambda _n: False)(
+                            state.NOW_PLAYING
+                        )
+                    )
+                )
+                and (
+                    str(state.NOW_PLAYING.get("provider") or "").strip().lower() == "iptv"
+                    or player._item_looks_like_live_stream(state.NOW_PLAYING)
+                )
+            ):
+                pass
+            else:
+                native_active = False
+                try:
+                    native_active = bool(
+                        getattr(player, "_qt_runtime_active", lambda **_: False)(
+                            require_active_session=False
+                        )
+                    )
+                except Exception:
+                    native_active = False
+                if native_active and isinstance(state.NOW_PLAYING, dict):
+                    sess = "playing"
+                    state.set_session_state(sess)
+                else:
+                    sess = "idle"
+                    state.set_session_state(sess)
+        now_playing = state.NOW_PLAYING
+        if (
+            (not playing)
+            and sess != "closed"
+            and isinstance(now_playing, dict)
+            and bool(now_playing.get("closed"))
+        ):
+            now_playing = None
+            try:
+                state.set_now_playing(None)
+            except Exception:
+                pass
+        return sess, now_playing, playing, paused
+    finally:
+        if mpv_lock is not None:
+            mpv_lock.release()

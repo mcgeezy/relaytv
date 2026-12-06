@@ -8,8 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-from relaytv_app import upload_store
-from relaytv_app import routes
+from relaytv_app import playback_service, player, routes, state, upload_store
 from relaytv_app.main import create_app
 from relaytv_app.realtime import (
     OVERLAY_CHANNEL,
@@ -22,6 +21,7 @@ from relaytv_app.realtime import (
     realtime_hub,
     websocket_origin_allowed,
 )
+from relaytv_app.routes import realtime as realtime_routes
 
 
 @pytest.fixture
@@ -379,6 +379,270 @@ def test_ui_snapshot_sampler_computes_once_for_multiple_subscribers(monkeypatch)
 
     asyncio.run(scenario())
     assert calls == {"fast": 1, "status": 1}
+
+
+def test_ui_snapshot_sampler_deduplicates_volatile_clock_and_age_ticks(monkeypatch) -> None:
+    tick_state = {
+        "mono": 100.0,
+        "wall": 1_700_000_000.0,
+        "position": 10.0,
+        "fast_calls": 0,
+        "status_calls": 0,
+    }
+    tick2_done = threading.Event()
+    tick3_ready = threading.Event()
+    publish_log: list[tuple[str, dict]] = []
+    real_publish = realtime_hub.publish
+
+    class _FakeClock:
+        def monotonic(self) -> float:
+            return tick_state["mono"]
+
+        def time(self) -> float:
+            return tick_state["wall"]
+
+    monkeypatch.setattr(realtime_routes, "time", _FakeClock())
+
+    def spy_publish(channel: str, event: str, data: dict) -> int:
+        if channel == UI_CHANNEL:
+            publish_log.append((event, dict(data)))
+        return real_publish(channel, event, data)
+
+    monkeypatch.setattr(realtime_hub, "publish", spy_publish)
+
+    def fast_snapshot():
+        tick_state["fast_calls"] += 1
+        call_num = tick_state["fast_calls"]
+        if call_num == 2:
+            tick_state["mono"] += 6.0
+            tick_state["wall"] += 6.0
+        elif tick3_ready.is_set() and tick_state["position"] == 10.0:
+            tick_state["wall"] += 6.0
+            tick_state["position"] = 25.0
+        else:
+            tick_state["wall"] += 1.0
+        return {
+            "playing": True,
+            "has_now_playing": True,
+            "queue_length": 0,
+            "position": tick_state["position"],
+            "playback_runtime_time_in_state_sec": round(tick_state["mono"] - 99.0, 3),
+            "ts": int(tick_state["wall"] * 1000),
+        }
+
+    def full_snapshot():
+        tick_state["status_calls"] += 1
+        payload = {
+            "playing": True,
+            "state": "playing",
+            "queue": [],
+            "position": tick_state["position"],
+            "playback_runtime_time_in_state_sec": round(tick_state["mono"] - 99.0, 3),
+            "jellyfin_last_sync_age_sec": round(tick_state["mono"] - 95.0, 3),
+            "native_qt_telemetry_age_sec": round(tick_state["mono"] - 99.5, 3),
+            "native_qt_overlay_renderer_rss_mb": 120.0 + tick_state["status_calls"],
+            "qt_shell_supervisor_last_check_ts": tick_state["wall"],
+            "qt_shell_display_boot_grace_remaining_sec": max(0.0, 120.0 - tick_state["mono"]),
+        }
+        if tick_state["status_calls"] == 2:
+            tick2_done.set()
+        return payload
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", fast_snapshot)
+    monkeypatch.setattr(routes, "_status_payload", full_snapshot)
+
+    async def scenario() -> None:
+        sub = realtime_hub.subscribe(UI_CHANNEL, transport="websocket", maxsize=20)
+        stop_event = asyncio.Event()
+        task = asyncio.create_task(routes._ui_snapshot_sampler(stop_event))
+        try:
+            tick1_events = [
+                await asyncio.wait_for(sub.get(), timeout=2.0),
+                await asyncio.wait_for(sub.get(), timeout=2.0),
+            ]
+            assert [(item.event, item.data["position"]) for item in tick1_events] == [
+                ("playback", 10.0),
+                ("status", 10.0),
+            ]
+            assert tick1_events[0].data["ts"] == 1_700_000_001_000
+            assert "jellyfin_last_sync_age_sec" in tick1_events[1].data
+            seq_after_tick1 = realtime_hub.current_sequence(UI_CHANNEL)
+
+            # Wait until idle ticks have re-evaluated both fast & full with changed clock/age fields.
+            assert await asyncio.to_thread(tick2_done.wait, 5.0)
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert realtime_hub.current_sequence(UI_CHANNEL) == seq_after_tick1
+            with pytest.raises(asyncio.QueueEmpty):
+                sub.get_nowait()
+            assert [name for name, _data in publish_log] == ["playback", "status"]
+
+            # Advance monotonic past 5s so the next tick also checks full status, and change position.
+            tick_state["mono"] += 6.0
+            tick3_ready.set()
+            tick3_events = [
+                await asyncio.wait_for(sub.get(), timeout=2.0),
+                await asyncio.wait_for(sub.get(), timeout=2.0),
+            ]
+            assert [(item.event, item.data["position"]) for item in tick3_events] == [
+                ("playback", 25.0),
+                ("status", 25.0),
+            ]
+            assert tick3_events[0].data["ts"] > tick1_events[0].data["ts"]
+        finally:
+            tick3_ready.set()
+            stop_event.set()
+            await task
+            sub.close()
+
+    asyncio.run(scenario())
+    assert tick_state["fast_calls"] >= 3
+    assert tick_state["status_calls"] >= 3
+    assert [name for name, _data in publish_log] == ["playback", "status", "playback", "status"]
+
+
+def test_ui_websocket_retained_replay_marks_replay_true_without_tainting_live_events(
+    realtime_client,
+) -> None:
+    with realtime_client.websocket_connect(
+        "/ui/ws",
+        subprotocols=["relaytv.realtime.v1"],
+        headers={"origin": "http://testserver"},
+    ) as ws1:
+        assert ws1.receive_json()["event"] == "hello"
+
+        realtime_hub.publish(UI_CHANNEL, "playback", {"playing": True, "position": 12})
+        realtime_hub.publish(UI_CHANNEL, "queue", {"queue_length": 1})
+        realtime_hub.publish(UI_CHANNEL, "status", {"state": "playing", "queue_length": 1})
+
+        live_1 = [ws1.receive_json(), ws1.receive_json(), ws1.receive_json()]
+        assert [item["event"] for item in live_1] == ["playback", "queue", "status"]
+        assert all("replay" not in item for item in live_1)
+
+        with realtime_client.websocket_connect(
+            "/ui/ws",
+            subprotocols=["relaytv.realtime.v1"],
+            headers={"origin": "http://testserver"},
+        ) as ws2:
+            assert ws2.receive_json()["event"] == "hello"
+            replayed_a = ws2.receive_json()
+            replayed_b = ws2.receive_json()
+            assert [replayed_a["event"], replayed_b["event"]] == ["playback", "status"]
+            assert replayed_a["replay"] is True
+            assert replayed_b["replay"] is True
+            assert replayed_b["sequence"] > replayed_a["sequence"] + 1
+
+            realtime_hub.publish(UI_CHANNEL, "queue", {"queue_length": 2})
+            live_after_1 = ws1.receive_json()
+            live_after_2 = ws2.receive_json()
+            assert live_after_1["event"] == "queue"
+            assert live_after_2["event"] == "queue"
+            assert "replay" not in live_after_1
+            assert "replay" not in live_after_2
+
+
+def test_status_read_race_cannot_clobber_concurrent_playback_transition(
+    realtime_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real thread interleaving: GET /status observes playing=False, then pauses
+    # inside _runtime_capabilities while a concurrent playback transition acquires
+    # MPV_LOCK and starts playing. Status reconciliation must not overwrite the
+    # active session back to "idle".
+    status_in_flight = threading.Event()
+    allow_status_finish = threading.Event()
+    playing_flag = {"active": False}
+
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {"url": "https://example.com/old.mp4", "title": "Old Item"},
+        raising=False,
+    )
+    monkeypatch.setattr(state, "QUEUE", [], raising=False)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+    monkeypatch.setattr(player, "is_playing", lambda: playing_flag["active"])
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "playback_any_intent_loading", lambda: False)
+    monkeypatch.setattr(player, "startup_session_restore_pending", lambda: False)
+    monkeypatch.setattr(player, "natural_idle_reset_holding", lambda: False)
+    monkeypatch.setattr(player, "_qt_runtime_active", lambda **_: False)
+    monkeypatch.setattr(player, "mpv_get_many", lambda props: {})
+
+    def blocking_runtime_caps(*, playing: bool | None = None):
+        status_in_flight.set()
+        assert allow_status_finish.wait(timeout=3.0)
+        return {"backend_ready": True, "native_qt_mpv_runtime_path": None}
+
+    monkeypatch.setattr(routes, "_runtime_capabilities", blocking_runtime_caps)
+
+    response_holder: list[object] = []
+    errors: list[BaseException] = []
+
+    def do_status_request() -> None:
+        try:
+            response_holder.append(realtime_client.get("/status"))
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    req_thread = threading.Thread(target=do_status_request)
+    req_thread.start()
+    try:
+        assert status_in_flight.wait(timeout=3.0)
+        new_item = {"url": "https://example.com/new.mp4", "title": "New Item"}
+        assert player.MPV_LOCK.acquire(timeout=2.0)
+        try:
+            # While MPV_LOCK is held (e.g. stop_mpv cleared the old player before
+            # start_mpv marks is_playing=True), player.is_playing() is still False.
+            # Without the MPV_LOCK guard, GET /status would clobber SESSION_STATE to "idle".
+            state.set_now_playing(new_item)
+            state.set_session_state("playing")
+            allow_status_finish.set()
+            req_thread.join(timeout=3.0)
+            assert not req_thread.is_alive()
+            playing_flag["active"] = True
+        finally:
+            player.MPV_LOCK.release()
+    finally:
+        if not allow_status_finish.is_set():
+            allow_status_finish.set()
+        req_thread.join(timeout=3.0)
+
+    assert not errors
+    assert len(response_holder) == 1
+    res = response_holder[0]
+    assert res.status_code == 200
+    body = res.json()
+    assert state.SESSION_STATE == "playing"
+    assert state.NOW_PLAYING == new_item
+    assert body["state"] == "playing"
+    assert body["now_playing"]["title"] == "New Item"
+
+    # Also prove that even after MPV_LOCK is released, a delayed reconcile_status_session
+    # call re-checks player.is_playing() under MPV_LOCK instead of trusting stale playing=False.
+    sess, now_playing, playing, paused = playback_service.reconcile_status_session(
+        sess="playing",
+        playing=False,
+        paused=False,
+    )
+    assert sess == "playing"
+    assert playing is True
+    assert paused is False
+    assert now_playing == new_item
+    assert state.SESSION_STATE == "playing"
+
+
+def test_stop_realtime_runtime_calls_hub_close_all() -> None:
+    async def scenario() -> None:
+        sub = realtime_hub.subscribe(UI_CHANNEL, transport="websocket", maxsize=4)
+        await routes.start_realtime_runtime()
+        await routes.stop_realtime_runtime()
+        assert sub.closed is True
+        assert realtime_hub.subscriber_count(UI_CHANNEL) == 0
+
+    asyncio.run(scenario())
 
 
 def test_ui_websocket_negotiates_protocol_and_receives_published_event(realtime_client) -> None:

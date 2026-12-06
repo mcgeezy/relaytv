@@ -318,6 +318,33 @@ async def _ui_events_sse(request: Request) -> object:
     )
 
 
+_SNAPSHOT_VOLATILE_KEYS = frozenset(
+    {
+        "ts",
+        "playback_runtime_time_in_state_sec",
+        "jellyfin_last_sync_age_sec",
+        "native_qt_telemetry_age_sec",
+        "native_qt_overlay_renderer_rss_mb",
+        "qt_shell_supervisor_last_check_ts",
+        "qt_shell_display_boot_grace_remaining_sec",
+    }
+)
+
+
+def _snapshot_dedupe_json(
+    payload: dict[str, object],
+    *,
+    ignore_keys: frozenset[str] = _SNAPSHOT_VOLATILE_KEYS,
+) -> str:
+    filtered = {key: value for key, value in payload.items() if key not in ignore_keys}
+    return _json.dumps(
+        filtered,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
 async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
     last_fast_json = ""
     last_status_json = ""
@@ -345,12 +372,7 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             now_ts = time.monotonic()
             fast_fn = _routes_seam("_playback_state_fast_snapshot", _playback_state_fast_snapshot)
             fast = await asyncio.to_thread(fast_fn)
-            fast_json = _json.dumps(
-                fast,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                sort_keys=True,
-            )
+            fast_json = _snapshot_dedupe_json(fast)
             queue_length = int(fast.get("queue_length") or 0)
             has_now_playing = bool(fast.get("has_now_playing"))
             force_full = (
@@ -367,12 +389,7 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             if force_full:
                 status_fn = _routes_seam("_status_payload", _status_payload)
                 full = await asyncio.to_thread(status_fn)
-                full_json = _json.dumps(
-                    full,
-                    separators=(",", ":"),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
+                full_json = _snapshot_dedupe_json(full)
                 if full_json != last_status_json:
                     last_status_json = full_json
                     realtime_hub.publish(UI_CHANNEL, "status", full)
@@ -406,11 +423,10 @@ async def stop_realtime_runtime() -> None:
     _UI_SAMPLER_STOP = None
     if stop_event is not None:
         stop_event.set()
-    if hasattr(realtime_hub, "close_all"):
-        try:
-            realtime_hub.close_all()
-        except Exception:
-            pass
+    try:
+        realtime_hub.close_all()
+    except Exception:
+        pass
     active = list(_ACTIVE_REALTIME_SUBSCRIPTIONS)
     _ACTIVE_REALTIME_SUBSCRIPTIONS.clear()
     for subscription in active:

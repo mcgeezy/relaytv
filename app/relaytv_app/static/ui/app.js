@@ -298,6 +298,7 @@ function closeAddUrl(opts){
     return;
   }
   bd.classList.add('hidden');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 async function pasteIntoAddUrl(){
@@ -390,6 +391,7 @@ function closeNotifyModal(opts){
     return;
   }
   bd.classList.add('hidden');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 function _setNotifyHelper(msg, kind){
@@ -484,6 +486,14 @@ function fmtTime(s){
 
 let __lastStatus = null;
 let __lastStatusFullFetchTs = 0;
+var __uiRealtimeMutationEpoch = 0;
+var __uiRealtimePlaybackEpoch = 0;
+var __uiRealtimeStatusEpoch = 0;
+var __uiRealtimeQueueEpoch = 0;
+var __refreshInFlight = null;
+var __refreshPendingFollowup = false;
+var __refreshFollowupPromise = null;
+var __statusRenderDeferred = false;
 // Active realtime transport wrapper: {kind, handle, generation}.
 let __uiEventSource = null;
 let __uiEventSourceLastTs = 0;
@@ -559,9 +569,7 @@ async function _fetchFastPlaybackState(){
 async function _fetchFullStatus(){
   const r = await _fetchWithTimeout('/status', {cache:'no-store'}, 4000);
   if (!r.ok) throw new Error(`status ${r.status}`);
-  const st = await r.json();
-  __lastStatusFullFetchTs = Date.now();
-  return st;
+  return await r.json();
 }
 
 function _uiEventMarkAlive(){
@@ -701,6 +709,7 @@ function bindQueuePointerDnD(){
   const MOVE_PX = 4;
 
   const cleanup = () => {
+    const wasDragging = __draggingQueue;
     __draggingQueue = false;
     active = false;
     startFrom = null;
@@ -711,6 +720,9 @@ function bindQueuePointerDnD(){
     document.body.classList.remove('noScroll');
     document.querySelectorAll('.qTile.dragging').forEach(x => x.classList.remove('dragging'));
     document.querySelectorAll('.qTile.dragOver').forEach(x => x.classList.remove('dragOver'));
+    if (wasDragging && typeof _flushDeferredStatusRender === 'function') {
+      _flushDeferredStatusRender();
+    }
   };
 
   __queueDnDCleanup = cleanup;
@@ -878,6 +890,9 @@ function _uiCloseTopLayerFromNav(){
   if (!_isHiddenEl(peersBd)) {
     if (window.relaytvPeers) window.relaytvPeers.close({fromNav:true});
     else peersBd.classList.add('hidden');
+    if (typeof _flushDeferredStatusRender === 'function') {
+      _flushDeferredStatusRender();
+    }
     return true;
   }
   const histBd = document.getElementById('histBackdrop');
@@ -1439,9 +1454,13 @@ function _queueMenuKeyHandler(ev){
 }
 
 function closeQueueMenu(){
+  const hadMenu = !!__queueMenuEl;
   if (__queueMenuBackdrop) { __queueMenuBackdrop.remove(); __queueMenuBackdrop = null; }
   if (__queueMenuEl) { __queueMenuEl.remove(); __queueMenuEl = null; }
   document.removeEventListener('keydown', _queueMenuKeyHandler, true);
+  if (hadMenu && typeof _flushDeferredStatusRender === 'function') {
+    _flushDeferredStatusRender();
+  }
 }
 
 function _queueMenuItem(label, svgPath, onPick, cls){
@@ -1617,6 +1636,72 @@ let __nowLastShownNp = null;
 const __UI_EVENT_RECONNECT_MS = 5000;
 const __UI_TRANSPORT_UPGRADE_MS = 300000;
 
+function _flushDeferredStatusRender(){
+  if (typeof __statusRenderDeferred !== 'undefined' && !__statusRenderDeferred) return false;
+  if (typeof _uiRefreshInteractionLockActive === 'function' && _uiRefreshInteractionLockActive()) return false;
+  if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = false;
+  if (typeof __lastStatus !== 'undefined' && __lastStatus && typeof renderStatus === 'function') {
+    renderStatus(__lastStatus);
+    return true;
+  }
+  return false;
+}
+
+function closePeersModal(opts){
+  const bd = document.getElementById('peersBackdrop');
+  if (!bd) return;
+  if (window.relaytvPeers && typeof window.relaytvPeers.close === 'function') {
+    window.relaytvPeers.close(opts);
+  } else {
+    const fromNav = !!(opts && opts.fromNav);
+    if (!fromNav && !bd.classList.contains('hidden') && __uiNavDepth > 0) {
+      try { history.back(); } catch (_e) {}
+      return;
+    }
+    bd.classList.add('hidden');
+  }
+  _flushDeferredStatusRender();
+}
+
+function bindPeersCloseFlush(){
+  const peersApi = (typeof window !== 'undefined' && window && window.relaytvPeers) ? window.relaytvPeers : null;
+  if (peersApi && typeof peersApi.close === 'function' && !peersApi.close.__relaytvFlushWrapped) {
+    const origClose = peersApi.close;
+    const wrappedClose = function(){
+      const out = origClose.apply(this, arguments);
+      _flushDeferredStatusRender();
+      return out;
+    };
+    wrappedClose.__relaytvFlushWrapped = true;
+    peersApi.close = wrappedClose;
+  }
+  const bd = (typeof document !== 'undefined' && document) ? document.getElementById('peersBackdrop') : null;
+  if (!bd || bd.__relaytvCloseFlushBound) return;
+  bd.__relaytvCloseFlushBound = true;
+  if (typeof MutationObserver === 'function') {
+    const observer = new MutationObserver(() => {
+      if (bd.classList.contains('hidden')) _flushDeferredStatusRender();
+    });
+    observer.observe(bd, {attributes:true, attributeFilter:['class']});
+  }
+  const closeBtn = document.getElementById('peersCloseBtn');
+  if (closeBtn && typeof closeBtn.addEventListener === 'function') {
+    closeBtn.addEventListener('click', () => {
+      if (bd.classList.contains('hidden')) _flushDeferredStatusRender();
+    });
+  }
+  if (typeof bd.addEventListener === 'function') {
+    bd.addEventListener('click', (e) => {
+      if (e && e.target === bd && bd.classList.contains('hidden')) _flushDeferredStatusRender();
+    });
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', (e) => {
+      if (e && e.key === 'Escape' && bd.classList.contains('hidden')) _flushDeferredStatusRender();
+    });
+  }
+}
+
 function _updateNowCardClasses(card, opts){
   if (!card || !opts) return;
   const {hasNow, paused, liveNow, dvr, dvrAtLive, ended} = opts;
@@ -1630,7 +1715,11 @@ function _updateNowCardClasses(card, opts){
 
 function renderStatus(st) {
   if (!st) return;
-  if (_uiRefreshInteractionLockActive()) return;
+  if (_uiRefreshInteractionLockActive()) {
+    if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = true;
+    return;
+  }
+  if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = false;
   _jfSetLaunchVisible(_jfCanLaunchFromStatus(st));
   applyJfBranding(st.jellyfin_server_type, st.jellyfin_server_url_configured);
   if (typeof window.iptvUpdateLaunch === 'function') window.iptvUpdateLaunch(st);
@@ -1942,34 +2031,125 @@ function renderStatus(st) {
 
 }
 
-async function refresh() {
-  let st = __lastStatus || null;
+function _uiRealtimeEpoch(){
+  return (typeof __uiRealtimeMutationEpoch === 'number') ? __uiRealtimeMutationEpoch : 0;
+}
+function _uiPlaybackEpoch(){
+  return (typeof __uiRealtimePlaybackEpoch === 'number') ? __uiRealtimePlaybackEpoch : 0;
+}
+function _uiStatusEpoch(){
+  return (typeof __uiRealtimeStatusEpoch === 'number') ? __uiRealtimeStatusEpoch : 0;
+}
+function _uiQueueEpoch(){
+  return (typeof __uiRealtimeQueueEpoch === 'number') ? __uiRealtimeQueueEpoch : 0;
+}
+
+async function _executeRefresh(){
+  const startEpoch = _uiRealtimeEpoch();
+  const startStatusEpoch = _uiStatusEpoch();
+  let st = (typeof __lastStatus !== 'undefined' && __lastStatus) ? __lastStatus : null;
   let fast = null;
+  let full = null;
+  let fullApplied = false;
   let reachedServer = false;
   try {
     fast = await _fetchFastPlaybackState();
     reachedServer = true;
-    st = _mergePlaybackStateIntoStatus(st, fast);
+    if (_uiRealtimeEpoch() === startEpoch) {
+      st = _mergePlaybackStateIntoStatus(st, fast);
+    } else if (typeof __lastStatus !== 'undefined' && __lastStatus) {
+      st = __lastStatus;
+    }
   } catch(_e) {}
 
   try {
-    if (_shouldRefreshFullStatus(st, fast)) {
-      const full = await _fetchFullStatus();
+    if (_uiStatusEpoch() === startStatusEpoch && _shouldRefreshFullStatus(st, fast)) {
+      const fullStartPlaybackEpoch = _uiPlaybackEpoch();
+      const fullStartQueueEpoch = _uiQueueEpoch();
+      const fetchedFull = await _fetchFullStatus();
       reachedServer = true;
-      st = fast ? _mergePlaybackStateIntoStatus(full, fast) : full;
+      if (_uiStatusEpoch() === startStatusEpoch && fetchedFull && typeof fetchedFull === 'object') {
+        // Full status is fetched after fast playback state, so full is
+        // authoritative; overlay only newer playback/queue WS ticks that arrived
+        // while /status was in flight.
+        full = fetchedFull;
+        if (
+          _uiPlaybackEpoch() !== fullStartPlaybackEpoch
+          && typeof __lastStatus !== 'undefined'
+          && __lastStatus
+          && typeof __lastStatus === 'object'
+        ) {
+          full = _mergePlaybackStateIntoStatus(full, __lastStatus);
+        }
+        if (
+          _uiQueueEpoch() !== fullStartQueueEpoch
+          && typeof __lastStatus !== 'undefined'
+          && __lastStatus
+          && Array.isArray(__lastStatus.queue)
+        ) {
+          full = Object.assign({}, full, {
+            queue: __lastStatus.queue,
+            queue_length: Number(__lastStatus.queue_length ?? __lastStatus.queue.length ?? 0),
+          });
+        }
+        __lastStatusFullFetchTs = Date.now();
+        st = full;
+        fullApplied = true;
+      }
     }
   } catch(_e) {}
 
   _connSignal(reachedServer);
-  if (!st) return;
+  if (!fullApplied && _uiRealtimeEpoch() !== startEpoch) {
+    return (typeof __lastStatus !== 'undefined') ? __lastStatus : st;
+  }
+  if (!st) return null;
   __lastStatus = st;
   renderStatus(st);
+  return st;
+}
+
+function _startRefreshRun() {
+  const run = (async () => {
+    try {
+      return await _executeRefresh();
+    } finally {
+      if (__refreshInFlight === run) {
+        __refreshInFlight = null;
+      }
+    }
+  })();
+  __refreshInFlight = run;
+  return run;
+}
+
+function refresh() {
+  if (__refreshInFlight) {
+    __refreshPendingFollowup = true;
+    if (!__refreshFollowupPromise) {
+      const prior = __refreshInFlight;
+      __refreshFollowupPromise = Promise.resolve(prior)
+        .catch(() => null)
+        .then(() => {
+          __refreshFollowupPromise = null;
+          if (__refreshPendingFollowup) {
+            __refreshPendingFollowup = false;
+            return _startRefreshRun();
+          }
+          return (typeof __lastStatus !== 'undefined') ? __lastStatus : null;
+        });
+    }
+    return __refreshFollowupPromise;
+  }
+  return _startRefreshRun();
 }
 
 function _applyUiPlaybackEvent(payload){
   if (!payload || typeof payload !== 'object') return;
   _uiEventMarkAlive();
-  const merged = _mergePlaybackStateIntoStatus(__lastStatus || {}, payload);
+  if (typeof __uiRealtimeMutationEpoch === 'number') __uiRealtimeMutationEpoch += 1;
+  if (typeof __uiRealtimePlaybackEpoch === 'number') __uiRealtimePlaybackEpoch += 1;
+  const merged = _mergePlaybackStateIntoStatus((typeof __lastStatus !== 'undefined' && __lastStatus) ? __lastStatus : {}, payload);
   __lastStatus = merged;
   renderStatus(merged);
 }
@@ -1977,6 +2157,8 @@ function _applyUiPlaybackEvent(payload){
 function _applyUiStatusEvent(payload){
   if (!payload || typeof payload !== 'object') return;
   _uiEventMarkAlive();
+  if (typeof __uiRealtimeMutationEpoch === 'number') __uiRealtimeMutationEpoch += 1;
+  if (typeof __uiRealtimeStatusEpoch === 'number') __uiRealtimeStatusEpoch += 1;
   __lastStatus = payload;
   __lastStatusFullFetchTs = Date.now();
   renderStatus(payload);
@@ -1986,6 +2168,8 @@ function _applyUiQueueEvent(payload){
   if (!payload || typeof payload !== 'object') return;
   _uiEventMarkAlive();
   const applied = _applyQueueSnapshot(payload);
+  if (applied && typeof __uiRealtimeMutationEpoch === 'number') __uiRealtimeMutationEpoch += 1;
+  if (applied && typeof __uiRealtimeQueueEpoch === 'number') __uiRealtimeQueueEpoch += 1;
   if (applied && __lastStatus) renderStatus(__lastStatus);
   if (!applied || _uiRefreshInteractionLockActive()) {
     refresh().catch(() => {});
@@ -2086,11 +2270,13 @@ async function _loadUiRealtimeCapabilities(options){
   return __uiRealtimeCapabilities;
 }
 
-function _dispatchUiRealtimeEvent(eventName, payload, sequence){
+function _dispatchUiRealtimeEvent(eventName, payload, sequence, meta){
   const name = String(eventName || '').trim();
   if (!name) return;
   _uiEventMarkAlive();
-  const sequenceDecision = __uiRealtimeSequence.accept(name, sequence);
+  const sequenceDecision = (meta && meta.replay)
+    ? __uiRealtimeSequence.accept(name, sequence, meta)
+    : __uiRealtimeSequence.accept(name, sequence);
   if (sequenceDecision.gap) refresh().catch(() => {});
   if (!sequenceDecision.apply) return;
   if (name === 'hello') {
@@ -2183,7 +2369,7 @@ function _openUiWebSocketTransport(capabilities, generation){
       _retireUiRealtimeTransport(active, {reason:'protocol_error'});
       return;
     }
-    _dispatchUiRealtimeEvent(accepted.event, accepted.payload, accepted.sequence);
+    _dispatchUiRealtimeEvent(accepted.event, accepted.payload, accepted.sequence, {replay:accepted.replay === true});
   };
   socket.onerror = () => {};
   socket.onclose = () => _retireUiRealtimeTransport(active, {reason:'closed'});
@@ -2234,6 +2420,7 @@ function closeHeaderMenu(){
   const btn = document.getElementById('hdrMenuBtn');
   if (panel) panel.classList.add('hidden');
   if (btn) btn.setAttribute('aria-expanded', 'false');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 // --- Theme override (Auto / Dark / Light) -----------------------------------
@@ -2361,6 +2548,7 @@ function bindHeaderMenu(){
     panel.classList.toggle('hidden', !isHidden);
     btn.setAttribute('aria-expanded', isHidden ? 'true' : 'false');
     if (isHidden) _loadMenuFootVersion().catch(() => {});
+    else if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
   };
   panel.addEventListener('pointerdown', (e) => {
     try { e.stopPropagation(); } catch(_){}
@@ -2494,6 +2682,7 @@ function closeHistory(opts){
     return;
   }
   bd.classList.add('hidden');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 async function renderHistory(){
@@ -2752,6 +2941,7 @@ function closeAbout(opts){
     return;
   }
   bd.classList.add('hidden');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 function bindAboutUi(){
@@ -2777,6 +2967,7 @@ function closeNowLanguageModal(opts){
     return;
   }
   bd.classList.add('hidden');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 async function _fetchNowLanguageOptions(refresh){
@@ -2923,6 +3114,7 @@ function closeNowSubtitleModal(opts){
     return;
   }
   bd.classList.add('hidden');
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 async function _fetchNowSubtitleOptions(refresh){
@@ -3113,6 +3305,7 @@ function closeSettings(opts){
     if (typeof window !== 'undefined' && window) window.__settingsLastFocus = null;
     if (lf && typeof lf.focus === 'function') lf.focus();
   } catch (_e) {}
+  if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
 function qualityToFormat(q) {
@@ -6252,6 +6445,7 @@ window.addEventListener('DOMContentLoaded', () => {
   bindNowSubtitleUi();
   bindSettingsUi();
   bindAddUrlUi();
+  bindPeersCloseFlush();
   bindSeerrUi();
   bindJellyfinUi();
   bindPlexUi();
