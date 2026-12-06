@@ -7,6 +7,7 @@ configuration values are supplied explicitly by the caller.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 import ctypes.util
 from dataclasses import dataclass
@@ -1840,6 +1841,7 @@ class QtRuntimeController:
         self._on_stream_loaded = on_stream_loaded
         self._handling = False
         self._last_file_stat: tuple[int, int, int] | None = None
+        self._recent_acks: OrderedDict[str, dict[str, object]] = OrderedDict()
         self.control_state: dict[str, object] = {
             "last_ts": 0.0,
             "last_action": "",
@@ -1848,6 +1850,74 @@ class QtRuntimeController:
             "last_ok": None,
             "last_error": "",
         }
+
+    @staticmethod
+    def _normalize_control_payload(payload: dict[str, object]) -> dict[str, object]:
+        normalized = dict(payload)
+        if not str(normalized.get("action") or "").strip():
+            cmd = normalized.get("command")
+            args = normalized.get("args")
+            if isinstance(cmd, list) and cmd:
+                normalized["action"] = "command"
+            elif isinstance(cmd, str) and cmd.strip():
+                normalized["action"] = cmd.strip().lower()
+                if isinstance(args, dict):
+                    for k, v in args.items():
+                        normalized.setdefault(k, v)
+        if not str(normalized.get("request_id") or "").strip() and normalized.get("ts") is None:
+            normalized["ts"] = time.time()
+        return normalized
+
+    def _remember_ack(self, request_id: str, ack: dict[str, object]) -> None:
+        if not request_id:
+            return
+        self._recent_acks[request_id] = dict(ack)
+        self._recent_acks.move_to_end(request_id)
+        while len(self._recent_acks) > 64:
+            self._recent_acks.popitem(last=False)
+
+    def handle_control_request(self, payload: dict[str, object]) -> dict[str, object]:
+        """Handle one socket control request and return a structured JSON ack."""
+        if not isinstance(payload, dict):
+            return {
+                "ok": False,
+                "result": None,
+                "error": "invalid_payload",
+                "request_id": "",
+            }
+        normalized = self._normalize_control_payload(payload)
+        request_id = str(normalized.get("request_id") or "").strip()
+        if request_id and request_id in self._recent_acks:
+            cached = dict(self._recent_acks[request_id])
+            cached["duplicate"] = True
+            return cached
+        handled = self.handle_control_payload(normalized)
+        if not handled:
+            if request_id and request_id == str(self.control_state.get("last_request_id") or ""):
+                return {
+                    "ok": bool(self.control_state.get("last_ok")),
+                    "result": {"action": str(self.control_state.get("last_action") or "")},
+                    "error": str(self.control_state.get("last_error") or ""),
+                    "request_id": request_id,
+                    "duplicate": True,
+                }
+            return {
+                "ok": False,
+                "result": None,
+                "error": "control_busy_or_stale",
+                "request_id": request_id,
+            }
+        ok = bool(self.control_state.get("last_ok"))
+        err = str(self.control_state.get("last_error") or "")
+        action = str(self.control_state.get("last_action") or "")
+        ack: dict[str, object] = {
+            "ok": ok,
+            "result": {"action": action} if ok else None,
+            "error": "" if ok else err,
+            "request_id": request_id,
+        }
+        self._remember_ack(request_id, ack)
+        return ack
 
     def handle_control_payload(self, payload: dict[str, object]) -> bool:
         if self._handling or not isinstance(payload, dict):

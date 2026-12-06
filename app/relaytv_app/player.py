@@ -19,7 +19,6 @@ from .qt_shell_engine import DEFAULT_SAFE_HWDEC
 import shlex
 import subprocess
 import json
-import socket
 import signal
 import threading
 import tempfile
@@ -35,10 +34,13 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from . import (
+    cec_controller,
     devices,
     media_identity,
+    mpv_ipc,
     postlive_relay,
     public_media,
+    qt_control_ipc,
     state,
     url_boundary,
     video_profile,
@@ -151,10 +153,11 @@ def _native_sidecar_health_snapshot(require_qt_shell: bool = False):
 #  1) When playback starts, optionally power on the TV and switch to this HDMI input.
 #  2) When the TV goes to standby, pause playback and persist a resume position.
 #
-# CEC is notoriously inconsistent across TVs, so everything here is best-effort
-# and fully optional. Enable by setting RELAYTV_CEC=1 or the cec_enabled setting.
+# Transport, subprocess lifecycle, probe caching, and traffic/registration
+# parsers live in ``cec_controller.py``; ``player.py`` retains thin delegating
+# wrappers, monkeypatch seams, and atomic session-state commits outside MPV_LOCK.
 
-CEC_TV_ADDR = os.getenv("CEC_TV_ADDR", "0")  # logical address for TV is usually 0
+CEC_TV_ADDR = cec_controller.CEC_TV_ADDR
 
 _CEC_MONITOR_THREAD: threading.Thread | None = None
 _CEC_MONITOR_STOP = threading.Event()
@@ -162,213 +165,202 @@ _CEC_LAST_STANDBY = 0.0
 _CEC_CONTROLLER_PROC: subprocess.Popen | None = None
 _CEC_CONTROLLER_LOCK = threading.Lock()
 _CEC_CONTROLLER_WRITE_LOCK = threading.Lock()
-_CEC_CONTROLLER_STATUS: dict[str, Any] = {
-    "running": False,
-    "pid": None,
-    "last_error": "",
-    "last_command": "",
-    "last_command_ok": None,
-    "last_command_state": "",
-    "last_command_ts": 0.0,
-    "last_event": "",
-    "last_event_ts": 0.0,
-    "restart_count": 0,
-    "last_restart_ts": 0.0,
-    "phys_addr": "",
-}
-_CEC_AVAILABILITY_STATUS: dict[str, Any] = {
-    "available": False,
-    "cec_client_available": False,
-    "devices": [],
-    "adapters_reported": [],
-    "permission_ok": False,
-    "last_probe_ts": 0.0,
-    "last_error": "",
-}
+_CEC_CONTROLLER_STATUS: dict[str, Any] = cec_controller.default_controller_status()
+_CEC_AVAILABILITY_STATUS: dict[str, Any] = cec_controller.default_availability_status()
 
-CEC_OPCODE_STANDBY = "36"
-CEC_OPCODE_ROUTING_CHANGE = "80"
-CEC_OPCODE_ROUTING_INFORMATION = "81"
-CEC_OPCODE_ACTIVE_SOURCE = "82"
-CEC_OPCODE_SET_STREAM_PATH = "86"
-CEC_OPCODE_REPORT_POWER_STATUS = "90"
+CEC_OPCODE_STANDBY = cec_controller.CEC_OPCODE_STANDBY
+CEC_OPCODE_ROUTING_CHANGE = cec_controller.CEC_OPCODE_ROUTING_CHANGE
+CEC_OPCODE_ROUTING_INFORMATION = cec_controller.CEC_OPCODE_ROUTING_INFORMATION
+CEC_OPCODE_ACTIVE_SOURCE = cec_controller.CEC_OPCODE_ACTIVE_SOURCE
+CEC_OPCODE_SET_STREAM_PATH = cec_controller.CEC_OPCODE_SET_STREAM_PATH
+CEC_OPCODE_REPORT_POWER_STATUS = cec_controller.CEC_OPCODE_REPORT_POWER_STATUS
+CEC_MONITOR_LOG_LEVEL = cec_controller.CEC_MONITOR_LOG_LEVEL
 
-# cec-client -d is a log-level bitmask (ERROR=1 NOTICE=4 TRAFFIC=8). The
-# monitor needs TRAFFIC lines (">> ..") to see standby/source events and the
-# NOTICE registration line to learn our own physical address.
-CEC_MONITOR_LOG_LEVEL = "13"
+
+def _cec_get_settings() -> dict[str, Any]:
+    return getattr(state, "get_settings", lambda: {})()
 
 
 def _setting_enabled(name: str, default: bool) -> bool:
-    settings = getattr(state, "get_settings", lambda: {})()
-    v = str(settings.get(name, "")).strip().lower()
-    if not v:
-        return default
-    return v in ("1", "true", "yes", "on")
+    return cec_controller.setting_enabled(name, default, get_settings=_cec_get_settings)
 
 
 def _env_enabled(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None or str(raw).strip() == "":
-        return bool(default)
-    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    return cec_controller.env_enabled(name, default)
 
 
 def _env_any_flag(names: tuple[str, ...]) -> bool | None:
-    for name in names:
-        raw = runtime_config.snapshot().raw(name)
-        if raw is not None and str(raw).strip() != "":
-            return str(raw).strip().lower() in ("1", "true", "yes", "on")
-    return None
+    return cec_controller.env_any_flag(names)
 
 
 def _setting_or_env_enabled(
     setting_name: str, env_name: str | tuple[str, ...], default: bool = False
 ) -> bool:
-    names = (env_name,) if isinstance(env_name, str) else env_name
-    env_value = _env_any_flag(names)
-    if env_value is not None:
-        return env_value
-    settings = getattr(state, "get_settings", lambda: {})()
-    raw = str(settings.get(setting_name, "")).strip().lower() if isinstance(settings, dict) else ""
-    if raw:
-        return raw in ("1", "true", "yes", "on")
-    return bool(default)
+    return cec_controller.setting_or_env_enabled(
+        setting_name, env_name, default, get_settings=_cec_get_settings
+    )
+
+
+def _notify_jellyfin_progress_from_cec(now: dict | None) -> None:
+    """Best-effort async Jellyfin progress report on CEC pause/resume."""
+    if not isinstance(now, dict) or not now.get("jellyfin_item_id"):
+        return
+
+    def _run() -> None:
+        try:
+            jellyfin_receiver.send_progress_once()
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(
+            target=_run,
+            daemon=True,
+            name="relaytv-jellyfin-cec-progress",
+        ).start()
+    except Exception:
+        pass
+
+
+def _cec_notify_timelines(
+    now: dict[str, Any] | None,
+    playback_state: str,
+    pos: float | None = None,
+) -> None:
+    """Emit best-effort Plex/Jellyfin timeline hints outside MPV_LOCK."""
+    _emit_plex_timeline_from_now(now, playback_state, position_sec=pos)
+    _notify_jellyfin_progress_from_cec(now)
+
+
+def _cec_commit_standby_paused(pos: float | None, _cur_paused: bool) -> dict[str, Any] | None:
+    """Atomically persist standby pause under MPV_LOCK -> SESSION_LOCK."""
+    if getattr(state, "SESSION_STATE", None) == "closed":
+        return None
+    session_kwargs: dict[str, Any] = {
+        "session_state": "paused",
+        "pause_reason": "tv_standby",
+    }
+    now_for_notify = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+    if pos is not None:
+        session_kwargs["session_position"] = float(pos)
+        if isinstance(now_for_notify, dict):
+            now_for_notify["resume_pos"] = float(pos)
+            session_kwargs["now_playing"] = dict(now_for_notify)
+    state.update_session(**session_kwargs)
+    return now_for_notify
+
+
+def _cec_commit_input_away_paused(pos: float | None) -> dict[str, Any] | None:
+    """Atomically persist input-change pause under MPV_LOCK -> SESSION_LOCK."""
+    if getattr(state, "SESSION_STATE", None) == "closed":
+        return None
+    session_kwargs: dict[str, Any] = {
+        "session_state": "paused",
+        "pause_reason": "input_changed",
+    }
+    if pos is not None:
+        session_kwargs["session_position"] = float(pos)
+    state.update_session(**session_kwargs)
+    return dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+
+
+def _cec_commit_input_return_resumed() -> dict[str, Any] | None:
+    """Atomically persist input-return resume under MPV_LOCK -> SESSION_LOCK."""
+    if getattr(state, "SESSION_STATE", None) == "closed":
+        return None
+    state.update_session(session_state="playing", pause_reason=None)
+    return dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+
+
+def _set_cec_controller_proc(proc: subprocess.Popen | None) -> None:
+    global _CEC_CONTROLLER_PROC
+    _CEC_CONTROLLER_PROC = proc
+
+
+def _set_cec_monitor_thread(thread: threading.Thread | None) -> None:
+    global _CEC_MONITOR_THREAD
+    _CEC_MONITOR_THREAD = thread
+
+
+def _set_cec_last_standby(ts: float) -> None:
+    global _CEC_LAST_STANDBY
+    _CEC_LAST_STANDBY = float(ts)
+
+
+def _cec_bindings() -> cec_controller.CecRuntimeBindings:
+    return cec_controller.CecRuntimeBindings(
+        controller_lock=_CEC_CONTROLLER_LOCK,
+        write_lock=_CEC_CONTROLLER_WRITE_LOCK,
+        monitor_stop=_CEC_MONITOR_STOP,
+        controller_status=_CEC_CONTROLLER_STATUS,
+        availability_status=_CEC_AVAILABILITY_STATUS,
+        get_proc=lambda: _CEC_CONTROLLER_PROC,
+        set_proc=_set_cec_controller_proc,
+        get_monitor_thread=lambda: _CEC_MONITOR_THREAD,
+        set_monitor_thread=_set_cec_monitor_thread,
+        get_last_standby=lambda: _CEC_LAST_STANDBY,
+        set_last_standby=_set_cec_last_standby,
+        get_settings=_cec_get_settings,
+        get_tv_addr=lambda: CEC_TV_ADDR,
+        get_monitor_log_level=lambda: CEC_MONITOR_LOG_LEVEL,
+        run_subprocess=lambda *a, **kw: subprocess.run(*a, **kw),
+        popen_subprocess=lambda *a, **kw: subprocess.Popen(*a, **kw),
+        probe_status=lambda force=False: cec_probe_status(force=force),
+        start_monitor=lambda: start_cec_monitor(),
+        send_cmds=lambda cmds: cec_send(cmds),
+        is_playing=lambda: is_playing(),
+        mpv_lock=MPV_LOCK,
+        mpv_get=lambda name: mpv_get(name),
+        mpv_set=lambda name, value: mpv_set(name, value),
+        get_pause_reason=lambda: state.get_pause_reason(),
+        on_tv_state=lambda **kw: state.update_tv_state(**kw),
+        on_standby_paused=_cec_commit_standby_paused,
+        on_input_away_paused=_cec_commit_input_away_paused,
+        on_input_return_resumed=_cec_commit_input_return_resumed,
+        on_timeline_notify=_cec_notify_timelines,
+        on_standby_event=lambda: _pause_for_tv_standby(),
+        on_source_switch_event=lambda phys, event: _handle_tv_source_switch(phys, event=event),
+    )
 
 
 def _normalize_phys_value(val: object) -> str | None:
-    """Normalize a physical address ("1.0.0.0", "10:00", "1000") to 4 hex chars."""
-    raw = str(val or "").strip().lower().replace(".", "").replace(":", "")
-    if len(raw) == 4 and all(c in "0123456789abcdef" for c in raw):
-        return raw
-    return None
+    return cec_controller.normalize_phys_value(val)
 
 
 def _our_phys_addr() -> str | None:
-    explicit = _normalize_phys_value(os.getenv("RELAYTV_CEC_PHYS_ADDR"))
-    if explicit:
-        return explicit
-    with _CEC_CONTROLLER_LOCK:
-        detected = _CEC_CONTROLLER_STATUS.get("phys_addr")
-    return _normalize_phys_value(detected)
+    return cec_controller.our_phys_addr(_cec_bindings())
 
 
 def _detect_phys_addr_line(line: str) -> str | None:
-    """Extract our physical address from cec-client registration output.
-
-    Matches the libcec NOTICE line:
-    "CEC client registered: ... , physical address: 1.0.0.0"
-    """
-    low = (line or "").strip().lower()
-    if "physical address" not in low:
-        return None
-    m = re.search(r"physical address[:=]\s*([0-9a-f](?:[.:][0-9a-f]){3}|[0-9a-f]{4})", low)
-    if not m:
-        return None
-    return _normalize_phys_value(m.group(1))
+    return cec_controller.detect_phys_addr_line(line)
 
 
 def _parse_cec_traffic(line: str) -> tuple[str, list[str]] | None:
-    low = (line or "").strip().lower()
-    if ">>" not in low:
-        return None
-    m = re.search(r">>\s*([0-9a-f]{2}(?::[0-9a-f]{2})+)", low)
-    if not m:
-        return None
-    parts = [p for p in m.group(1).split(":") if p]
-    if len(parts) < 2:
-        return None
-    return parts[1], parts[2:]
+    return cec_controller.parse_cec_traffic(line)
 
 
 def _normalize_phys_addr(a: str, b: str) -> str:
-    """Two CEC operand bytes ("10", "00") -> 4-hex-char physical address ("1000")."""
-    return f"{a}{b}"
+    return cec_controller.normalize_phys_addr(a, b)
 
 
 def cec_enabled(request_flag: bool | None = None) -> bool:
-    enabled = _setting_or_env_enabled("cec_enabled", ("RELAYTV_CEC", "RELAYTV_CEC_ENABLED"), False)
-    if enabled:
-        return True
-    if request_flag and _env_enabled("RELAYTV_CEC_ALLOW_REQUEST_OVERRIDE", False):
-        return True
-    return False
+    return cec_controller.cec_enabled(_cec_bindings(), request_flag)
 
 
 def cec_auto_on_switch(request_flag: bool | None = None) -> bool:
-    if request_flag:
-        return cec_enabled(True)
-    raw = (os.getenv("RELAYTV_CEC_AUTO_ON_SWITCH") or "").strip()
-    if raw:
-        return raw.lower() in ("1", "true", "yes", "on") and cec_enabled(False)
-    return cec_enabled(False)
+    return cec_controller.cec_auto_on_switch(_cec_bindings(), request_flag)
 
 
 def cec_monitor_enabled() -> bool:
-    raw = (os.getenv("RELAYTV_CEC_MONITOR") or "").strip()
-    if raw:
-        return raw.lower() in ("1", "true", "yes", "on") and cec_enabled(False)
-    return cec_enabled(False)
+    return cec_controller.cec_monitor_enabled(_cec_bindings())
 
 
 def _cec_device_nodes() -> list[str]:
-    out: list[str] = []
-    for idx in range(8):
-        p = f"/dev/cec{idx}"
-        if os.path.exists(p):
-            out.append(p)
-    return out
+    return cec_controller.cec_device_nodes()
 
 
 def cec_probe_status(force: bool = False) -> dict[str, Any]:
-    now = time.time()
-    with _CEC_CONTROLLER_LOCK:
-        cached = dict(_CEC_AVAILABILITY_STATUS)
-    if (
-        not force
-        and cached.get("last_probe_ts")
-        and (now - float(cached.get("last_probe_ts") or 0.0)) < 10.0
-    ):
-        return cached
-
-    devices = _cec_device_nodes()
-    permission_ok = any(os.access(p, os.R_OK | os.W_OK) for p in devices)
-    status: dict[str, Any] = {
-        "available": False,
-        "cec_client_available": False,
-        "devices": devices,
-        "adapters_reported": [],
-        "permission_ok": bool(permission_ok),
-        "last_probe_ts": now,
-        "last_error": "",
-    }
-    try:
-        p = subprocess.run(["cec-client", "-l"], text=True, capture_output=True, timeout=3)
-    except FileNotFoundError:
-        status["last_error"] = "cec-client_not_installed"
-    except Exception as exc:
-        status["last_error"] = str(exc)
-    else:
-        txt = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
-        status["cec_client_available"] = p.returncode == 0
-        adapters: list[str] = []
-        for ln in txt.splitlines():
-            if "adapter:" in ln.lower() or "device:" in ln.lower():
-                adapters.append(ln.strip())
-        status["adapters_reported"] = adapters[:20]
-        if p.returncode != 0:
-            status["last_error"] = (
-                p.stderr or p.stdout or f"cec-client -l exited {p.returncode}"
-            ).strip()[:500]
-
-    status["available"] = bool(
-        status["cec_client_available"]
-        and (status["adapters_reported"] or devices)
-        and (permission_ok or not devices)
-    )
-    with _CEC_CONTROLLER_LOCK:
-        _CEC_AVAILABILITY_STATUS.update(status)
-    return dict(status)
+    return cec_controller.cec_probe_status(_cec_bindings(), force=force)
 
 
 def cec_available() -> bool:
@@ -377,365 +369,67 @@ def cec_available() -> bool:
 
 
 def _update_cec_controller_status(**patch) -> None:
-    with _CEC_CONTROLLER_LOCK:
-        _CEC_CONTROLLER_STATUS.update(patch)
+    cec_controller.update_controller_status(_cec_bindings(), **patch)
 
 
 def cec_controller_status() -> dict[str, Any]:
-    with _CEC_CONTROLLER_LOCK:
-        status = dict(_CEC_CONTROLLER_STATUS)
-        proc = _CEC_CONTROLLER_PROC
-    if proc is not None:
-        status["running"] = proc.poll() is None
-        status["pid"] = proc.pid
-    status["availability"] = cec_probe_status()
-    return status
+    return cec_controller.cec_controller_status(_cec_bindings())
 
 
 def _cec_controller_running() -> bool:
-    with _CEC_CONTROLLER_LOCK:
-        proc = _CEC_CONTROLLER_PROC
-    return proc is not None and proc.poll() is None and proc.stdin is not None
+    return cec_controller.controller_running(_cec_bindings())
 
 
 def _wait_for_cec_controller(timeout_sec: float = 2.0) -> bool:
-    deadline = time.time() + max(0.0, float(timeout_sec))
-    while time.time() < deadline:
-        if _cec_controller_running():
-            return True
-        time.sleep(0.05)
-    return _cec_controller_running()
+    return cec_controller.wait_for_controller(_cec_bindings(), timeout_sec=timeout_sec)
 
 
 def _cec_send_via_controller(cmds: str) -> bool:
-    with _CEC_CONTROLLER_LOCK:
-        proc = _CEC_CONTROLLER_PROC
-    if proc is None or proc.poll() is not None or proc.stdin is None:
-        return False
-
-    normalized = cmds if cmds.endswith("\n") else f"{cmds}\n"
-    with _CEC_CONTROLLER_WRITE_LOCK:
-        try:
-            proc.stdin.write(normalized)
-            proc.stdin.flush()
-            _update_cec_controller_status(
-                last_command=cmds.strip(),
-                last_command_ok=True,
-                last_command_state="sent",
-                last_command_ts=time.time(),
-                last_error="",
-            )
-            return True
-        except Exception as exc:
-            _update_cec_controller_status(
-                last_command=cmds.strip(),
-                last_command_ok=False,
-                last_command_state="failed",
-                last_command_ts=time.time(),
-                last_error=str(exc),
-            )
-            logger.warning("cec_controller_send_failed error=%s", exc)
-            return False
+    return cec_controller.send_via_controller(_cec_bindings(), cmds)
 
 
 def _cec_send_one_shot(cmds: str) -> None:
-    try:
-        p = subprocess.run(
-            ["cec-client", "-s", "-d", "1"],
-            input=cmds,
-            text=True,
-            capture_output=True,
-            timeout=6,
-        )
-        _update_cec_controller_status(
-            last_command=cmds.strip(),
-            last_command_ok=(p.returncode == 0),
-            last_command_state=("completed" if p.returncode == 0 else "failed"),
-            last_command_ts=time.time(),
-        )
-        # Some adapters return non-zero even if it worked; be tolerant but log.
-        if p.returncode != 0:
-            logger.warning("cec_send_nonzero rc=%s", p.returncode)
-            if (p.stderr or "").strip():
-                logger.warning("cec_send_stderr %s", (p.stderr or "").strip())
-            if (p.stdout or "").strip():
-                logger.warning("cec_send_stdout %s", (p.stdout or "").strip())
-    except FileNotFoundError:
-        logger.info("cec_unavailable cec-client_not_installed")
-        _update_cec_controller_status(
-            last_command=cmds.strip(),
-            last_command_ok=False,
-            last_command_state="failed",
-            last_command_ts=time.time(),
-            last_error="cec-client_not_installed",
-        )
-    except Exception as e:
-        logger.warning("cec_send_failed error=%s", e)
-        _update_cec_controller_status(
-            last_command=cmds.strip(),
-            last_command_ok=False,
-            last_command_state="failed",
-            last_command_ts=time.time(),
-            last_error=str(e),
-        )
+    cec_controller.send_one_shot(_cec_bindings(), cmds)
 
 
 def cec_send(cmds: str) -> None:
-    """Send commands to cec-client stdin. Example cmds: "on 0\nas\n"""
-
-    if cec_monitor_enabled():
-        if not _cec_controller_running():
-            start_cec_monitor()
-            _wait_for_cec_controller()
-        if _cec_send_via_controller(cmds):
-            return
-    _cec_send_one_shot(cmds)
+    """Send commands to cec-client stdin. Example cmds: "on 0\\nas\\n"."""
+    cec_controller.cec_send(_cec_bindings(), cmds)
 
 
 def tv_on_and_switch() -> None:
     """Power on the TV (best-effort) and switch to this source."""
-    cec_send(f"on {CEC_TV_ADDR}\nas\n")
+    cec_controller.tv_on_and_switch(_cec_bindings())
 
 
 def _pause_for_tv_standby() -> None:
     """Pause mpv and persist resume position when TV goes to standby."""
-    global _CEC_LAST_STANDBY
-    # Debounce repeated standby broadcasts
-    now = time.time()
-    if now - _CEC_LAST_STANDBY < 2.0:
-        return
-    _CEC_LAST_STANDBY = now
-
-    try:
-        if not is_playing():
-            return
-
-        with MPV_LOCK:
-            try:
-                cur_paused = bool(mpv_get("pause"))
-            except Exception:
-                cur_paused = False
-
-            # Capture position before pausing
-            pos = None
-            try:
-                pos = mpv_get("time-pos")
-            except Exception:
-                pos = None
-
-            try:
-                mpv_set("pause", True)
-            except Exception as e:
-                logger.warning("cec_standby_pause_failed error=%s", e)
-                return
-
-        # Persist session info outside lock
-        try:
-            if pos is not None:
-                state.set_session_position(float(pos))
-        except Exception:
-            pass
-
-        try:
-            # Store on NOW_PLAYING so resume can use it later.
-            if isinstance(state.NOW_PLAYING, dict) and pos is not None:
-                np = dict(state.NOW_PLAYING)
-                np["resume_pos"] = float(pos)
-                state.set_now_playing(np)
-        except Exception:
-            pass
-
-        state.set_session_state("paused")
-        state.set_pause_reason("tv_standby")
-        state.update_tv_state(tv_power_status="standby", last_event="standby")
-        if not cur_paused:
-            logger.info("cec_tv_standby_paused position=%s", pos)
-    except Exception as e:
-        logger.warning("cec_standby_handler_error error=%s", e)
+    cec_controller.pause_for_tv_standby(_cec_bindings())
 
 
 def _handle_tv_source_switch(phys: str, *, event: str) -> None:
     """Pause/resume playback when the TV's active input moves away from or back to us."""
-    state.update_tv_state(active_source_phys_addr=phys, last_event=event)
-    ours = _our_phys_addr()
-    if not ours:
-        return
-    if phys != ours:
-        if _setting_enabled("tv_pause_on_input_change", True) and is_playing():
-            with MPV_LOCK:
-                try:
-                    pos = mpv_get("time-pos")
-                except Exception:
-                    pos = None
-                try:
-                    mpv_set("pause", True)
-                    state.set_session_state("paused")
-                    state.set_pause_reason("input_changed")
-                    if pos is not None:
-                        state.set_session_position(float(pos))
-                except Exception:
-                    pass
-        return
-    if (
-        _setting_enabled("tv_auto_resume_on_return", False)
-        and state.get_pause_reason() in ("input_changed", "tv_standby")
-        and is_playing()
-    ):
-        with MPV_LOCK:
-            try:
-                mpv_set("pause", False)
-                state.set_session_state("playing")
-                state.set_pause_reason(None)
-            except Exception:
-                pass
+    cec_controller.handle_tv_source_switch(
+        _cec_bindings(), phys, event=event, our_phys_fn=_our_phys_addr
+    )
 
 
 def _cec_monitor_loop() -> None:
     """Own cec-client for both event monitoring and command writes."""
-    cmd = ["cec-client", "-d", CEC_MONITOR_LOG_LEVEL]
-    restart_count = 0
-    while not _CEC_MONITOR_STOP.is_set():
-        logger.info("cec_controller_start cmd=%s", " ".join(cmd))
-        try:
-            with subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            ) as proc:
-                global _CEC_CONTROLLER_PROC
-                with _CEC_CONTROLLER_LOCK:
-                    _CEC_CONTROLLER_PROC = proc
-                    _CEC_CONTROLLER_STATUS.update(
-                        {"running": True, "pid": proc.pid, "last_error": ""}
-                    )
-                while not _CEC_MONITOR_STOP.is_set():
-                    line = proc.stdout.readline() if proc.stdout else ""
-                    if not line:
-                        if proc.poll() is not None:
-                            break
-                        time.sleep(0.1)
-                        continue
-
-                    parsed = _parse_cec_traffic(line)
-                    if parsed:
-                        opcode, operands = parsed
-                        _update_cec_controller_status(last_event=opcode, last_event_ts=time.time())
-                        if opcode == CEC_OPCODE_STANDBY:
-                            _pause_for_tv_standby()
-                            continue
-
-                        if opcode == CEC_OPCODE_ACTIVE_SOURCE and len(operands) >= 2:
-                            _handle_tv_source_switch(
-                                _normalize_phys_addr(operands[0], operands[1]),
-                                event="active_source",
-                            )
-                            continue
-
-                        # TVs announce a return to an input with <Set Stream Path>
-                        # more reliably than a fresh <Active Source> broadcast.
-                        if opcode == CEC_OPCODE_SET_STREAM_PATH and len(operands) >= 2:
-                            _handle_tv_source_switch(
-                                _normalize_phys_addr(operands[0], operands[1]),
-                                event="set_stream_path",
-                            )
-                            continue
-
-                        if opcode in (CEC_OPCODE_ROUTING_CHANGE, CEC_OPCODE_ROUTING_INFORMATION):
-                            state.update_tv_state(last_event="routing_change")
-                            continue
-
-                        if opcode == CEC_OPCODE_REPORT_POWER_STATUS and operands:
-                            status_map = {
-                                "00": "on",
-                                "01": "standby",
-                                "02": "in_transition_standby_to_on",
-                                "03": "in_transition_on_to_standby",
-                            }
-                            state.update_tv_state(
-                                tv_power_status=status_map.get(operands[0], "unknown"),
-                                last_event="power_status",
-                            )
-                            continue
-
-                    detected_phys = _detect_phys_addr_line(line)
-                    if detected_phys:
-                        _update_cec_controller_status(phys_addr=detected_phys)
-                        logger.info("cec_phys_addr_detected phys_addr=%s", detected_phys)
-                        continue
-
-                    low = line.strip().lower()
-                    if "standby" in low and (
-                        "broadcast" in low or "received" in low or "traffic" in low
-                    ):
-                        _update_cec_controller_status(
-                            last_event="standby_text", last_event_ts=time.time()
-                        )
-                        _pause_for_tv_standby()
-
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-        except FileNotFoundError:
-            logger.info("cec_controller_unavailable cec-client_not_installed")
-            _update_cec_controller_status(
-                running=False, pid=None, last_error="cec-client_not_installed"
-            )
-            break
-        except Exception as e:
-            logger.warning("cec_controller_crashed error=%s", e)
-            _update_cec_controller_status(running=False, pid=None, last_error=str(e))
-        finally:
-            with _CEC_CONTROLLER_LOCK:
-                if _CEC_CONTROLLER_PROC is not None and _CEC_CONTROLLER_PROC.poll() is not None:
-                    _CEC_CONTROLLER_PROC = None
-                _CEC_CONTROLLER_STATUS.update({"running": False, "pid": None})
-        if _CEC_MONITOR_STOP.is_set():
-            break
-        restart_count += 1
-        delay = min(30.0, 1.0 + (restart_count * 2.0))
-        _update_cec_controller_status(
-            restart_count=restart_count, last_restart_ts=time.time(), last_error="controller_exited"
-        )
-        _CEC_MONITOR_STOP.wait(delay)
-    logger.info("cec_controller_stopped")
+    cec_controller.monitor_loop(_cec_bindings())
 
 
 def stop_cec_monitor() -> None:
-    global _CEC_MONITOR_THREAD
-    _CEC_MONITOR_STOP.set()
-    with _CEC_CONTROLLER_LOCK:
-        proc = _CEC_CONTROLLER_PROC
-    if proc is not None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    thread = _CEC_MONITOR_THREAD
-    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=2.0)
-    if _CEC_MONITOR_THREAD is not None and not _CEC_MONITOR_THREAD.is_alive():
-        _CEC_MONITOR_THREAD = None
+    cec_controller.stop_cec_monitor(_cec_bindings())
 
 
 def start_cec_monitor() -> None:
     """Start background CEC monitor thread if enabled and available."""
-    global _CEC_MONITOR_THREAD
-    if _CEC_MONITOR_THREAD and _CEC_MONITOR_THREAD.is_alive():
-        return
-    if not cec_monitor_enabled():
-        return
-    if not cec_available():
-        logger.info("cec_monitor_enabled_but_client_unavailable")
-        return
-
-    _CEC_MONITOR_STOP.clear()
-    t = threading.Thread(target=_cec_monitor_loop, name="cec-monitor", daemon=True)
-    _CEC_MONITOR_THREAD = t
-    t.start()
+    cec_controller.start_cec_monitor(
+        _cec_bindings(),
+        loop_target=_cec_monitor_loop,
+        available_fn=cec_available,
+    )
 
 
 # ==================# MPV + IPC
@@ -1002,103 +696,57 @@ _QT_SHELL_SUPERVISOR_STATE: dict[str, object] = {
 
 
 def _is_arm_arch() -> bool:
-    m = (platform.machine() or "").strip().lower()
-    return m in ("aarch64", "arm64", "armv7l", "armv8l")
+    return mpv_ipc.is_arm_arch()
 
 
 def _mpv_ipc_retry_count() -> int:
-    raw = (os.getenv("RELAYTV_MPV_IPC_RETRIES") or "").strip()
-    if raw:
-        try:
-            return max(1, int(raw))
-        except Exception:
-            pass
-    return 2 if _is_arm_arch() else 1
+    return mpv_ipc.mpv_ipc_retry_count(is_arm_arch_fn=_is_arm_arch)
 
 
 def _mpv_ipc_retry_backoff_sec() -> float:
-    raw = (os.getenv("RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC") or "").strip()
-    if raw:
-        try:
-            return max(0.0, float(raw))
-        except Exception:
-            pass
-    return 0.06 if _is_arm_arch() else 0.03
+    return mpv_ipc.mpv_ipc_retry_backoff_sec(is_arm_arch_fn=_is_arm_arch)
 
 
 def _mpv_poll_cache_ttl_sec() -> float:
-    raw = (os.getenv("RELAYTV_MPV_POLL_CACHE_SEC") or "").strip()
-    if raw:
-        try:
-            return max(0.0, float(raw))
-        except Exception:
-            pass
-    return 1.0 if _is_arm_arch() else 0.08
+    return mpv_ipc.mpv_poll_cache_ttl_sec(is_arm_arch_fn=_is_arm_arch)
 
 
 def _mpv_poll_cache_stale_sec() -> float:
-    raw = (os.getenv("RELAYTV_MPV_POLL_CACHE_STALE_SEC") or "").strip()
-    if raw:
-        try:
-            return max(0.0, float(raw))
-        except Exception:
-            pass
-    return 3.0 if _is_arm_arch() else 1.2
+    return mpv_ipc.mpv_poll_cache_stale_sec(is_arm_arch_fn=_is_arm_arch)
 
 
 def _mpv_poll_ipc_timeout_sec() -> float:
-    raw = (os.getenv("RELAYTV_MPV_POLL_IPC_TIMEOUT_SEC") or "").strip()
-    if raw:
-        try:
-            return max(0.1, float(raw))
-        except Exception:
-            pass
-    return 0.35 if _is_arm_arch() else 0.6
+    return mpv_ipc.mpv_poll_ipc_timeout_sec(is_arm_arch_fn=_is_arm_arch)
 
 
-_MPV_MEDIA_PROP_KEYS = (
-    "path",
-    "time-pos",
-    "duration",
-    "eof-reached",
-    "playlist-pos",
-    "playlist-count",
-    "track-list",
-    "paused-for-cache",
-    "demuxer-cache-state",
-)
+_MPV_MEDIA_PROP_KEYS = mpv_ipc.MPV_MEDIA_PROP_KEYS
+
+
+def _mpv_cache_invalidate() -> None:
+    global _MPV_PROP_CACHE_TS
+    with _MPV_PROP_CACHE_LOCK:
+        _MPV_PROP_CACHE.clear()
+        _MPV_PROP_KEY_TS.clear()
+        _MPV_PROP_CACHE_TS = 0.0
 
 
 def _mpv_cache_clear_media_state() -> None:
     """Drop per-item properties so a buffering stream never inherits outgoing media."""
-    with _MPV_PROP_CACHE_LOCK:
-        for key in _MPV_MEDIA_PROP_KEYS:
-            _MPV_PROP_CACHE.pop(key, None)
-            _MPV_PROP_KEY_TS.pop(key, None)
+    mpv_ipc.cache_clear_media_state(
+        _MPV_PROP_CACHE,
+        _MPV_PROP_KEY_TS,
+        lock=_MPV_PROP_CACHE_LOCK,
+    )
 
 
 def _mpv_cache_update(values: dict[str, Any]) -> None:
     global _MPV_PROP_CACHE_TS, _MPV_PROP_CACHE, _MPV_PROP_KEY_TS
     if not isinstance(values, dict) or not values:
         return
-    now = time.time()
-    incoming_path = values.get("path")
-    incoming_path_text = incoming_path.strip() if isinstance(incoming_path, str) else ""
     with _MPV_PROP_CACHE_LOCK:
-        merged = dict(_MPV_PROP_CACHE)
-        merged_ts = dict(_MPV_PROP_KEY_TS)
-        cached_path = merged.get("path")
-        cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
-        if incoming_path_text and cached_path_text and incoming_path_text != cached_path_text:
-            for media_key in _MPV_MEDIA_PROP_KEYS:
-                merged.pop(media_key, None)
-                merged_ts.pop(media_key, None)
-        for k, v in values.items():
-            key = str(k or "").strip()
-            if not key:
-                continue
-            merged[key] = v
-            merged_ts[key] = now
+        merged, merged_ts, now = mpv_ipc.cache_merge_update(
+            _MPV_PROP_CACHE, _MPV_PROP_KEY_TS, values
+        )
         _MPV_PROP_CACHE = merged
         _MPV_PROP_KEY_TS = merged_ts
         _MPV_PROP_CACHE_TS = now
@@ -1109,40 +757,18 @@ def _mpv_cache_get_many(
 ) -> dict[str, Any]:
     if not props or max_age_sec <= 0:
         return {}
-    now = time.time()
     with _MPV_PROP_CACHE_LOCK:
         cache_ts = float(_MPV_PROP_CACHE_TS or 0.0)
-        if not _MPV_PROP_KEY_TS and (now - cache_ts) > max_age_sec:
-            return {}
         snap = dict(_MPV_PROP_CACHE)
         snap_ts = dict(_MPV_PROP_KEY_TS)
-    out: dict[str, Any] = {}
-    for p in props:
-        k = str(p or "").strip()
-        if not k or k not in snap:
-            continue
-        key_age = now - float(snap_ts.get(k, cache_ts) or 0.0)
-        if key_age > max_age_sec:
-            continue
-        out[k] = snap.get(k)
-    if project_playback and ("time-pos" in out):
-        pos = out.get("time-pos")
-        paused = snap.get("pause")
-        core_idle = snap.get("core-idle")
-        eof_reached = snap.get("eof-reached")
-        if (
-            isinstance(pos, (int, float))
-            and (paused is False)
-            and (core_idle is not True)
-            and (eof_reached is not True)
-        ):
-            pos_age = now - float(snap_ts.get("time-pos", cache_ts) or 0.0)
-            est = float(pos) + max(0.0, float(pos_age))
-            dur = snap.get("duration")
-            if isinstance(dur, (int, float)):
-                est = min(est, max(0.0, float(dur)))
-            out["time-pos"] = est
-    return out
+    return mpv_ipc.cache_get_many_from_snapshot(
+        snap,
+        snap_ts,
+        cache_ts,
+        props,
+        max_age_sec,
+        project_playback=project_playback,
+    )
 
 
 def _mpv_cache_get(prop: str, max_age_sec: float):
@@ -2683,7 +2309,7 @@ def can_apply_live_runtime_settings() -> bool:
     return bool(IPC_PATH and os.path.exists(IPC_PATH))
 
 
-def _qt_shell_runtime_write_control(payload: dict[str, Any]) -> dict[str, Any]:
+def _qt_shell_runtime_resolve_control_file() -> str:
     path = ""
     snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
     if isinstance(snap, dict):
@@ -2692,11 +2318,53 @@ def _qt_shell_runtime_write_control(payload: dict[str, Any]) -> dict[str, Any]:
         path = _qt_shell_runtime_control_file()
     if not path:
         raise HTTPException(status_code=409, detail="qt shell runtime control unavailable")
+    return path
+
+
+def _qt_shell_send_control_command(
+    payload: dict[str, Any], *, timeout_sec: float | None = None
+) -> dict[str, Any]:
+    """Send a Qt shell control payload over the UNIX socket, falling back to JSON file."""
+    path = _qt_shell_runtime_resolve_control_file()
     control_payload = dict(payload or {})
     request_id = str(control_payload.get("request_id") or "").strip()
     if not request_id:
         request_id = f"qtctl-{time.time_ns()}"
         control_payload["request_id"] = request_id
+
+    wait_sec = (
+        _qt_shell_runtime_control_wait_sec()
+        if timeout_sec is None
+        else max(0.0, float(timeout_sec))
+    )
+    sock_ack = qt_control_ipc.send_control_command_socket(
+        path, control_payload, timeout_sec=wait_sec
+    )
+    if sock_ack is not None:
+        if sock_ack.get("ok") is True:
+            return {
+                "error": "success",
+                "request_id": request_id,
+                "ack_observed": True,
+                "ack_reason": "control_acknowledged",
+                "result": sock_ack.get("result"),
+            }
+        if sock_ack.get("timed_out"):
+            return {
+                "error": "timeout_or_unavailable",
+                "request_id": request_id,
+                "ack_observed": False,
+                "ack_reason": "timeout_or_unavailable",
+                "detail": str(sock_ack.get("error") or "qt runtime control socket timed out"),
+            }
+        return {
+            "error": "control_failed",
+            "request_id": request_id,
+            "ack_observed": True,
+            "ack_reason": "control_failed",
+            "detail": str(sock_ack.get("error") or "qt runtime control failed"),
+        }
+
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=parent)
@@ -2713,6 +2381,33 @@ def _qt_shell_runtime_write_control(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             pass
     return {"error": "success", "request_id": request_id}
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _call_with_optional_timeout(
+    fn: Callable[..., dict[str, Any]],
+    arg: Any,
+    *,
+    timeout_sec: float | None = None,
+) -> dict[str, Any]:
+    if timeout_sec is not None and _accepts_kwarg(fn, "timeout_sec"):
+        return fn(arg, timeout_sec=timeout_sec)
+    return fn(arg)
+
+
+def _qt_shell_runtime_write_control(
+    payload: dict[str, Any], *, timeout_sec: float | None = None
+) -> dict[str, Any]:
+    return _qt_shell_send_control_command(payload, timeout_sec=timeout_sec)
 
 
 def _qt_shell_runtime_load_stream(
@@ -2782,7 +2477,7 @@ def qt_shell_runtime_overlay_toast(
     )
 
 
-def _qt_shell_runtime_command(cmd_list: list):
+def _qt_shell_runtime_command(cmd_list: list, *, timeout_sec: float | None = None):
     cmd = list(cmd_list or [])
     if not cmd:
         return {"error": "invalid_command"}
@@ -2790,13 +2485,15 @@ def _qt_shell_runtime_command(cmd_list: list):
     if command_name == "get_property" and len(cmd) >= 2:
         return {"error": "success", "data": _qt_shell_runtime_mpv_property(str(cmd[1] or ""))}
     if command_name == "set_property" and len(cmd) >= 3:
-        return _qt_shell_runtime_write_control(
+        return _call_with_optional_timeout(
+            _qt_shell_runtime_write_control,
             {
                 "action": "set_property",
                 "name": str(cmd[1] or ""),
                 "value": cmd[2],
                 "ts": time.time(),
-            }
+            },
+            timeout_sec=timeout_sec,
         )
     if (
         command_name == "loadfile"
@@ -2845,13 +2542,19 @@ def _qt_shell_runtime_command(cmd_list: list):
                             load_payload["audio"] = audio
                         if parsed_start_pos is not None:
                             load_payload["start_pos"] = parsed_start_pos
-                        return _qt_shell_runtime_write_control(load_payload)
-    return _qt_shell_runtime_write_control(
+                        return _call_with_optional_timeout(
+                            _qt_shell_runtime_write_control,
+                            load_payload,
+                            timeout_sec=timeout_sec,
+                        )
+    return _call_with_optional_timeout(
+        _qt_shell_runtime_write_control,
         {
             "action": "command",
             "command": cmd,
             "ts": time.time(),
-        }
+        },
+        timeout_sec=timeout_sec,
     )
 
 
@@ -2956,6 +2659,8 @@ def _qt_shell_runtime_finalize_control_result(
 ) -> dict[str, Any]:
     if not isinstance(result, dict) or result.get("error") != "success":
         return result
+    if result.get("ack_observed") is True:
+        return result
     request_id = str(result.get("request_id") or "").strip()
     if not request_id:
         return result
@@ -2983,10 +2688,15 @@ def _qt_shell_runtime_finalize_control_result(
 def _qt_shell_runtime_submit_control(
     payload: dict[str, Any], *, timeout_sec: float | None = None
 ) -> dict[str, Any]:
-    """Publish one single-slot Qt control request and retain its ack slot."""
+    """Publish one Qt control request (socket first, control-file fallback)."""
     with _QT_SHELL_RUNTIME_CONTROL_LOCK:
+        result = _call_with_optional_timeout(
+            _qt_shell_runtime_write_control,
+            payload,
+            timeout_sec=timeout_sec,
+        )
         return _qt_shell_runtime_finalize_control_result(
-            _qt_shell_runtime_write_control(payload),
+            result,
             timeout_sec=timeout_sec,
         )
 
@@ -2994,10 +2704,15 @@ def _qt_shell_runtime_submit_control(
 def _qt_shell_runtime_submit_command(
     cmd_list: list, *, timeout_sec: float | None = None
 ) -> dict[str, Any]:
-    """Serialize an mpv-shaped command through the Qt control mailbox."""
+    """Serialize an mpv-shaped command through the Qt control channel."""
     with _QT_SHELL_RUNTIME_CONTROL_LOCK:
+        result = _call_with_optional_timeout(
+            _qt_shell_runtime_command,
+            cmd_list,
+            timeout_sec=timeout_sec,
+        )
         return _qt_shell_runtime_finalize_control_result(
-            _qt_shell_runtime_command(cmd_list),
+            result,
             timeout_sec=timeout_sec,
         )
 
@@ -4483,216 +4198,67 @@ def wait_for_ipc_ready(timeout: float = 5.0) -> bool:
     return False
 
 
-_LOG_SECRET_QUERY_RE = re.compile(
-    r"(?i)\b(api_key|x-emby-token|x-jellyfin-token|x-plex-token|token|auth|sig|signature|user|username|usr|pass|passwd|password|pwd)=[^\s&\"'<>)\]]+"
-)
+_LOG_SECRET_QUERY_RE = mpv_ipc.LOG_SECRET_QUERY_RE
 
 
 def _scrub_mpv_log_line(line: str) -> str:
-    scrubbed = re.sub(r"""(?i)(?:https?|rtsps?)://[^\s"'<>)\]]+""", "<url>", line)
-    return _LOG_SECRET_QUERY_RE.sub(r"\1=<redacted>", scrubbed)
+    return mpv_ipc.scrub_mpv_log_line(line)
 
 
 def get_mpv_log_tail(lines: int = 80) -> list[str]:
     """Return last N lines from mpv log file when configured."""
-    log_file = (os.getenv("MPV_LOG_FILE") or "").strip()
-    if not log_file or not os.path.exists(log_file):
-        return []
-    max_lines = max(1, int(lines))
-    try:
-        # Tail efficiently from EOF to avoid full-file reads on frequent /status
-        # polling (important on low-power hosts when mpv.log grows large).
-        with open(log_file, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            file_size = f.tell()
-            if file_size <= 0:
-                return []
-            chunk_size = 8192
-            remaining = file_size
-            blocks: list[bytes] = []
-            newline_count = 0
-            while remaining > 0 and newline_count <= (max_lines + 1):
-                step = min(chunk_size, remaining)
-                remaining -= step
-                f.seek(remaining, os.SEEK_SET)
-                data = f.read(step)
-                if not data:
-                    break
-                blocks.append(data)
-                newline_count += data.count(b"\n")
-            merged = b"".join(reversed(blocks))
-        tail_lines = merged.decode("utf-8", errors="replace").splitlines()[-max_lines:]
-        return [_scrub_mpv_log_line(ln.rstrip("\n")) for ln in tail_lines]
-    except Exception:
-        return []
+    return mpv_ipc.get_mpv_log_tail(lines=lines)
 
 
 def _mpv_ipc_request(payload: dict, timeout: float = 1.0) -> dict:
-    """Send one JSON IPC command to mpv and return parsed JSON response.
-
-    We translate missing socket / connection failures into a 409 so UI polling and
-    remote commands can handle "mpv not ready" gracefully.
-    """
-    if not os.path.exists(IPC_PATH):
-        raise HTTPException(status_code=409, detail="mpv IPC socket not available (is it playing?)")
-
-    data = (json.dumps(payload) + "\n").encode("utf-8")
-    attempts = _mpv_ipc_retry_count()
-    backoff = _mpv_ipc_retry_backoff_sec()
-    last_exc: Exception | None = None
-    resp = b""
-    for attempt in range(max(1, attempts)):
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout)
-                s.connect(IPC_PATH)
-                s.sendall(data)
-                # mpv responses are single-line JSON
-                resp = b""
-                while not resp.endswith(b"\n"):
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    resp += chunk
-            last_exc = None
-            break
-        except (OSError, ConnectionError, TimeoutError, socket.timeout) as e:
-            last_exc = e
-            if attempt + 1 >= max(1, attempts):
-                break
-            time.sleep(backoff)
-    if last_exc is not None:
-        raise HTTPException(status_code=409, detail=f"mpv IPC not available: {last_exc}")
-
-    try:
-        return json.loads(resp.decode("utf-8", "replace").strip() or "{}")
-    except Exception:
-        return {"raw": resp.decode("utf-8", "replace")}
+    """Send one JSON IPC command to mpv and return parsed JSON response."""
+    return mpv_ipc.mpv_ipc_request(
+        IPC_PATH,
+        payload,
+        timeout=timeout,
+        attempts=_mpv_ipc_retry_count(),
+        backoff=_mpv_ipc_retry_backoff_sec(),
+    )
 
 
 def _mpv_ipc_request_many(payloads: list[dict], timeout: float = 1.5) -> list[dict]:
-    """Send multiple IPC requests over a single UNIX socket connection.
-
-    mpv's IPC is line-delimited JSON. Opening a new connection per property can overwhelm
-    mpv under frequent polling; this batches requests to reduce connection churn.
-    """
-    if not payloads:
-        return []
-    if not os.path.exists(IPC_PATH):
-        raise HTTPException(status_code=409, detail="mpv IPC socket not available (is it playing?)")
-
-    attempts = _mpv_ipc_retry_count()
-    backoff = _mpv_ipc_retry_backoff_sec()
-    last_exc: Exception | None = None
-    for attempt in range(max(1, attempts)):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        try:
-            s.connect(IPC_PATH)
-            for p in payloads:
-                s.sendall((json.dumps(p) + "\n").encode("utf-8"))
-
-            buf = b""
-            out: list[dict] = []
-            while len(out) < len(payloads):
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf and len(out) < len(payloads):
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        out.append(json.loads(line.decode("utf-8", "replace")))
-                    except Exception:
-                        out.append({"error": "parse_error"})
-            return out
-        except (OSError, ConnectionError, TimeoutError, socket.timeout) as exc:
-            last_exc = exc
-            if attempt + 1 >= max(1, attempts):
-                break
-            time.sleep(backoff)
-        finally:
-            try:
-                s.close()
-            except Exception:
-                pass
-    if last_exc is not None:
-        raise HTTPException(status_code=409, detail=f"mpv IPC not available: {last_exc}")
-    return []
+    """Send multiple IPC requests over a single UNIX socket connection."""
+    return mpv_ipc.mpv_ipc_request_many(
+        IPC_PATH,
+        payloads,
+        timeout=timeout,
+        attempts=_mpv_ipc_retry_count(),
+        backoff=_mpv_ipc_retry_backoff_sec(),
+    )
 
 
 def mpv_command(cmd_list: list):
-    command_name = str((list(cmd_list or [None])[0]) or "").strip().lower()
-    runtime_cmd_allowed = False
-    runtime_timeout: float | None = None
-    if command_name != "get_property":
-        runtime_cmd_allowed = _qt_shell_runtime_accepts_mpv_commands()
-        if not runtime_cmd_allowed and _qt_shell_runtime_preferred():
-            try:
-                runtime_cmd_allowed = not _qt_shell_runtime_requires_live_mpv_ipc()
-            except Exception:
-                runtime_cmd_allowed = False
-    if command_name == "seek":
-        runtime_timeout = _qt_shell_runtime_seek_wait_sec()
-    elif (
-        command_name == "set_property"
-        and len(cmd_list or []) >= 3
-        and str((cmd_list or [None, None])[1] or "").strip().lower() == "pause"
-    ):
-        runtime_timeout = _qt_shell_runtime_pause_wait_sec()
-    if runtime_cmd_allowed:
-        return _qt_shell_runtime_submit_command(cmd_list, timeout_sec=runtime_timeout)
-    try:
-        result = _mpv_ipc_request({"command": cmd_list})
-    except Exception:
-        if runtime_cmd_allowed:
-            return _qt_shell_runtime_submit_command(cmd_list, timeout_sec=runtime_timeout)
-        raise
-    if isinstance(result, dict) and result.get("error") == "success":
-        return result
-    if runtime_cmd_allowed:
-        return _qt_shell_runtime_submit_command(cmd_list, timeout_sec=runtime_timeout)
-    return result
+    return mpv_ipc.execute_mpv_command(
+        cmd_list,
+        runtime_accepts_commands=lambda: _qt_shell_runtime_accepts_mpv_commands(),
+        runtime_preferred=lambda: _qt_shell_runtime_preferred(),
+        runtime_requires_live_ipc=lambda: _qt_shell_runtime_requires_live_mpv_ipc(),
+        seek_wait_sec=lambda: _qt_shell_runtime_seek_wait_sec(),
+        pause_wait_sec=lambda: _qt_shell_runtime_pause_wait_sec(),
+        submit_runtime_command=lambda cmd, timeout_sec=None: _qt_shell_runtime_submit_command(
+            cmd, timeout_sec=timeout_sec
+        ),
+        ipc_request=lambda payload: _mpv_ipc_request(payload),
+    )
 
 
 def mpv_seek_absolute_with_retry(
     sec: float, tries: int = 25, delay: float = 0.12, tolerance: float = 1.0
 ) -> bool:
     """Seek to absolute time with retries, only succeeding when mpv reports success."""
-    if sec is None:
-        return False
-    try:
-        target = float(sec)
-    except Exception:
-        return False
-    if target <= 0.25:
-        return False
-
-    for _ in range(max(1, int(tries))):
-        try:
-            resp = mpv_command(["seek", target, "absolute"])
-            # mpv IPC returns {"error": "success"} on success
-            if isinstance(resp, dict) and resp.get("error") == "success":
-                # Best-effort verify time-pos if available
-                try:
-                    cur = mpv_get("time-pos")
-                    if cur is None:
-                        return True
-                    curf = float(cur)
-                    if abs(curf - target) <= float(tolerance) or curf >= (
-                        target - float(tolerance)
-                    ):
-                        return True
-                except Exception:
-                    return True
-        except Exception:
-            pass
-        time.sleep(float(delay))
-
-    return False
+    return mpv_ipc.seek_absolute_with_retry(
+        sec,
+        command_fn=lambda cmd: mpv_command(cmd),
+        get_fn=lambda prop: mpv_get(prop),
+        tries=tries,
+        delay=delay,
+        tolerance=tolerance,
+    )
 
 
 def _project_plex_conversion_property(key: str, value):
@@ -4735,59 +4301,19 @@ def _project_plex_conversion_properties(values: dict[str, Any]) -> dict[str, Any
 
 def mpv_get(prop: str):
     key = str(prop or "").strip()
-    prefer_host = _qt_shell_runtime_preferred()
-    live_ipc_required = _qt_shell_runtime_requires_live_mpv_ipc([key])
-    if not prefer_host and not live_ipc_required:
-        cache_ttl = _mpv_poll_cache_ttl_sec()
-        cached = _mpv_cache_get(prop, max_age_sec=cache_ttl)
-        if cached is not None:
-            return _project_plex_conversion_property(key, cached)
-    host_val = _host_runtime_mpv_property(prop) if prefer_host else None
-    if prefer_host and (not live_ipc_required) and host_val is not None:
-        if key:
-            _mpv_cache_update({key: host_val})
-        return _project_plex_conversion_property(key, host_val)
-    if prefer_host and (not live_ipc_required) and _qt_shell_runtime_supports_mpv_property(key):
-        cached = _mpv_cache_get(prop, max_age_sec=_mpv_poll_cache_stale_sec())
-        if cached is not None:
-            return _project_plex_conversion_property(key, cached)
-    # Status/UI polling should never crash the whole API if mpv is not ready.
-    try:
-        r = mpv_command(["get_property", prop])
-    except Exception:
-        host_val = _host_runtime_mpv_property(prop)
-        if host_val is not None:
-            if key:
-                _mpv_cache_update({key: host_val})
-            return _project_plex_conversion_property(key, host_val)
-        cached = _mpv_cache_get(prop, max_age_sec=_mpv_poll_cache_stale_sec())
-        if cached is not None:
-            return _project_plex_conversion_property(key, cached)
-        return _project_plex_conversion_property(key, _host_runtime_mpv_property(prop))
-    if r.get("error") != "success":
-        host_val = _host_runtime_mpv_property(prop)
-        if host_val is not None:
-            if key:
-                _mpv_cache_update({key: host_val})
-            return _project_plex_conversion_property(key, host_val)
-        cached = _mpv_cache_get(prop, max_age_sec=_mpv_poll_cache_stale_sec())
-        if cached is not None:
-            return _project_plex_conversion_property(key, cached)
-        return _project_plex_conversion_property(key, _host_runtime_mpv_property(prop))
-    if "data" in r:
-        val = r.get("data")
-        if key:
-            _mpv_cache_update({key: val})
-        return _project_plex_conversion_property(key, val)
-    host_val = _host_runtime_mpv_property(prop)
-    if host_val is not None:
-        if key:
-            _mpv_cache_update({key: host_val})
-        return _project_plex_conversion_property(key, host_val)
-    cached = _mpv_cache_get(prop, max_age_sec=_mpv_poll_cache_stale_sec())
-    if cached is not None:
-        return _project_plex_conversion_property(key, cached)
-    return _project_plex_conversion_property(key, _host_runtime_mpv_property(prop))
+    return mpv_ipc.get_property(
+        prop,
+        prefer_host=_qt_shell_runtime_preferred(),
+        live_ipc_required=_qt_shell_runtime_requires_live_mpv_ipc([key]),
+        cache_ttl_sec=_mpv_poll_cache_ttl_sec,
+        cache_stale_sec=_mpv_poll_cache_stale_sec,
+        cache_get=lambda name, max_age: _mpv_cache_get(name, max_age_sec=max_age),
+        cache_update=lambda values: _mpv_cache_update(values),
+        host_property=lambda name: _host_runtime_mpv_property(name),
+        runtime_supports_property=lambda name: _qt_shell_runtime_supports_mpv_property(name),
+        command_fn=lambda cmd: mpv_command(cmd),
+        project_property=lambda name, val: _project_plex_conversion_property(name, val),
+    )
 
 
 def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
@@ -4799,105 +4325,33 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
     normalized = [str(p or "").strip() for p in list(props or []) if str(p or "").strip()]
     if not normalized:
         return {}
-    prefer_host = _qt_shell_runtime_preferred()
-    live_ipc_required = _qt_shell_runtime_requires_live_mpv_ipc(normalized)
-    fresh_live_ipc = False
-    if fresh and prefer_host and not live_ipc_required:
-        snap = _qt_shell_runtime_snapshot()
-        if isinstance(snap, dict) and snap.get("mpv_runtime_initialized") is True:
-            detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
-            fresh_live_ipc = detail.startswith("subprocess_runtime") or os.path.exists(IPC_PATH)
-    host = _host_runtime_mpv_properties(normalized) if prefer_host else {}
-    if (
-        prefer_host
-        and (not live_ipc_required)
-        and (not fresh_live_ipc)
-        and all(host.get(p) is not None for p in normalized)
-    ):
-        _mpv_cache_update(host)
-        return _project_plex_conversion_properties(host)
-    if (
-        not fresh
-        and prefer_host
-        and (not live_ipc_required)
-        and all(_qt_shell_runtime_supports_mpv_property(p) for p in normalized)
-    ):
-        stale = _mpv_cache_get_many(
-            normalized,
-            max_age_sec=_mpv_poll_cache_stale_sec(),
-            project_playback=True,
-        )
-        host_path = host.get("path")
-        host_path_text = host_path.strip() if isinstance(host_path, str) else ""
+
+    def _get_cached_path():
         with _MPV_PROP_CACHE_LOCK:
-            cached_path = _MPV_PROP_CACHE.get("path")
-        cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
-        cross_item_host = bool(
-            host_path_text and cached_path_text and host_path_text != cached_path_text
-        )
-        fresh_host = {k: v for k, v in host.items() if v is not None}
-        if cross_item_host and fresh_host:
-            _mpv_cache_update(fresh_host)
-        out: dict[str, Any] = dict(host)
-        for p in normalized:
-            if cross_item_host and p in _MPV_MEDIA_PROP_KEYS:
-                continue
-            if out.get(p) is None and stale.get(p) is not None:
-                out[p] = stale.get(p)
-        if all(out.get(p) is not None for p in normalized):
-            if fresh_host and not cross_item_host:
-                _mpv_cache_update(fresh_host)
-            return _project_plex_conversion_properties(out)
-    if not fresh and not prefer_host and (not live_ipc_required):
-        cache_ttl = _mpv_poll_cache_ttl_sec()
-        if cache_ttl > 0:
-            cached = _mpv_cache_get_many(normalized, max_age_sec=cache_ttl, project_playback=True)
-            if len(cached) == len(normalized):
-                return _project_plex_conversion_properties(cached)
-    payloads = [{"command": ["get_property", p]} for p in normalized]
-    try:
-        resps = _mpv_ipc_request_many(payloads, timeout=_mpv_poll_ipc_timeout_sec())
-    except Exception:
-        fallback_host = host if prefer_host else _host_runtime_mpv_properties(normalized)
-        if any(v is not None for v in fallback_host.values()):
-            _mpv_cache_update(fallback_host)
-            return _project_plex_conversion_properties(fallback_host)
-        if fresh:
-            return {}
-        stale = _mpv_cache_get_many(
-            normalized,
-            max_age_sec=_mpv_poll_cache_stale_sec(),
-            project_playback=True,
-        )
-        return _project_plex_conversion_properties(stale) if stale else {}
-    out: dict[str, Any] = {}
-    success_count = 0
-    for p, r in zip(normalized, resps):
-        if isinstance(r, dict) and r.get("error") == "success":
-            out[p] = r.get("data")
-            success_count += 1
-        else:
-            out[p] = None
-    for p in normalized:
-        if p not in out:
-            out[p] = None
-    if prefer_host:
-        for p in normalized:
-            if host.get(p) is not None and (not fresh_live_ipc or out.get(p) is None):
-                out[p] = host.get(p)
-        _mpv_cache_update(out)
-        return _project_plex_conversion_properties(out)
-    host = _host_runtime_mpv_properties(normalized)
-    if success_count <= 0:
-        if any(v is not None for v in host.values()):
-            _mpv_cache_update(host)
-            return _project_plex_conversion_properties(host)
-    else:
-        for p in normalized:
-            if out.get(p) is None and host.get(p) is not None:
-                out[p] = host.get(p)
-    _mpv_cache_update(out)
-    return _project_plex_conversion_properties(out)
+            return _MPV_PROP_CACHE.get("path")
+
+    return mpv_ipc.get_properties_many(
+        normalized,
+        fresh=fresh,
+        prefer_host=_qt_shell_runtime_preferred(),
+        live_ipc_required=_qt_shell_runtime_requires_live_mpv_ipc(normalized),
+        ipc_path=IPC_PATH,
+        runtime_snapshot=lambda: _qt_shell_runtime_snapshot(),
+        host_properties=lambda names: _host_runtime_mpv_properties(names),
+        runtime_supports_property=lambda name: _qt_shell_runtime_supports_mpv_property(name),
+        cache_ttl_sec=_mpv_poll_cache_ttl_sec,
+        cache_stale_sec=_mpv_poll_cache_stale_sec,
+        poll_ipc_timeout_sec=_mpv_poll_ipc_timeout_sec,
+        cache_get_many=lambda names, max_age_sec, project_playback=False: _mpv_cache_get_many(
+            names, max_age_sec=max_age_sec, project_playback=project_playback
+        ),
+        cache_update=lambda values: _mpv_cache_update(values),
+        get_cached_path=_get_cached_path,
+        ipc_request_many=lambda payloads, timeout=1.5: _mpv_ipc_request_many(
+            payloads, timeout=timeout
+        ),
+        project_properties=lambda values: _project_plex_conversion_properties(values),
+    )
 
 
 def mpv_set_result(prop: str, value) -> dict[str, Any]:
@@ -5514,6 +4968,8 @@ def _mpv_up_next_eligible_item(item: object) -> bool:
     """Return True when queue head is safe for mpv seamless up-next handoff."""
     url = _queue_item_play_url(item)
     if not url:
+        return False
+    if media_identity.is_sentinel_media_url(url) is not None:
         return False
     if isinstance(item, dict):
         provider = str(item.get("provider") or "").strip().lower()
@@ -8300,29 +7756,7 @@ def read_mpv_failure_reason(*, tail_bytes: int = 65536) -> str:
     path = _mpv_log_path()
     with _PLAYBACK_ERROR_LOCK:
         start = int(_PLAYBACK_LOG_OFFSET)
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            # A rotated log restarts from zero; the old offset would then skip
-            # past everything this play wrote.
-            if start > size:
-                start = 0
-            handle.seek(max(start, size - tail_bytes))
-            chunk = handle.read().decode("utf-8", "ignore")
-    except Exception:
-        return ""
-    reason = ""
-    for line in chunk.splitlines():
-        matched = _MPV_ERROR_LINE.match(line.strip())
-        if not matched:
-            continue
-        msg = matched.group("msg").strip()
-        if not msg:
-            continue
-        msg = re.sub(r"https?://\S+", "<url>", msg)
-        reason = f"{matched.group('src')}: {msg}"[:300]
-    return reason
+    return mpv_ipc.read_mpv_failure_reason(path, start_offset=start, tail_bytes=tail_bytes)
 
 
 def note_playback_failure_if_no_progress(now: dict | None) -> str:

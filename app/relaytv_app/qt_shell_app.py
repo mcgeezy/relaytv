@@ -44,6 +44,7 @@ except Exception:
 
 from . import i18n
 from .debug import get_logger
+from .qt_control_ipc import QtControlSocketServer, control_socket_path
 from .qt_shell_engine import (
     LibMpvEngine,
     MPV_LOG_MAX_BYTES as _MPV_LOG_MAX_BYTES,  # noqa: F401
@@ -1730,6 +1731,33 @@ def _setup_cursor_management(
     }
 
 
+def _make_socket_control_dispatcher(
+    runtime_controller: QtRuntimeController,
+    *,
+    sync_idle_visibility,
+    write_runtime_status,
+):
+    """Build the socket control dispatch handler with guarded post-hooks.
+
+    Post-hooks run after the command has already mutated the engine; errors in
+    UI/status bookkeeping must never turn a successful ack into ``ok=False``.
+    """
+
+    def _dispatch_socket_control(payload: dict[str, object]) -> dict[str, object]:
+        ack = runtime_controller.handle_control_request(payload)
+        try:
+            sync_idle_visibility()
+        except Exception as exc:
+            logger.warning("qt_shell_socket_post_sync_idle_failed error=%s", exc)
+        try:
+            write_runtime_status()
+        except Exception as exc:
+            logger.warning("qt_shell_socket_post_write_status_failed error=%s", exc)
+        return ack
+
+    return _dispatch_socket_control
+
+
 def _build_runtime_status_payload(
     *,
     runtime_control_file: str,
@@ -1815,7 +1843,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        from PySide6.QtCore import QFileSystemWatcher, QTimer, Qt, QUrl
+        from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Qt, QUrl, Signal
         from PySide6.QtGui import QCursor, QGuiApplication
         from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
         from .qt_shell_widgets import (
@@ -1861,7 +1889,12 @@ def main(argv: list[str] | None = None) -> int:
     ipc_path = (args.ipc_path or "").strip()
     runtime_status_file = _qt_runtime_status_file()
     runtime_control_file = _qt_runtime_control_file()
-    _cleanup_stale_runtime_files(ipc_path, runtime_status_file, runtime_control_file)
+    _cleanup_stale_runtime_files(
+        ipc_path,
+        runtime_status_file,
+        runtime_control_file,
+        control_socket_path(runtime_control_file),
+    )
 
     if use_libmpv:
         try:
@@ -2275,8 +2308,16 @@ def main(argv: list[str] | None = None) -> int:
                 _eprint("Failed to start embedded mpv:", e)
                 return 3
 
+    control_socket_server: QtControlSocketServer | None = None
+    control_socket_bridge = None
+
     def _shutdown(*_a):
-        nonlocal libmpv_player, subprocess_engine
+        nonlocal libmpv_player, subprocess_engine, control_socket_server
+        try:
+            if control_socket_server is not None:
+                control_socket_server.stop()
+        except Exception:
+            pass
         try:
             if subprocess_engine is not None:
                 subprocess_engine.terminate()
@@ -2328,6 +2369,58 @@ def main(argv: list[str] | None = None) -> int:
         if subprocess_engine is not None and subprocess_engine.exited():
             app.quit()
 
+    if runtime_control_file:
+        try:
+            dispatch_socket_control = _make_socket_control_dispatcher(
+                runtime_controller,
+                sync_idle_visibility=_sync_idle_visibility,
+                write_runtime_status=_write_runtime_status,
+            )
+
+            schedule_main_thread = None
+            try:
+                class _ControlSocketBridge(QObject):
+                    wake = Signal()
+
+                control_socket_bridge = _ControlSocketBridge()
+                queued_conn = getattr(Qt, "QueuedConnection", None)
+                if queued_conn is None:
+                    raise RuntimeError("Qt.QueuedConnection unavailable")
+                control_socket_bridge.wake.connect(
+                    lambda: (
+                        control_socket_server.drain_pending()
+                        if control_socket_server is not None
+                        else 0
+                    ),
+                    queued_conn,
+                )
+                schedule_main_thread = lambda _fn: control_socket_bridge.wake.emit()  # noqa: E731
+            except Exception as bridge_exc:
+                control_socket_bridge = None
+                schedule_main_thread = None
+                if debug:
+                    _eprint(
+                        "qt-shell control socket wake bridge unavailable, "
+                        f"using control file fallback: {bridge_exc}"
+                    )
+
+            if schedule_main_thread is not None:
+                control_socket_server = QtControlSocketServer(
+                    control_file=runtime_control_file,
+                    dispatch_fn=dispatch_socket_control,
+                    schedule_main_thread=schedule_main_thread,
+                )
+                control_socket_server.start()
+        except Exception as exc:
+            if debug:
+                _eprint(f"qt-shell control socket unavailable, using control file fallback: {exc}")
+            if control_socket_server is not None:
+                try:
+                    control_socket_server.stop()
+                except Exception:
+                    pass
+            control_socket_server = None
+
     control_watcher: QFileSystemWatcher | None = None
     if runtime_control_file:
         try:
@@ -2374,7 +2467,13 @@ def main(argv: list[str] | None = None) -> int:
     rc = app.exec()
     _cleanup_stale_runtime_files(runtime_status_file)
     _shutdown()
-    _ = (overlay_raise_timer, overlay_watchdog_timer, cursor_state)
+    _ = (
+        overlay_raise_timer,
+        overlay_watchdog_timer,
+        cursor_state,
+        control_socket_server,
+        control_socket_bridge,
+    )
     return rc
 
 
