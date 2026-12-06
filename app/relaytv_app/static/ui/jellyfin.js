@@ -1717,6 +1717,20 @@ async function _jfFetchWithTimeout(url, options, timeoutMs){
   const opts = Object.assign({}, options || {});
   const ms = Number(timeoutMs);
   const useTimeout = Number.isFinite(ms) && ms > 0;
+  const hasApiFetch = typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function';
+  if (hasApiFetch) {
+    if (useTimeout) opts.timeoutMs = ms;
+    try {
+      return await window.RelayTvApi.fetch(url, opts);
+    } catch (e) {
+      const name = String(e && e.name || '');
+      if (name === 'AbortError' && e && e.timedOut) {
+        const sec = Math.max(1, Math.round((useTimeout ? ms : __JF_REQ_TIMEOUT_MS) / 1000));
+        throw new Error(_t('browse.jellyfin.request_timed_out', {seconds: sec}, `Request timed out (${sec}s)`));
+      }
+      throw e;
+    }
+  }
   let timer = 0;
   let controller = null;
   let timedOut = false;

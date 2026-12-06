@@ -1,4 +1,13 @@
     window.RELAYTV_I18N = __I18N_BOOTSTRAP__;
+    try {
+      if (window.RelayTVI18n && typeof window.RelayTVI18n.createI18n === 'function') {
+        window.RelayTVI18n = window.RelayTVI18n.createI18n({ bootstrap: window.RELAYTV_I18N });
+        window.t = window.RelayTVI18n.t;
+      }
+      if (window.RelayTVI18n && !window.RelayTvI18n) {
+        window.RelayTvI18n = window.RelayTVI18n;
+      }
+    } catch (_e) {}
     const CATALOG = __IDLE_CATALOG__;
     const CLOCK_OFFSET_MINUTES = Number(__CLOCK_OFFSET_MINUTES__) || 0;
     const SERVER_NOW_MS = Number(__SERVER_NOW_MS__) || Date.now();
@@ -108,6 +117,14 @@
           ? String(vars[name])
           : full
       ));
+    }
+
+    if (typeof window !== 'undefined' && window && !window.RelayTvI18n) {
+      window.RelayTvI18n = window.RelayTVI18n || {
+        t: _idleT,
+        getUiLocale: () => __i18nState.locale,
+        isRtl: _isIdleRtl,
+      };
     }
 
     function _matchIdleCatalogCode(locale){
@@ -235,6 +252,16 @@
           window.RELAYTV_I18N.clock_format = __i18nState.clockFormat;
           window.RELAYTV_I18N.messages = __i18nState.messages;
         }
+        try {
+          if (window.RelayTVI18n && typeof window.RelayTVI18n.setUiLocale === 'function') {
+            await window.RelayTVI18n.setUiLocale(__i18nState.locale, {
+              messages: __i18nState.messages,
+              clockFormat: __i18nState.clockFormat,
+              persist: false,
+              apply: false,
+            });
+          }
+        } catch (_e) {}
         _applyIdleStaticChrome();
         tick();
       })();
@@ -406,7 +433,27 @@
       return _idleT('tv.weather.mixed');
     }
 
+    async function _fetchWeatherWithTimeout(url, timeoutMs){
+      const hasAbort = typeof AbortController === 'function';
+      const ctrl = hasAbort ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_e) {} }, timeoutMs) : 0;
+      try {
+        return await fetch(url, ctrl ? {cache:'no-store', signal: ctrl.signal} : {cache:'no-store'});
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
     async function fetchWeather(settings){
+      try {
+        const proxyRes = await _fetchWeatherWithTimeout('/idle/weather', 4500);
+        if (proxyRes && proxyRes.ok) {
+          const proxyData = await proxyRes.json();
+          if (proxyData && typeof proxyData === 'object' && (proxyData.current || proxyData.daily)) {
+            return proxyData;
+          }
+        }
+      } catch (_e) {}
       const w = settings?.weather || {};
       const lat = Number.isFinite(Number(w.latitude)) ? Number(w.latitude) : 40.7128;
       const lon = Number.isFinite(Number(w.longitude)) ? Number(w.longitude) : -74.006;
@@ -414,7 +461,7 @@
       const units = (w.units === 'metric') ? 'celsius' : 'fahrenheit';
       const windUnits = (w.units === 'metric') ? 'kmh' : 'mph';
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,is_day,apparent_temperature,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max&temperature_unit=${units}&wind_speed_unit=${windUnits}&forecast_days=${forecastDays}`;
-      const r = await fetch(url, {cache:'no-store'});
+      const r = await _fetchWeatherWithTimeout(url, 4500);
       if (!r.ok) throw new Error('weather fetch failed');
       return await r.json();
     }
@@ -592,40 +639,51 @@
       return __cachedSettings || {};
     }
 
+    let refreshInFlight = null;
+
     async function refresh(){
-      try{
-        const [settings, stRes] = await Promise.all([getSettings(), fetch('/status',{cache:'no-store'})]);
-        await _syncIdleLocale(settings);
-        const st=await stRes.json();
-        const name = (settings.device_name || st.device_name || 'RelayTV');
-        const dn = document.getElementById('idleDeviceName');
-        if (dn && dn.textContent !== name) dn.textContent = name;
-        __idleQrEnabled = (settings.idle_qr_enabled !== false);
-        _applyIdleQrSizing(settings.idle_qr_size);
-        if (!__idleQrEnabled) setIdleQr('');
-        else if (__idleQrUrl) setIdleQr(__idleQrUrl);
-        let weatherData = null;
-        if (((settings.idle_panels||{}).weather||{}).enabled) {
-          weatherData = await weatherForIdle(settings);
-        }
-        renderPanels(settings.idle_panels||{}, settings, weatherData);
-        const np=st.now_playing||null;
-        // Only live sessions may say Now Playing; a retained item after close
-        // is "Ended", not something still on the screen.
-        const sessState = String(st.state || '').trim().toLowerCase();
-        const npTitle = np ? String(np.title || np.url || _idleT('remote.play')) : '';
-        let nowText = _idleT('tv.idle.status_idle');
-        if (np && (st.playing || st.paused || sessState === 'playing' || sessState === 'paused')) {
-          nowText = (st.paused || sessState === 'paused')
-            ? _idleT('tv.idle.status_paused', {title: npTitle})
-            : _idleT('tv.idle.status_now_playing', {title: npTitle});
-        } else if (np && sessState === 'closed') {
-          nowText = _idleT('tv.idle.status_ended', {title: npTitle});
-        }
-        const nowEl = document.getElementById('now');
-        if (nowEl && nowEl.textContent !== nowText) {
-          nowEl.textContent = nowText;
-        }
-      }catch(_e){}
+      if (refreshInFlight) return refreshInFlight;
+      const run = (async () => {
+        try{
+          const [settings, stRes] = await Promise.all([getSettings(), fetch('/status',{cache:'no-store'})]);
+          await _syncIdleLocale(settings);
+          const st=await stRes.json();
+          const name = (settings.device_name || st.device_name || 'RelayTV');
+          const dn = document.getElementById('idleDeviceName');
+          if (dn && dn.textContent !== name) dn.textContent = name;
+          __idleQrEnabled = (settings.idle_qr_enabled !== false);
+          _applyIdleQrSizing(settings.idle_qr_size);
+          if (!__idleQrEnabled) setIdleQr('');
+          else if (__idleQrUrl) setIdleQr(__idleQrUrl);
+          let weatherData = null;
+          if (((settings.idle_panels||{}).weather||{}).enabled) {
+            weatherData = await weatherForIdle(settings);
+          }
+          renderPanels(settings.idle_panels||{}, settings, weatherData);
+          const np=st.now_playing||null;
+          // Only live sessions may say Now Playing; a retained item after close
+          // is "Ended", not something still on the screen.
+          const sessState = String(st.state || '').trim().toLowerCase();
+          const npTitle = np ? String(np.title || np.url || _idleT('remote.play')) : '';
+          let nowText = _idleT('tv.idle.status_idle');
+          if (np && (st.playing || st.paused || sessState === 'playing' || sessState === 'paused')) {
+            nowText = (st.paused || sessState === 'paused')
+              ? _idleT('tv.idle.status_paused', {title: npTitle})
+              : _idleT('tv.idle.status_now_playing', {title: npTitle});
+          } else if (np && sessState === 'closed') {
+            nowText = _idleT('tv.idle.status_ended', {title: npTitle});
+          }
+          const nowEl = document.getElementById('now');
+          if (nowEl && nowEl.textContent !== nowText) {
+            nowEl.textContent = nowText;
+          }
+        }catch(_e){}
+      })();
+      refreshInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (refreshInFlight === run) refreshInFlight = null;
+      }
     }
     setInterval(refresh,4000); refresh();

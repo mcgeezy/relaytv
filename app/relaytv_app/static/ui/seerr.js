@@ -82,10 +82,28 @@ function _seerrErrorMessage(body, status){
   return _t('browse.seerr.request_failed_http', {status}, `Request failed (HTTP ${status})`);
 }
 
+function _seerrFetch(url, options){
+  const fetcher = (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function')
+    ? window.RelayTvApi.fetch
+    : fetch;
+  return fetcher(url, options);
+}
+
 async function _seerrFetchJson(url, controller){
+  const hasApiFetch = typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function';
+  if (hasApiFetch) {
+    const response = await window.RelayTvApi.fetch(url, {
+      cache:'no-store',
+      signal:controller.signal,
+      timeoutMs:__SEERR_TIMEOUT_MS,
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
+    return body;
+  }
   const timer = setTimeout(() => controller.abort(), __SEERR_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {cache:'no-store', signal:controller.signal});
+    const response = await _seerrFetch(url, {cache:'no-store', signal:controller.signal});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     return body;
@@ -106,7 +124,7 @@ function _seerrSetLaunchVisible(visible){
   if (!button) return;
   button.classList.toggle('show', !!visible);
   button.disabled = !visible;
-  if (!visible && __seerrVisible) closeSeerrShell({fromNav:true, force:true});
+  if (!visible && __seerrVisible) closeSeerrShell({force:true});
 }
 
 function updateSeerrStatus(status){
@@ -507,7 +525,11 @@ async function _seerrSubmitPlayback(item, command, button, status){
     ? _t('browse.seerr.starting_playback', null, 'Starting playback…')
     : _t('browse.seerr.adding_to_queue', null, 'Adding to queue…');
   try {
-    const response = await fetch('/seerr/playback', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, command})});
+    const response = await (
+      (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function')
+        ? window.RelayTvApi.fetch('/seerr/playback', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, command})})
+        : fetch('/seerr/playback', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, command})})
+    );
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     status.classList.add('ok');
@@ -527,7 +549,7 @@ async function _seerrSubmitPlayback(item, command, button, status){
 async function _seerrSubmitRequest(item, seasons, button, status){
   button.disabled = true; status.classList.remove('err','ok'); status.textContent = _t('browse.seerr.sending_request', null, 'Sending request…');
   try {
-    const response = await fetch('/seerr/requests', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, seasons, is_4k:false})});
+    const response = await _seerrFetch('/seerr/requests', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, seasons, is_4k:false})});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     status.classList.add('ok');
@@ -571,7 +593,7 @@ async function startSeerrQuickConnect(){
   if (retry) retry.classList.add('hidden');
   _seerrShowConnect(true);
   try {
-    const response = await fetch('/integrations/seerr/session/quick-connect', {method:'POST'});
+    const response = await _seerrFetch('/integrations/seerr/session/quick-connect', {method:'POST'});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     if (serial !== __seerrQuickSerial || !__seerrVisible) return;
@@ -593,7 +615,7 @@ async function _seerrPollQuickConnect(){
   const status = document.getElementById('seerrConnectStatus');
   const retry = document.getElementById('seerrConnectRetry');
   try {
-    const response = await fetch('/integrations/seerr/session/quick-connect/complete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({flow_id:flowId})});
+    const response = await _seerrFetch('/integrations/seerr/session/quick-connect/complete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({flow_id:flowId})});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     if (flowId !== __seerrQuickFlowId || !__seerrVisible) return;
@@ -619,7 +641,7 @@ async function _seerrAccountAction(){
   if (__seerrRequestMode !== 'caller_session') return;
   if (!__seerrCallerConnected) { startSeerrQuickConnect(); return; }
   if (!window.confirm(_t('browse.seerr.confirm_sign_out', null, 'Sign out of Seerr on this browser?'))) return;
-  try { await fetch('/integrations/seerr/session/logout', {method:'POST'}); } catch (_e) {}
+  try { await _seerrFetch('/integrations/seerr/session/logout', {method:'POST'}); } catch (_e) {}
   await refreshSeerrStatus();
   __seerrItems = []; _seerrRender(); _seerrSetStatus(_t('browse.seerr.connect_to_browse', null, 'Connect your Seerr account to browse.'), false);
 }
@@ -630,12 +652,13 @@ async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
   const detail = document.getElementById('seerrDetail');
   const backdrop = document.getElementById('seerrDetailBackdrop');
   if (!detail || !backdrop) return;
+  const wasDetailOpen = !!(window.relaytvSeerr && window.relaytvSeerr.isDetailOpen());
   detail.classList.remove('hidden'); detail.setAttribute('aria-hidden', 'false');
   backdrop.classList.remove('hidden'); backdrop.setAttribute('aria-hidden', 'false');
   detail.textContent = fallbackTitle
     ? _t('browse.seerr.loading_named', {title: String(fallbackTitle)}, `Loading ${String(fallbackTitle)}…`)
     : _t('browse.seerr.loading_details', null, 'Loading details…');
-  _uiPushLayer();
+  if (!wasDetailOpen) _uiPushLayer();
   try {
     const item = await _seerrFetchJson(_seerrDetailUrl(mediaType, mediaId), controller);
     if (__seerrDetailController !== controller || !__seerrVisible) return;
@@ -669,7 +692,9 @@ async function openSeerrShell(){
 function closeSeerrShell(options){
   const fromNav = !!(options && options.fromNav);
   const force = !!(options && options.force);
-  if (!fromNav && !force && __seerrVisible && __uiNavDepth > 0) {
+  const wasVisible = __seerrVisible;
+  const wasDetailOpen = !!(window.relaytvSeerr && window.relaytvSeerr.isDetailOpen());
+  if (!fromNav && !force && wasVisible && __uiNavDepth > 0) {
     try { history.back(); } catch (_e) {}
     return;
   }
@@ -681,6 +706,18 @@ function closeSeerrShell(options){
   const shell = document.getElementById('seerrShell');
   if (shell) { shell.classList.add('hidden'); shell.setAttribute('aria-hidden', 'true'); }
   document.body.classList.remove('seerrNoScroll');
+  if (!fromNav && force && wasVisible && typeof __uiNavDepth === 'number' && __uiNavDepth > 0) {
+    const layersToPop = Math.min(__uiNavDepth, wasDetailOpen ? 2 : 1);
+    __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
+    const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
+    if (hasForcePopCounter) __uiNavPendingForcePops += 1;
+    try {
+      if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
+      else history.back();
+    } catch (_e) {
+      if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
+    }
+  }
   const focus = __seerrLastFocus && typeof __seerrLastFocus.focus === 'function' ? __seerrLastFocus : document.getElementById('seerrOpenBtn');
   if (focus) requestAnimationFrame(() => focus.focus());
   __seerrLastFocus = null;

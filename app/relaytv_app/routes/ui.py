@@ -27,6 +27,7 @@ _UI_HASH_ASSETS: tuple[tuple[str, str], ...] = (
     ("ui", "i18n.js"),
     ("ui", "realtime_transport.js"),
     ("ui", "playlist_queue.js"),
+    ("ui", "api_client.js"),
     ("ui", "app.js"),
     ("ui", "jellyfin.js"),
     ("ui", "plex.js"),

@@ -30,6 +30,12 @@ function _langLabel(code){
 // attached transparently to same-origin requests; on the first rejected
 // write we prompt once, store the entered token, and retry.
 (function(){
+  const sharedApi = (typeof window !== 'undefined' && window && window.RelayTvApi)
+    || (typeof RelayTvApi !== 'undefined' ? RelayTvApi : null);
+  if (sharedApi && typeof sharedApi.installGlobalFetch === 'function') {
+    sharedApi.installGlobalFetch(window);
+    return;
+  }
   const STORAGE_KEY = 'relaytv_api_token';
   let promptedThisLoad = false;
 
@@ -109,6 +115,13 @@ function _langLabel(code){
 
 function _fetchWithTimeout(url, opts, timeoutMs){
   const ms = Number(timeoutMs || 0);
+  const hasApiFetch = typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function';
+  if (hasApiFetch) {
+    const finalOpts = (Number.isFinite(ms) && ms > 0)
+      ? Object.assign({}, opts || {}, {timeoutMs: ms})
+      : (opts || {});
+    return window.RelayTvApi.fetch(url, finalOpts);
+  }
   if (!(Number.isFinite(ms) && ms > 0) || typeof AbortController === 'undefined'){
     return fetch(url, opts || {});
   }
@@ -807,6 +820,7 @@ function bindQueuePointerDnD(){
 let __scrubbing = false;
 let __scrubPct = 0;
 let __uiNavDepth = 0;
+let __uiNavPendingForcePops = 0;
 
 function _isHiddenEl(el){
   return !el || el.classList.contains('hidden');
@@ -1282,7 +1296,17 @@ async function primeRemoteVolumeSlider(){
       _renderRemoteVolume(__lastStatus.volume, {source:'status'});
       return;
     }
-    const r = await fetch('/status', {cache:'no-store'});
+    if (typeof __refreshInFlight !== 'undefined' && __refreshInFlight) {
+      const st = await __refreshInFlight;
+      if (st && Number.isFinite(Number(st.volume))) {
+        _renderRemoteVolume(st.volume, {source:'status'});
+      }
+      return;
+    }
+    const fetcher = (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function')
+      ? window.RelayTvApi.fetch
+      : fetch;
+    const r = await fetcher('/status', {cache:'no-store'});
     if (!r.ok) return;
     const st = await r.json();
     if (st && Number.isFinite(Number(st.volume))) _renderRemoteVolume(st.volume, {source:'status'});
@@ -4626,6 +4650,11 @@ async function loadSettingsUi(){
   if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   const dev = (devRes && devRes.ok) ? await devRes.json().catch(() => ({})) : {};
   const cur = await setRes.json();
+  try {
+    if (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.setBootSettings === 'function') {
+      window.RelayTvApi.setBootSettings(cur);
+    }
+  } catch (_e) {}
   const tvStatus = (tvRes && tvRes.ok) ? await tvRes.json().catch(() => null) : null;
   const jfStatus = (jfRes && jfRes.ok) ? await jfRes.json().catch(() => null) : null;
   const plexStatus = (plexRes && plexRes.ok) ? await plexRes.json().catch(() => null) : null;
@@ -6430,12 +6459,12 @@ async function _bootI18n(){
 
 // Bind UI handlers only after the full DOM is parsed. The Settings modal markup
 // is defined after this script block in the HTML template.
+if (typeof window !== 'undefined' && window) window.__relaytvAppManagesBoot = true;
 window.addEventListener('DOMContentLoaded', () => {
   _bootI18n().then(() => { try { _rerenderLocalizedUi(); } catch(_e) {} }).catch(() => {});
   _bindLocaleUi();
   initScrubber();
   initRemoteVolumeSlider();
-  primeRemoteVolumeSlider().catch(() => {});
   bindHeaderMenu();
   bindThemeUi();
   bindAndroidBridge();
@@ -6453,6 +6482,10 @@ window.addEventListener('DOMContentLoaded', () => {
   _jfSetActiveTab('dashboard', {refresh:false});
   try { history.replaceState(Object.assign({}, history.state || {}, {relaytv_root: 1}), ''); } catch (_e) {}
   window.addEventListener('popstate', () => {
+    if (__uiNavPendingForcePops > 0) {
+      __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
+      return;
+    }
     if (__uiNavDepth > 0) __uiNavDepth = Math.max(0, __uiNavDepth - 1);
     _uiCloseTopLayerFromNav();
   });
@@ -6467,6 +6500,7 @@ window.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('pageshow', wakeReconnect);
   connectUiEventStream();
   refresh();
+  primeRemoteVolumeSlider().catch(() => {});
   consumeShareParam().catch(() => {});
   setInterval(() => {
     if (_uiEventHealthy()) return;

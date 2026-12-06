@@ -45,7 +45,10 @@
   };
 
   async function api(path, opts){
-    const res = await fetch(path, opts || {});
+    const fetcher = (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.fetch === 'function')
+      ? window.RelayTvApi.fetch
+      : fetch;
+    const res = await fetcher(path, opts || {});
     let payload = null;
     try { payload = await res.json(); } catch (_e) { payload = null; }
     if (!res.ok) {
