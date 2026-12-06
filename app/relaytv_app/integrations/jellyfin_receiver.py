@@ -251,11 +251,6 @@ _STATUS: dict[str, object] = {
     "last_auth_error": None,
     "catalog_last_ok_ts": None,
     "catalog_last_error": None,
-    "catalog_cache_hits": 0,
-    "catalog_cache_misses": 0,
-    "catalog_cache_clears": 0,
-    "catalog_cache_last_cleared_ts": None,
-    "catalog_cache_last_cleared_reason": None,
     "progress_success_count": 0,
     "progress_failure_count": 0,
     "stopped_success_count": 0,
@@ -286,6 +281,13 @@ _REGISTER_RETRY_FAILURES = 0
 _NEXT_REGISTER_RETRY_TS = 0.0
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[str, tuple[float, object]] = {}
+_CATALOG_CACHE_STATS: dict[str, object] = {
+    "catalog_cache_hits": 0,
+    "catalog_cache_misses": 0,
+    "catalog_cache_clears": 0,
+    "catalog_cache_last_cleared_ts": None,
+    "catalog_cache_last_cleared_reason": None,
+}
 _USER_ACTIVE_CACHE_LOCK = threading.Lock()
 _USER_ACTIVE_CACHE: dict[tuple[str, int, str], tuple[float, bool]] = {}
 _USER_ACTIVE_TTL_SEC = 300.0
@@ -337,17 +339,20 @@ def _catalog_cache_get(key: str) -> object | None:
     with _CATALOG_CACHE_LOCK:
         item = _CATALOG_CACHE.get(key)
         if not item:
-            with _LOCK:
-                _STATUS["catalog_cache_misses"] = int(_STATUS.get("catalog_cache_misses") or 0) + 1
+            _CATALOG_CACHE_STATS["catalog_cache_misses"] = (
+                int(_CATALOG_CACHE_STATS.get("catalog_cache_misses") or 0) + 1
+            )
             return None
         expires_at, payload = item
         if expires_at <= now:
             _CATALOG_CACHE.pop(key, None)
-            with _LOCK:
-                _STATUS["catalog_cache_misses"] = int(_STATUS.get("catalog_cache_misses") or 0) + 1
+            _CATALOG_CACHE_STATS["catalog_cache_misses"] = (
+                int(_CATALOG_CACHE_STATS.get("catalog_cache_misses") or 0) + 1
+            )
             return None
-        with _LOCK:
-            _STATUS["catalog_cache_hits"] = int(_STATUS.get("catalog_cache_hits") or 0) + 1
+        _CATALOG_CACHE_STATS["catalog_cache_hits"] = (
+            int(_CATALOG_CACHE_STATS.get("catalog_cache_hits") or 0) + 1
+        )
         return payload
 
 
@@ -388,18 +393,56 @@ def clear_user_active_cache() -> None:
 def _catalog_cache_clear() -> None:
     with _CATALOG_CACHE_LOCK:
         _CATALOG_CACHE.clear()
+        _CATALOG_CACHE_STATS["catalog_cache_hits"] = 0
+        _CATALOG_CACHE_STATS["catalog_cache_misses"] = 0
     clear_user_active_cache()
-    with _LOCK:
-        _STATUS["catalog_cache_hits"] = 0
-        _STATUS["catalog_cache_misses"] = 0
+
+
+def _catalog_cache_reset_stats() -> None:
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE_STATS["catalog_cache_hits"] = 0
+        _CATALOG_CACHE_STATS["catalog_cache_misses"] = 0
+        _CATALOG_CACHE_STATS["catalog_cache_clears"] = 0
+        _CATALOG_CACHE_STATS["catalog_cache_last_cleared_ts"] = None
+        _CATALOG_CACHE_STATS["catalog_cache_last_cleared_reason"] = None
+
+
+def _catalog_cache_stats_snapshot() -> dict[str, object]:
+    with _CATALOG_CACHE_LOCK:
+        return {
+            "catalog_cache_entries": len(_CATALOG_CACHE),
+            "catalog_cache_hits": int(_CATALOG_CACHE_STATS.get("catalog_cache_hits") or 0),
+            "catalog_cache_misses": int(_CATALOG_CACHE_STATS.get("catalog_cache_misses") or 0),
+            "catalog_cache_clears": int(_CATALOG_CACHE_STATS.get("catalog_cache_clears") or 0),
+            "catalog_cache_last_cleared_ts": _CATALOG_CACHE_STATS.get(
+                "catalog_cache_last_cleared_ts"
+            ),
+            "catalog_cache_last_cleared_reason": str(
+                _CATALOG_CACHE_STATS.get("catalog_cache_last_cleared_reason") or ""
+            ),
+        }
+
+
+def _merge_catalog_cache_stats(out: dict[str, object]) -> dict[str, object]:
+    cache_stats = _catalog_cache_stats_snapshot()
+    out["catalog_cache_hits"] = cache_stats["catalog_cache_hits"]
+    out["catalog_cache_misses"] = cache_stats["catalog_cache_misses"]
+    out["catalog_cache_clears"] = cache_stats["catalog_cache_clears"]
+    out["catalog_cache_last_cleared_ts"] = cache_stats["catalog_cache_last_cleared_ts"]
+    out["catalog_cache_last_cleared_reason"] = (
+        cache_stats["catalog_cache_last_cleared_reason"] or None
+    )
+    return out
 
 
 def _mark_catalog_cache_cleared(*, reason: str) -> None:
     clean_reason = str(reason or "").strip() or "unknown"
-    with _LOCK:
-        _STATUS["catalog_cache_clears"] = int(_STATUS.get("catalog_cache_clears") or 0) + 1
-        _STATUS["catalog_cache_last_cleared_ts"] = int(time.time())
-        _STATUS["catalog_cache_last_cleared_reason"] = clean_reason
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE_STATS["catalog_cache_clears"] = (
+            int(_CATALOG_CACHE_STATS.get("catalog_cache_clears") or 0) + 1
+        )
+        _CATALOG_CACHE_STATS["catalog_cache_last_cleared_ts"] = int(time.time())
+        _CATALOG_CACHE_STATS["catalog_cache_last_cleared_reason"] = clean_reason
 
 
 def _stopped_dedupe_sec() -> float:
@@ -720,11 +763,6 @@ def _start_locked() -> None:
         _STATUS["last_auth_error"] = None
         _STATUS["catalog_last_ok_ts"] = None
         _STATUS["catalog_last_error"] = None
-        _STATUS["catalog_cache_hits"] = 0
-        _STATUS["catalog_cache_misses"] = 0
-        _STATUS["catalog_cache_clears"] = 0
-        _STATUS["catalog_cache_last_cleared_ts"] = None
-        _STATUS["catalog_cache_last_cleared_reason"] = None
         _STATUS["progress_success_count"] = 0
         _STATUS["progress_failure_count"] = 0
         _STATUS["stopped_success_count"] = 0
@@ -757,6 +795,7 @@ def _start_locked() -> None:
         _NEXT_REGISTER_RETRY_TS = 0.0
         _LAST_STOPPED_SIGNATURE = ""
         _LAST_STOPPED_TS = 0.0
+    _catalog_cache_reset_stats()
     _catalog_cache_clear()
     _start_worker()
     if _env_bool("RELAYTV_JELLYFIN_AUTO_REGISTER", False):
@@ -795,7 +834,11 @@ def mark_heartbeat() -> None:
         _STATUS["connected"] = bool(_STATUS.get("running"))
 
 
-def _status_with_sync_health(raw: dict[str, object]) -> dict[str, object]:
+def _status_with_sync_health(
+    raw: dict[str, object],
+    *,
+    catalog_cache_snapshot: dict[str, object] | None = None,
+) -> dict[str, object]:
     out = dict(raw)
     now_ts = int(time.time())
     auth_mode = str(out.get("auth_mode") or "user_login")
@@ -832,17 +875,23 @@ def _status_with_sync_health(raw: dict[str, object]) -> dict[str, object]:
     out["catalog_user_id"] = catalog_user_id
     out["catalog_user_source"] = catalog_user_source
     out["catalog_user_id_rejected"] = rejected_user_id
-    with _CATALOG_CACHE_LOCK:
-        out["catalog_cache_entries"] = len(_CATALOG_CACHE)
+    cache_stats = (
+        catalog_cache_snapshot
+        if catalog_cache_snapshot is not None
+        else _catalog_cache_stats_snapshot()
+    )
+    out["catalog_cache_entries"] = int(cache_stats.get("catalog_cache_entries") or 0)
+    out["catalog_cache_hits"] = int(cache_stats.get("catalog_cache_hits") or 0)
+    out["catalog_cache_misses"] = int(cache_stats.get("catalog_cache_misses") or 0)
     out["catalog_cache_max_entries"] = _catalog_cache_max_entries()
     out["catalog_ttl_home_sec"] = _catalog_ttl_sec("home")
     out["catalog_ttl_search_sec"] = _catalog_ttl_sec("search")
     out["catalog_ttl_detail_sec"] = _catalog_ttl_sec("detail")
     out["catalog_ttl_metadata_sec"] = _catalog_ttl_sec("metadata")
-    out["catalog_cache_clears"] = int(out.get("catalog_cache_clears") or 0)
-    out["catalog_cache_last_cleared_ts"] = out.get("catalog_cache_last_cleared_ts")
+    out["catalog_cache_clears"] = int(cache_stats.get("catalog_cache_clears") or 0)
+    out["catalog_cache_last_cleared_ts"] = cache_stats.get("catalog_cache_last_cleared_ts")
     out["catalog_cache_last_cleared_reason"] = str(
-        out.get("catalog_cache_last_cleared_reason") or ""
+        cache_stats.get("catalog_cache_last_cleared_reason") or ""
     )
     out["stopped_dedupe_window_sec"] = _stopped_dedupe_sec()
     out["stopped_dedupe_enabled"] = bool(_stopped_dedupe_sec() > 0.0)
@@ -923,7 +972,10 @@ def _status_with_sync_health(raw: dict[str, object]) -> dict[str, object]:
 
 def status() -> dict[str, object]:
     with _LOCK:
-        out = _status_with_sync_health(_STATUS)
+        raw = dict(_STATUS)
+    # Snapshot catalog cache stats outside _LOCK so _LOCK and
+    # _CATALOG_CACHE_LOCK never nest in either direction.
+    out = _status_with_sync_health(raw, catalog_cache_snapshot=_catalog_cache_stats_snapshot())
     # Merged outside the lock: the socket module and attribution provider read
     # this status, so holding ours while calling into them would invite deadlock.
     out = _with_control_socket_status(out)
@@ -1293,11 +1345,6 @@ def _connect_locked(
         _STATUS["last_auth_error"] = None
         _STATUS["catalog_last_ok_ts"] = None
         _STATUS["catalog_last_error"] = None
-        _STATUS["catalog_cache_hits"] = 0
-        _STATUS["catalog_cache_misses"] = 0
-        _STATUS["catalog_cache_clears"] = 0
-        _STATUS["catalog_cache_last_cleared_ts"] = None
-        _STATUS["catalog_cache_last_cleared_reason"] = None
         _STATUS["progress_success_count"] = 0
         _STATUS["progress_failure_count"] = 0
         _STATUS["stopped_success_count"] = 0
@@ -1322,6 +1369,7 @@ def _connect_locked(
         _NEXT_REGISTER_RETRY_TS = 0.0
         _LAST_STOPPED_SIGNATURE = ""
         _LAST_STOPPED_TS = 0.0
+    _catalog_cache_reset_stats()
     _catalog_cache_clear()
     if str(server_url or "").strip():
         try:
@@ -1330,6 +1378,7 @@ def _connect_locked(
             pass
     with _LOCK:
         out = dict(_STATUS)
+    _merge_catalog_cache_stats(out)
     _start_worker()
     if _env_bool("RELAYTV_JELLYFIN_AUTO_REGISTER", False):
         try:
@@ -1380,6 +1429,7 @@ def _disconnect_locked() -> dict[str, object]:
         _LAST_STOPPED_TS = 0.0
         out = dict(_STATUS)
     _catalog_cache_clear()
+    _merge_catalog_cache_stats(out)
     return out
 
 
