@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .config import env_int, runtime_config
+from .config import env_int, has_usable_cookies_file, runtime_config
 import platform
 import threading
 from urllib.parse import urlencode, urlsplit
@@ -1213,10 +1213,13 @@ def build_ytdlp_base_args() -> list[str]:
         or os.getenv("YTDLP_COOKIES")
         or str(settings.get("youtube_cookies_path") or "").strip()
     )
-    if cookies_file and os.path.exists(cookies_file):
+    if cookies_file and has_usable_cookies_file(cookies_file):
         add_opt("--cookies", cookies_file)
     elif cookies_file:
-        debug_log("youtube", f"Skipping missing cookies file: {scrub_resolver_error(cookies_file)}")
+        debug_log(
+            "youtube",
+            f"Skipping missing or empty cookies file: {scrub_resolver_error(cookies_file)}",
+        )
 
     return ["yt-dlp", *parts, "--no-playlist"]
 
@@ -1248,6 +1251,26 @@ def _run_ytdlp_provider_command(
     selected_args = list(base_args)
     result = _invoke(selected_args, timeout)
     provider = provider_from_url(url)
+    if (
+        result.returncode != 0
+        and (_has_opt(selected_args, "--cookies") or _has_opt(selected_args, "--cookies-from-browser"))
+        and "does not look like a netscape format cookies file" in str(result.stderr or "").lower()
+    ):
+        _check_cancelled()
+        cookie_retry_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                cap = int(math.ceil(remaining))
+                cookie_retry_timeout = max(1, min(timeout, cap) if timeout is not None else cap)
+            else:
+                return result, selected_args, False
+        selected_args = _without_opts(selected_args, "--cookies", "--cookies-from-browser")
+        logger.warning(
+            "ytdlp_strategy_retry provider=%s reason=invalid_cookies_file strategy=without_cookies",
+            provider,
+        )
+        result = _invoke(selected_args, cookie_retry_timeout)
     challenged = provider == "rumble" and _rumble_error_is_http_challenge(result.stderr)
     if not challenged or _has_opt(selected_args, "--impersonate"):
         return result, selected_args, challenged

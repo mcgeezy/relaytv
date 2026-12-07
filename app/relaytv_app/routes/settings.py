@@ -345,7 +345,13 @@ def clear_youtube_cookies():
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                logger.warning("youtube_cookies_clear_unlink_failed error=%s", type(exc).__name__)
+                try:
+                    with open(target, "wb"):
+                        pass
+                except OSError:
+                    logger.warning(
+                        "youtube_cookies_clear_unlink_failed error=%s", type(exc).__name__
+                    )
         updated = (
             state.update_settings({"youtube_cookies_path": ""})
             if hasattr(state, "update_settings")

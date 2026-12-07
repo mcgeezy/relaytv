@@ -75,7 +75,7 @@ git history.
   event-driven `libmpv` OpenGL frame callback, persistent cursor hiding, and
   WebEngine overlay watchdog paired with `qt_shell_engine.py`'s pure-Python
   `LibMpvEngine`, `SubprocessMpvEngine` with idle option staging, safe default
-  `hwdec` (`auto-safe,v4l2m2m-copy`), and canonical runtime telemetry snapshots
+  `hwdec` (`auto-safe`), and canonical runtime telemetry snapshots
   including live `hwdec-current`, `request_id`-deduped `QtRuntimeController`,
   and live mpv log rotation), X11 click-through GTK/Qt WebEngine
   notification/idle overlay fallback coordinated through

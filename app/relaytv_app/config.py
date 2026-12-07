@@ -527,6 +527,21 @@ def youtube_cookie_target_path() -> str:
     return os.path.join(_resolved_state_dir(), "cookies.txt")
 
 
+def has_usable_cookies_file(value: object) -> bool:
+    """Return True only when ``value`` is a non-empty, non-whitespace file."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    try:
+        if not os.path.isfile(raw) or os.path.getsize(raw) <= 0:
+            return False
+        with open(raw, "rb") as fh:
+            head = fh.read(4096)
+        return bool(head.strip())
+    except OSError:
+        return False
+
+
 def is_allowed_youtube_cookies_path(value: object) -> bool:
     raw = str(value or "").strip()
     if not raw:

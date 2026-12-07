@@ -737,6 +737,10 @@ def _call_custom_jf_with_reauth(server: dict[str, Any], fn: Any) -> tuple[Any, s
                 base, token, uid = _resolve_custom_jf_auth(server)
                 if not base:
                     raise
+        try:
+            exc.close()
+        except Exception:
+            pass
         return fn(base, token, uid), base, token, uid
 
 
@@ -3093,6 +3097,9 @@ def _resolve_custom_jf_playback_url(
         if jellyfin_service.native_auto_transcode_guard_active(profile=profile):
             prefer_transcode = True
             reason = "native_auto_transcode"
+        elif not isinstance(detail, dict) or not detail:
+            prefer_transcode = True
+            reason = "auto_no_detail"
         elif video_meta.get("video_codec"):
             prefer_transcode, reason = video_profile.codec_requires_transcode(
                 video_codec=video_meta.get("video_codec"),
@@ -3148,6 +3155,10 @@ def _resolve_custom_jf_playback_url(
             "EnableDirectPlay": False,
             "EnableDirectStream": False,
             "EnableTranscoding": True,
+            "DeviceProfile": jellyfin_receiver.build_playback_device_profile(
+                prefer_transcode=True,
+                max_streaming_bitrate=target_bitrate,
+            ),
         }
         if mid:
             pb_body["MediaSourceId"] = mid
@@ -3201,8 +3212,6 @@ def _resolve_custom_jf_playback_url(
         else next((s for s in dict_sources if s.get("TranscodingUrl")), dict_sources[0] if dict_sources else {})
     )
     rel_url = str((selected_src or {}).get("TranscodingUrl") or "").strip()
-    if rel_url.startswith("/"):
-        rel_url = f"{base}{rel_url}"
     out_mid = str(
         (selected_src or {}).get("Id") or (selected_src or {}).get("MediaSourceId") or mid
     ).strip()
@@ -3217,10 +3226,14 @@ def _resolve_custom_jf_playback_url(
             subtitle_stream_index=sidx,
             max_height=(cap_height if cap_height > 0 else None),
             max_streaming_bitrate=target_bitrate,
+            device_id=_custom_jf_device_id(),
         )
         if not psid:
             psid = jellyfin_service._extract_play_session_id_from_url(rel_url)
     rel_url = jellyfin_service.normalize_source_url(rel_url, server_url=base, api_key=token)
+    if psid and not jellyfin_service._extract_play_session_id_from_url(rel_url):
+        sep = "&" if "?" in rel_url else "?"
+        rel_url = f"{rel_url}{sep}PlaySessionId={_urlparse.quote(psid, safe='')}"
     rel_url = jellyfin_service.apply_stream_params(
         rel_url, audio_stream_index=aidx, subtitle_stream_index=sidx
     )
@@ -3852,24 +3865,51 @@ def fetch_server_artwork(server_id: str, path: str) -> PlexBinaryResponse:
     ):
         raise PlexError("browse_invalid_artwork", "Invalid artwork path", status_code=400)
     try:
-        if server_id == "jf_primary":
-            base, token, _uid = jellyfin_receiver._catalog_base_token_user()
-        else:
-            base, token, _uid = _resolve_custom_jf_auth(server)
-        req = _urlrequest.Request(base.rstrip("/") + path, headers=_custom_jf_headers(token))
-        if not url_boundary.is_syntactically_allowed_outbound_http_url(req.full_url):
-            raise ValueError("Blocked unsafe artwork URL")
-        if _urlrequest.urlopen is not _ORIG_URLOPEN:
-            if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+        def _download(base: str, token: str, _uid: str) -> tuple[bytes, str]:
+            req = _urlrequest.Request(base.rstrip("/") + path, headers=_custom_jf_headers(token))
+            if not url_boundary.is_syntactically_allowed_outbound_http_url(req.full_url):
                 raise ValueError("Blocked unsafe artwork URL")
-            open_artwork = _urlrequest.urlopen(req, timeout=5.0)
+            if _urlrequest.urlopen is not _ORIG_URLOPEN:
+                if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+                    raise ValueError("Blocked unsafe artwork URL")
+                open_artwork = _urlrequest.urlopen(req, timeout=5.0)
+            else:
+                open_artwork = _NO_ARTWORK_REDIRECT_OPENER.open(req, timeout=5.0)
+            with open_artwork as response:
+                body = response.read(MAX_BINARY_RESPONSE_BYTES + 1)
+                media_type = (
+                    str(response.headers.get("Content-Type") or "")
+                    .partition(";")[0]
+                    .strip()
+                    .lower()
+                )
+            return body, media_type
+
+        if server_id == "jf_primary":
+            base, token, uid = jellyfin_receiver._catalog_base_token_user()
+            body, media_type = _download(base, token, uid)
         else:
-            open_artwork = _NO_ARTWORK_REDIRECT_OPENER.open(req, timeout=5.0)
-        with open_artwork as response:
-            body = response.read(MAX_BINARY_RESPONSE_BYTES + 1)
-            media_type = str(response.headers.get("Content-Type") or "").partition(";")[0].strip().lower()
+            fetched, _base, _token, _uid = _call_custom_jf_with_reauth(server, _download)
+            if fetched is None:
+                raise ValueError("Custom media server URL unavailable")
+            body, media_type = fetched
         if not body or len(body) > MAX_BINARY_RESPONSE_BYTES or media_type not in SAFE_IMAGE_TYPES:
             raise ValueError("Invalid image response")
+    except _urlerror.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code == 404:
+            raise PlexError(
+                "browse_artwork_not_found", "Media artwork not found", status_code=404
+            ) from None
+        raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502) from None
+    except PlexError as exc:
+        if exc.status_code == 404:
+            raise
+        raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502) from None
     except Exception:
         raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502) from None
     return PlexBinaryResponse(body=body, content_type=media_type)
@@ -3896,7 +3936,9 @@ def fetch_custom_plex_artwork(server_id: str, path: str) -> PlexBinaryResponse:
         artwork = client.get_bytes(
             safe_path, query={"width": 1000, "height": 1500, "minSize": 1, "upscale": 0}
         )
-    except PlexError:
+    except PlexError as exc:
+        if exc.status_code == 404:
+            raise
         raise PlexError(
             "browse_artwork_unavailable", "Media artwork is unavailable", status_code=502
         ) from None
