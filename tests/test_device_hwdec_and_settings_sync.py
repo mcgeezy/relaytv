@@ -213,7 +213,7 @@ def test_dockerfile_installs_vaapi_qsv_drivers_and_vainfo_via_pkg_is_installable
 def test_default_hwdec_and_override_precedence_across_all_three_engines(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    assert DEFAULT_SAFE_HWDEC == "auto-safe,v4l2m2m-copy"
+    assert DEFAULT_SAFE_HWDEC == "auto-safe"
     log_path = str(tmp_path / "mpv.log")
     monkeypatch.setenv("MPV_LOG_FILE", log_path)
     monkeypatch.delenv("RELAYTV_MPV_HWDEC", raising=False)
@@ -261,7 +261,7 @@ def test_default_hwdec_and_override_precedence_across_all_three_engines(
         assert isinstance(engine._handle, ctypes.c_void_p)
         return [pair for pair in opts if pair[0] == "hwdec"]
 
-    assert _run_libmpv_start() == [("hwdec", "auto-safe,v4l2m2m-copy")]
+    assert _run_libmpv_start() == [("hwdec", "auto-safe")]
 
     monkeypatch.setenv("RELAYTV_MPV_HWDEC", "no")
     assert _run_libmpv_start() == [("hwdec", "no")]
@@ -276,7 +276,7 @@ def test_default_hwdec_and_override_precedence_across_all_three_engines(
     # 2. qt_shell_engine.build_mpv_args() & SubprocessMpvEngine.spawn()
     monkeypatch.delenv("RELAYTV_MPV_HWDEC", raising=False)
     qt_default = build_mpv_args("https://example.com/v.mp4", wid=77, log_file=log_path)
-    assert _hwdec_flags(qt_default) == ["--hwdec=auto-safe,v4l2m2m-copy"]
+    assert _hwdec_flags(qt_default) == ["--hwdec=auto-safe"]
 
     monkeypatch.setenv("RELAYTV_MPV_HWDEC", "no")
     qt_env_no = build_mpv_args("https://example.com/v.mp4", wid=77, log_file=log_path)
@@ -314,7 +314,7 @@ def test_default_hwdec_and_override_precedence_across_all_three_engines(
     monkeypatch.setattr(player, "_effective_audio_device", lambda settings=None: "")
 
     player_default = player._build_mpv_args("https://example.com/v.mp4", None, "x11")
-    assert _hwdec_flags(player_default) == ["--hwdec=auto-safe,v4l2m2m-copy"]
+    assert _hwdec_flags(player_default) == ["--hwdec=auto-safe"]
 
     monkeypatch.setenv("RELAYTV_MPV_HWDEC", "no")
     player_no = player._build_mpv_args("https://example.com/v.mp4", None, "x11")

@@ -37,7 +37,7 @@ logger = get_logger("qt_shell_engine")
 
 MPV_LOG_MAX_BYTES = 2_000_000
 MPV_RENDER_UPDATE_FRAME = 1
-DEFAULT_SAFE_HWDEC = "auto-safe,v4l2m2m-copy"
+DEFAULT_SAFE_HWDEC = "auto-safe"
 
 CANONICAL_SNAPSHOT_KEYS: tuple[str, ...] = (
     "mpv_runtime_initialized",

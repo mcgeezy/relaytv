@@ -1708,7 +1708,7 @@ def _first_wins_dedupe(args: list[str]) -> list[str]:
     """Drop duplicate singleton mpv options; keep the first value.
 
     This prevents stale/conflicting MPV_ARGS from overriding app-selected safe
-    defaults (e.g. switching hwdec from v4l2m2m-copy to unsupported v4l2m2m).
+    defaults (e.g. overriding --hwdec=auto-safe with an incompatible backend).
     """
     from . import mpv_options
 
@@ -3216,8 +3216,7 @@ def _build_mpv_args(
     if rtsp_mode and not _has_opt(mpv_args + extra, "--rtsp-transport"):
         mpv_args.append(f"--rtsp-transport={rtsp_mode}")
 
-    # Safe hardware decode default across Intel VAAPI/QSV and Pi V4L2 M2M;
-    # MPV_ARGS and RELAYTV_MPV_HWDEC retain override priority.
+    # Safe hardware decode default (auto-safe); operators can opt into v4l2m2m-copy via RELAYTV_MPV_HWDEC or MPV_ARGS.
     mode_norm = (mode or "auto").strip().lower()
     env_mode_norm = (os.getenv("RELAYTV_MODE") or "").strip().lower()
     raw_hwdec = (os.getenv("RELAYTV_MPV_HWDEC") or "").strip()

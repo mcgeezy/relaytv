@@ -35,7 +35,36 @@ LOG_SECRET_QUERY_RE = re.compile(
     r"(?i)\b(api_key|x-emby-token|x-jellyfin-token|x-plex-token|token|auth|sig|signature|user|username|usr|pass|passwd|password|pwd)=[^\s&\"'<>)\]]+"
 )
 
-MPV_ERROR_LINE_RE = re.compile(r"^\[[^\]]*\]\[[ef]\]\[(?P<src>[^\]]+)\]\s*(?P<msg>.+)$")
+MPV_ERROR_LINE_RE = re.compile(
+    r"^\[[^\]]*\]\[(?P<level>[ef])\]\[(?P<src>[^\]]+)\]\s*(?P<msg>.+)$"
+)
+_MPV_HWDEC_PROBE_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"cannot load lib(?:cuda|nvcuvid)"
+    r"|could not dynamically load cuda"
+    r"|vagetdrivername"
+    r"|vainitialize\(?\)?\s*failed"
+    r"|failed to initiali[sz]e vaapi"
+    r"|no va display found"
+    r"|vk_khr_video_decode"
+    r"|hwaccel initiali[sz]ation returned error"
+    r"|failed setup for format\s+(?:vulkan|vaapi|cuda|vdpau|drm_prime|qsv|nvdec)"
+    r"|failed to create (?:vaapi|cuda|vulkan|vdpau) device"
+    r"|failed to open vdpau backend"
+    r"|vdp_device_create"
+    r")"
+)
+_MPV_HWDEC_RECOVERY_RE = re.compile(
+    r"^\[[^\]]*\]\[(?:v|i|status)\](?:"
+    r"\[vd\]\s*(?:"
+    r"Selected (?:decoder|codec):"
+    r"|Using (?:software|hardware) decoding\b"
+    r"|Falling back to software decoding\b"
+    r"|Attempting next decoding method\b"
+    r")"
+    r"|\[cplayer\]\s*VO:\s*\["
+    r")"
+)
 
 
 def is_arm_arch() -> bool:
@@ -325,16 +354,29 @@ def read_mpv_failure_reason(
     except Exception:
         return ""
     reason = ""
-    for line in chunk.splitlines():
-        matched = MPV_ERROR_LINE_RE.match(line.strip())
+    probe_reason = ""
+    for raw_line in chunk.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _MPV_HWDEC_RECOVERY_RE.match(line):
+            # auto-safe logs [e] lines for unavailable GPU backends before
+            # falling back cleanly; clear those recovered probe errors only.
+            probe_reason = ""
+            continue
+        matched = MPV_ERROR_LINE_RE.match(line)
         if not matched:
             continue
         msg = matched.group("msg").strip()
         if not msg:
             continue
         msg = re.sub(r"https?://\S+", "<url>", msg)
-        reason = f"{matched.group('src')}: {msg}"[:300]
-    return reason
+        formatted = f"{matched.group('src')}: {msg}"[:300]
+        if matched.group("level") == "e" and _MPV_HWDEC_PROBE_ERROR_RE.search(msg):
+            probe_reason = formatted
+        else:
+            reason = formatted
+    return reason or probe_reason
 
 
 def mpv_ipc_request(
