@@ -818,3 +818,65 @@ def test_sse_adapters_preserve_legacy_wire_framing() -> None:
             await overlay_stream.aclose()
 
     asyncio.run(scenario())
+
+
+def test_overlay_websocket_session_shields_teardown_under_anyio_cancel_scope(
+    monkeypatch,
+) -> None:
+    import anyio
+    import threading
+    from starlette.websockets import WebSocket
+
+    entered_snapshot = threading.Event()
+    release_snapshot = threading.Event()
+    orig_fast = routes._playback_state_fast_snapshot
+
+    def _blocked_fast():
+        entered_snapshot.set()
+        release_snapshot.wait(timeout=2.0)
+        return orig_fast()
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", _blocked_fast)
+
+    async def scenario() -> None:
+        send_tx, send_rx = anyio.create_memory_object_stream(16)
+        recv_tx, recv_rx = anyio.create_memory_object_stream(16)
+        scope = {
+            "type": "websocket",
+            "scheme": "ws",
+            "path": "/x11/overlay/ws",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"origin", b"http://testserver"),
+                (b"sec-websocket-protocol", b"relaytv.realtime.v1"),
+            ],
+            "subprotocols": ["relaytv.realtime.v1"],
+        }
+        await recv_tx.send({"type": "websocket.connect"})
+        ws = WebSocket(scope, receive=recv_rx.receive, send=send_tx.send)
+
+        with anyio.CancelScope() as cs:
+            async def _cancel_when_in_flight() -> None:
+                await asyncio.to_thread(entered_snapshot.wait, 2.0)
+                await recv_tx.send({"type": "websocket.disconnect", "code": 1000})
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                cs.cancel()
+                threading.Timer(0.02, release_snapshot.set).start()
+
+            canceller = asyncio.create_task(_cancel_when_in_flight())
+            try:
+                await routes._x11_overlay_websocket_session(ws)
+                await anyio.sleep_forever()
+            finally:
+                release_snapshot.set()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(canceller, return_exceptions=True)
+
+        assert cs.cancelled_caught is True
+        assert realtime_hub.subscriber_count(OVERLAY_CHANNEL, transport="websocket") == 0
+
+    try:
+        anyio.run(scenario)
+    finally:
+        release_snapshot.set()

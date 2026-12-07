@@ -7,6 +7,8 @@ import asyncio
 import json as _json
 import time
 
+import anyio
+
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -215,10 +217,15 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
         for task in (receive_task, event_task, initial_snapshot_task):
             if task is not None and not task.done():
                 task.cancel()
-        await asyncio.gather(
-            *(task for task in (receive_task, event_task, initial_snapshot_task) if task is not None),
-            return_exceptions=True,
-        )
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(
+                *(
+                    task
+                    for task in (receive_task, event_task, initial_snapshot_task)
+                    if task is not None
+                ),
+                return_exceptions=True,
+            )
         try:
             if (
                 hasattr(state, "update_overlay_delivery_state")
@@ -574,10 +581,11 @@ async def _ui_websocket_session(websocket: WebSocket) -> None:
         for task in (receive_task, event_task):
             if task is not None and not task.done():
                 task.cancel()
-        await asyncio.gather(
-            *(task for task in (receive_task, event_task) if task is not None),
-            return_exceptions=True,
-        )
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(
+                *(task for task in (receive_task, event_task) if task is not None),
+                return_exceptions=True,
+            )
 
 
 @router.get("/realtime/capabilities")
