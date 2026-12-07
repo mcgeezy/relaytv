@@ -5970,6 +5970,7 @@ def _consume_mpv_queued_next_if_started(
     def _same_media_ref(left: object, right: object) -> bool:
         volatile_query_keys = {
             "api_key",
+            "apikey",
             "auth",
             "expires",
             "exp",

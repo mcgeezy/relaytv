@@ -2467,6 +2467,57 @@ def get_item_detail(
     return {}
 
 
+def build_playback_device_profile(
+    *,
+    prefer_transcode: bool = False,
+    max_streaming_bitrate: int | None = None,
+) -> dict[str, object]:
+    """Build a Jellyfin ``DeviceProfile`` so ``/PlaybackInfo`` emits HLS ``TranscodingUrl``.
+
+    Jellyfin's ``StreamBuilder`` omits ``TranscodingUrl`` when ``DeviceProfile`` is
+    absent because ``TranscodingProfiles`` is empty. Supplying an explicit HLS/TS
+    ``h264`` transcode profile lets Jellyfin negotiate a server-validated
+    ``TranscodingUrl`` carrying ``PlaySessionId``, ``DeviceId``, and ``ApiKey``.
+    """
+    bps = int(max_streaming_bitrate or 0)
+    sub_text_method = "Encode" if prefer_transcode else "External"
+    return {
+        "MaxStreamingBitrate": bps if bps > 0 else 18_000_000,
+        "DirectPlayProfiles": (
+            []
+            if prefer_transcode
+            else [
+                {"Type": "Video"},
+                {"Type": "Audio"},
+            ]
+        ),
+        "TranscodingProfiles": [
+            {
+                "Container": "ts",
+                "Type": "Video",
+                "VideoCodec": "h264",
+                "AudioCodec": "aac,mp3,ac3,eac3,opus",
+                "Protocol": "hls",
+                "Context": "Streaming",
+                "MaxAudioChannels": "6",
+                "MinSegments": 1,
+                "BreakOnNonKeyFrames": True,
+            }
+        ],
+        "SubtitleProfiles": [
+            {"Format": "srt", "Method": sub_text_method},
+            {"Format": "subrip", "Method": sub_text_method},
+            {"Format": "vtt", "Method": sub_text_method},
+            {"Format": "ass", "Method": "Encode"},
+            {"Format": "ssa", "Method": "Encode"},
+            {"Format": "pgssub", "Method": "Encode"},
+            {"Format": "dvdsub", "Method": "Encode"},
+            {"Format": "dvbsub", "Method": "Encode"},
+            {"Format": "xsub", "Method": "Encode"},
+        ],
+    }
+
+
 def resolve_playback_url(
     item_id: str,
     *,
@@ -2491,7 +2542,7 @@ def resolve_playback_url(
     aidx = str(audio_stream_index or "").strip()
     sidx = str(subtitle_stream_index or "").strip()
     h = int(max_height or 0) if max_height else 0
-    bps = int(max_streaming_bitrate or 0) if max_streaming_bitrate else 0
+    bps = int(max_streaming_bitrate or 0)
     cache_key = f"playback:{base}:{user_id}:{iid}:{int(bool(prefer_transcode))}:{mid}:{aidx}:{sidx}:{h}:{bps}"
     if not prefer_transcode:
         cached = _catalog_cache_get(cache_key)
@@ -2509,6 +2560,10 @@ def resolve_playback_url(
         "EnableDirectPlay": not bool(prefer_transcode),
         "EnableDirectStream": not bool(prefer_transcode),
         "EnableTranscoding": True,
+        "DeviceProfile": build_playback_device_profile(
+            prefer_transcode=bool(prefer_transcode),
+            max_streaming_bitrate=bps,
+        ),
     }
     if mid:
         payload["MediaSourceId"] = mid
@@ -2606,6 +2661,24 @@ def resolve_playback_url(
 
     if rel_url and rel_url.startswith("/"):
         rel_url = f"{base}{rel_url}"
+        if token:
+            try:
+                parts = _urlparse.urlsplit(rel_url)
+                q = dict(_urlparse.parse_qsl(parts.query, keep_blank_values=True))
+                if "ApiKey" not in q and "api_key" not in q:
+                    key_name = "ApiKey" if parts.path.lower().endswith(".m3u8") else "api_key"
+                    q[key_name] = token
+                    rel_url = _urlparse.urlunsplit(
+                        (
+                            parts.scheme,
+                            parts.netloc,
+                            parts.path,
+                            _urlparse.urlencode(q),
+                            parts.fragment,
+                        )
+                    )
+            except Exception as exc:
+                logger.debug("jellyfin_token_injection_skipped error=%s", type(exc).__name__)
 
     play_session_id = str((data.get("PlaySessionId") if isinstance(data, dict) else "") or "").strip()
     if not play_session_id and rel_url:

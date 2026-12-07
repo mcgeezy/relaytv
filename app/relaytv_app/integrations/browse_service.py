@@ -3097,6 +3097,9 @@ def _resolve_custom_jf_playback_url(
         if jellyfin_service.native_auto_transcode_guard_active(profile=profile):
             prefer_transcode = True
             reason = "native_auto_transcode"
+        elif not isinstance(detail, dict) or not detail:
+            prefer_transcode = True
+            reason = "auto_no_detail"
         elif video_meta.get("video_codec"):
             prefer_transcode, reason = video_profile.codec_requires_transcode(
                 video_codec=video_meta.get("video_codec"),
@@ -3152,6 +3155,10 @@ def _resolve_custom_jf_playback_url(
             "EnableDirectPlay": False,
             "EnableDirectStream": False,
             "EnableTranscoding": True,
+            "DeviceProfile": jellyfin_receiver.build_playback_device_profile(
+                prefer_transcode=True,
+                max_streaming_bitrate=target_bitrate,
+            ),
         }
         if mid:
             pb_body["MediaSourceId"] = mid
@@ -3205,8 +3212,6 @@ def _resolve_custom_jf_playback_url(
         else next((s for s in dict_sources if s.get("TranscodingUrl")), dict_sources[0] if dict_sources else {})
     )
     rel_url = str((selected_src or {}).get("TranscodingUrl") or "").strip()
-    if rel_url.startswith("/"):
-        rel_url = f"{base}{rel_url}"
     out_mid = str(
         (selected_src or {}).get("Id") or (selected_src or {}).get("MediaSourceId") or mid
     ).strip()
@@ -3221,10 +3226,14 @@ def _resolve_custom_jf_playback_url(
             subtitle_stream_index=sidx,
             max_height=(cap_height if cap_height > 0 else None),
             max_streaming_bitrate=target_bitrate,
+            device_id=_custom_jf_device_id(),
         )
         if not psid:
             psid = jellyfin_service._extract_play_session_id_from_url(rel_url)
     rel_url = jellyfin_service.normalize_source_url(rel_url, server_url=base, api_key=token)
+    if psid and not jellyfin_service._extract_play_session_id_from_url(rel_url):
+        sep = "&" if "?" in rel_url else "?"
+        rel_url = f"{rel_url}{sep}PlaySessionId={_urlparse.quote(psid, safe='')}"
     rel_url = jellyfin_service.apply_stream_params(
         rel_url, audio_stream_index=aidx, subtitle_stream_index=sidx
     )

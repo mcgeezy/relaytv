@@ -996,6 +996,27 @@ def normalize_source_url(raw_url: str, *, server_url: str, api_key: str) -> str:
     if not u:
         return ""
     if u.startswith("http://") or u.startswith("https://"):
+        if server_url and _same_origin(u, server_url):
+            try:
+                parts = urlsplit(u)
+                if parts.path.lower().endswith(".m3u8"):
+                    pairs = parse_qsl(parts.query, keep_blank_values=True)
+                    keys = {k for k, _ in pairs}
+                    if "ApiKey" not in keys and "api_key" in keys:
+                        promoted = [
+                            ("ApiKey" if k == "api_key" else k, v) for k, v in pairs
+                        ]
+                        return urlunsplit(
+                            (
+                                parts.scheme,
+                                parts.netloc,
+                                parts.path,
+                                urlencode(promoted),
+                                parts.fragment,
+                            )
+                        )
+            except Exception as exc:
+                logger.debug("jellyfin_apikey_promotion_skipped error=%s", type(exc).__name__)
         return u
     base = (server_url or "").strip().rstrip("/")
     if not base:
@@ -1009,7 +1030,8 @@ def normalize_source_url(raw_url: str, *, server_url: str, api_key: str) -> str:
         parts = urlsplit(abs_url)
         q = dict(parse_qsl(parts.query, keep_blank_values=True))
         if "api_key" not in q and "ApiKey" not in q:
-            q["api_key"] = token
+            key_name = "ApiKey" if parts.path.lower().endswith(".m3u8") else "api_key"
+            q[key_name] = token
             return urlunsplit(
                 (parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment)
             )
@@ -1053,6 +1075,7 @@ def build_item_transcode_url(
     subtitle_stream_index: str = "",
     max_height: int | None = None,
     max_streaming_bitrate: int | None = None,
+    device_id: str = "",
 ) -> str:
     iid = (item_id or "").strip()
     base = (server_url or "").strip().rstrip("/")
@@ -1064,8 +1087,13 @@ def build_item_transcode_url(
         "SegmentContainer": "ts",
         "BreakOnNonKeyFrames": "True",
     }
+    clean_device_id = str(device_id or "").strip()
+    if clean_device_id:
+        params["DeviceId"] = clean_device_id
+    # Jellyfin 10.9+ DynamicHlsController authenticates query-string credentials
+    # via PascalCase ``ApiKey`` and rejects lowercase ``api_key`` with HTTP 401.
     if api_key:
-        params["api_key"] = api_key
+        params["ApiKey"] = api_key
     if media_source_id:
         params["MediaSourceId"] = media_source_id
     if audio_stream_index != "":
@@ -1390,14 +1418,17 @@ def native_auto_transcode_guard_active(*, profile: dict | None = None) -> bool:
 
     vp = profile if isinstance(profile, dict) else {}
     decode_profile = str(vp.get("decode_profile") or "").strip().lower()
-    if decode_profile in ("intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda"):
+    # ``arm_safe`` (Pi 4 / Pi 5 / ARM64) delegates per-item direct vs transcode
+    # decisions to ``auto_prefers_transcode`` -> ``video_profile.codec_requires_transcode``
+    # so 8-bit SDR H.264 <= 1080p direct-streams cleanly without needless HLS re-encoding.
+    if decode_profile in ("intel_amd64_qsv", "intel_amd64_vaapi", "nvidia_cuda", "arm_safe"):
         return False
     if decode_profile == "vaapi_generic" and (
         bool(vp.get("vaapi_hevc_10bit"))
         or str(vp.get("gpu_vendor") or "").strip().lower() == "amd"
     ):
         return False
-    if decode_profile in ("software", "arm_safe", "vaapi_generic", "vulkan_generic"):
+    if decode_profile in ("software", "vaapi_generic", "vulkan_generic"):
         return True
     # Unknown native profile stays conservative.
     return True
@@ -1680,6 +1711,10 @@ def select_playback_url(
     )
     out_mid = _first_nonempty_str([str((selected or {}).get("media_source_id") or "").strip(), mid])
     if not t_url:
+        try:
+            recv_device_id = str((jellyfin_receiver.status() or {}).get("device_id") or "").strip()
+        except Exception:
+            recv_device_id = ""
         t_url = build_item_transcode_url(
             iid,
             server_url=base,
@@ -1689,6 +1724,7 @@ def select_playback_url(
             subtitle_stream_index=sidx,
             max_height=(cap_height if cap_height > 0 else None),
             max_streaming_bitrate=target_bitrate,
+            device_id=recv_device_id,
         )
         t_method = "fallback_master"
         t_psid = _extract_play_session_id_from_url(t_url)

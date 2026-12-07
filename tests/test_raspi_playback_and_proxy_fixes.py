@@ -850,3 +850,298 @@ def test_custom_jf_artwork_reauths_once_on_401_and_preserves_404(
         assert state["auth_calls"] == 3
     finally:
         _stop_http_server(srv, thread)
+
+# ---------------------------------------------------------------------------
+# 4. Jellyfin arm_safe direct play, PlaybackInfo DeviceProfile, and ApiKey HLS
+# ---------------------------------------------------------------------------
+
+
+def test_arm_safe_native_qt_direct_plays_sdr_h264_and_transcodes_hevc_or_missing_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app import player, video_profile
+    from relaytv_app.integrations import jellyfin_receiver, jellyfin_service
+
+    monkeypatch.delenv("RELAYTV_JELLYFIN_NATIVE_AUTO_TRANSCODE", raising=False)
+    monkeypatch.setattr(player, "native_qt_runtime_active", lambda: True)
+
+    pi4_profile = {
+        "decode_profile": "arm_safe",
+        "arch": "aarch64",
+        "pi_generation": 4,
+        "av1_allowed": False,
+        "av1_hwdec": False,
+        "display_cap_height": 1080,
+    }
+    assert jellyfin_service.native_auto_transcode_guard_active(profile=pi4_profile) is False
+    assert (
+        jellyfin_service.native_auto_transcode_guard_active(
+            profile={"decode_profile": "software"}
+        )
+        is True
+    )
+    monkeypatch.setenv("RELAYTV_JELLYFIN_NATIVE_AUTO_TRANSCODE", "1")
+    assert jellyfin_service.native_auto_transcode_guard_active(profile=pi4_profile) is True
+    monkeypatch.delenv("RELAYTV_JELLYFIN_NATIVE_AUTO_TRANSCODE", raising=False)
+
+    monkeypatch.setattr(video_profile, "get_profile", lambda: dict(pi4_profile))
+    sdr_h264_detail = {
+        "item_id": "street-fighter",
+        "type": "movie",
+        "video_codec": "h264",
+        "video_profile": "High",
+        "video_height": 1012,
+        "video_bit_depth": 8,
+        "video_bitrate": 5_313_581,
+        "video_range": "SDR",
+        "video_range_type": "SDR",
+        "audio_streams": [{"index": 1, "language": "eng", "codec": "ac3"}],
+        "subtitle_streams": [],
+    }
+    monkeypatch.setattr(
+        jellyfin_receiver, "get_item_detail", lambda _iid, **_kw: dict(sdr_h264_detail)
+    )
+    direct_sel = jellyfin_service.select_playback_url(
+        item_id="street-fighter",
+        source_url="",
+        server_url="http://10.55.55.2:8096",
+        api_key="session-tok",
+        settings={"jellyfin_playback_mode": "auto"},
+    )
+    assert direct_sel["mode"] == "direct"
+    assert direct_sel["reason"] == "direct_ok"
+    assert "/Videos/street-fighter/stream?" in direct_sel["url"]
+    assert "static=true" in direct_sel["url"]
+
+    # 1080p HEVC on Pi 4 still transcodes via codec_requires_transcode.
+    hevc_detail = {**sdr_h264_detail, "video_codec": "hevc", "video_height": 1080}
+    monkeypatch.setattr(
+        jellyfin_receiver, "get_item_detail", lambda _iid, **_kw: dict(hevc_detail)
+    )
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "resolve_playback_url",
+        lambda _iid, **_kw: {
+            "url": "http://10.55.55.2:8096/Videos/hevc-1/master.m3u8?ApiKey=session-tok&PlaySessionId=ps-1",
+            "method": "transcode",
+            "media_source_id": "hevc-1",
+            "play_session_id": "ps-1",
+        },
+    )
+    hevc_sel = jellyfin_service.select_playback_url(
+        item_id="hevc-1",
+        source_url="",
+        server_url="http://10.55.55.2:8096",
+        api_key="session-tok",
+        settings={"jellyfin_playback_mode": "auto"},
+    )
+    assert hevc_sel["mode"] == "transcode"
+    assert hevc_sel["reason"] == "software_decode_high_cost"
+    assert hevc_sel["play_session_id"] == "ps-1"
+
+    # Empty detail lookup still falls back to compatibility transcode.
+    monkeypatch.setattr(jellyfin_receiver, "get_item_detail", lambda _iid, **_kw: {})
+    monkeypatch.setattr(jellyfin_receiver, "resolve_playback_url", lambda _iid, **_kw: {})
+    monkeypatch.setattr(
+        jellyfin_receiver, "status", lambda: {"device_id": "relaytv-pi4-dev"}
+    )
+    fallback_sel = jellyfin_service.select_playback_url(
+        item_id="unknown-1",
+        source_url="",
+        server_url="http://10.55.55.2:8096",
+        api_key="session-tok",
+        settings={"jellyfin_playback_mode": "auto"},
+    )
+    assert fallback_sel["mode"] == "transcode"
+    assert fallback_sel["reason"] == "auto_no_detail"
+    assert fallback_sel["method"] == "fallback_master"
+    assert "ApiKey=session-tok" in fallback_sel["url"]
+    assert "api_key=" not in fallback_sel["url"]
+    assert "DeviceId=relaytv-pi4-dev" in fallback_sel["url"]
+
+
+def test_jellyfin_playback_info_sends_device_profile_and_authenticates_hls_apikey(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import parse_qsl
+
+    from relaytv_app import public_media, state as app_state, video_profile
+    from relaytv_app.integrations import jellyfin_receiver, jellyfin_service
+
+    monkeypatch.setattr(url_boundary, "is_allowed_outbound_http_url", lambda _u: True)
+    playback_bodies: list[dict[str, object]] = []
+    hls_queries: list[dict[str, str]] = []
+
+    class _StrictJellyfinHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            body = json.loads(raw)
+            if "/PlaybackInfo" in self.path:
+                playback_bodies.append(body)
+                dp = body.get("DeviceProfile") if isinstance(body, dict) else None
+                tc_profiles = (
+                    dp.get("TranscodingProfiles")
+                    if isinstance(dp, dict) and isinstance(dp.get("TranscodingProfiles"), list)
+                    else []
+                )
+                has_hls_h264 = any(
+                    isinstance(p, dict)
+                    and p.get("Protocol") == "hls"
+                    and "h264" in str(p.get("VideoCodec") or "")
+                    for p in tc_profiles
+                )
+                # Authentic Jellyfin StreamBuilder behavior: without DeviceProfile
+                # TranscodingProfiles, TranscodingUrl is null.
+                transcode_url = (
+                    "/Videos/item-tc/master.m3u8?MediaSourceId=ms-tc&PlaySessionId=ps-live-1"
+                    if has_hls_h264 and not body.get("EnableDirectPlay")
+                    else None
+                )
+                resp_payload = json.dumps(
+                    {
+                        "PlaySessionId": "ps-live-1",
+                        "MediaSources": [
+                            {
+                                "Id": "ms-tc",
+                                "SupportsTranscoding": True,
+                                "TranscodingUrl": transcode_url,
+                                "DirectStreamUrl": None,
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp_payload)))
+                self.end_headers()
+                self.wfile.write(resp_payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            q = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            hls_queries.append(q)
+            # Authentic Jellyfin 10.9+ DynamicHlsController behavior: PascalCase
+            # ApiKey succeeds, lowercase api_key alone returns 401.
+            if q.get("ApiKey") != "user-session-tok":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            playlist = b"#EXTM3U\nmain.m3u8?ApiKey=user-session-tok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(playlist)))
+            self.end_headers()
+            self.wfile.write(playlist)
+
+    srv, thread = _start_http_server(_StrictJellyfinHandler)
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}"
+        monkeypatch.setattr(
+            jellyfin_receiver,
+            "_catalog_base_token_user",
+            lambda: (base, "user-session-tok", "21fe4ebb571840af92e9862a8c432a34"),
+        )
+        monkeypatch.setattr(
+            jellyfin_receiver,
+            "_build_emby_headers",
+            lambda token="": {"X-Emby-Token": token},
+        )
+
+        # 1) Primary Jellyfin resolve_playback_url sends DeviceProfile and injects ApiKey.
+        resolved_primary = jellyfin_receiver.resolve_playback_url(
+            "item-tc",
+            prefer_transcode=True,
+            media_source_id="ms-tc",
+            max_height=1080,
+            max_streaming_bitrate=18_000_000,
+        )
+        assert resolved_primary["method"] == "transcode"
+        assert resolved_primary["play_session_id"] == "ps-live-1"
+        assert "ApiKey=user-session-tok" in str(resolved_primary["url"])
+        with httpx.Client() as http_client:
+            r_primary = http_client.get(str(resolved_primary["url"]))
+            assert r_primary.status_code == 200
+
+        # 2) Custom Jellyfin _resolve_custom_jf_playback_url sends DeviceProfile and injects ApiKey.
+        monkeypatch.setattr(
+            video_profile,
+            "get_profile",
+            lambda: {"decode_profile": "arm_safe", "pi_generation": 4, "av1_allowed": False},
+        )
+        monkeypatch.setattr(
+            browse_service,
+            "_open_custom_jf_request",
+            lambda req, timeout=5.0: url_boundary.safe_http_opener(allow_private=True).open(
+                req, timeout=timeout
+            ),
+        )
+        custom_srv = {
+            "id": "srv_custom",
+            "type": "jellyfin",
+            "enabled": True,
+            "server_url": base,
+            "api_key": "user-session-tok",
+            "user_id": "21fe4ebb571840af92e9862a8c432a34",
+        }
+        resolved_custom = browse_service._resolve_custom_jf_playback_url(
+            custom_srv,
+            "item-tc",
+            detail={"video_codec": "av1", "video_height": 1080, "video_bit_depth": 8},
+            media_source_id="ms-tc",
+            settings={"jellyfin_playback_mode": "auto"},
+        )
+        assert resolved_custom["mode"] == "transcode"
+        assert resolved_custom["play_session_id"] == "ps-live-1"
+        assert "ApiKey=user-session-tok" in resolved_custom["url"]
+        with httpx.Client() as http_client:
+            r_custom = http_client.get(resolved_custom["url"])
+            assert r_custom.status_code == 200
+
+        assert len(playback_bodies) == 2
+        # Custom Jellyfin empty detail also falls back to auto_no_detail transcode.
+        resolved_custom_nodetail = browse_service._resolve_custom_jf_playback_url(
+            custom_srv,
+            "item-tc",
+            detail={},
+            settings={"jellyfin_playback_mode": "auto"},
+        )
+        assert resolved_custom_nodetail["mode"] == "transcode"
+        assert resolved_custom_nodetail["reason"] == "auto_no_detail"
+
+        # 3) normalize_source_url promotes same-origin m3u8 api_key -> ApiKey, never touches foreign URLs.
+        promoted = jellyfin_service.normalize_source_url(
+            f"{base}/Videos/item-tc/master.m3u8?MediaSourceId=ms-tc&api_key=user-session-tok",
+            server_url=base,
+            api_key="user-session-tok",
+        )
+        assert "ApiKey=user-session-tok" in promoted
+        assert "api_key=" not in promoted
+        foreign = "http://other.example:8096/Videos/item-tc/master.m3u8?api_key=foreign-tok"
+        assert (
+            jellyfin_service.normalize_source_url(
+                foreign, server_url=base, api_key="user-session-tok"
+            )
+            == foreign
+        )
+
+        # 4) Sensitive query redaction strips PascalCase ApiKey across state & public_media.
+        assert (
+            app_state._sanitize_thumb_ref(
+                "http://jf.example/Items/1/Images/Primary?ApiKey=user-session-tok&tag=t1"
+            )
+            == "http://jf.example/Items/1/Images/Primary?tag=t1"
+        )
+        redacted = public_media.public_media_item(
+            {"url": f"{base}/Videos/item-tc/master.m3u8?ApiKey=user-session-tok&MediaSourceId=ms-tc"}
+        )
+        assert "user-session-tok" not in str(redacted)
+    finally:
+        _stop_http_server(srv, thread)

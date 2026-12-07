@@ -470,7 +470,7 @@ def _sanitize_thumb_for_persist(item: dict):
 
 
 _SENSITIVE_THUMB_QUERY_KEYS = frozenset(
-    {"api_key", "x-emby-token", "x-mediabrowser-token", "x-plex-token"}
+    {"api_key", "apikey", "x-emby-token", "x-mediabrowser-token", "x-plex-token"}
 )
 
 
