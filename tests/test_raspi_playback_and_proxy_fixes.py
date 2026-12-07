@@ -1145,3 +1145,67 @@ def test_jellyfin_playback_info_sends_device_profile_and_authenticates_hls_apike
         assert "user-session-tok" not in str(redacted)
     finally:
         _stop_http_server(srv, thread)
+
+
+# ---------------------------------------------------------------------------
+# 5. Empty or non-Netscape cookies.txt resilience for peer handoffs / yt-dlp
+# ---------------------------------------------------------------------------
+
+
+def test_empty_or_invalid_cookies_file_does_not_break_non_youtube_resolve_or_settings_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from relaytv_app import resolver, settings_registry
+
+    empty_cookies = tmp_path / "cookies.txt"
+    empty_cookies.write_bytes(b"")
+    monkeypatch.setenv("YTDLP_COOKIES", str(empty_cookies))
+    monkeypatch.setattr("relaytv_app.state.get_settings", lambda: {})
+
+    # 1) 0-byte cookies.txt is omitted from base args and reported unconfigured in /settings.
+    base_args = resolver.build_ytdlp_base_args()
+    assert "--cookies" not in base_args
+    client_view = settings_registry.redact_settings_for_client(
+        {"youtube_cookies_path": str(empty_cookies)}
+    )
+    assert client_view["youtube_cookies_configured"] is False
+
+    # 2) Non-empty malformed cookies.txt retries once without --cookies on non-YouTube providers
+    #    (such as BitChute peer handoffs) instead of failing with HTTP 400.
+    bad_cookies = tmp_path / "bad-cookies.txt"
+    bad_cookies.write_text('{"not": "netscape"}\n', encoding="utf-8")
+    monkeypatch.setenv("YTDLP_COOKIES", str(bad_cookies))
+    invocations: list[list[str]] = []
+
+    def _fake_run(cmd, check=False, timeout=None):
+        invocations.append(list(cmd))
+        if "--cookies" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                "",
+                f"ERROR: '{bad_cookies}' does not look like a Netscape format cookies file\n",
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            "https://seed123.bitchute.com/video.mp4\n",
+            "",
+        )
+
+    monkeypatch.setattr(resolver, "run", _fake_run)
+    proc, used_args, _challenged = resolver._run_ytdlp_provider_command(
+        "https://www.bitchute.com/video/PK4pxM8wfzbM/",
+        resolver.build_ytdlp_base_args(),
+        ["-g"],
+        timeout=10,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == "https://seed123.bitchute.com/video.mp4"
+    assert len(invocations) == 2
+    assert "--cookies" in invocations[0]
+    assert "--cookies" not in invocations[1]
+    assert "--cookies" not in used_args

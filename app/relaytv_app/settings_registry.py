@@ -15,7 +15,6 @@ pinned by ``tests/test_env_inventory.py``.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -25,6 +24,7 @@ from . import i18n, url_boundary, ytdlp_format_policy
 from .config import (
     RuntimeConfig,
     SettingsSnapshot,
+    has_usable_cookies_file,
     is_allowed_youtube_cookies_path,
     normalize_drm_connector,
     normalize_drm_mode,
@@ -759,7 +759,7 @@ def redact_settings_for_client(raw: Mapping[str, object] | None) -> dict[str, ob
             continue
         raw_val = str(out.get(spec.key) or "").strip()
         if spec.key == "youtube_cookies_path":
-            configured = bool(raw_val) and os.path.exists(raw_val)
+            configured = bool(raw_val) and has_usable_cookies_file(raw_val)
         else:
             configured = bool(raw_val)
         out[spec.key] = ""
