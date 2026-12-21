@@ -442,3 +442,69 @@ def test_padded_m3u_attributes_preserve_group_filtering(iptv_tmp, quote):
     assert catalog["total"] == 1
     assert catalog["groups"] == ["News"]
     assert catalog["items"][0]["tvg_id"] == "news.example"
+
+
+def test_iptv_store_closes_connections_enables_wal_and_precreates_0600(tmp_path, monkeypatch):
+    import os
+    import sqlite3
+    import stat
+
+    from relaytv_app.integrations.iptv_store import CatalogPublishRetired, IptvStore
+
+    db_path = tmp_path / "iptv.sqlite3"
+    tracked: list[sqlite3.Connection] = []
+    preexisting_mode_on_first_connect: list[int | None] = []
+    real_connect = sqlite3.connect
+
+    def _tracking_connect(path, *args, **kwargs):
+        if str(path) == str(db_path) and not preexisting_mode_on_first_connect:
+            preexisting_mode_on_first_connect.append(
+                stat.S_IMODE(os.stat(db_path).st_mode) if db_path.exists() else None
+            )
+        conn = real_connect(path, *args, **kwargs)
+        tracked.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", _tracking_connect)
+
+    store = IptvStore(str(db_path))
+    assert preexisting_mode_on_first_connect == [0o600]
+    assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+
+    src = store.create_source(source_id="s1", name="Test", kind="upload", content="#EXTM3U\n")
+    assert src["id"] == "s1"
+    assert len(store.list_sources()) == 1
+    assert store.get_source("s1") is not None
+    store.update_source("s1", {"name": "Renamed"})
+    store.replace_catalog(
+        "s1",
+        [
+            {
+                "channel_id": "c1",
+                "identity_key": "k1",
+                "name": "One",
+                "stream_url": "https://stream.example/1.m3u8",
+                "upstream_index": 0,
+            }
+        ],
+    )
+    assert store.query_channels(source_id="s1")["total"] == 1
+    assert store.get_channel("s1", "c1") is not None
+    store.update_channel("s1", "c1", {"favorite": True})
+
+    # Verify exception/rollback path also closes its connection.
+    with pytest.raises(CatalogPublishRetired):
+        store.replace_catalog("s1", [], publish_guard=lambda: False)
+
+    assert len(tracked) >= 9
+    for conn in tracked:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+
+    # Verify WAL journal mode is persisted on the database.
+    check_conn = real_connect(str(db_path))
+    try:
+        journal_mode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    finally:
+        check_conn.close()
+    assert journal_mode == "wal"

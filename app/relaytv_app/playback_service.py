@@ -1517,6 +1517,7 @@ def reconcile_status_session(
             paused = live_sess == "paused"
         return live_sess, now_playing, playing, paused
 
+    should_persist = False
     try:
         live_sess = getattr(state, "SESSION_STATE", sess)
         live_now = state.NOW_PLAYING
@@ -1560,14 +1561,12 @@ def reconcile_status_session(
 
         if playing:
             sess = "paused" if paused else "playing"
-            state.set_session_state(sess)
         elif sess not in ("closed",):
             if bool(getattr(player, "startup_session_restore_pending", lambda: False)()):
                 paused = sess == "paused"
             elif sess == "paused" and isinstance(state.NOW_PLAYING, dict):
                 playing = True
                 paused = True
-                state.set_session_state("paused")
             elif (
                 sess == "playing"
                 and isinstance(state.NOW_PLAYING, dict)
@@ -1597,10 +1596,13 @@ def reconcile_status_session(
                     native_active = False
                 if native_active and isinstance(state.NOW_PLAYING, dict):
                     sess = "playing"
-                    state.set_session_state(sess)
                 else:
                     sess = "idle"
-                    state.set_session_state(sess)
+
+        session_patch: dict[str, object] = {}
+        if sess != live_sess:
+            session_patch["session_state"] = sess
+
         now_playing = state.NOW_PLAYING
         if (
             (not playing)
@@ -1609,11 +1611,20 @@ def reconcile_status_session(
             and bool(now_playing.get("closed"))
         ):
             now_playing = None
+            session_patch["now_playing"] = None
+
+        if session_patch:
             try:
-                state.set_now_playing(None)
+                state.update_session(**session_patch, persist=False)
+                should_persist = True
             except Exception:
                 pass
-        return sess, now_playing, playing, paused
     finally:
         if mpv_lock is not None:
             mpv_lock.release()
+    if should_persist:
+        try:
+            state.persist_session()
+        except Exception:
+            pass
+    return sess, now_playing, playing, paused

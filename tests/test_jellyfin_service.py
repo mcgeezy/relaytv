@@ -1730,3 +1730,14 @@ def test_startup_metadata_fetch_preserves_in_place_track_switch(monkeypatch, tra
     assert state.NOW_PLAYING[f"jellyfin_{track}_stream_index"] == str(requested_index)
     assert ("aid", 1) in writes_at_fetch
     assert ("sid", "no") in writes_at_fetch
+
+
+def test_register_backoff_sec_clamps_exponent_for_long_outage(monkeypatch) -> None:
+    monkeypatch.setenv("RELAYTV_JELLYFIN_REGISTER_RETRY_BASE_SEC", "3")
+    monkeypatch.setenv("RELAYTV_JELLYFIN_REGISTER_RETRY_MAX_SEC", "60")
+
+    assert jellyfin_receiver._register_backoff_sec(1) == 3.0
+    assert jellyfin_receiver._register_backoff_sec(2) == 6.0
+    assert jellyfin_receiver._register_backoff_sec(6) == 60.0
+    assert jellyfin_receiver._register_backoff_sec(1025) == 60.0
+    assert jellyfin_receiver._register_backoff_sec(2000) == 60.0

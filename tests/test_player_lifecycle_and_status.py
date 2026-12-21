@@ -767,7 +767,8 @@ def test_status_preserves_paused_session_during_runtime_dropout(
     assert payload["state"] == "paused"
     assert payload["playing"] is True
     assert payload["paused"] is True
-    assert session_sets == ["paused"]
+    assert session_sets == []
+    assert routes.state.SESSION_STATE == "paused"
 
 
 def test_status_preserves_playing_session_during_runtime_dropout(

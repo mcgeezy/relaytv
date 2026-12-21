@@ -12,7 +12,8 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -33,17 +34,43 @@ class IptvStore:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 15000")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 15000")
+        except BaseException:
+            conn.close()
+            raise
         return conn
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
 
     def _initialize(self) -> None:
         with self._lock:
             parent = Path(self.path).parent
             parent.mkdir(parents=True, exist_ok=True)
-            conn = self._connect()
-            try:
+            if self.path != ":memory:" and not self.path.startswith("file:"):
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+                    os.close(fd)
+                except OSError:
+                    pass
+            with self._transaction() as conn:
+                conn.execute("PRAGMA journal_mode = WAL")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS iptv_schema (
@@ -123,9 +150,6 @@ class IptvStore:
                     conn.execute("INSERT INTO iptv_schema(version) VALUES (?)", (SCHEMA_VERSION,))
                 elif int(row["version"]) != SCHEMA_VERSION:
                     raise RuntimeError(f"unsupported IPTV schema version {row['version']}")
-                conn.commit()
-            finally:
-                conn.close()
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
@@ -170,7 +194,7 @@ class IptvStore:
         refresh_interval_sec: int = 21600,
     ) -> dict[str, object]:
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO iptv_sources(
@@ -197,7 +221,7 @@ class IptvStore:
     def list_sources(self) -> list[dict[str, object]]:
         # Omit the potentially large pasted `content` column; status polling and
         # every SSE client recompute this, and _source_public discards content.
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 "SELECT id, name, kind, location, preset_id, enabled, "
                 "refresh_interval_sec, created_at, updated_at, last_attempt_at, "
@@ -207,7 +231,7 @@ class IptvStore:
         return [self._source_public(row) for row in rows]
 
     def get_source(self, source_id: str, *, redacted: bool = False) -> dict[str, object] | None:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
         if row is None:
             return None
@@ -230,7 +254,7 @@ class IptvStore:
         fields["updated_at"] = time.time()
         assignments = ", ".join(f"{key} = ?" for key in fields)
         values = list(fields.values()) + [source_id]
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             cur = conn.execute(
                 f"UPDATE iptv_sources SET {assignments} WHERE id = ?",  # noqa: S608
                 values,
@@ -242,7 +266,7 @@ class IptvStore:
         return self._source_public(row)
 
     def delete_source(self, source_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             cur = conn.execute("DELETE FROM iptv_sources WHERE id = ?", (source_id,))
             return cur.rowcount > 0
 
@@ -252,7 +276,7 @@ class IptvStore:
         *,
         publish_guard: Callable[[], bool] | None = None,
     ) -> None:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             # The caller's first ownership check happens before it can wait on
             # this store lock. Re-check at the actual publication boundary so
             # a worker retired during that wait cannot advance the schedule or
@@ -265,7 +289,7 @@ class IptvStore:
             )
 
     def mark_refresh_error(self, source_id: str, error: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             conn.execute(
                 "UPDATE iptv_sources SET last_error = ?, updated_at = ? WHERE id = ?",
                 (str(error or "")[:1000], time.time(), source_id),
@@ -285,7 +309,7 @@ class IptvStore:
                 raise CatalogPublishRetired(source_id)
 
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             _require_publishable()
             conn.execute("BEGIN IMMEDIATE")
             before = conn.execute(
@@ -441,7 +465,7 @@ class IptvStore:
             "playlist": "c.source_id, c.upstream_index, c.channel_id",
             "manual": "c.source_id, c.manual_rank, c.channel_id",
         }.get(sort, "c.source_id, c.manual_rank, c.channel_id")
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             total_row = conn.execute(
                 f"SELECT COUNT(*) AS n FROM iptv_channels c{where}",  # noqa: S608
                 args,
@@ -480,7 +504,7 @@ class IptvStore:
     def get_channel(
         self, source_id: str, channel_id: str, *, redacted: bool = False
     ) -> dict[str, object] | None:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM iptv_channels WHERE source_id = ? AND channel_id = ?",
                 (source_id, channel_id),
@@ -502,7 +526,7 @@ class IptvStore:
         if not fields:
             return self.get_channel(source_id, channel_id, redacted=True)
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             cur = conn.execute(
                 f"UPDATE iptv_channels SET {assignments} WHERE source_id = ? AND channel_id = ?",  # noqa: S608
                 [*fields.values(), source_id, channel_id],
@@ -517,7 +541,7 @@ class IptvStore:
         return self._channel_public(row)
 
     def set_group_hidden(self, source_id: str, group: str, hidden: bool) -> int:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             cur = conn.execute(
                 "UPDATE iptv_channels SET hidden = ? WHERE source_id = ? AND group_title = ?",
                 (1 if hidden else 0, source_id, group),
@@ -526,7 +550,7 @@ class IptvStore:
 
     def channels_due_for_check(self, *, before: float, limit: int) -> list[dict[str, object]]:
         """Return internal favorite channels due for a bounded availability check."""
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 """
                 SELECT c.* FROM iptv_channels c
@@ -544,7 +568,7 @@ class IptvStore:
 
     def channel_identities(self, source_id: str) -> list[dict[str, object]]:
         """Existing identity rows for a source, for identity reconciliation."""
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 "SELECT identity_key, tvg_name, name, group_title "
                 "FROM iptv_channels WHERE source_id = ?",
@@ -559,7 +583,7 @@ class IptvStore:
         if source_id:
             clauses.append("source_id = ?")
             args.append(source_id)
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             cur = conn.execute(
                 f"DELETE FROM iptv_channels WHERE {' AND '.join(clauses)}",  # noqa: S608
                 args,
@@ -590,7 +614,7 @@ class IptvStore:
         before_channel_id: str = "",
         after_channel_id: str = "",
     ) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             rows = conn.execute(
                 """
                 SELECT channel_id FROM iptv_channels
@@ -640,7 +664,7 @@ class IptvStore:
                 raise CatalogPublishRetired(source_id)
 
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._transaction() as conn:
             _require_publishable()
             row = conn.execute(
                 """

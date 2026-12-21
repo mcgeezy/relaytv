@@ -3969,8 +3969,7 @@ def start_mpv(
       - RELAYTV_VIDEO_MODE=x11: force X11 mode.
       - RELAYTV_VIDEO_MODE=drm: force DRM/KMS mode.
     """
-    global MPV_PROC, _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES
-    _ACTIVE_HTTP_HEADERS = dict(http_headers or {})
+    global MPV_PROC, _ACTIVE_YTDL_OVERRIDES
     stream_url = youtube_stream.proxy_url(stream_url)
     audio_url = youtube_stream.proxy_url(audio_url)
     process_start_option_active = _normalize_start_pos(start_pos) is not None
@@ -3991,7 +3990,8 @@ def start_mpv(
     _reset_mpv_up_next_state()
 
     def _record_startup_ytdl_overrides() -> None:
-        global _ACTIVE_YTDL_OVERRIDES
+        global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES
+        _ACTIVE_HTTP_HEADERS = dict(http_headers or {})
         if ytdl_format_override is not None or ytdl_raw_options_override is not None:
             _ACTIVE_YTDL_OVERRIDES = {
                 "ytdl-format": str(ytdl_format_override or "").strip(),

@@ -1121,15 +1121,23 @@ def update_session(
     """
     global SESSION_STATE, SESSION_PAUSE_REASON, SESSION_POSITION, NOW_PLAYING
     with SESSION_LOCK:
-        if session_state is not _SESSION_UNSET:
+        changed = False
+        if session_state is not _SESSION_UNSET and session_state != SESSION_STATE:
             SESSION_STATE = session_state
-        if pause_reason is not _SESSION_UNSET:
+            changed = True
+        if pause_reason is not _SESSION_UNSET and pause_reason != SESSION_PAUSE_REASON:
             SESSION_PAUSE_REASON = pause_reason
-        if session_position is not _SESSION_UNSET:
+            changed = True
+        if session_position is not _SESSION_UNSET and session_position != SESSION_POSITION:
             SESSION_POSITION = session_position
+            changed = True
         if now_playing is not _SESSION_UNSET:
-            NOW_PLAYING = now_playing
-        if not persist:
+            if (isinstance(now_playing, dict) and now_playing is NOW_PLAYING) or (
+                now_playing != NOW_PLAYING
+            ):
+                NOW_PLAYING = now_playing
+                changed = True
+        if not persist or not changed:
             return True
         version = _SESSION_PUBLISHER.reserve()
         payload = _session_payload()
@@ -1646,8 +1654,14 @@ def _default_settings() -> dict:
     }
 
 
+_SETTINGS_INFLIGHT = 0
+_SETTINGS_MUTATION_VERSION = 0
+_SETTINGS_COMMITTED_VERSION = 0
+_SETTINGS_BASE_SNAPSHOT: dict | None = None
+
+
 def load_settings() -> None:
-    global SETTINGS
+    global SETTINGS, _SETTINGS_BASE_SNAPSHOT
     path = _state_path(SETTINGS_STATE_FILE)
     defaults = _default_settings()
     decoded = _load_store_envelope("settings", path)
@@ -1670,6 +1684,7 @@ def load_settings() -> None:
     defaults.update(normalized)
     with SETTINGS_LOCK:
         SETTINGS = defaults
+        _SETTINGS_BASE_SNAPSHOT = dict(defaults) if _SETTINGS_INFLIGHT > 0 else None
 
 
 def persist_settings() -> bool:
@@ -1686,22 +1701,65 @@ def get_settings() -> dict:
 
 def update_settings(patch: dict) -> dict:
     """Update settings with patch dict, persist, return updated."""
+    global _SETTINGS_INFLIGHT, _SETTINGS_MUTATION_VERSION
+    global _SETTINGS_COMMITTED_VERSION, _SETTINGS_BASE_SNAPSHOT
     clean = _normalize_settings_values(
         {k: v for k, v in (patch or {}).items() if k in _ALLOWED_SETTING_KEYS},
         ytdlp_format_normalizer=_normalize_ytdlp_format,
         volume_default=100.0,
     )
     with SETTINGS_LOCK:
+        if _SETTINGS_INFLIGHT == 0:
+            _SETTINGS_BASE_SNAPSHOT = dict(SETTINGS)
+        _SETTINGS_INFLIGHT += 1
         SETTINGS.update(clean)
         version = _SETTINGS_PUBLISHER.reserve()
+        _SETTINGS_MUTATION_VERSION = version
         payload = dict(SETTINGS)
         envelope = wrap_settings_envelope(payload)
-    published = _SETTINGS_PUBLISHER.publish(version, envelope)
-    if not published and not _SETTINGS_PUBLISHER.superseded(version):
+
+    def _rollback_if_latest() -> None:
+        global _SETTINGS_INFLIGHT, _SETTINGS_MUTATION_VERSION, _SETTINGS_BASE_SNAPSHOT
+        with SETTINGS_LOCK:
+            if _SETTINGS_MUTATION_VERSION == version and _SETTINGS_BASE_SNAPSHOT is not None:
+                SETTINGS.clear()
+                SETTINGS.update(_SETTINGS_BASE_SNAPSHOT)
+                _SETTINGS_MUTATION_VERSION = _SETTINGS_COMMITTED_VERSION
+            _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
+            if _SETTINGS_INFLIGHT == 0:
+                _SETTINGS_BASE_SNAPSHOT = None
+
+    try:
+        published = _SETTINGS_PUBLISHER.publish(version, envelope)
+    except BaseException:
+        _rollback_if_latest()
+        raise
+
+    if published:
+        with SETTINGS_LOCK:
+            if version > _SETTINGS_COMMITTED_VERSION:
+                _SETTINGS_COMMITTED_VERSION = version
+                _SETTINGS_BASE_SNAPSHOT = dict(payload)
+                if version > _SETTINGS_MUTATION_VERSION:
+                    SETTINGS.clear()
+                    SETTINGS.update(payload)
+                    _SETTINGS_MUTATION_VERSION = version
+            _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
+            if _SETTINGS_INFLIGHT == 0:
+                _SETTINGS_BASE_SNAPSHOT = None
+        return payload
+
+    if not _SETTINGS_PUBLISHER.superseded(version):
+        _rollback_if_latest()
         raise RuntimeError("settings persistence failed")
+
+    with SETTINGS_LOCK:
+        _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
+        if _SETTINGS_INFLIGHT == 0:
+            _SETTINGS_BASE_SNAPSHOT = None
     # A newer concurrent update may have superseded this response as well as
     # its disk write. Return the state that actually owns memory and disk.
-    return get_settings() if not published else payload
+    return get_settings()
 
 
 def _load_runtime_state() -> None:
