@@ -20,7 +20,7 @@ from typing import Any, Callable
 from .config import env_int, has_usable_cookies_file, runtime_config
 import platform
 import threading
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import HTTPException
 
@@ -1712,7 +1712,7 @@ def resolve_streams_invidious(youtube_url: str, base: str | None = None):
     if not vid:
         raise HTTPException(status_code=400, detail="Could not extract YouTube video id")
 
-    api_url = f"{resolved_base}/api/v1/videos/{vid}?{urlencode({'local': 'true'})}"
+    api_url = f"{resolved_base}/api/v1/videos/{quote(vid, safe='')}?{urlencode({'local': 'true'})}"
     _check_cancelled()
     try:
         with url_boundary.safe_urlopen(api_url, timeout=15) as r:
@@ -1945,8 +1945,18 @@ def resolve_streams(url: str):
                             _RESOLVE_INFLIGHT.pop(key, None)
                     _entry.done.set()
 
-            worker = threading.Thread(target=_worker, name="relaytv-resolve", daemon=True)
-            worker.start()
+            try:
+                worker = threading.Thread(target=_worker, name="relaytv-resolve", daemon=True)
+                worker.start()
+            except BaseException as exc:
+                # No worker will ever retire this entry: without this, every
+                # later caller would join it and wait forever.
+                with _RESOLVE_INFLIGHT_LOCK:
+                    if _RESOLVE_INFLIGHT.get(key) is entry:
+                        _RESOLVE_INFLIGHT.pop(key, None)
+                entry.error = exc
+                entry.done.set()
+                raise
 
         try:
             while True:
@@ -1995,7 +2005,7 @@ def title_from_invidious(youtube_url: str, base: str | None = None) -> str | Non
     vid = youtube_id_from_url(youtube_url)
     if not vid:
         return None
-    api_url = f"{base}/api/v1/videos/{vid}"
+    api_url = f"{base}/api/v1/videos/{quote(vid, safe='')}"
     try:
         with url_boundary.safe_urlopen(api_url, timeout=10) as r:
             data = _read_bounded_json(r, max_bytes=_MAX_INVIDIOUS_JSON_BYTES)
@@ -2005,17 +2015,21 @@ def title_from_invidious(youtube_url: str, base: str | None = None) -> str | Non
         return None
 
 
+_MAX_TITLE_STDOUT_BYTES = 64 * 1024
+
+
 def title_from_ytdlp(url: str) -> str | None:
     """
     Fast title lookup using yt-dlp metadata (no download).
     """
     u = normalize_shared_url(url)
-    p, _selected_args, _challenged = _run_ytdlp_provider_command(
-        u,
-        build_ytdlp_base_args(),
-        ["--no-check-formats", "--print", "%(title)s"],
-        timeout=20,
-    )
+    with resolve_cancel_scope(max_stdout_bytes=_MAX_TITLE_STDOUT_BYTES):
+        p, _selected_args, _challenged = _run_ytdlp_provider_command(
+            u,
+            build_ytdlp_base_args(),
+            ["--no-check-formats", "--print", "%(title)s"],
+            timeout=20,
+        )
     if p.returncode != 0:
         return None
     t = (p.stdout or "").strip()
@@ -2055,9 +2069,18 @@ _YTDLP_INFO_CACHE: "OrderedDict[str, tuple[float, dict]]" = OrderedDict()
 _YTDLP_INFO_TTL_SEC = env_int("YTDLP_INFO_TTL_SEC", 21600, minimum=0)
 _YTDLP_INFO_CACHE_MAX = env_int("YTDLP_INFO_CACHE_MAX", 256, minimum=16)
 _YTDLP_INFO_LOCK = threading.Lock()
-# One condition per URL currently being fetched, so a second caller waits for
-# the first rather than spawning a duplicate subprocess.
-_YTDLP_INFO_INFLIGHT: dict[str, threading.Event] = {}
+class _InflightInfoLookup:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.waiters = 0
+        self.cancelling = False
+        self.result: dict | None = None
+
+
+# One entry per URL currently being fetched, so a second caller waits for the
+# first rather than spawning a duplicate subprocess. The result is handed to
+# waiters directly: re-reading the cache loses it when the TTL is 0.
+_YTDLP_INFO_INFLIGHT: dict[str, _InflightInfoLookup] = {}
 
 _YTDLP_INFO_ALLOWED_KEYS = (
     "id",
@@ -2096,7 +2119,7 @@ def _canonical_info_cache_key(url: str) -> str:
     if is_youtube_url(u):
         vid = youtube_id_from_url(u)
         if vid:
-            return f"https://www.youtube.com/watch?v={vid}"
+            return f"https://www.youtube.com/watch?v={quote(vid, safe='')}"
     return u
 
 
@@ -2192,35 +2215,42 @@ def ytdlp_info(url: str) -> dict | None:
         if cached is not None:
             return cached
         pending = _YTDLP_INFO_INFLIGHT.get(cache_key)
-        owner = pending is None
+        owner = pending is None or pending.cancelling
         if owner:
-            pending = threading.Event()
-            setattr(pending, "_waiters", 0)
+            pending = _InflightInfoLookup()
             _YTDLP_INFO_INFLIGHT[cache_key] = pending
         else:
-            setattr(pending, "_waiters", int(getattr(pending, "_waiters", 0)) + 1)
+            pending.waiters += 1
     if not owner:
         # Bounded: a hung lookup must not pin every other caller forever, while
         # callers inside a cancel scope still abort promptly on supersession.
         try:
             wait_deadline = time.monotonic() + 45.0
             while time.monotonic() < wait_deadline:
-                if pending.wait(timeout=0.05):
+                if pending.done.wait(timeout=0.05):
                     break
                 _check_cancelled()
-            return _ytdlp_info_cached(cache_key, time.time())
+            return pending.result
         finally:
             with _YTDLP_INFO_LOCK:
-                setattr(pending, "_waiters", max(0, int(getattr(pending, "_waiters", 0)) - 1))
+                pending.waiters = max(0, pending.waiters - 1)
 
     caller_cancel = _current_should_cancel()
-    waiter_count_lock = _YTDLP_INFO_LOCK
 
     def _info_owner_should_cancel() -> bool:
         if caller_cancel is None or not caller_cancel():
             return False
-        with waiter_count_lock:
-            return int(getattr(pending, "_waiters", 0)) <= 0
+        with _YTDLP_INFO_LOCK:
+            if pending.cancelling:
+                return True
+            if pending.waiters > 0:
+                return False
+            # Decided and unpublished in one critical section, so nobody can
+            # join a lookup that is about to be killed.
+            pending.cancelling = True
+            if _YTDLP_INFO_INFLIGHT.get(cache_key) is pending:
+                _YTDLP_INFO_INFLIGHT.pop(cache_key, None)
+            return True
 
     try:
         with _replace_resolve_cancel_scope(
@@ -2233,18 +2263,14 @@ def ytdlp_info(url: str) -> dict | None:
                 ["--no-check-formats", "--skip-download", "-J"],
                 timeout=20,
             )
-        if p.returncode != 0:
-            _check_cancelled()
-            return None
-        data = json.loads((p.stdout or "").strip() or "{}")
-        if not isinstance(data, dict) or not data:
-            _check_cancelled()
-            return None
-        projected = _project_ytdlp_info(data)
-        if not projected:
-            _check_cancelled()
-            return None
-        _ytdlp_info_store(cache_key, time.time(), projected)
+        projected = None
+        if p.returncode == 0:
+            data = json.loads((p.stdout or "").strip() or "{}")
+            if isinstance(data, dict) and data:
+                projected = _project_ytdlp_info(data) or None
+        if projected:
+            pending.result = projected
+            _ytdlp_info_store(cache_key, time.time(), projected)
         _check_cancelled()
         return projected
     except ResolverCancelledError:
@@ -2253,8 +2279,9 @@ def ytdlp_info(url: str) -> dict | None:
         return None
     finally:
         with _YTDLP_INFO_LOCK:
-            _YTDLP_INFO_INFLIGHT.pop(cache_key, None)
-        pending.set()
+            if _YTDLP_INFO_INFLIGHT.get(cache_key) is pending:
+                _YTDLP_INFO_INFLIGHT.pop(cache_key, None)
+        pending.done.set()
 
 
 def resolve_title(url: str) -> str:
@@ -2511,7 +2538,7 @@ def make_item(input_text: str, *, lightweight: bool = False) -> dict:
             title = title_from_invidious(u, base=invid_base)
         vid = youtube_id_from_url(u)
         if vid:
-            thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            thumb = f"https://i.ytimg.com/vi/{quote(vid, safe='')}/hqdefault.jpg"
 
         oembed = youtube_oembed_info(u)
         if isinstance(oembed, dict):

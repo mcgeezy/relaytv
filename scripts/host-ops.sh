@@ -10,6 +10,21 @@ warn_deprecated() {
   echo "WARN: $*" >&2
 }
 
+warn_deprecated_playback_flag() {
+  local flag="$1"
+  warn_deprecated "${flag} is deprecated and has no effect; configure RELAYTV_QT_RUNTIME_MODE in .env instead"
+}
+
+require_opt_arg() {
+  local cmd="$1"
+  local opt="$2"
+  local argc="$3"
+  if (( argc < 2 )); then
+    echo "${cmd}: ${opt} requires a value" >&2
+    exit 2
+  fi
+}
+
 script_name="$(basename "$0")"
 if [[ "$script_name" == "host-shell-v2-ops.sh" ]]; then
   warn_deprecated "host-shell-v2-ops.sh is deprecated; use ./scripts/host-ops.sh"
@@ -19,15 +34,15 @@ usage() {
   cat <<'EOF'
 Usage:
   ./scripts/host-ops.sh build [--no-cache]
-  ./scripts/host-ops.sh up [--build] [--no-cache] [--wayland-native|--x11-native|--headless] [--native-playback|--stable-playback]
-  ./scripts/host-ops.sh rebuild [--no-cache] [--wayland-native|--x11-native|--headless] [--native-playback|--stable-playback]
+  ./scripts/host-ops.sh up [--build] [--no-cache] [--wayland-native|--x11-native|--headless]
+  ./scripts/host-ops.sh rebuild [--no-cache] [--wayland-native|--x11-native|--headless]
   ./scripts/host-ops.sh logs [relaytv|jellyfin|both] [--since 5m] [--tail 260] [--grep REGEX]
   ./scripts/host-ops.sh status
   ./scripts/host-ops.sh native-ready [--wait SEC]
-  ./scripts/host-ops.sh acceptance [--wait SEC] [--no-up] [--wayland-native|--x11-native|--headless] [--native-playback|--stable-playback] [--skip-youtube] [--youtube-url URL] [--check-seconds 10] [--connect-secs 20]
+  ./scripts/host-ops.sh acceptance [--wait SEC] [--no-up] [--wayland-native|--x11-native|--headless] [--skip-youtube] [--youtube-url URL] [--check-seconds 10] [--connect-secs 20]
   ./scripts/host-ops.sh toast-burst [--count 10] [--duration 1.0] [--interval 1.0] [--text "Toast burst"] [--level info] [--position top-right]
-  ./scripts/host-ops.sh smoke [--no-cache] [--wayland-native|--x11-native|--headless] [--native-playback|--stable-playback]   # native-first
-  ./scripts/host-ops.sh soak [--preset short|30m|overnight] [--sec 180] [--poll 5] [--native-qt] [--wayland-native|--x11-native|--headless] [--native-playback|--stable-playback] [--capture-logs-on-pass] [--artifact-dir ./logs/relaytv-hostops-soak] [--report FILE] [--no-up]
+  ./scripts/host-ops.sh smoke [--no-cache] [--wayland-native|--x11-native|--headless]   # native-first
+  ./scripts/host-ops.sh soak [--preset short|30m|overnight] [--sec 180] [--poll 5] [--native-qt] [--wayland-native|--x11-native|--headless] [--capture-logs-on-pass] [--artifact-dir ./logs/relaytv-hostops-soak] [--report FILE] [--no-up]
 EOF
 }
 
@@ -113,6 +128,9 @@ curl_escape_config_value() {
   local val="$1"
   val="${val//\\/\\\\}"
   val="${val//\"/\\\"}"
+  # A raw newline would start a new curl config directive.
+  val="${val//$'\r'/}"
+  val="${val//$'\n'/}"
   printf '%s' "$val"
 }
 
@@ -217,13 +235,13 @@ native_qt_enable_hint() {
   relay_mode="$(read_env_value RELAYTV_MODE | tr -d '\r' | xargs || true)"
   case "$relay_mode" in
     x11)
-      printf "./scripts/install.sh --mode x11 --native-qt && ./scripts/host-ops.sh up --x11-native --native-playback"
+      printf "./scripts/install.sh --mode x11 --native-qt && ./scripts/host-ops.sh up --x11-native"
       ;;
     headless|drm)
       printf "native_qt is the only retained profile; reinstall on a wayland/x11 desktop session for visual runtime checks"
       ;;
     *)
-      printf "./scripts/install.sh --mode wayland --native-qt && ./scripts/host-ops.sh up --wayland-native --stable-playback"
+      printf "./scripts/install.sh --mode wayland --native-qt && ./scripts/host-ops.sh up --wayland-native"
       ;;
   esac
 }
@@ -340,7 +358,10 @@ run_compose_up() {
   local with_build="$1"
   local no_cache="$2"
   local mode="$3"
-  local native_playback="$4"
+  local deprecated_native_playback="${4:-}"
+  if [[ -n "$deprecated_native_playback" && "${_WARNED_DEPRECATED_PLAYBACK_FLAG:-0}" != "1" ]]; then
+    warn_deprecated "run_compose_up native_playback argument (${deprecated_native_playback}) is deprecated and has no effect; configure RELAYTV_QT_RUNTIME_MODE in .env instead"
+  fi
   local env_args=()
   local uid runtime_dir wayland_display_name display_name delegate_qpa
   uid="$(compose_target_uid)"
@@ -437,7 +458,7 @@ emit_soak_state_summary() {
   local status_src="$1"
   local runtime_src="$2"
   local prefix="${3:-soak state}"
-  /usr/bin/python3 - "$status_src" "$runtime_src" "$prefix" <<'PY_STATE'
+  python3 - "$status_src" "$runtime_src" "$prefix" <<'PY_STATE'
 import json
 import sys
 
@@ -632,7 +653,7 @@ do_native_ready() {
     for fail in "${failures[@]}"; do
       echo "  - ${fail}"
     done
-    echo "native-ready: fix hint -> ./scripts/install.sh --mode wayland --native-qt && ./scripts/host-ops.sh up --wayland-native --native-playback"
+    echo "native-ready: fix hint -> ./scripts/install.sh --mode wayland --native-qt && ./scripts/host-ops.sh up --wayland-native"
     return 1
   fi
 
@@ -897,6 +918,20 @@ do_soak() {
   local report_file="${10}"
   local soak_profile_requested="${11:-auto}"
 
+  local value
+  for value in "$soak_sec" "$soak_poll"; do
+    if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+      echo "soak: --sec and --poll must be positive integers (got '${value}')" >&2
+      exit 2
+    fi
+  done
+
+  # Global, not local: the traps run after do_soak's locals are gone.
+  SOAK_TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${SOAK_TMP_DIR:-}"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   local started_utc ended_utc stamp output_log summary_file run_rc
   started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -976,8 +1011,8 @@ do_soak() {
     soak_iter=0
     while (( SECONDS < soak_deadline )); do
       soak_iter=$((soak_iter + 1))
-      status_tmp="$(mktemp)"
-      runtime_tmp="$(mktemp)"
+      status_tmp="$(mktemp "${SOAK_TMP_DIR}/status.XXXXXX")"
+      runtime_tmp="$(mktemp "${SOAK_TMP_DIR}/runtime.XXXXXX")"
       diag_snapshot_arg=""
 
       set +e
@@ -994,7 +1029,7 @@ do_soak() {
         return 1
       fi
 
-      if ! /usr/bin/python3 - "$status_tmp" "$runtime_tmp" "$soak_iter" <<'PY'
+      if ! python3 - "$status_tmp" "$runtime_tmp" "$soak_iter" <<'PY'
 import json
 import sys
 
@@ -1100,25 +1135,28 @@ PY
       pass_json="false"
     fi
     mkdir -p "$(dirname "$summary_file")"
-    cat >"$summary_file" <<EOF
-{
-  "started_utc": "${started_utc}",
-  "ended_utc": "${ended_utc}",
-  "mode": "${mode}",
-  "native_playback": "${native_playback}",
-  "soak_profile": "${soak_profile}",
-  "soak_sec": ${soak_sec},
-  "soak_poll_sec": ${soak_poll},
-  "full": ${run_full},
-  "jellyfin_queue": ${run_jellyfin_queue},
-  "capture_logs_on_pass": ${capture_logs_on_pass},
-  "skip_up": ${skip_up},
-  "output_log": "${output_log}",
-  "rc": ${run_rc},
-  "pass": ${pass_json},
-  "runtime_state_summary": ${soak_runtime_summary}
-}
-EOF
+    python3 - "$started_utc" "$ended_utc" "$mode" "$native_playback" "$soak_profile" \
+      "$soak_sec" "$soak_poll" "$run_full" "$run_jellyfin_queue" "$capture_logs_on_pass" \
+      "$skip_up" "$output_log" "$run_rc" "$pass_json" "$soak_runtime_summary" \
+      >"$summary_file" <<'PY_SUMMARY'
+import json
+import sys
+
+keys = (
+    "started_utc", "ended_utc", "mode", "native_playback", "soak_profile",
+    "soak_sec", "soak_poll_sec", "full", "jellyfin_queue", "capture_logs_on_pass",
+    "skip_up", "output_log", "rc", "pass", "runtime_state_summary",
+)
+out = dict(zip(keys, sys.argv[1:]))
+for key in ("soak_sec", "soak_poll_sec", "full", "jellyfin_queue", "capture_logs_on_pass", "skip_up", "rc"):
+    out[key] = int(out[key])
+out["pass"] = out["pass"] == "true"
+try:
+    out["runtime_state_summary"] = json.loads(out["runtime_state_summary"])
+except ValueError:
+    out["runtime_state_summary"] = {}
+print(json.dumps(out, indent=2))
+PY_SUMMARY
     echo "soak: summary_file=${summary_file}"
   fi
   return "$run_rc"
@@ -1152,12 +1190,15 @@ do_logs() {
   relay_container="$(resolve_service_container relaytv "$RELAY_CONTAINER_DEFAULT")"
   jellyfin_container="$(resolve_service_container jellyfin "$JELLYFIN_CONTAINER_DEFAULT")"
 
-  local cmd_relay=(docker logs "--since=${since}" "$relay_container")
-  local cmd_jelly=(docker logs "--since=${since}" "$jellyfin_container")
-  if [[ -n "$tail" ]]; then
-    cmd_relay=(docker logs "--tail=${tail}" "$relay_container")
-    cmd_jelly=(docker logs "--tail=${tail}" "$jellyfin_container")
+  local log_args=()
+  if [[ -n "$since" || -z "$tail" ]]; then
+    log_args+=("--since=${since:-5m}")
   fi
+  if [[ -n "$tail" ]]; then
+    log_args+=("--tail=${tail}")
+  fi
+  local cmd_relay=(docker logs "${log_args[@]}" "$relay_container")
+  local cmd_jelly=(docker logs "${log_args[@]}" "$jellyfin_container")
 
   run_log_cmd() {
     local label="$1"
@@ -1210,8 +1251,8 @@ main() {
           --x11-native) mode="x11-native" ;;
           --x11-compat) warn_deprecated "--x11-compat is deprecated; use --x11-native"; mode="x11-native" ;;
           --headless) mode="headless" ;;
-          --native-playback) native_playback="1" ;;
-          --stable-playback) native_playback="0" ;;
+          --native-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="1" ;;
+          --stable-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="0" ;;
           *) echo "Unknown arg for up: $1" >&2; exit 2 ;;
         esac
         shift
@@ -1227,8 +1268,8 @@ main() {
           --x11-native) mode="x11-native" ;;
           --x11-compat) warn_deprecated "--x11-compat is deprecated; use --x11-native"; mode="x11-native" ;;
           --headless) mode="headless" ;;
-          --native-playback) native_playback="1" ;;
-          --stable-playback) native_playback="0" ;;
+          --native-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="1" ;;
+          --stable-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="0" ;;
           *) echo "Unknown arg for rebuild: $1" >&2; exit 2 ;;
         esac
         shift
@@ -1237,14 +1278,17 @@ main() {
       run_compose_up 0 0 "$mode" "$native_playback"
       ;;
     logs)
-      local target="${1:-relaytv}"
-      shift || true
-      local since="5m" tail="" grep_re=""
+      local target="relaytv"
+      if [[ $# -gt 0 && "$1" != -* ]]; then
+        target="$1"
+        shift
+      fi
+      local since="" tail="" grep_re=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --since) since="${2:-5m}"; shift 2 ;;
-          --tail) tail="${2:-260}"; shift 2 ;;
-          --grep) grep_re="${2:-}"; shift 2 ;;
+          --since) require_opt_arg "logs" "$1" "$#"; since="$2"; shift 2 ;;
+          --tail) require_opt_arg "logs" "$1" "$#"; tail="$2"; shift 2 ;;
+          --grep) require_opt_arg "logs" "$1" "$#"; grep_re="$2"; shift 2 ;;
           *) echo "Unknown arg for logs: $1" >&2; exit 2 ;;
         esac
       done
@@ -1257,7 +1301,7 @@ main() {
       local wait_sec=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --wait) wait_sec="${2:-0}"; shift 2 ;;
+          --wait) require_opt_arg "native-ready" "$1" "$#"; wait_sec="$2"; shift 2 ;;
           *) echo "Unknown arg for native-ready: $1" >&2; exit 2 ;;
         esac
       done
@@ -1269,18 +1313,18 @@ main() {
       local check_seconds=10 connect_secs=20
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --wait) wait_sec="${2:-25}"; shift 2 ;;
+          --wait) require_opt_arg "acceptance" "$1" "$#"; wait_sec="$2"; shift 2 ;;
           --no-up) skip_up=1; shift ;;
           --wayland-native) mode="wayland-native"; shift ;;
           --x11-native) mode="x11-native"; shift ;;
           --x11-compat) warn_deprecated "--x11-compat is deprecated; use --x11-native"; mode="x11-native"; shift ;;
           --headless) mode="headless"; shift ;;
-          --native-playback) native_playback="1"; shift ;;
-          --stable-playback) native_playback="0"; shift ;;
+          --native-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="1"; shift ;;
+          --stable-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="0"; shift ;;
           --skip-youtube) run_youtube=0; shift ;;
-          --youtube-url) youtube_url="${2:-}"; shift 2 ;;
-          --check-seconds) check_seconds="${2:-10}"; shift 2 ;;
-          --connect-secs) connect_secs="${2:-20}"; shift 2 ;;
+          --youtube-url) require_opt_arg "acceptance" "$1" "$#"; youtube_url="$2"; shift 2 ;;
+          --check-seconds) require_opt_arg "acceptance" "$1" "$#"; check_seconds="$2"; shift 2 ;;
+          --connect-secs) require_opt_arg "acceptance" "$1" "$#"; connect_secs="$2"; shift 2 ;;
           *) echo "Unknown arg for acceptance: $1" >&2; exit 2 ;;
         esac
       done
@@ -1297,12 +1341,12 @@ main() {
       local count=10 duration=1.0 interval=1.0 text="Toast burst" level="info" position="top-right"
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --count) count="${2:-10}"; shift 2 ;;
-          --duration) duration="${2:-1.0}"; shift 2 ;;
-          --interval) interval="${2:-1.0}"; shift 2 ;;
-          --text) text="${2:-Toast burst}"; shift 2 ;;
-          --level) level="${2:-info}"; shift 2 ;;
-          --position) position="${2:-top-right}"; shift 2 ;;
+          --count) require_opt_arg "toast-burst" "$1" "$#"; count="$2"; shift 2 ;;
+          --duration) require_opt_arg "toast-burst" "$1" "$#"; duration="$2"; shift 2 ;;
+          --interval) require_opt_arg "toast-burst" "$1" "$#"; interval="$2"; shift 2 ;;
+          --text) require_opt_arg "toast-burst" "$1" "$#"; text="$2"; shift 2 ;;
+          --level) require_opt_arg "toast-burst" "$1" "$#"; level="$2"; shift 2 ;;
+          --position) require_opt_arg "toast-burst" "$1" "$#"; position="$2"; shift 2 ;;
           *) echo "Unknown arg for toast-burst: $1" >&2; exit 2 ;;
         esac
       done
@@ -1317,8 +1361,8 @@ main() {
           --x11-native) mode="x11-native" ;;
           --x11-compat) warn_deprecated "--x11-compat is deprecated; use --x11-native"; mode="x11-native" ;;
           --headless) mode="headless" ;;
-          --native-playback) native_playback="1" ;;
-          --stable-playback) native_playback="0" ;;
+          --native-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="1" ;;
+          --stable-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="0" ;;
           *) echo "Unknown arg for smoke: $1" >&2; exit 2 ;;
         esac
         shift
@@ -1334,22 +1378,22 @@ main() {
       local preset="short" sec_explicit=0 poll_explicit=0 capture_logs_explicit=0 artifact_dir="$ROOT_DIR/logs/relaytv-hostops-soak" report_file=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
-          --preset) preset="${2:-short}"; shift 2 ;;
-          --sec) soak_sec="${2:-180}"; sec_explicit=1; shift 2 ;;
-          --poll) soak_poll="${2:-5}"; poll_explicit=1; shift 2 ;;
+          --preset) require_opt_arg "soak" "$1" "$#"; preset="$2"; shift 2 ;;
+          --sec) require_opt_arg "soak" "$1" "$#"; soak_sec="$2"; sec_explicit=1; shift 2 ;;
+          --poll) require_opt_arg "soak" "$1" "$#"; soak_poll="$2"; poll_explicit=1; shift 2 ;;
           --native-qt) soak_profile="native_qt"; shift ;;
           --compat) echo "soak: --compat has been retired; use --native-qt" >&2; exit 2 ;;
           --wayland-native) mode="wayland-native"; shift ;;
           --x11-native) mode="x11-native"; shift ;;
-          --x11-compat) mode="x11-native"; shift ;;
+          --x11-compat) warn_deprecated "--x11-compat is deprecated; use --x11-native"; mode="x11-native"; shift ;;
           --headless) mode="headless"; shift ;;
-          --native-playback) native_playback="1"; shift ;;
-          --stable-playback) native_playback="0"; shift ;;
+          --native-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="1"; shift ;;
+          --stable-playback) warn_deprecated_playback_flag "$1"; _WARNED_DEPRECATED_PLAYBACK_FLAG=1; native_playback="0"; shift ;;
           --full) run_full=1; shift ;;
           --jellyfin-queue) run_jellyfin_queue=1; shift ;;
           --capture-logs-on-pass) capture_logs_on_pass=1; capture_logs_explicit=1; shift ;;
-          --artifact-dir) artifact_dir="${2:-$ROOT_DIR/logs/relaytv-hostops-soak}"; shift 2 ;;
-          --report) report_file="${2:-}"; shift 2 ;;
+          --artifact-dir) require_opt_arg "soak" "$1" "$#"; artifact_dir="$2"; shift 2 ;;
+          --report) require_opt_arg "soak" "$1" "$#"; report_file="$2"; shift 2 ;;
           --no-up) skip_up=1; shift ;;
           *) echo "Unknown arg for soak: $1" >&2; exit 2 ;;
         esac

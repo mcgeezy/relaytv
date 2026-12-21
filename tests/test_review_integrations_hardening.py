@@ -223,7 +223,7 @@ def test_get_item_metadata_never_falls_back_to_primary_token_for_cross_origin_ov
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return b'{"Name": "Public Foreign Item"}'
 
     def _fake_urlopen(req, timeout=5.0):
@@ -965,6 +965,9 @@ def test_custom_plex_versions_stream_selection_bounded_starts_with_and_safe_brow
         def request_no_content(self, method: str, path: str, *, query=None):
             put_calls.append((f"{method} {path}", dict(query or {})))
 
+    from relaytv_app.integrations import plex_service
+
+    monkeypatch.setattr(plex_service.video_profile, "get_profile", lambda: {"decode_profile": "direct"})
     monkeypatch.setattr(browse_service, "_collect_configured_servers", lambda **kw: [custom_plex_srv])
     monkeypatch.setattr(browse_service, "_custom_plex_client", lambda _srv: _FakeCustomPlexClient())
 
@@ -1224,7 +1227,7 @@ def test_jellyfin_duration_sec_audio_switch_redaction_transcode_nocache_and_ws_b
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return self._raw
 
     def _fake_pb_urlopen(req, timeout=5.0):
@@ -1248,8 +1251,8 @@ def test_jellyfin_duration_sec_audio_switch_redaction_transcode_nocache_and_ws_b
 
     monkeypatch.setattr(
         jellyfin_receiver,
-        "_catalog_base_token_user",
-        lambda: (primary_url, "tok", "uid-1"),
+        "_catalog_request_inputs",
+        lambda: (primary_url, "tok", "uid-1", jellyfin_receiver.config_generation()),
     )
     monkeypatch.setattr(jellyfin_receiver._urlrequest, "urlopen", _fake_pb_urlopen)
 

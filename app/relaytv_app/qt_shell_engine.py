@@ -542,8 +542,7 @@ class StagedMpvOptions:
             text = str(value or "").strip().lower()
             if text == "no":
                 self.sub_off = True
-            elif text in ("fuzzy", "exact", "all"):
-                self.sub_off = False
+            # Only a successful sid change can undo an explicit sid=no.
         elif key == "user-agent":
             self.user_agent = str(value or "").strip() or None
         elif key == "referrer":
@@ -889,15 +888,6 @@ class LibMpvEngine:
         if not key:
             raise RuntimeError("property name required")
         key_lower = key.lower()
-        if key_lower == "sid":
-            text = str(value or "").strip().lower()
-            self._sub_forced_off = (value is False) or (text in ("no", "0", "false"))
-        elif key_lower == "sub-auto":
-            text = str(value or "").strip().lower()
-            if text == "no":
-                self._sub_forced_off = True
-            elif text in ("fuzzy", "exact", "all"):
-                self._sub_forced_off = False
         if key_lower in ("aid", "sid", "sub-auto"):
             self._track_list_cache_ts = 0.0
 
@@ -909,8 +899,15 @@ class LibMpvEngine:
             rc = int(setter(self._handle, _as_c_str(key), _as_c_str(arg)))
             if rc < 0:
                 raise RuntimeError(f"set_property {key}={arg} failed: {self._err(rc)}")
-            return
-        self._command("set", key, arg)
+        else:
+            self._command("set", key, arg)
+        # Track the applied selection, not an attempted write. Restoring
+        # sub-auto alone leaves sid=no until the following sid write succeeds.
+        if key_lower == "sid":
+            text = str(value or "").strip().lower()
+            self._sub_forced_off = (value is False) or (text in ("no", "0", "false"))
+        elif key_lower == "sub-auto" and str(value).strip().lower() == "no":
+            self._sub_forced_off = True
 
     def _get_property_string(self, name: str) -> str | None:
         if self._lib is None or not self._handle:
@@ -1118,107 +1115,111 @@ class LibMpvEngine:
             raise RuntimeError("mpv_create returned null handle")
         self._handle = handle
 
-        arch = (machine if machine is not None else (platform.machine() or "")).strip().lower()
-        eff_back_bytes = (
-            str(
-                demuxer_max_back_bytes
-                if demuxer_max_back_bytes is not None
-                else (self._default_demuxer_max_back_bytes or "")
+        try:
+            arch = (machine if machine is not None else (platform.machine() or "")).strip().lower()
+            eff_back_bytes = (
+                str(
+                    demuxer_max_back_bytes
+                    if demuxer_max_back_bytes is not None
+                    else (self._default_demuxer_max_back_bytes or "")
+                ).strip()
+                or ("128MiB" if arch in ("aarch64", "arm64") else "256MiB")
+            )
+            eff_rtsp = str(
+                rtsp_transport if rtsp_transport is not None else self._default_rtsp_transport
             ).strip()
-            or ("128MiB" if arch in ("aarch64", "arm64") else "256MiB")
-        )
-        eff_rtsp = str(
-            rtsp_transport if rtsp_transport is not None else self._default_rtsp_transport
-        ).strip()
-        eff_log_file = (
-            str(log_file if log_file is not None else self._default_log_file).strip()
-            or "/tmp/mpv.log"
-        )
-        eff_arm_fast = (
-            bool(arm_fast_profile)
-            if arm_fast_profile is not None
-            else bool(self._default_arm_fast_profile)
-        )
-        eff_extra = list(self._default_extra_args if extra_args is None else extra_args)
-        accepted_extra, dropped_extra = iter_libmpv_extra_options(
-            eff_extra,
-            protected=LIBMPV_PROTECTED_OPTIONS,
-        )
-        accepted_flags = [f"--{name}" for name, _value in accepted_extra]
-        eff_hwdec = effective_mpv_hwdec(
-            hwdec if hwdec is not None else getattr(self, "_default_hwdec", None)
-        )
+            eff_log_file = (
+                str(log_file if log_file is not None else self._default_log_file).strip()
+                or "/tmp/mpv.log"
+            )
+            eff_arm_fast = (
+                bool(arm_fast_profile)
+                if arm_fast_profile is not None
+                else bool(self._default_arm_fast_profile)
+            )
+            eff_extra = list(self._default_extra_args if extra_args is None else extra_args)
+            accepted_extra, dropped_extra = iter_libmpv_extra_options(
+                eff_extra,
+                protected=LIBMPV_PROTECTED_OPTIONS,
+            )
+            accepted_flags = [f"--{name}" for name, _value in accepted_extra]
+            eff_hwdec = effective_mpv_hwdec(
+                hwdec if hwdec is not None else getattr(self, "_default_hwdec", None)
+            )
 
-        # Ensure libmpv renders into our Qt OpenGL context, not a native window.
-        self._set_opt("vo", "libmpv")
-        self._set_opt_best_effort("gpu-api", "opengl")
-        if eff_hwdec and not has_opt(accepted_flags, "--hwdec"):
-            self._set_opt_best_effort("hwdec", eff_hwdec)
-        self._set_opt_best_effort("keep-open", "no")
-        self._set_opt_best_effort("idle", "yes")
-        self._set_opt_best_effort("osc", "no")
-        self._set_opt_best_effort("osd-level", "0")
-        self._set_opt_best_effort("osd-playing-msg", "")
-        self._set_opt_best_effort("term-playing-msg", "")
-        self._set_opt_best_effort("terminal", "no")
-        self._set_opt_best_effort("force-window", "yes")
-        self._set_opt_best_effort("demuxer-donate-buffer", "no")
-        self._set_opt_best_effort("force-seekable", "yes")
-        self._set_opt_best_effort("demuxer-seekable-cache", "yes")
-        self._set_opt_best_effort("demuxer-max-back-bytes", eff_back_bytes)
-        if eff_rtsp:
-            self._set_opt_best_effort("rtsp-transport", eff_rtsp)
+            # Ensure libmpv renders into our Qt OpenGL context, not a native window.
+            self._set_opt("vo", "libmpv")
+            self._set_opt_best_effort("gpu-api", "opengl")
+            if eff_hwdec and not has_opt(accepted_flags, "--hwdec"):
+                self._set_opt_best_effort("hwdec", eff_hwdec)
+            self._set_opt_best_effort("keep-open", "no")
+            self._set_opt_best_effort("idle", "yes")
+            self._set_opt_best_effort("osc", "no")
+            self._set_opt_best_effort("osd-level", "0")
+            self._set_opt_best_effort("osd-playing-msg", "")
+            self._set_opt_best_effort("term-playing-msg", "")
+            self._set_opt_best_effort("terminal", "no")
+            self._set_opt_best_effort("force-window", "yes")
+            self._set_opt_best_effort("demuxer-donate-buffer", "no")
+            self._set_opt_best_effort("force-seekable", "yes")
+            self._set_opt_best_effort("demuxer-seekable-cache", "yes")
+            self._set_opt_best_effort("demuxer-max-back-bytes", eff_back_bytes)
+            if eff_rtsp:
+                self._set_opt_best_effort("rtsp-transport", eff_rtsp)
 
-        truncate_mpv_log(eff_log_file)
-        ensure_private_log_file(eff_log_file)
-        self._set_opt_best_effort("log-file", eff_log_file)
-        if self.debug:
-            self._set_opt_best_effort("msg-level", "all=debug")
+            truncate_mpv_log(eff_log_file)
+            ensure_private_log_file(eff_log_file)
+            self._set_opt_best_effort("log-file", eff_log_file)
+            if self.debug:
+                self._set_opt_best_effort("msg-level", "all=debug")
 
-        if eff_arm_fast and arch in ("aarch64", "arm64"):
-            self._set_opt_best_effort("profile", "fast")
+            if eff_arm_fast and arch in ("aarch64", "arm64"):
+                self._set_opt_best_effort("profile", "fast")
 
-        if ipc_path:
-            self._set_opt_best_effort("input-ipc-server", ipc_path)
-        if audio_device:
-            self._set_opt_best_effort("audio-device", audio_device)
-        if sub_off:
-            self._set_opt_best_effort("sub-auto", "no")
-            self._set_opt_best_effort("sid", "no")
-            self._sub_forced_off = True
-        elif sub_lang:
-            self._set_opt_best_effort("sub-auto", "fuzzy")
-            self._set_opt_best_effort("slang", sub_lang)
-        if audio_lang:
-            self._set_opt_best_effort("alang", audio_lang)
-        if volume is not None:
-            self._set_opt_best_effort("volume", f"{float(volume):g}")
-        if user_agent:
-            self._set_opt_best_effort("user-agent", user_agent)
-        if referrer:
-            self._set_opt_best_effort("referrer", referrer)
-        if ytdl_enabled:
-            self._set_opt_best_effort("ytdl", "yes")
-            ypath = (ytdl_path or "").strip() or "yt-dlp"
-            self._set_opt_best_effort("script-opts", f"ytdl_hook-ytdl_path={ypath}")
-            if (ytdl_format or "").strip():
-                self._set_opt_best_effort("ytdl-format", (ytdl_format or "").strip())
-            if (ytdl_raw_options or "").strip():
-                self._set_opt_best_effort("ytdl-raw-options", (ytdl_raw_options or "").strip())
-        else:
-            self._set_opt_best_effort("ytdl", "no")
+            if ipc_path:
+                self._set_opt_best_effort("input-ipc-server", ipc_path)
+            if audio_device:
+                self._set_opt_best_effort("audio-device", audio_device)
+            if sub_off:
+                self._set_opt_best_effort("sub-auto", "no")
+                self._set_opt_best_effort("sid", "no")
+                self._sub_forced_off = True
+            elif sub_lang:
+                self._set_opt_best_effort("sub-auto", "fuzzy")
+                self._set_opt_best_effort("slang", sub_lang)
+            if audio_lang:
+                self._set_opt_best_effort("alang", audio_lang)
+            if volume is not None:
+                self._set_opt_best_effort("volume", f"{float(volume):g}")
+            if user_agent:
+                self._set_opt_best_effort("user-agent", user_agent)
+            if referrer:
+                self._set_opt_best_effort("referrer", referrer)
+            if ytdl_enabled:
+                self._set_opt_best_effort("ytdl", "yes")
+                ypath = (ytdl_path or "").strip() or "yt-dlp"
+                self._set_opt_best_effort("script-opts", f"ytdl_hook-ytdl_path={ypath}")
+                if (ytdl_format or "").strip():
+                    self._set_opt_best_effort("ytdl-format", (ytdl_format or "").strip())
+                if (ytdl_raw_options or "").strip():
+                    self._set_opt_best_effort("ytdl-raw-options", (ytdl_raw_options or "").strip())
+            else:
+                self._set_opt_best_effort("ytdl", "no")
 
-        if not has_opt(accepted_flags, "--load-scripts"):
-            self._set_opt_best_effort("load-scripts", "no")
-        if self.debug:
-            for tok in dropped_extra:
-                logger.info("libmpv ignoring extra arg %s", tok)
-        for opt_name, opt_value in accepted_extra:
-            self._set_opt_best_effort(opt_name, opt_value)
+            if not has_opt(accepted_flags, "--load-scripts"):
+                self._set_opt_best_effort("load-scripts", "no")
+            if self.debug:
+                for tok in dropped_extra:
+                    logger.info("libmpv ignoring extra arg %s", tok)
+            for opt_name, opt_value in accepted_extra:
+                self._set_opt_best_effort(opt_name, opt_value)
 
-        rc = int(self._lib.mpv_initialize(self._handle))
-        if rc < 0:
-            raise RuntimeError(f"mpv_initialize failed: {self._err(rc)}")
+            rc = int(self._lib.mpv_initialize(self._handle))
+            if rc < 0:
+                raise RuntimeError(f"mpv_initialize failed: {self._err(rc)}")
+        except BaseException:
+            self.terminate()
+            raise
 
     def init_render_context(
         self,
@@ -1319,7 +1320,8 @@ class LibMpvEngine:
         params[2] = _MpvRenderParam(_MPV_RENDER_PARAM_INVALID, ctypes.c_void_p())
         self._lib.mpv_render_context_render(self._render_ctx, params)
 
-    def terminate(self) -> None:
+    def release_render_context(self) -> None:
+        """Free the mpv render context; the owning GL context should be current."""
         try:
             if self._lib is not None and self._render_ctx:
                 if hasattr(self._lib, "mpv_render_context_set_update_callback"):
@@ -1336,6 +1338,9 @@ class LibMpvEngine:
         self._have_render = False
         self._has_update_callback = False
         self._update_cb = None
+
+    def terminate(self) -> None:
+        self.release_render_context()
         try:
             if self._lib is not None and self._handle:
                 self._lib.mpv_terminate_destroy(self._handle)
@@ -1591,13 +1596,18 @@ class SubprocessMpvEngine:
         ):
             return self._snapshot_cache_data
 
-        if callable(self._on_rotate_log):
-            self._on_rotate_log(
-                lambda p: (
-                    ensure_private_log_file(p),
-                    self.ipc_request(["set_property", "log-file", p]),
+        # Rotation is housekeeping: a dead or wedged IPC must not escape into
+        # the caller's status path.
+        try:
+            if callable(self._on_rotate_log):
+                self._on_rotate_log(
+                    lambda p: (
+                        ensure_private_log_file(p),
+                        self.ipc_request(["set_property", "log-file", p]),
+                    )
                 )
-            )
+        except Exception:
+            pass
 
         try:
             props = self.get_props(list(SUBPROCESS_SNAPSHOT_PROPS))
@@ -1663,20 +1673,19 @@ class SubprocessMpvEngine:
             raise RuntimeError("property name required")
         self.invalidate_snapshot_cache()
         key_lower = key.lower()
-        staged_ok = self.staged.apply_property(key_lower, value)
-        if key_lower in ("sid", "sub-auto"):
-            self._sub_forced_off = bool(self.staged.sub_off)
         if key_lower in ("aid", "sid", "sub-auto"):
             self._track_list_cache.invalidate()
 
-        if not self.is_running():
-            if staged_ok:
-                return
+        running = self.is_running()
+        if running:
+            result = self.ipc_request(["set_property", key, value])
+            if result.get("error") != "success":
+                raise RuntimeError(str(result.get("error") or "mpv_set_property_failed"))
+        staged_ok = self.staged.apply_property(key_lower, value)
+        if not running and not staged_ok:
             raise RuntimeError("mpv_not_running")
-
-        result = self.ipc_request(["set_property", key, value])
-        if result.get("error") != "success":
-            raise RuntimeError(str(result.get("error") or "mpv_set_property_failed"))
+        if key_lower in ("sid", "sub-auto"):
+            self._sub_forced_off = bool(self.staged.sub_off)
 
     def command_list(self, parts: list[object]) -> None:
         if not isinstance(parts, list) or not parts:
@@ -1766,9 +1775,9 @@ class SubprocessMpvEngine:
 
         self.invalidate_snapshot_cache()
         self._track_list_cache.clear()
-        self.staged.merge_load_options(options)
 
         if not self.is_running():
+            self.staged.merge_load_options(options)
             self.spawn(stream_url, audio_url, pos)
             self._sub_forced_off = bool(self.staged.sub_off)
             if not self.wait_for_ipc():
@@ -1779,7 +1788,6 @@ class SubprocessMpvEngine:
             options,
             sub_forced_off=self._sub_forced_off,
         )
-        self._sub_forced_off = next_sub_off
 
         command: list[object] = ["loadfile", stream_url, "replace"]
         load_opts: list[str] = []
@@ -1800,6 +1808,8 @@ class SubprocessMpvEngine:
         for res in responses[:-1]:
             if res.get("error") != "success":
                 raise RuntimeError(str(res.get("error") or "mpv_set_property_failed"))
+        self.staged.merge_load_options(options)
+        self._sub_forced_off = next_sub_off
         load_res = responses[-1] if responses else {}
         if load_res.get("error") != "success":
             raise RuntimeError(str(load_res.get("error") or "mpv_loadfile_failed"))
@@ -1964,7 +1974,11 @@ class QtRuntimeController:
                 ok = False
                 err = f"{type(exc).__name__}: {exc}"
 
-            self.control_state["last_ts"] = action_ts
+            # A request_id payload without ts must not reset the watermark and
+            # replay older control-file payloads. A real ts is still adopted
+            # even when earlier, so a backward clock step recovers.
+            if action_ts > 0:
+                self.control_state["last_ts"] = action_ts
             self.control_state["last_action"] = action
             self.control_state["last_request_id"] = request_id
             self.control_state["last_handled"] = time.time()

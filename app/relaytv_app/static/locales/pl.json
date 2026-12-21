@@ -1004,6 +1004,7 @@
   "settings.link_an_account_to_load": "Powiąż konto, aby wczytać serwery",
   "settings.link_on_plex_s_site": "Powiąż na stronie Plex. RelayTV nigdy nie pyta o hasło Plex ani go nie zapisuje.",
   "settings.link_plex_account": "Powiąż konto Plex",
+  "settings.load_failed": "Nie udało się wczytać ustawień ({error}). Zamknij i otwórz ponownie ustawienia, aby spróbować jeszcze raz.",
   "settings.local_connections_are_preferred_relay": "Preferowane są połączenia lokalne. Połączenia pośrednie (Relay) są wykluczone.",
   "settings.looking_up_city": "Wyszukiwanie miasta…",
   "settings.manage_iptv_playlists": "Zarządzaj listami IPTV →",

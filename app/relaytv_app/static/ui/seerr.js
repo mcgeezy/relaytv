@@ -25,6 +25,7 @@ let __seerrTotalPages = 1;
 let __seerrTotalResults = 0;
 let __seerrItems = [];
 let __seerrDetailItem = null;
+let __seerrDetailRef = null;
 let __seerrBrowseController = null;
 let __seerrDetailController = null;
 let __seerrRequestSerial = 0;
@@ -383,6 +384,7 @@ function _seerrCloseDetailNow(){
   if (__seerrDetailController) __seerrDetailController.abort();
   __seerrDetailController = null;
   __seerrDetailItem = null;
+  __seerrDetailRef = null;
   const detail = document.getElementById('seerrDetail');
   const backdrop = document.getElementById('seerrDetailBackdrop');
   if (detail) { detail.classList.add('hidden'); detail.setAttribute('aria-hidden', 'true'); detail.replaceChildren(); }
@@ -647,11 +649,13 @@ async function _seerrAccountAction(){
 }
 
 async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
-  if (__seerrDetailController) __seerrDetailController.abort();
-  const controller = new AbortController(); __seerrDetailController = controller;
   const detail = document.getElementById('seerrDetail');
   const backdrop = document.getElementById('seerrDetailBackdrop');
   if (!detail || !backdrop) return;
+  if (__seerrDetailController) __seerrDetailController.abort();
+  const controller = new AbortController(); __seerrDetailController = controller;
+  __seerrDetailItem = null;
+  __seerrDetailRef = {media_type: String(mediaType || ''), media_id: Number(mediaId || 0)};
   const wasDetailOpen = !!(window.relaytvSeerr && window.relaytvSeerr.isDetailOpen());
   detail.classList.remove('hidden'); detail.setAttribute('aria-hidden', 'false');
   backdrop.classList.remove('hidden'); backdrop.setAttribute('aria-hidden', 'false');
@@ -666,8 +670,10 @@ async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
     _seerrRenderDetail(item);
     detail.querySelector('.seerrDetailClose')?.focus();
   } catch (error) {
-    if (error && error.name === 'AbortError') return;
+    if (__seerrDetailController !== controller || (error && error.name === 'AbortError')) return;
     detail.textContent = error && error.message ? error.message : _t('browse.seerr.details_unavailable', null, 'Details unavailable.');
+  } finally {
+    if (__seerrDetailController === controller) __seerrDetailController = null;
   }
 }
 
@@ -681,6 +687,7 @@ async function openSeerrShell(){
   document.body.classList.add('seerrNoScroll');
   _uiPushLayer();
   await refreshSeerrStatus();
+  if (!__seerrVisible) return;
   if (__seerrRequestMode === 'caller_session' && !__seerrCallerConnected) {
     startSeerrQuickConnect();
   } else {
@@ -745,7 +752,12 @@ async function _seerrRefreshOpenDetailOnLocaleChange(mediaType, mediaId){
     if (!refreshed || Number(refreshed.media_id) !== Number(mediaId)) return;
     __seerrDetailItem = refreshed;
     _seerrRenderDetail(refreshed);
-  } catch (_e) {
+  } catch (error) {
+    // With nothing rendered yet, a swallowed error would leave "Loading…" up.
+    const detail = document.getElementById('seerrDetail');
+    if (__seerrDetailController === controller && !__seerrDetailItem && detail && !(error && error.name === 'AbortError')) {
+      detail.textContent = error && error.message ? error.message : _t('browse.seerr.details_unavailable', null, 'Details unavailable.');
+    }
   } finally {
     if (__seerrDetailController === controller) __seerrDetailController = null;
   }
@@ -759,10 +771,12 @@ function _seerrRerenderOnLocaleChange(){
     document.getElementById('seerrGrid')?.replaceChildren();
     return;
   }
-  const detailOpen = window.relaytvSeerr.isDetailOpen() && !!__seerrDetailItem;
-  const detailType = detailOpen ? String(__seerrDetailItem.media_type || '') : '';
-  const detailId = detailOpen ? Number(__seerrDetailItem.media_id || 0) : 0;
-  if (detailOpen) {
+  const detailOpen = window.relaytvSeerr.isDetailOpen();
+  // While the first fetch is pending there is no item yet, only what was asked for.
+  const detailRef = __seerrDetailItem || __seerrDetailRef;
+  const detailType = detailOpen && detailRef ? String(detailRef.media_type || '') : '';
+  const detailId = detailOpen && detailRef ? Number(detailRef.media_id || 0) : 0;
+  if (detailOpen && __seerrDetailItem) {
     _seerrRenderDetail(__seerrDetailItem);
   }
   _seerrInvalidateCachedCatalog();

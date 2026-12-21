@@ -325,3 +325,15 @@ def test_share_post_is_guarded_and_plays(monkeypatch) -> None:
     assert ok.json()["source"] == "share_target"
     assert len(played) == 1
     assert played[0]["clear_queue"] is True
+
+
+def test_http_middleware_forwards_request_scheme(monkeypatch) -> None:
+    seen = []
+
+    def guard(method, path, **headers):
+        seen.append(headers.get("scheme"))
+        return True
+
+    monkeypatch.setattr(api_auth, "cross_site_write_request", guard)
+    assert _client().get("/snapshot").status_code == 403
+    assert seen == ["http"]

@@ -55,7 +55,7 @@ class QueueImportItem(BaseModel):
     title: str = ""
     thumbnail: str = ""
     channel: str = ""
-    duration: float | None = None
+    duration: float | None = Field(default=None, allow_inf_nan=False)
     provider: str = ""
 
 
@@ -76,7 +76,7 @@ class QueueImportReq(BaseModel):
 
 class QueueHandoffReq(BaseModel):
     now_playing: QueueImportItem
-    resume_pos: float | None = None
+    resume_pos: float | None = Field(default=None, allow_inf_nan=False)
     items: list[QueueImportItem] = []
     from_device: QueueImportSender | None = Field(default=None, alias="from")
 
@@ -841,6 +841,7 @@ def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
 @router.post("/queue/dedupe")
 def queue_dedupe():
     with state.QUEUE_LOCK:
+        state.ensure_queue_item_ids(state.QUEUE)
         original = list(state.QUEUE)
         seen: set[tuple[str, str]] = set()
         deduped: list[object] = []
@@ -855,7 +856,10 @@ def queue_dedupe():
         changed = len(deduped) != len(original)
         if changed:
             state.QUEUE[:] = deduped
-            snapshot = {"queue": list(state.QUEUE), "saved_at": int(time.time())}
+            state.ensure_queue_item_ids(state.QUEUE)
+        queue_snapshot = list(state.QUEUE)
+        if changed:
+            snapshot = {"queue": list(queue_snapshot), "saved_at": int(time.time())}
     if changed:
         try:
             state.persist_queue_payload(snapshot)
@@ -867,14 +871,14 @@ def queue_dedupe():
         pass
     if changed:
         _ui_event_push_queue(
-            "dedupe", queue=list(state.QUEUE), queue_length=len(state.QUEUE), source="queue_dedupe"
+            "dedupe", queue=queue_snapshot, queue_length=len(queue_snapshot), source="queue_dedupe"
         )
     return {
         "status": "deduped",
         "changed": changed,
         "removed_count": removed,
-        "queue_length": len(state.QUEUE),
-        "queue": _annotate_queue_items(state.QUEUE),
+        "queue_length": len(queue_snapshot),
+        "queue": _annotate_queue_items(queue_snapshot),
     }
 
 

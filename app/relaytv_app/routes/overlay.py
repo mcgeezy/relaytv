@@ -10,9 +10,9 @@ import socket
 import threading
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import api_auth, config, i18n, playback_service, player, public_media, state, url_boundary, video_profile, x11_overlay
 from ..debug import debug_log
@@ -48,7 +48,7 @@ router = APIRouter()
 class OverlayReq(BaseModel):
     title: str | None = None
     text: str | None = None
-    duration: float = 5.0
+    duration: float = Field(default=5.0, allow_inf_nan=False)
     position: str = "top-left"
     style: dict | None = None
     image_url: str | None = None
@@ -160,7 +160,9 @@ def _toast_image_host_blocked(parsed: "url_boundary.ParsedUrl") -> bool:
     return False
 
 
-def _native_qt_toast_image_url(image_url: str | None) -> str | None:
+def _native_qt_toast_image_url(
+    image_url: str | None, *, media_item: object = None
+) -> str | None:
     text = str(image_url or "").strip()
     if not text or any(ch in text for ch in ("\r", "\n", "\x00")):
         return None
@@ -186,7 +188,12 @@ def _native_qt_toast_image_url(image_url: str | None) -> str | None:
         # Web overlay: the TV browser fetches it; scheme/host filter already applied.
         return text
     try:
+        # Retain provider context only for the media item's own artwork.
+        # Arbitrary overlay URLs keep the public-only cache policy.
         item = {"thumbnail": text}
+        if isinstance(media_item, dict) and media_item.get("thumbnail") == text:
+            item = dict(media_item)
+            item.pop("thumbnail_local", None)
         attach_local_thumbnail(item)
         local_thumb = str(item.get("thumbnail_local") or "").strip()
         if local_thumb:
@@ -223,9 +230,13 @@ def _push_overlay_toast(
     link_text: str | None = None,
     position: str = "top-left",
     style: dict | None = None,
+    allow_native_qt: bool = True,
+    media_item: object = None,
 ) -> str:
     """Deliver a toast through the active notification runtime."""
-    image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(image_url)
+    image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(
+        image_url, media_item=media_item
+    )
     clean_title = str(title or "").strip() or None
     tv_locale = i18n.resolve_device_locale(_tv_locale_settings())
     tv_dir = "rtl" if i18n.is_rtl(tv_locale) else "ltr"
@@ -251,7 +262,7 @@ def _push_overlay_toast(
     prefers_native = _routes_seam(
         "_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast
     )
-    if prefers_native(image_url):
+    if allow_native_qt and prefers_native(image_url):
         try:
             result = player.qt_shell_runtime_overlay_toast(
                 title=clean_title,
@@ -377,6 +388,7 @@ def _push_queue_added_toast(item: object, fallback_label: str) -> None:
         level="info",
         icon="share",
         image_url=thumb,
+        media_item=item,
     )
 
 
@@ -619,6 +631,7 @@ def overlay(req: OverlayReq):
                     link_text=req.link_text,
                     position=req.position,
                     style=req.style,
+                    allow_native_qt=False,
                 )
                 delivery_mode = "overlay_fallback"
         else:
@@ -647,6 +660,7 @@ def overlay(req: OverlayReq):
                 link_text=req.link_text,
                 position=req.position,
                 style=req.style,
+                allow_native_qt=False,
             )
             delivery_mode = "overlay_fallback"
         except Exception:
@@ -684,8 +698,22 @@ def notify(req: OverlayReq):
     return _routes_seam("overlay", overlay)(req)
 
 
+_LOOPBACK_OVERLAY_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+
+
+def _overlay_request_is_loopback(request: Request | None) -> bool:
+    if request is None:
+        return False
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "").strip().lower()
+    if host in _LOOPBACK_OVERLAY_HOSTS:
+        return True
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    return host == "testclient" and bool(getattr(app_state, "testing", False))
+
+
 @router.get("/x11/overlay")
-def x11_overlay_page():
+def x11_overlay_page(request: Request = None):  # type: ignore[assignment]
     """Transparent X11 overlay page (hidden while playing; toast-capable)."""
     html_lang, html_dir, i18n_payload = _routes_seam("_tv_i18n_bootstrap", _tv_i18n_bootstrap)()
     html = _x11_overlay_html()
@@ -701,7 +729,10 @@ def x11_overlay_page():
     html = html.replace("__OVERLAY_DEBUG_BG__", _overlay_debug_bg_css())
     allow_images = _routes_seam("_overlay_allow_images", _overlay_allow_images)()
     html = html.replace("__OVERLAY_ALLOW_IMAGES__", "true" if allow_images else "false")
-    html = html.replace("__OVERLAY_CLIENT_TOKEN__", api_auth.overlay_client_token())
+    overlay_token = (
+        api_auth.overlay_client_token() if _overlay_request_is_loopback(request) else ""
+    )
+    html = html.replace("__OVERLAY_CLIENT_TOKEN__", overlay_token)
     html = html.replace("__IDLE_CACHE_BUSTER__", str(int(time.time() * 1000)))
     html = html.replace("__UI_ASSET_V__", _routes_seam("_ui_asset_version", _ui_asset_version)())
     return HTMLResponse(
@@ -715,8 +746,8 @@ def x11_overlay_page():
 
 
 @router.get("/x11/overlay/events")
-async def x11_overlay_events():
-    return await _routes_seam("_x11_overlay_sse", _x11_overlay_sse)()
+async def x11_overlay_events(request: Request):
+    return await _routes_seam("_x11_overlay_sse", _x11_overlay_sse)(request)
 
 
 @router.post("/x11/overlay/client_state")

@@ -32,6 +32,11 @@ logger = get_logger("uploads")
 _UPLOAD_LOCK = threading.Lock()
 _ACTIVE_UPLOADS_LOCK = threading.Lock()
 _ACTIVE_UPLOADS: set[str] = set()
+# Maps in-flight admission slot_id -> [reserved_bytes, written_bytes].
+_INFLIGHT_UPLOADS: dict[str, list[int]] = {}
+_MAX_CONCURRENT_UPLOADS = 4
+_MIN_FREE_DISK_BYTES = 256 * 1024 * 1024
+_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 _FORWARD_BACKUP_CHECKED_LOCK = threading.Lock()
 _FORWARD_BACKUP_CHECKED_PATHS: set[str] = set()
 _CLEANUP_WORKER_STARTED = False
@@ -83,6 +88,19 @@ _ALLOWED_UPLOAD_EXTENSIONS = tuple(
     sorted({ext for exts in _ALLOWED_MIME_TYPES.values() for ext in exts})
 )
 
+_CANONICAL_MIME_BY_EXTENSION: dict[str, str] = {
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".m4v": "video/mp4",
+    ".mp3": "audio/mpeg",
+    ".mp4": "video/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
+    ".webm": "video/webm",
+}
+
 
 def default_upload_settings() -> dict[str, float | int]:
     return {
@@ -128,6 +146,131 @@ def _upload_is_active(upload_id: str) -> bool:
         return str(upload_id or "").strip() in _ACTIVE_UPLOADS
 
 
+def max_concurrent_uploads() -> int:
+    return max(1, int(_MAX_CONCURRENT_UPLOADS))
+
+
+def min_free_disk_bytes() -> int:
+    return max(0, int(_MIN_FREE_DISK_BYTES))
+
+
+def multipart_overhead_bytes() -> int:
+    return max(0, int(_MULTIPART_OVERHEAD_BYTES))
+
+
+def free_disk_bytes() -> int | None:
+    """Return free bytes on the filesystem backing uploads_root(), or None."""
+    candidate = os.path.abspath(uploads_root())
+    while candidate and not os.path.exists(candidate):
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            candidate = "/"
+            break
+        candidate = parent
+    try:
+        return int(shutil.disk_usage(candidate or "/").free)
+    except OSError:
+        return None
+
+
+def reserve_upload_slot(
+    slot_id: str,
+    *,
+    expected_bytes: int = 0,
+    max_bytes: int,
+    free_bytes: int | None = None,
+) -> None:
+    """Atomically enforce concurrency cap, aggregate byte quota, and disk floor."""
+    key = str(slot_id or "").strip()
+    if not key:
+        raise ValueError("slot_id is required")
+    need = max(0, int(expected_bytes))
+    limit = max(1, int(max_bytes))
+    floor = min_free_disk_bytes()
+    with _ACTIVE_UPLOADS_LOCK:
+        if key not in _INFLIGHT_UPLOADS and len(_INFLIGHT_UPLOADS) >= max_concurrent_uploads():
+            raise HTTPException(
+                status_code=429,
+                detail="Too many concurrent uploads in progress",
+            )
+        other_total = sum(
+            max(reserved, written)
+            for other_key, (reserved, written) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        other_unwritten = sum(
+            max(0, reserved - written)
+            for other_key, (reserved, written) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        if other_total + max(1, need) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail="Concurrent uploads exceed configured storage size limit",
+            )
+        if free_bytes is not None and (int(free_bytes) - other_unwritten - need) < floor:
+            raise HTTPException(
+                status_code=507,
+                detail="Insufficient free disk space for upload",
+            )
+        _INFLIGHT_UPLOADS[key] = [need, 0]
+
+
+def record_upload_progress(
+    slot_id: str,
+    written_bytes: int,
+    *,
+    max_bytes: int,
+    free_bytes: int | None = None,
+) -> None:
+    """Update an in-flight upload's written byte count and re-check aggregate bounds."""
+    key = str(slot_id or "").strip()
+    written = max(0, int(written_bytes))
+    limit = max(1, int(max_bytes))
+    floor = min_free_disk_bytes()
+    if written > limit:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded media exceeds configured storage size limit",
+        )
+    with _ACTIVE_UPLOADS_LOCK:
+        entry = _INFLIGHT_UPLOADS.get(key)
+        prev_reserved = entry[0] if entry is not None else 0
+        prev_written = entry[1] if entry is not None else 0
+        delta = max(0, written - prev_written)
+        other_total = sum(
+            max(reserved, done)
+            for other_key, (reserved, done) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        other_unwritten = sum(
+            max(0, reserved - done)
+            for other_key, (reserved, done) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        effective_this = max(prev_reserved, written)
+        if (other_total + effective_this) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail="Concurrent uploads exceed configured storage size limit",
+            )
+        if free_bytes is not None and (int(free_bytes) - other_unwritten - delta) < floor:
+            raise HTTPException(
+                status_code=507,
+                detail="Insufficient free disk space for upload",
+            )
+        if entry is not None:
+            entry[0] = effective_this
+            entry[1] = written
+        elif key:
+            _INFLIGHT_UPLOADS[key] = [effective_this, written]
+
+
+def release_upload_slot(slot_id: str) -> None:
+    with _ACTIVE_UPLOADS_LOCK:
+        _INFLIGHT_UPLOADS.pop(str(slot_id or "").strip(), None)
+
+
 # Upload ids are generated, never supplied: new_upload_id() has produced
 # "u_" + 20 hex characters since the first commit, so this is the whole format
 # that has ever existed on disk and enforcing it orphans nothing.
@@ -140,11 +283,10 @@ def is_valid_upload_id(upload_id: object) -> bool:
 
 
 def _is_contained(path: str, root: str) -> bool:
-    """Return True when ``path`` resolves inside ``root``."""
+    """Return True when ``path`` resolves inside ``root``, following symlinks."""
     try:
-        return os.path.commonpath(
-            [os.path.abspath(root), os.path.abspath(path)]
-        ) == os.path.abspath(root)
+        real_root = os.path.realpath(root)
+        return os.path.commonpath([real_root, os.path.realpath(path)]) == real_root
     except (ValueError, OSError):
         # Different drives, or a path that cannot be resolved at all.
         return False
@@ -220,8 +362,11 @@ def sanitize_upload_filename(filename: object, *, content_type: str = "") -> str
         if ext not in allowed_exts:
             ext = allowed_exts[0]
     elif not ext:
-        guessed = mimetypes.guess_extension(str(content_type or "").strip().lower()) or ""
-        ext = guessed.lower()
+        guessed = (
+            mimetypes.guess_extension(str(content_type or "").strip().lower()) or ""
+        ).lower()
+        if guessed in _ALLOWED_UPLOAD_EXTENSIONS:
+            ext = guessed
     if ext and not ext.startswith("."):
         ext = f".{ext}"
     return f"{safe_stem}{ext}" if ext else safe_stem
@@ -252,6 +397,18 @@ def is_allowed_upload(content_type: object, filename: object) -> bool:
     if name:
         return any(name.endswith(ext) for ext in _ALLOWED_UPLOAD_EXTENSIONS)
     return False
+
+
+def canonical_upload_mime_type(content_type: object, filename: object = "") -> str:
+    """Return an allowlisted audio/video/octet-stream MIME type for an upload."""
+    mime = str(content_type or "").split(";", 1)[0].strip().lower()
+    ext = os.path.splitext(os.path.basename(str(filename or "").strip()))[1].lower()
+    allowed_exts = _ALLOWED_MIME_TYPES.get(mime)
+    if allowed_exts is not None and (not ext or ext in allowed_exts):
+        return mime
+    if ext in _CANONICAL_MIME_BY_EXTENSION:
+        return _CANONICAL_MIME_BY_EXTENSION[ext]
+    return "application/octet-stream"
 
 
 def new_upload_id() -> str:
@@ -739,13 +896,73 @@ def _prune_missing_upload_refs() -> dict[str, int]:
     return {"queue_removed": removed}
 
 
+# Young directories may belong to an upload that has not written meta.json yet.
+_ORPHAN_GRACE_SEC = 60.0
+
+
+def _now_playing_upload_id() -> str:
+    try:
+        from . import state
+
+        item = state.NOW_PLAYING
+        if not isinstance(item, dict):
+            return ""
+        upload_id = str(item.get("upload_id") or "").strip()
+        if upload_id:
+            return upload_id
+        ref = upload_ref_from_url(str(item.get("url") or ""))
+        return ref[0] if ref else ""
+    except Exception:
+        return ""
+
+
+def _newest_mtime(path: Path) -> float:
+    newest = path.stat().st_mtime
+    for child in path.iterdir():
+        newest = max(newest, child.lstat().st_mtime)
+    return newest
+
+
+def _sweep_orphan_upload_dirs(playing_id: str) -> int:
+    """Remove upload directories a crash left without a usable meta.json.
+
+    Only generated-id names are touched: the uploads root is operator-supplied
+    and may hold other things. A meta.json that exists but cannot be read is
+    left alone, so a permission or I/O blip never deletes media.
+    """
+    removed = 0
+    try:
+        children = list(Path(uploads_root()).iterdir())
+    except OSError:
+        return 0
+    cutoff = time.time() - _ORPHAN_GRACE_SEC
+    for child in children:
+        upload_id = child.name
+        if not is_valid_upload_id(upload_id) or upload_id == playing_id:
+            continue
+        try:
+            if child.is_symlink() or not child.is_dir() or _newest_mtime(child) > cutoff:
+                continue
+        except OSError:
+            continue
+        if isinstance(load_metadata(upload_id), dict) or os.path.exists(metadata_path(upload_id)):
+            continue
+        if _upload_is_active(upload_id):
+            continue
+        delete_upload(upload_id)
+        removed += 1
+    return removed
+
+
 def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
     with _UPLOAD_LOCK:
         os.makedirs(uploads_root(), exist_ok=True)
+        playing_id = _now_playing_upload_id()
+        orphans = _sweep_orphan_upload_dirs(playing_id)
         max_bytes = max_upload_bytes(settings_payload)
         expire_before = time.time() - retention_seconds(settings_payload)
         metas = list_upload_metadata()
-        deleted = 0
+        deleted = orphans
         total_bytes = sum(
             int(meta.get("size_bytes") or 0) for meta in metas if meta.get("available")
         )
@@ -753,7 +970,7 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
         valid_metas = []
         for meta in metas:
             upload_id = str(meta.get("id") or "").strip()
-            if _upload_is_active(upload_id):
+            if _upload_is_active(upload_id) or (upload_id and upload_id == playing_id):
                 valid_metas.append(meta)
                 continue
 
@@ -774,7 +991,7 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
                 if total_bytes <= max_bytes:
                     break
                 upload_id = str(meta.get("id") or "").strip()
-                if not upload_id or _upload_is_active(upload_id):
+                if not upload_id or upload_id == playing_id or _upload_is_active(upload_id):
                     continue
 
                 delete_upload(upload_id)

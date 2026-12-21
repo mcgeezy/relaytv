@@ -635,6 +635,10 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
   const deviceName = makeEl('setDeviceName');
   deviceName.value = 'User Typing';
   const elements = new Map([['setDeviceName', deviceName]]);
+  const save = makeEl('settingsSaveBtn');
+  const apply = makeEl('settingsApplyStayBtn');
+  elements.set('settingsSaveBtn', save);
+  elements.set('settingsApplyStayBtn', apply);
   let resolveSettings;
   const ctx = vm.createContext({
     Promise,
@@ -659,10 +663,14 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
   vm.runInContext('var __settingsLoadSeq = 0;\n' + extractFunction(APP_JS, 'loadSettingsUi'), ctx);
 
   const loadPromise = ctx.loadSettingsUi();
+  assert.equal(save.disabled, true);
+  assert.equal(apply.disabled, true);
   // User starts editing before /settings resolves
   ctx.__settingsDirty = true;
   resolveSettings();
   await loadPromise;
+  assert.equal(save.disabled, true, 'cannot save without the first settings snapshot');
+  assert.equal(apply.disabled, true);
   assert.equal(deviceName.value, 'User Typing', 'in-flight loadSettingsUi must not clobber dirty form');
 });
 
@@ -754,4 +762,143 @@ test('URL hygiene: _aboutSetHref rejects javascript:, seerr backdrop escapes CSS
   assert.match(protoUri, /^data:image\/svg\+xml;utf8,/);
   assert.equal(decodeURIComponent(protoUri).includes('function Object'), false);
   assert.equal(decodeURIComponent(protoUri).includes("fill='#2563eb'"), true);
+});
+
+// --- P0 UI stability ---------------------------------------------------------
+
+function jellyfinFixture(historyCalls = []) {
+  const elements = new Map();
+  for (const id of ['jellyfinShell', 'jellyfinCard', 'jfGrid', 'jfRows', 'jfDetail', 'jfStatus', 'jfConnection', 'jfConnectionLabel', 'jfCardHeadLabel', 'jfSearchInput', 'jfSortSelect', 'jfAlphaIndicator', 'jfActionStatus', 'jfDetailBackdrop']) {
+    elements.set(id, makeEl(id));
+  }
+  const signals = [];
+  const ctx = vm.createContext({
+    AbortController,
+    URLSearchParams,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    history: {
+      back: () => historyCalls.push('back'),
+      go: (n) => historyCalls.push(['go', n]),
+    },
+    __uiNavDepth: 0,
+    __uiNavPendingForcePops: 0,
+    _uiPushLayer() {},
+    refresh: async () => {},
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    window: { innerWidth: 1280, matchMedia: () => ({ matches: false }), addEventListener() {}, setTimeout: () => 1 },
+    document: {
+      activeElement: null,
+      body: makeEl('body'),
+      documentElement: makeEl('html'),
+      scrollingElement: makeEl('html'),
+      getElementById: (id) => elements.get(id) || null,
+      createElement: () => makeEl(),
+      createDocumentFragment: () => makeEl('fragment'),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    },
+    fetch: (_url, opts) => new Promise((_resolve, reject) => {
+      const signal = opts && opts.signal;
+      signals.push(signal);
+      if (signal) signal.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      });
+    }),
+  });
+  vm.runInContext(JELLYFIN_JS, ctx, { filename: 'jellyfin.js' });
+  return { ctx, signals, elements };
+}
+
+test('an aborted Jellyfin series load does not leave the shell busy', async () => {
+  const { ctx } = jellyfinFixture();
+  vm.runInContext("__jfActiveTab = 'tv';", ctx);
+  const load = ctx.loadJellyfinTvSeriesDetail('series-a', { title: 'Series A' });
+  assert.equal(vm.runInContext('__jfBusy', ctx), true);
+
+  ctx._jfAbortBrowseRequest();
+  await load;
+
+  assert.equal(vm.runInContext('__jfBusy', ctx), false);
+});
+
+test('closing the Jellyfin shell aborts browse requests and force-pops without re-entering nav', () => {
+  const historyCalls = [];
+  const { ctx, signals } = jellyfinFixture(historyCalls);
+  vm.runInContext("__jfActiveTab = 'tv'; _jfSetShellVisible(true); _jfOpenDetailPanel(); __uiNavDepth = 2;", ctx);
+  ctx.loadJellyfinTvSeriesDetail('series-a', { title: 'Series A' });
+
+  ctx.closeJellyfinShell({ force: true });
+
+  assert.equal(signals[0].aborted, true);
+  assert.deepEqual(historyCalls, [['go', -2]]);
+  assert.equal(ctx.__uiNavPendingForcePops, 1);
+  assert.equal(ctx.__uiNavDepth, 0);
+});
+
+test('closing the Plex shell by force marks the popstate as already handled', () => {
+  const historyCalls = [];
+  const elements = new Map();
+  const ctx = vm.createContext({
+    AbortController,
+    URLSearchParams,
+    history: { back: () => historyCalls.push('back'), go: (n) => historyCalls.push(['go', n]) },
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    __uiNavDepth: 1,
+    __uiNavPendingForcePops: 0,
+    document: {
+      activeElement: null,
+      body: { classList: makeEl('body').classList },
+      createElement: () => makeEl(),
+      getElementById: (id) => elements.get(id) || null,
+      querySelectorAll: () => [],
+    },
+    window: { addEventListener() {} },
+  });
+  vm.runInContext(PLEX_JS, ctx, { filename: 'plex.js' });
+  vm.runInContext('__plexVisible = true;', ctx);
+
+  ctx.closePlexShell({ force: true });
+
+  assert.deepEqual(historyCalls, ['back']);
+  assert.equal(ctx.__uiNavPendingForcePops, 1);
+  assert.equal(ctx.__uiNavDepth, 0);
+});
+
+test('loadSettingsUi keeps the form and disables Save when /settings fails', async () => {
+  const deviceName = makeEl('setDeviceName');
+  deviceName.value = 'Living Room';
+  const saveBtn = makeEl('settingsSaveBtn');
+  const applyBtn = makeEl('settingsApplyStayBtn');
+  const banner = makeEl('settingsErrorBanner', ['hidden']);
+  const elements = new Map([
+    ['setDeviceName', deviceName],
+    ['settingsSaveBtn', saveBtn],
+    ['settingsApplyStayBtn', applyBtn],
+    ['settingsErrorBanner', banner],
+  ]);
+  const errors = [];
+  let settingsResponse = { ok: false, status: 500, json: async () => ({ detail: 'boom' }) };
+  const ctx = vm.createContext({
+    document: { getElementById: (id) => elements.get(id) || null },
+    fetch: async (url) => (url === '/settings' ? settingsResponse : { ok: false }),
+    __settingsDirty: false,
+    __settingsBaseline: null,
+    _showSettingsError: (message) => errors.push(message),
+  });
+  vm.runInContext('var __settingsLoadSeq = 0;\n' + extractFunction(APP_JS, 'loadSettingsUi'), ctx);
+
+  await ctx.loadSettingsUi();
+
+  assert.equal(deviceName.value, 'Living Room');
+  assert.equal(ctx.__settingsBaseline, null);
+  assert.equal(saveBtn.disabled, true);
+  assert.equal(applyBtn.disabled, true);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /HTTP 500/);
 });

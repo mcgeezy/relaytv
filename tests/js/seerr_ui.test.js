@@ -328,3 +328,36 @@ test('seerr fetches append active UI language and reload on live locale change',
   assert.equal(state.evaluate('__seerrDetailItem'), null);
   assert.equal(state.evaluate('_seerrBrowseUrl(1)'), '/seerr/requests?take=40&skip=0&filter=all&language=ja');
 });
+
+test('a locale change during the first detail load re-requests the item', async() => {
+  const state = fixture();
+  const detail = fakeElement();
+  state.elements.set('seerrDetail', detail);
+  state.elements.set('seerrDetailBackdrop', fakeElement());
+  let activeLocale = 'en';
+  state.context.window.RelayTVI18n = {getUiLocale: () => activeLocale, onChange(){}};
+  const urls = [];
+  state.context.fetch = (url, options) => {
+    urls.push(String(url));
+    if(String(url).endsWith('language=es')){
+      return Promise.resolve({ok:true, status:200, json:async() => ({media_type:'movie', media_id:101, title:'Duna', genres:[]})});
+    }
+    return new Promise((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      });
+    });
+  };
+  state.evaluate('bindSeerrUi(); __seerrVisible = true;');
+  detail.classList.add('hidden');
+
+  state.evaluate('openSeerrDetail("movie", 101, "Dune")');
+  activeLocale = 'es';
+  state.evaluate('_seerrRerenderOnLocaleChange()');
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(urls.includes('/seerr/item/movie/101?language=es'), true);
+  assert.equal(state.evaluate('__seerrDetailItem && __seerrDetailItem.title'), 'Duna');
+});

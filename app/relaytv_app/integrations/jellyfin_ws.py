@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import math
 import queue
 import threading
 import time
@@ -216,7 +217,9 @@ def _keepalive_interval(force_keepalive_data: object) -> float:
         seconds = float(force_keepalive_data)
     except Exception:
         seconds = _DEFAULT_KEEPALIVE_SEC
-    if seconds <= 0:
+    # ``json.loads`` accepts NaN and Infinity. NaN slips past a sign check, and
+    # either one would stop keepalives from ever being sent.
+    if not math.isfinite(seconds) or seconds <= 0:
         seconds = _DEFAULT_KEEPALIVE_SEC
     return max(1.0, seconds / 2.0)
 
@@ -232,13 +235,20 @@ def backoff_sec(failures: int) -> float:
 
 
 def _submit(session: _Session, action: str, payload: dict[str, object]) -> None:
-    try:
-        session.commands.put_nowait((action, payload))
-        with _LOCK:
-            _STATE["commands_received"] = int(_STATE.get("commands_received") or 0) + 1
-    except queue.Full:
-        with _LOCK:
+    # ``_STATE`` is shared across generations: a retired reader still draining
+    # its socket must neither queue work nor count it against its replacement.
+    with _LOCK:
+        if _CURRENT is not session or session.stop.is_set():
+            return
+        try:
+            session.commands.put_nowait((action, payload))
+        except queue.Full:
+            dropped = True
             _STATE["commands_dropped"] = int(_STATE.get("commands_dropped") or 0) + 1
+        else:
+            dropped = False
+            _STATE["commands_received"] = int(_STATE.get("commands_received") or 0) + 1
+    if dropped:
         logger.warning("jellyfin_ws_command_dropped backlog_full action=%s", action or "playstate")
 
 
@@ -513,6 +523,16 @@ def _current_identity(
     return (server_url, device_id, _token_fingerprint(tok))
 
 
+def _session_alive(session: _Session) -> bool:
+    """Both halves must be up.
+
+    A session whose command worker died still holds a live socket, so the
+    server goes on listing the TV as a cast target while every command it sends
+    is queued and never run.
+    """
+    return all(t is not None and t.is_alive() for t in (session.reader, session.worker))
+
+
 def ensure_running() -> None:
     """Start the socket if it should be up, or restart it if it is stale.
 
@@ -534,12 +554,15 @@ def ensure_running() -> None:
             return
         with _LOCK:
             session = _CURRENT
-            alive = session is not None and session.reader is not None and session.reader.is_alive()
+            alive = session is not None and _session_alive(session)
             if alive and session.bound == identity:
                 return
-            stale = alive
-        if stale:
-            logger.info("jellyfin_ws_restart reason=identity_changed")
+        if session is not None:
+            # Retire whatever is left, even a half-dead session: a surviving
+            # worker or socket would otherwise run beside its replacement.
+            logger.info(
+                "jellyfin_ws_restart reason=%s", "identity_changed" if alive else "thread_died"
+            )
             stop()
         _start(identity)
 
@@ -570,7 +593,7 @@ def suspended():
 def _start(identity: tuple[str, str, str]) -> None:
     global _CURRENT
     with _LOCK:
-        if _CURRENT is not None and _CURRENT.reader is not None and _CURRENT.reader.is_alive():
+        if _CURRENT is not None and _session_alive(_CURRENT):
             return
         session = _Session(identity)
         session.worker = threading.Thread(

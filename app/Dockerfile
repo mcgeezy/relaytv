@@ -62,7 +62,7 @@ RUN set -eux; \
       pkgs="$pkgs nodejs"; \
     fi; \
     if [ "${RELAYTV_INSTALL_HEADLESS}" = "1" ]; then \
-      pkgs="$pkgs xvfb x11vnc"; \
+      pkgs="$pkgs xvfb x11vnc x11-utils"; \
     fi; \
     if [ "${RELAYTV_INSTALL_OPS_TOOLS}" = "1" ]; then \
       pkgs="$pkgs mesa-utils procps socat"; \

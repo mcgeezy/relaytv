@@ -37,6 +37,9 @@ from relaytv_app.resolver import (
         "http://host:abc/a",  # port not an integer
         "http://host:-1/a",
         "http://[::1/a",  # unterminated IPv6 literal
+        "http://169.254.169.254\\@example.com/",  # WHATWG backslash authority confusion
+        "https://example.com\\@169.254.169.254/path",
+        "http://host\\evil.test:8080/a",
     ],
 )
 def test_malformed_urls_do_not_parse(url: str) -> None:
@@ -93,6 +96,11 @@ def test_host_matches_requires_a_dot_boundary(host, domain, expected) -> None:
         "http://[::1/a",
         "http://:80/a",
         "http://user@:9/a",
+        "http://169.254.169.254\\@example.com/",
+        "http://255.255.255.255/stream.mp4",
+        "http://[::ffff:0:169.254.169.254]/meta",
+        "http://[::ffff:0:0.0.0.0]/stream.mp4",
+        "http://[::ffff:0:255.255.255.255]/stream.mp4",
     ],
 )
 def test_malformed_urls_are_rejected_at_ingestion(url: str) -> None:
@@ -210,12 +218,21 @@ def test_real_provider_classification_is_unchanged(url: str, provider: str) -> N
     [
         ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "dQw4w9WgXcQ"),
         ("https://youtu.be/dQw4w9WgXcQ", "dQw4w9WgXcQ"),
-        ("https://m.youtube.com/shorts/abc123", "abc123"),
-        ("https://www.youtube.com/embed/abc123", "abc123"),
-        ("https://www.youtube.com/live/abc123", "abc123"),
+        ("https://m.youtube.com/shorts/jNQXAC9IVRw", "jNQXAC9IVRw"),
+        ("https://www.youtube.com/embed/aqz-KE-bpKQ", "aqz-KE-bpKQ"),
+        ("https://www.youtube.com/live/feiF4mTzfsU", "feiF4mTzfsU"),
+        # Must strictly enforce ^[A-Za-z0-9_-]{11}$ and reject traversal/injection chars.
+        ("https://m.youtube.com/shorts/abc123", None),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQextra", None),
+        ("https://www.youtube.com/watch?v=../../admin", None),
+        ("https://www.youtube.com/watch?v=dQw4w9Wg.cQ", None),
+        ("https://www.youtube.com/watch?v=dQw4w9Wg%2fQ", None),
+        ("https://www.youtube.com/watch?v=dQw4w9Wg cQ", None),
+        ("https://youtu.be/dQw4w9Wg?x=", None),
+        ("https://youtu.be/dQw4w9Wg\\cQ", None),
         # A lookalike must not yield an id an attacker chose.
-        ("https://youtube.com.phish.co/watch?v=evil", None),
-        ("https://evil-youtu.be/watch?v=evil", None),
+        ("https://youtube.com.phish.co/watch?v=dQw4w9WgXcQ", None),
+        ("https://evil-youtu.be/watch?v=dQw4w9WgXcQ", None),
     ],
 )
 def test_youtube_id_extraction_respects_the_boundary(url: str, video_id) -> None:
@@ -228,6 +245,8 @@ def test_youtube_id_extraction_respects_the_boundary(url: str, video_id) -> None
 @pytest.mark.parametrize("thumbnail", [False, True])
 @pytest.mark.parametrize("redirect", [False, True])
 def test_rebinding_cannot_connect_to_forbidden_address(monkeypatch, tmp_path, thumbnail, redirect):
+    url_boundary.clear_connection_pool()
+    origin_host = "origin.attacker.invalid-tld"
     target = "rebind.attacker.invalid-tld"
     answers = []
     connections = []
@@ -235,9 +254,11 @@ def test_rebinding_cannot_connect_to_forbidden_address(monkeypatch, tmp_path, th
     original_connect = socket.socket.connect
 
     def resolve(host, port, *args, **kwargs):
+        if host == origin_host:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
         if host != target:
             return original_resolve(host, port, *args, **kwargs)
-        ip = "127.0.0.1" if not answers else "169.254.169.254"
+        ip = "93.184.216.34" if not answers else "169.254.169.254"
         answers.append(ip)
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 80))]
 
@@ -245,6 +266,8 @@ def test_rebinding_cannot_connect_to_forbidden_address(monkeypatch, tmp_path, th
         connections.append(address[0])
         if address[0] == "169.254.169.254":
             raise OSError("Review test intercepted forbidden connection")
+        if address[0] == "93.184.216.34":
+            return original_connect(sock, ("127.0.0.1", address[1]))
         return original_connect(sock, address)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -265,7 +288,7 @@ def test_rebinding_cannot_connect_to_forbidden_address(monkeypatch, tmp_path, th
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("no_proxy", "")
     url = (
-        f"http://127.0.0.1:{server.server_port}/redirect"
+        f"http://{origin_host}:{server.server_port}/redirect"
         if redirect
         else f"http://{target}/image.jpg"
     )
@@ -277,10 +300,10 @@ def test_rebinding_cannot_connect_to_forbidden_address(monkeypatch, tmp_path, th
                 thumb_cache._download_to(url, str(tmp_path / "image.jpg"))
             else:
                 url_boundary.safe_urlopen(url, timeout=2)
-        assert answers == ["127.0.0.1", "169.254.169.254"]
+        assert answers == ["93.184.216.34", "169.254.169.254"]
         assert "169.254.169.254" not in connections
         if redirect:
-            assert connections == ["127.0.0.1"]
+            assert connections == ["93.184.216.34"]
     finally:
         server.shutdown()
         server.server_close()
@@ -315,3 +338,125 @@ def test_safe_connection_falls_back_when_ipv6_sockets_are_unavailable(monkeypatc
     monkeypatch.setattr(socket, "socket", make_socket)
     assert url_boundary._safe_create_connection(("media.example.org", 80), timeout=2) is sock
     sock.connect.assert_called_once_with(("127.0.0.1", 80))
+
+
+def test_forbidden_ip_obj_covers_siit_ipv4_translated_broadcast_and_loopback_policy() -> None:
+    # Always forbidden regardless of allow_private.
+    for always_bad in (
+        "255.255.255.255",
+        "[::ffff:255.255.255.255]",
+        "[::ffff:0:169.254.169.254]",
+        "[::ffff:0:0.0.0.0]",
+        "[::ffff:0:255.255.255.255]",
+    ):
+        assert url_boundary.is_forbidden_ip_literal(always_bad, allow_private=True) is True
+        assert url_boundary.is_forbidden_ip_literal(always_bad, allow_private=False) is True
+
+    # SIIT private/loopback blocked when allow_private=False or allow_loopback=False.
+    assert (
+        url_boundary.is_forbidden_ip_literal("[::ffff:0:192.168.1.10]", allow_private=False)
+        is True
+    )
+    assert (
+        url_boundary.is_forbidden_ip_literal(
+            "[::ffff:0:127.0.0.1]", allow_private=True, allow_loopback=False
+        )
+        is True
+    )
+    assert (
+        url_boundary.is_forbidden_ip_literal(
+            "[::ffff:127.0.0.1]", allow_private=True, allow_loopback=False
+        )
+        is True
+    )
+
+
+def test_safe_redirect_handler_strips_credentials_on_cross_origin_redirects() -> None:
+    import urllib.request
+
+    url_boundary.clear_connection_pool()
+    seen_b: list[dict[str, str]] = []
+    seen_a_final: list[dict[str, str]] = []
+
+    class _TargetBHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen_b.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            return
+
+    server_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TargetBHandler)
+    thread_b = threading.Thread(target=server_b.serve_forever, daemon=True)
+    thread_b.start()
+
+    class _OriginAHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path == "/cross":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{server_b.server_port}/landed")
+                self.end_headers()
+                return
+            if self.path == "/same":
+                self.send_response(302)
+                self.send_header("Location", "/same-landed")
+                self.end_headers()
+                return
+            seen_a_final.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_args):
+            return
+
+    server_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginAHandler)
+    thread_a = threading.Thread(target=server_a.serve_forever, daemon=True)
+    thread_a.start()
+
+    try:
+        opener = url_boundary.safe_http_opener(allow_private=True)
+
+        cross_req = urllib.request.Request(
+            f"http://127.0.0.1:{server_a.server_port}/cross",
+            headers={
+                "Authorization": "Bearer secret-auth",
+                "Proxy-Authorization": "Basic secret-proxy",
+                "Cookie": "sid=secret-cookie",
+                "User-Agent": "RelayTV-Test/1.0",
+            },
+        )
+        cross_req.add_unredirected_header("Cookie", "sid=unredirected-secret")
+        with opener.open(cross_req, timeout=3) as resp:
+            assert resp.read() == b"ok"
+
+        assert len(seen_b) == 1
+        assert "authorization" not in seen_b[0]
+        assert "proxy-authorization" not in seen_b[0]
+        assert "cookie" not in seen_b[0]
+        assert seen_b[0].get("user-agent") == "RelayTV-Test/1.0"
+
+        same_req = urllib.request.Request(
+            f"http://127.0.0.1:{server_a.server_port}/same",
+            headers={
+                "Authorization": "Bearer keep-same-origin",
+                "Cookie": "sid=keep-cookie",
+            },
+        )
+        with opener.open(same_req, timeout=3) as resp:
+            assert resp.read() == b"ok"
+
+        assert len(seen_a_final) == 1
+        assert seen_a_final[0].get("authorization") == "Bearer keep-same-origin"
+        assert seen_a_final[0].get("cookie") == "sid=keep-cookie"
+    finally:
+        server_a.shutdown()
+        server_a.server_close()
+        server_b.shutdown()
+        server_b.server_close()
+        thread_a.join(timeout=2)
+        thread_b.join(timeout=2)

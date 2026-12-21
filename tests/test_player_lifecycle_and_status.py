@@ -767,7 +767,8 @@ def test_status_preserves_paused_session_during_runtime_dropout(
     assert payload["state"] == "paused"
     assert payload["playing"] is True
     assert payload["paused"] is True
-    assert session_sets == ["paused"]
+    assert session_sets == []
+    assert routes.state.SESSION_STATE == "paused"
 
 
 def test_status_preserves_playing_session_during_runtime_dropout(
@@ -2506,3 +2507,116 @@ def test_apply_startup_mpv_runtime_settings(monkeypatch) -> None:
     player._apply_startup_mpv_runtime_settings(settings)
     assert ("alang", "eng,en") in calls
     assert ("sid", "no") in calls
+
+
+def test_restart_current_applies_video_mode_preserves_paused_state_and_protects_stop_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORE-11: restart_current honors apply_mode, protects stop-to-play gap, and restores pause."""
+    monkeypatch.setattr(
+        state,
+        "get_settings",
+        lambda: {"video_mode": "x11"},
+    )
+    monkeypatch.setattr(state, "SESSION_STATE", "paused", raising=False)
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", "tv_standby", raising=False)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {
+            "input": "https://example.com/movie.mp4",
+            "url": "https://example.com/movie.mp4",
+            "title": "Paused Movie",
+            "provider": "direct",
+            "started": 777,
+            "history_id": "hist-restart-11",
+        },
+        raising=False,
+    )
+    monkeypatch.setattr(state, "persist_session", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "stop_splash_screen", lambda: None)
+    monkeypatch.setattr(player, "wait_for_ipc_ready", lambda timeout=5.0: True)
+    monkeypatch.setattr(player, "_video_output_healthy", lambda timeout=2.0: True)
+    monkeypatch.setattr(player, "_apply_startup_mpv_runtime_settings", lambda *_a, **_k: None)
+    monkeypatch.setattr(player, "_recover_audio_output_if_needed", lambda *_a, **_k: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **_k: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *_a, **_k: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda *_a, **_k: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        player,
+        "make_item",
+        lambda url, **_kw: {"url": url, "title": "Paused Movie", "provider": "direct"},
+    )
+
+    player.claim_playback_intent()
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(
+        player,
+        "mpv_get",
+        lambda prop: True if prop == "pause" else (48.0 if prop == "time-pos" else None),
+    )
+
+    gap_checks: list[tuple[bool, float]] = []
+    spawned_modes: list[str] = []
+    mpv_set_calls: list[tuple[str, object]] = []
+
+    def spy_stop_mpv(**_kwargs) -> None:
+        remaining_suppress = float(state.AUTO_NEXT_SUPPRESS_UNTIL or 0.0) - player.time.time()
+        gap_checks.append((player.playback_transitioning(), remaining_suppress))
+
+    class _FakeMpvProc:
+        pid = 55111
+        _rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = 0
+
+        def kill(self):
+            self._rc = -9
+
+        def wait(self, timeout=None):
+            del timeout
+            if self._rc is None:
+                self._rc = 0
+            return self._rc
+
+    monkeypatch.setattr(player, "stop_mpv", spy_stop_mpv)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        player,
+        "_build_mpv_args",
+        lambda stream_url, audio_url, mode_to_use, **_kw: (
+            spawned_modes.append(mode_to_use) or ["mpv", f"--mode={mode_to_use}", stream_url]
+        ),
+    )
+    monkeypatch.setattr(player.subprocess, "Popen", lambda *_a, **_k: _FakeMpvProc())
+    monkeypatch.setattr(
+        player,
+        "mpv_set",
+        lambda prop, val: mpv_set_calls.append((prop, val)) or True,
+    )
+
+    try:
+        restarted = player.restart_current(apply_mode="drm")
+        assert isinstance(restarted, dict)
+        assert gap_checks and gap_checks[0][0] is True, (
+            "playback_transitioning() was False when stop_mpv ran"
+        )
+        assert gap_checks[0][1] > 5.0, (
+            "auto-next was not suppressed before stop_mpv ran"
+        )
+        assert spawned_modes == ["drm"], (
+            f"expected apply_mode='drm' to override settings video_mode='x11', got {spawned_modes}"
+        )
+        assert ("pause", True) in mpv_set_calls
+        assert mpv_set_calls[-1] == ("pause", True)
+        assert state.SESSION_STATE == "paused"
+        assert state.get_pause_reason() == "tv_standby"
+    finally:
+        monkeypatch.setattr(player, "MPV_PROC", None, raising=False)

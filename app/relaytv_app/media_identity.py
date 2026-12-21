@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import re
 from typing import Literal
 from urllib.parse import parse_qs, quote, unquote
 
@@ -409,8 +410,18 @@ def is_youtube_url(url: object) -> bool:
     return url_boundary.host_matches_any(parsed.hostname, _YOUTUBE_VIDEO_DOMAINS)
 
 
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
+
+
+def _clean_youtube_video_id(candidate: object) -> str | None:
+    vid = str(candidate or "")
+    if not _YOUTUBE_VIDEO_ID_RE.fullmatch(vid):
+        return None
+    return vid
+
+
 def youtube_id_from_url(url: object) -> str | None:
-    """Extract a YouTube video ID from common YouTube URL shapes."""
+    """Extract a validated 11-character YouTube video ID from common YouTube URL shapes."""
     parsed = url_boundary.parse_url(url)
     if parsed is None or parsed.scheme not in HTTP_MEDIA_URL_SCHEMES or not parsed.hostname:
         return None
@@ -419,7 +430,7 @@ def youtube_id_from_url(url: object) -> str | None:
 
     if url_boundary.host_matches(host, "youtu.be"):
         vid = path.strip("/").split("/")[0]
-        return vid or None
+        return _clean_youtube_video_id(vid)
 
     if url_boundary.host_matches_any(host, _YOUTUBE_WATCH_HOST_DOMAINS):
         try:
@@ -427,12 +438,12 @@ def youtube_id_from_url(url: object) -> str | None:
         except Exception:
             q = {}
         if "v" in q and q["v"]:
-            return q["v"][0] or None
+            return _clean_youtube_video_id(q["v"][0])
         for prefix in ("/shorts/", "/embed/", "/live/"):
             if path.startswith(prefix):
                 parts = path.split("/")
                 if len(parts) >= 3:
-                    return parts[2] or None
+                    return _clean_youtube_video_id(parts[2])
     return None
 
 

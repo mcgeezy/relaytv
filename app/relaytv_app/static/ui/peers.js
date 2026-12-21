@@ -736,7 +736,7 @@
       // A device that requires a token cannot be adopted with one tap; send the
       // operator to the form with the address already filled in.
       const message = e.message || _t('peers.add_failed', null, 'Could not add that device.');
-      if (message.includes('token')){
+      if (/token/i.test(message)){
         toggleAddForm(true);
         const url = $('peerUrlInput');
         const name = $('peerNameInput');

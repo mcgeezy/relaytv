@@ -45,15 +45,12 @@ _SESSIONS: dict[str, CallerSession] = {}
 
 def initiate() -> dict[str, object]:
     config = _caller_config()
-    with _LOCK:
-        _prune_locked(time.monotonic())
-        _require_capacity_locked(_FLOWS, MAX_FLOWS, "Quick Connect")
     code, secret = _initiate_upstream(config)
     flow_id = secrets.token_urlsafe(32)
     now = time.monotonic()
     with _LOCK:
         _prune_locked(now)
-        _require_capacity_locked(_FLOWS, MAX_FLOWS, "Quick Connect")
+        _make_room_locked(_FLOWS, MAX_FLOWS)
         _FLOWS[flow_id] = _Flow(
             secret=secret,
             server_url=config.server_url,
@@ -140,7 +137,7 @@ def complete(flow_id: str) -> tuple[str | None, dict[str, object]]:
     session_id = secrets.token_urlsafe(32)
     with _LOCK:
         _prune_locked(time.monotonic())
-        _require_capacity_locked(_SESSIONS, MAX_SESSIONS, "caller session")
+        _make_room_locked(_SESSIONS, MAX_SESSIONS)
         _SESSIONS[session_id] = CallerSession(
             cookie=cookie,
             server_url=config.server_url,
@@ -234,7 +231,10 @@ def _opaque(value: object, *, label: str) -> str:
 
 
 def _cookie_header(values: tuple[str, ...]) -> str:
-    pairs = []
+    # Keyed by name, last one wins, as a browser would: servers often clear a
+    # cookie and set it again in one response, and sending both leaves it to
+    # Seerr to pick the stale one.
+    pairs: dict[str, str] = {}
     for value in values[:10]:
         if len(value) > 8192 or "\r" in value or "\n" in value:
             continue
@@ -245,8 +245,8 @@ def _cookie_header(values: tuple[str, ...]) -> str:
             continue
         for name, morsel in jar.items():
             if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name):
-                pairs.append(f"{name}={morsel.value}")
-    cookie = "; ".join(pairs)
+                pairs[name] = morsel.value
+    cookie = "; ".join(f"{name}={value}" for name, value in pairs.items())
     return cookie if len(cookie) <= 16_384 else ""
 
 
@@ -281,10 +281,13 @@ def _prune_locked(now: float) -> None:
             _SESSIONS.pop(key, None)
 
 
-def _require_capacity_locked(values: dict, maximum: int, label: str) -> None:
-    if len(values) >= maximum:
-        raise SeerrError(
-            "seerr_session_capacity",
-            f"Too many active Seerr {label} records; try again later",
-            status_code=503,
-        )
+def _make_room_locked(values: dict, maximum: int) -> None:
+    """Drop the oldest records so one more fits.
+
+    Refusing instead would let abandoned sign-ins, which anyone on the network
+    can start, lock every caller out until they expire.
+    """
+    while len(values) >= maximum:
+        # Records are only ever appended and share one lifetime, so the first
+        # is the oldest.
+        values.pop(next(iter(values)))

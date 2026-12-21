@@ -743,3 +743,19 @@ def test_pyproject_and_dockerfile_dependency_specifiers_match_one_to_one() -> No
     assert "COPY app/relaytv_app /app/relaytv_app" in dockerfile_text
     assert "pip install -e" not in dockerfile_text
     assert "pip install ." not in dockerfile_text
+
+
+def test_dockerfile_headless_branch_installs_x11_utils_for_xdpyinfo() -> None:
+    """OPS-1: container_entrypoint._display_alive() calls xdpyinfo (from x11-utils)."""
+    dockerfile_text = (ROOT_DIR / "app" / "Dockerfile").read_text(encoding="utf-8")
+    match = re.search(
+        r'if\s+\[\s+"\$\{RELAYTV_INSTALL_HEADLESS\}"\s*=\s*"1"\s*\];\s*then\s*\\\s*(.*?)\s*fi;',
+        dockerfile_text,
+        re.S,
+    )
+    assert match is not None, "RELAYTV_INSTALL_HEADLESS apt branch not found in app/Dockerfile"
+    branch_body = match.group(1)
+    for pkg in ("xvfb", "x11vnc", "x11-utils"):
+        assert re.search(rf"\b{re.escape(pkg)}\b", branch_body), (
+            f"headless image branch missing {pkg}: {branch_body!r}"
+        )

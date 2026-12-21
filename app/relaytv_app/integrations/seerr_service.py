@@ -449,7 +449,9 @@ def list_requests(
         for raw in payload["results"]
         if (normalized := _normalize_request(raw)) is not None
     ]
-    _enrich_request_metadata(config, client, results, language=language)
+    _enrich_request_metadata(
+        config, client, results, language=language, session_id=session_id
+    )
     return {
         "page": _safe_int(page_info.get("page")) or (skip_number // take_number) + 1,
         "total_pages": _safe_int(page_info.get("pages")),
@@ -863,9 +865,12 @@ def _enrich_request_metadata(
     results: list[dict[str, object]],
     *,
     language: str | None = None,
+    session_id: str | None = None,
 ) -> None:
-    has_explicit_lang = language is not None and bool(str(language).strip())
-    cache_lang = normalize_seerr_language(language) if has_explicit_lang else "__default__"
+    # The language fetched must be the one the cache key names: an empty value
+    # means the server default, not normalize_seerr_language's "en".
+    fetch_lang = normalize_seerr_language(language) if str(language or "").strip() else None
+    cache_lang = fetch_lang if fetch_lang is not None else "__default__"
     targets: dict[tuple[str, str, int, str], list[dict[str, object]]] = {}
     misses: dict[tuple[str, str, int, str], tuple[str, int]] = {}
     for item in results:
@@ -888,7 +893,7 @@ def _enrich_request_metadata(
         thread_name_prefix="relaytv-seerr-metadata",
     ) as executor:
         futures = {
-            executor.submit(_fetch_request_metadata, client, kind, media_id, language=language): key
+            executor.submit(_fetch_request_metadata, client, kind, media_id, language=fetch_lang): key
             for key, (kind, media_id) in misses.items()
         }
         for future in as_completed(futures):
@@ -907,6 +912,12 @@ def _enrich_request_metadata(
                     media_id,
                     exc.code,
                 )
+                if exc.code == "seerr_session_expired":
+                    seerr_sessions.retire(session_id)
+                if exc.upstream_status in {401, 403}:
+                    # A refusal is about this caller, but the cache is shared:
+                    # storing it would blank the title for everyone else.
+                    continue
             except Exception:
                 metadata = {}
                 ttl = _REQUEST_METADATA_FAILURE_TTL_SEC

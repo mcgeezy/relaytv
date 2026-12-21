@@ -3,14 +3,20 @@
 
 from __future__ import annotations
 
+import json
+import logging
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
+from fastapi.testclient import TestClient
 
 from relaytv_app import player, routes, state
 from relaytv_app.config import normalize_media_lang_list, runtime_config
 from relaytv_app.integrations import browse_service, jellyfin_service, plex_auth, plex_service
 from relaytv_app.integrations.plex_client import PlexError
+from relaytv_app.main import create_app
+from relaytv_app.qt_shell_engine import LibMpvEngine
 from relaytv_app.routes import settings as settings_routes
 
 
@@ -246,6 +252,548 @@ def test_provider_transitions_do_not_leak_previous_now_playing_overrides(monkeyp
     assert ("slang", "en,eng") in mpv_set_calls
 
 
+class _LiveMpv:
+    """One long-lived mpv: options set at runtime persist into the next file."""
+
+    def __init__(self, monkeypatch, tmp_path, *, backend: str) -> None:
+        self.props: dict[str, object] = {
+            "sid": "auto",
+            "sub-auto": "exact",
+            "slang": "",
+            "sub-visibility": True,
+            "alang": "",
+        }
+        self.loads: list[dict[str, object]] = []
+        self.sent: list[tuple[str, object]] = []
+        self.fail_props: set[str] = set()
+        self.settings: dict[str, object] = {}
+        qt = backend == "qt"
+
+        # The real Qt engine keeps its own forced-off flag, separate from player's.
+        self.engine = LibMpvEngine(debug=False)
+        monkeypatch.setattr(self.engine, "_command", self._engine_command)
+
+        ipc = tmp_path / "mpv.sock"
+        if not qt:
+            ipc.write_text("", encoding="utf-8")
+        monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+        monkeypatch.setattr(player, "IPC_PATH", str(ipc))
+        monkeypatch.setattr(player, "MPV_PROC", SimpleNamespace(poll=lambda: None))
+        monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: qt)
+        monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+        monkeypatch.setattr(player, "_qt_shell_runtime_accepts_mpv_commands", lambda: qt)
+        monkeypatch.setattr(player, "_qt_shell_running", lambda: qt)
+        monkeypatch.setattr(
+            player,
+            "_qt_shell_runtime_snapshot",
+            lambda max_age_sec=3.0: (
+                {
+                    "alive": True,
+                    "control_file": str(tmp_path / "control.json"),
+                    "mpv_runtime_initialized": True,
+                    "mpv_runtime_playback_active": True,
+                }
+                if qt
+                else None
+            ),
+        )
+        monkeypatch.setattr(player, "_idle_dashboard_enabled", lambda: True)
+        monkeypatch.setattr(player, "_qt_shell_runtime_load_stream", self._qt_load)
+        monkeypatch.setattr(player, "mpv_command", self._qt_command if qt else self._command)
+        monkeypatch.setattr(player, "_LAST_MPV_SUB_FORCED_OFF", False)
+        monkeypatch.setattr(player, "_LAST_MPV_SUB_HIDDEN", False)
+        monkeypatch.setattr(player, "_ACTIVE_LANG_OVERRIDES", {})
+        monkeypatch.setattr(player.youtube_stream, "proxy_url", lambda u: u)
+        monkeypatch.setattr(player, "is_playing", lambda: True)
+        monkeypatch.setattr(state, "get_settings", lambda: dict(self.settings))
+        monkeypatch.setattr(
+            state,
+            "update_settings",
+            lambda patch: self.settings.update(patch) or dict(self.settings),
+        )
+
+    def _set(self, prop: str, value: object) -> None:
+        self.sent.append((prop, value))
+        self.props[prop] = value
+
+    def _command(self, cmd: list) -> dict[str, object]:
+        if cmd[0] == "set_property":
+            if cmd[1] in self.fail_props:
+                return {"error": "property unavailable"}
+            self._set(cmd[1], cmd[2])
+        elif cmd[0] == "loadfile":
+            self.loads.append(dict(self.props))
+        return {"error": "success"}
+
+    def _engine_command(self, *parts: str) -> None:
+        if parts[0] == "set":
+            if parts[1] in self.fail_props:
+                raise RuntimeError("property unavailable")
+            shown = {"yes": True, "no": False} if parts[1] == "sub-visibility" else {}
+            self._set(parts[1], shown.get(parts[2], parts[2]))
+        elif parts[0] == "loadfile":
+            self.loads.append(dict(self.props))
+
+    def _qt_command(self, cmd: list) -> dict[str, object]:
+        if cmd[0] == "set_property":
+            try:
+                self.engine.set_property(cmd[1], cmd[2])
+            except RuntimeError as exc:
+                return {"error": str(exc)}
+        return {"error": "success"}
+
+    def _qt_load(self, stream, audio=None, *, start_pos=None, options=None) -> dict[str, object]:
+        self.engine.load_stream(stream, audio, start_pos, options=options)
+        return {"error": "success"}
+
+    def load(self, name: str) -> dict[str, object]:
+        """Load the next item and return the mpv options it starts with."""
+        assert player._load_stream_in_existing_mpv(f"https://cdn.example/{name}.mkv") is True
+        return self.loads[-1]
+
+    def save(self, **patch: str) -> dict:
+        res = settings_routes.update_settings(settings_routes.SettingsReq(**patch))
+        assert set(patch) <= set(res["live_applied"])
+        return res
+
+    def save_idle(self, monkeypatch, **patch: str) -> None:
+        """Save while stopped: only stored, mpv hears nothing until the next load."""
+        before = list(self.sent)
+        with monkeypatch.context() as stopped:
+            stopped.setattr(player, "is_playing", lambda: False)
+            stopped.setattr(state, "NOW_PLAYING", None)
+            settings_routes.update_settings(settings_routes.SettingsReq(**patch))
+        assert self.sent == before
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("scope", ["sub_lang", "jellyfin_sub_lang"])
+@pytest.mark.parametrize("item_while_off", [False, True], ids=["same-item", "item-while-off"])
+@pytest.mark.parametrize(
+    ("before", "after", "sub_auto", "slang"),
+    [
+        ("", "", "exact", ""),
+        ("en", "", "exact", ""),
+        ("", "en", "fuzzy", "en,eng"),
+    ],
+    ids=["unset-off-auto", "en-off-auto", "unset-off-en"],
+)
+def test_undoing_always_off_live_restores_subtitles_on_next_item(
+    monkeypatch, tmp_path, backend, scope, item_while_off, before, after, sub_auto, slang
+) -> None:
+    provider = "jellyfin" if scope == "jellyfin_sub_lang" else "other"
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"sub_lang": "", "jellyfin_sub_lang": "", scope: before})
+    monkeypatch.setattr(state, "NOW_PLAYING", {"provider": provider})
+    monkeypatch.setattr(player, "_PENDING_LOAD_PROVIDER", provider)
+    monkeypatch.setattr(jellyfin_service, "try_set_mpv_subtitle_track", lambda **_k: True)
+    assert mpv.load("first")["sid"] == "auto"
+
+    mpv.save(**{scope: "off"})
+    assert (mpv.props["sid"], mpv.props["sub-auto"]) == ("no", "no")
+    if item_while_off:
+        assert mpv.load("second")["sid"] == "no"
+
+    mpv.save(**{scope: after})
+    started_with = mpv.load("next")
+    assert started_with["sid"] == "auto"
+    assert started_with["sub-auto"] == sub_auto
+    assert started_with["slang"] == slang
+    assert started_with["sub-visibility"] is True
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize(
+    ("after", "expected_sub_auto"),
+    [("", "exact"), ("en", "fuzzy")],
+    ids=["auto", "en"],
+)
+def test_live_off_survives_a_failed_undo_until_the_next_item(
+    monkeypatch, tmp_path, backend, after, expected_sub_auto
+) -> None:
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"sub_lang": ""})
+    monkeypatch.setattr(state, "NOW_PLAYING", {"provider": "other"})
+    monkeypatch.setattr(player, "_PENDING_LOAD_PROVIDER", "other")
+    mpv.save(sub_lang="off")
+
+    # sub-auto succeeds before sid=auto fails; the next item must still retry sid=auto.
+    mpv.fail_props = {"sid"}
+    res = settings_routes.update_settings(settings_routes.SettingsReq(sub_lang=after))
+    assert "sub_lang" in res["live_apply_failed"]
+    assert mpv.props["sub-auto"] == expected_sub_auto
+    assert mpv.props["sid"] == "no"
+
+    mpv.fail_props = set()
+    started_with = mpv.load("next")
+    assert started_with["sid"] == "auto"
+    assert started_with["sub-visibility"] is True
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_undoing_off_saved_by_the_jellyfin_track_picker_restores_subtitles(
+    monkeypatch, tmp_path, recorded
+) -> None:
+    """The stored "off" alone is enough to restore, even if player's flag was lost."""
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend="classic")
+    mpv.settings.update({"sub_lang": "", "jellyfin_sub_lang": "off"})
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {"provider": "jellyfin", "jellyfin_subtitle_stream_index": "-1"},
+    )
+    monkeypatch.setattr(player, "_PENDING_LOAD_PROVIDER", "jellyfin")
+    assert jellyfin_service.try_set_mpv_subtitle_track(off=True) is True
+    assert mpv.props["sub-visibility"] is False
+    assert player._LAST_MPV_SUB_FORCED_OFF is True
+    if not recorded:
+        monkeypatch.setattr(player, "_LAST_MPV_SUB_FORCED_OFF", False)
+        monkeypatch.setattr(player, "_LAST_MPV_SUB_HIDDEN", False)
+
+    mpv.save(jellyfin_sub_lang="")
+    started_with = mpv.load("next")
+    assert started_with["sid"] == "auto"
+    assert started_with["sub-visibility"] is True
+
+
+def test_undoing_always_off_puts_an_explicit_jellyfin_subtitle_back(monkeypatch, tmp_path) -> None:
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend="classic")
+    mpv.settings.update({"sub_lang": "", "jellyfin_sub_lang": ""})
+    picks: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        jellyfin_service, "try_set_mpv_subtitle_track", lambda **k: picks.append(k) or True
+    )
+    now = {"provider": "jellyfin", "jellyfin_subtitle_stream_index": "5"}
+    monkeypatch.setattr(state, "NOW_PLAYING", now)
+    mpv.save(sub_lang="off")
+    assert picks == []
+    mpv.save(sub_lang="en")
+    assert picks == [{"preferred_stream_index": 5}]
+
+    # Converted streams are renumbered, so the source index means nothing to mpv.
+    picks.clear()
+    now["jellyfin_stream_mode"] = "transcode"
+    mpv.save(sub_lang="off")
+    mpv.save(sub_lang="en")
+    assert picks == []
+
+
+@pytest.mark.parametrize(
+    ("scope", "next_sub", "next_jf_sub"),
+    [
+        ("sub_lang", "en", ""),
+        ("sub_lang", "", ""),
+        ("jellyfin_sub_lang", "", ""),
+    ],
+    ids=["household-off-to-en", "household-off-to-auto", "jf-override-off-to-auto"],
+)
+def test_full_settings_save_restores_explicit_jellyfin_subtitle_track_once(
+    monkeypatch, tmp_path, scope, next_sub, next_jf_sub
+) -> None:
+    """A full-form save includes both subtitle fields and must restore the explicit track once."""
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend="classic")
+    mpv.settings.update({"sub_lang": "", "jellyfin_sub_lang": ""})
+    picks: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        jellyfin_service, "try_set_mpv_subtitle_track", lambda **k: picks.append(k) or True
+    )
+    now = {"provider": "jellyfin", "jellyfin_subtitle_stream_index": "5"}
+    monkeypatch.setattr(state, "NOW_PLAYING", now)
+
+    mpv.save(**{scope: "off"})
+    expected_off_picks = [] if scope == "sub_lang" else [{"language": "", "off": True}]
+    assert picks == expected_off_picks
+    picks.clear()
+
+    mpv.save(sub_lang=next_sub, jellyfin_sub_lang=next_jf_sub)
+    assert picks == [{"preferred_stream_index": 5}]
+    assert (mpv.props["sid"], mpv.props["sub-visibility"]) == ("auto", True)
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("household", ["", "en"], ids=["auto", "en"])
+def test_unrelated_full_settings_save_preserves_per_item_jellyfin_subtitles_off(
+    monkeypatch, tmp_path, backend, household
+) -> None:
+    """Saving an unrelated setting with unchanged language fields must keep per-item subtitles off."""
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"sub_lang": household, "jellyfin_sub_lang": ""})
+    monkeypatch.setattr(
+        settings_routes.jellyfin_receiver, "set_device_identity", lambda _name: None
+    )
+    monkeypatch.setattr(
+        settings_routes.discovery_mdns, "refresh_advertise_async", lambda: None
+    )
+    _play(monkeypatch, mpv, "jellyfin", "movie")
+    assert jellyfin_service.try_set_mpv_subtitle_track(off=True) is True
+    state.NOW_PLAYING["jellyfin_subtitle_stream_index"] = "-1"
+    assert (mpv.props["sid"], mpv.props["sub-visibility"]) == ("no", False)
+
+    mpv.sent.clear()
+    res = settings_routes.update_settings(
+        settings_routes.SettingsReq(
+            device_name="Den",
+            sub_lang=household,
+            jellyfin_sub_lang="",
+        )
+    )
+    assert res["live_apply_failed"] == []
+    assert (mpv.props["sid"], mpv.props["sub-visibility"]) == ("no", False)
+    assert mpv.sent == []
+
+    started_with = _play(monkeypatch, mpv, "youtube", "clip")
+    assert started_with["sid"] == "auto"
+    assert started_with["sub-visibility"] is True
+
+
+def _play(monkeypatch, mpv: _LiveMpv, provider: str, name: str, **now) -> dict[str, object]:
+    """Load an item the way play_item does: pending provider first, then NOW_PLAYING."""
+    monkeypatch.setattr(player, "_PENDING_LOAD_PROVIDER", provider)
+    started_with = mpv.load(name)
+    monkeypatch.setattr(player, "_PENDING_LOAD_PROVIDER", None)
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {"provider": provider, "stream": f"https://cdn.example/{name}.mkv", **now},
+    )
+    return started_with
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("scope", ["sub_lang", "jellyfin_sub_lang"])
+@pytest.mark.parametrize("next_provider", ["jellyfin", "other"])
+@pytest.mark.parametrize(
+    ("after", "sub_auto", "slang"), [("", "exact", ""), ("en", "fuzzy", "en,eng")]
+)
+def test_undoing_off_while_idle_unhides_subtitles_on_next_item(
+    monkeypatch, tmp_path, backend, scope, next_provider, after, sub_auto, slang
+) -> None:
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"sub_lang": "", "jellyfin_sub_lang": ""})
+    _play(monkeypatch, mpv, "jellyfin", "first")
+    mpv.save(**{scope: "off"})
+    assert (mpv.props["sid"], mpv.props["sub-visibility"]) == ("no", False)
+
+    mpv.save_idle(monkeypatch, **{scope: after})
+    assert mpv.props["sub-visibility"] is False
+
+    started_with = _play(monkeypatch, mpv, next_provider, "next")
+    assert started_with["sid"] == "auto"
+    assert started_with["sub-visibility"] is True
+    if scope == "sub_lang" or next_provider == "jellyfin":
+        assert (started_with["sub-auto"], started_with["slang"]) == (sub_auto, slang)
+
+    # Recovery is one-shot: ordinary loads leave visibility alone.
+    mpv.sent.clear()
+    _play(monkeypatch, mpv, next_provider, "later")
+    assert mpv.sent == []
+
+
+def test_startup_sync_unhides_subtitles_unless_they_are_still_off(monkeypatch, tmp_path) -> None:
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend="classic")
+    mpv.settings.update({"sub_lang": "off"})
+    assert jellyfin_service.try_set_mpv_subtitle_track(off=True) is True
+    player._sync_mpv_language_preferences(provider="other", reset_when_unset=True)
+    assert mpv.props["sub-visibility"] is False
+
+    mpv.settings["sub_lang"] = ""
+    player._sync_mpv_language_preferences(provider="other", reset_when_unset=True)
+    assert mpv.props["sid"] == "auto"
+    assert mpv.props["sub-visibility"] is True
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize(
+    ("household", "sub_auto", "slang"), [("", "exact", ""), ("en", "fuzzy", "en,eng")]
+)
+def test_subtitles_off_for_one_jellyfin_item_do_not_carry_to_the_next(
+    monkeypatch, tmp_path, backend, household, sub_auto, slang
+) -> None:
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"sub_lang": household, "jellyfin_sub_lang": ""})
+    _play(monkeypatch, mpv, "jellyfin", "movie")
+    assert jellyfin_service.try_set_mpv_subtitle_track(off=True) is True
+    assert (mpv.props["sid"], mpv.props["sub-visibility"]) == ("no", False)
+
+    started_with = _play(monkeypatch, mpv, "youtube", "clip")
+    assert started_with["sid"] == "auto"
+    assert started_with["sub-visibility"] is True
+    assert (started_with["sub-auto"], started_with["slang"]) == (sub_auto, slang)
+
+
+def test_rejected_jellyfin_subtitle_off_is_not_recorded(monkeypatch, tmp_path) -> None:
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend="classic")
+    mpv.fail_props = {"sid"}
+    assert jellyfin_service.try_set_mpv_subtitle_track(off=True) is False
+    assert player._LAST_MPV_SUB_FORCED_OFF is False
+    assert mpv.props["sub-visibility"] is True
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("picker_saved_off", [False, True])
+def test_resuming_a_jellyfin_item_keeps_its_subtitles_off(
+    monkeypatch, tmp_path, backend, picker_saved_off
+) -> None:
+    """Resume reloads the same item with no pending provider and an opaque URL."""
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"sub_lang": "", "jellyfin_sub_lang": "", "audio_lang": ""})
+    _play(monkeypatch, mpv, "jellyfin", "movie", jellyfin_subtitle_stream_index="-1")
+    assert jellyfin_service.try_set_mpv_subtitle_track(off=True) is True
+    if picker_saved_off:
+        mpv.settings["jellyfin_sub_lang"] = "off"
+    # An unrelated audio change must not drag the subtitle reset along with it.
+    mpv.settings["audio_lang"] = "ja"
+
+    resumed = mpv.load("movie")
+    assert (resumed["sid"], resumed["sub-visibility"]) == ("no", False)
+    assert resumed["alang"] == "ja,jpn"
+
+    assert _play(monkeypatch, mpv, "youtube", "clip")["sid"] == "auto"
+    assert mpv.props["sub-visibility"] is True
+
+
+_AUDIO_FORMATTED = {"": "", "en": "en,eng", "ja": "ja,jpn"}
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("scope", ["audio_lang", "jellyfin_audio_lang"])
+@pytest.mark.parametrize("last_change_live", [True, False], ids=["live", "idle"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("", ""), ("en", ""), ("", "en"), ("en", "en")],
+    ids=["unset-ja-auto", "en-ja-auto", "unset-ja-en", "en-ja-en"],
+)
+def test_live_audio_changes_reach_the_next_item(
+    monkeypatch, tmp_path, backend, scope, last_change_live, before, after
+) -> None:
+    provider = "jellyfin" if scope == "jellyfin_audio_lang" else "other"
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"audio_lang": "", "jellyfin_audio_lang": "", scope: before})
+    monkeypatch.setattr(jellyfin_service, "try_set_mpv_audio_track", lambda **_k: True)
+    assert _play(monkeypatch, mpv, provider, "first")["alang"] == _AUDIO_FORMATTED[before]
+
+    mpv.save(**{scope: "ja"})
+    assert mpv.props["alang"] == "ja,jpn"
+    # mpv already has it, so an unchanged next item must not resend anything.
+    mpv.sent.clear()
+    assert _play(monkeypatch, mpv, provider, "second")["alang"] == "ja,jpn"
+    assert mpv.sent == []
+
+    if last_change_live:
+        mpv.save(**{scope: after})
+        assert mpv.props["alang"] == _AUDIO_FORMATTED[after]
+    else:
+        mpv.save_idle(monkeypatch, **{scope: after})
+    assert _play(monkeypatch, mpv, provider, "third")["alang"] == _AUDIO_FORMATTED[after]
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("scope", ["audio_lang", "jellyfin_audio_lang"])
+@pytest.mark.parametrize("before", ["", "en"])
+def test_undoing_a_live_audio_change_while_idle_is_not_skipped(
+    monkeypatch, tmp_path, backend, scope, before
+) -> None:
+    """Back at the value the item was loaded with, but mpv moved on in between."""
+    provider = "jellyfin" if scope == "jellyfin_audio_lang" else "other"
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"audio_lang": "", "jellyfin_audio_lang": "", scope: before})
+    monkeypatch.setattr(jellyfin_service, "try_set_mpv_audio_track", lambda **_k: True)
+    _play(monkeypatch, mpv, provider, "first")
+    mpv.save(**{scope: "ja"})
+    mpv.save_idle(monkeypatch, **{scope: before})
+    assert _play(monkeypatch, mpv, provider, "next")["alang"] == _AUDIO_FORMATTED[before]
+
+
+@pytest.mark.parametrize("backend", ["classic", "qt"])
+@pytest.mark.parametrize("scope", ["audio_lang", "jellyfin_audio_lang"])
+@pytest.mark.parametrize("final", ["", "en"])
+def test_failed_live_audio_change_is_retried_on_next_item(
+    monkeypatch, tmp_path, backend, scope, final
+) -> None:
+    provider = "jellyfin" if scope == "jellyfin_audio_lang" else "other"
+    mpv = _LiveMpv(monkeypatch, tmp_path, backend=backend)
+    mpv.settings.update({"audio_lang": "", "jellyfin_audio_lang": "", scope: final})
+    monkeypatch.setattr(jellyfin_service, "try_set_mpv_audio_track", lambda **_k: True)
+    _play(monkeypatch, mpv, provider, "first")
+    mpv.save(**{scope: "ja"})
+
+    mpv.fail_props = {"alang"}
+    res = settings_routes.update_settings(settings_routes.SettingsReq(**{scope: final}))
+    assert scope in res["live_apply_failed"]
+    assert mpv.props["alang"] == "ja,jpn"
+
+    mpv.fail_props = set()
+    assert _play(monkeypatch, mpv, provider, "next")["alang"] == _AUDIO_FORMATTED[final]
+
+
+# ---------------------------------------------------------------------------
+# 2b. "no" Is Norwegian, Not "off"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sub_lang", "expected"),
+    [("no", ["--sub-lang=no,nor,nb,nob,nn,nno"]), ("off", []), ("en", ["--sub-lang=en,eng"])],
+)
+def test_qt_shell_launch_treats_no_as_norwegian(monkeypatch, sub_lang, expected) -> None:
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(state, "get_settings", lambda: {"sub_lang": sub_lang})
+    monkeypatch.setattr(state, "get_now_playing", lambda: None)
+    monkeypatch.setattr(player, "_stop_qt_shell", lambda: None)
+    monkeypatch.setattr(player, "_effective_audio_device", lambda _s=None: "")
+    monkeypatch.setattr(player, "QT_SHELL_PROC", None)
+    monkeypatch.setattr(
+        player.subprocess,
+        "Popen",
+        lambda args, **_kw: spawned.append(list(args)) or SimpleNamespace(poll=lambda: None),
+    )
+    player._start_qt_shell("https://example.com/movie.mkv")
+    assert len(spawned) == 1
+    assert [arg for arg in spawned[0] if arg.startswith("--sub-lang")] == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "env", "warned"),
+    [
+        ({"sub_lang": "no"}, {}, ["sub_lang"]),
+        ({"jellyfin_sub_lang": " NO "}, {}, ["jellyfin_sub_lang"]),
+        ({}, {"RELAYTV_SUB_LANG": "no"}, ["sub_lang"]),
+        ({}, {"RELAYTV_JELLYFIN_SUB_LANG": "no"}, ["jellyfin_sub_lang"]),
+        # A stored preference replaces the environment default.
+        ({"sub_lang": "en"}, {"RELAYTV_SUB_LANG": "no"}, []),
+        ({"sub_lang": "off", "jellyfin_sub_lang": "nor"}, {}, []),
+        ({"sub_lang": "no,en"}, {}, []),
+        ({}, {}, []),
+    ],
+)
+def test_startup_warns_when_subtitle_preference_is_exactly_no(
+    monkeypatch, tmp_path, caplog, stored, env, warned
+) -> None:
+    for name in ("RELAYTV_SUB_LANG", "RELAYTV_JELLYFIN_SUB_LANG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps(stored), encoding="utf-8")
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", str(settings_file))
+    monkeypatch.setattr(state, "SETTINGS", {})
+    # Real settings load, without touching the host's /data queue and uploads.
+    monkeypatch.setattr("relaytv_app.main.load_state_from_disk", state.load_settings)
+    monkeypatch.setattr("relaytv_app.upload_store.cleanup_uploads", lambda settings: None)
+
+    with caplog.at_level(logging.WARNING), TestClient(create_app(testing=True)):
+        pass
+    messages = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "subtitle_language_no_means_norwegian" in rec.getMessage()
+    ]
+    assert len(messages) == len(warned)
+    for key, message in zip(warned, messages, strict=True):
+        assert f"setting={key} " in message
+        assert "use 'off' to disable subtitles" in message
+
+
 # ---------------------------------------------------------------------------
 # 3. Jellyfin/Emby & Unified Browse Priority-List Inheritance
 # ---------------------------------------------------------------------------
@@ -325,6 +873,85 @@ def test_jellyfin_try_set_mpv_track_respects_priority_order(monkeypatch) -> None
 
     assert jellyfin_service.try_set_mpv_subtitle_track(language="ar,he,en") is True
     assert selected["sid"] == 4
+
+
+def _install_mpv_tracks(monkeypatch, tracks: list[dict], *, ignore_set: bool = False) -> None:
+    kinds = {"aid": "audio", "sid": "sub"}
+
+    def _mpv_set(prop: str, val: object) -> None:
+        if prop not in kinds or ignore_set:
+            return
+        for row in tracks:
+            if row["type"] == kinds[prop]:
+                row["selected"] = row["id"] == val
+
+    monkeypatch.setattr(
+        player, "mpv_get", lambda prop: [dict(r) for r in tracks] if prop == "track-list" else None
+    )
+    monkeypatch.setattr(player, "mpv_set", _mpv_set)
+
+
+@pytest.mark.parametrize("picked_lang", ["", "und"])
+@pytest.mark.parametrize("identity", ["ff-index", "src-id"])
+@pytest.mark.parametrize("kind", ["audio", "sub"])
+def test_picked_jellyfin_stream_beats_a_language_match_on_another_track(
+    monkeypatch, kind, identity, picked_lang
+) -> None:
+    offset = 1 if identity == "src-id" else 0
+    tracks = [
+        {
+            "id": 1,
+            "type": kind,
+            "lang": "eng",
+            "title": "English",
+            identity: 1 + offset,
+            "selected": True,
+        },
+        {"id": 2, "type": kind, "lang": picked_lang, identity: 2 + offset, "selected": False},
+    ]
+    _install_mpv_tracks(monkeypatch, tracks)
+    pick = (
+        jellyfin_service.try_set_mpv_audio_track
+        if kind == "audio"
+        else jellyfin_service.try_set_mpv_subtitle_track
+    )
+    # Jellyfin labels stream 2 "eng"; mpv has no usable tag for it.
+    assert pick(language="eng", display="English", preferred_stream_index=2) is True
+    assert [row["id"] for row in tracks if row["selected"]] == [2]
+
+
+@pytest.mark.parametrize("kind", ["audio", "sub"])
+def test_picked_jellyfin_stream_is_not_confirmed_by_language_alone(monkeypatch, kind) -> None:
+    pick = (
+        jellyfin_service.try_set_mpv_audio_track
+        if kind == "audio"
+        else jellyfin_service.try_set_mpv_subtitle_track
+    )
+    tracks = [
+        {"id": 1, "type": kind, "lang": "eng", "ff-index": 1, "selected": True},
+        {"id": 2, "type": kind, "lang": "", "ff-index": 2, "selected": False},
+    ]
+    # mpv keeps playing the other English track: the pick did not take effect.
+    _install_mpv_tracks(monkeypatch, tracks, ignore_set=True)
+    assert pick(language="eng", preferred_stream_index=2) is False
+
+    # The stream is not in mpv at all: language is only a best-effort fallback.
+    _install_mpv_tracks(monkeypatch, tracks)
+    assert pick(language="eng", preferred_stream_index=7) is False
+    assert [row["id"] for row in tracks if row["selected"]] == [1]
+
+    # Without a requested stream, a language match is still a success.
+    assert pick(language="eng") is True
+
+
+def test_mpv_src_id_does_not_override_a_reported_ff_index(monkeypatch) -> None:
+    tracks = [
+        {"id": 1, "type": "audio", "lang": "eng", "ff-index": 1, "src-id": 3, "selected": True},
+        {"id": 2, "type": "audio", "lang": "und", "ff-index": 2, "src-id": 2, "selected": False},
+    ]
+    _install_mpv_tracks(monkeypatch, tracks)
+    assert jellyfin_service.try_set_mpv_audio_track(language="eng", preferred_stream_index=2) is True
+    assert [row["id"] for row in tracks if row["selected"]] == [2]
 
 
 def test_unified_browse_custom_jellyfin_inherits_household_priority(monkeypatch) -> None:
@@ -659,3 +1286,52 @@ def test_custom_plex_does_not_mutate_server_parts_on_auto_preferences_and_ranks_
     assert explicit_resolved["plex_container"] == "mkv"
     assert explicit_resolved["audio_language"] == "por"
     assert explicit_resolved["subtitle_language"] == "off"
+
+
+def test_media_lang_iso_map_covers_all_iso639_1_and_legacy_aliases() -> None:
+    """CR-6: complete bidirectional ISO 639-1 <-> ISO 639-2/B/T language map."""
+    from relaytv_app.config import MEDIA_LANG_ISO_MAP, media_lang_match_rank, media_lang_matches
+
+    two_letter_codes = [code for code in MEDIA_LANG_ISO_MAP if len(code) == 2]
+    assert len(two_letter_codes) == 184
+
+    # Strictly symmetric and irreflexive.
+    for code, equivalents in MEDIA_LANG_ISO_MAP.items():
+        assert code not in equivalents, f"{code} maps to itself"
+        assert len(equivalents) == len(set(equivalents)), f"duplicate alias for {code}"
+        for other in equivalents:
+            assert other in MEDIA_LANG_ISO_MAP, f"missing reverse entry for {other}"
+            assert code in MEDIA_LANG_ISO_MAP[other], f"{code} <-> {other} not bidirectional"
+
+    # All previously missing codes listed in CR-6 must match their 3-letter tags cleanly.
+    groups = [
+        ("vi", "vie"),
+        ("hi", "hin"),
+        ("th", "tha"),
+        ("id", "ind"),
+        ("ms", "msa", "may"),
+        ("fa", "fas", "per"),
+        ("bg", "bul"),
+        ("hr", "hrv"),
+        ("sr", "srp"),
+        ("sk", "slk", "slo"),
+        ("sl", "slv"),
+        ("ca", "cat"),
+        ("ta", "tam"),
+        ("te", "tel"),
+        ("bn", "ben"),
+        ("et", "est"),
+        ("lv", "lav"),
+        ("lt", "lit"),
+        ("is", "isl", "ice"),
+        # Legacy aliases preserved.
+        ("iw", "he", "heb"),
+        ("no", "nb", "nn", "nor", "nob", "nno"),
+    ]
+    for group in groups:
+        for left in group:
+            for right in group:
+                assert media_lang_matches(left, right), f"{left} failed to match {right}"
+                assert media_lang_match_rank(left, right) == 3, (
+                    f"{left} vs {right} expected exact rank 3"
+                )

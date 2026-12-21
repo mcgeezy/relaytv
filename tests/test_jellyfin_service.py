@@ -643,7 +643,7 @@ class _FakeSystemInfoResp:
     def __init__(self, body: bytes):
         self._body = body
 
-    def read(self) -> bytes:
+    def read(self, _limit: int = -1) -> bytes:
         return self._body
 
     def __enter__(self):
@@ -752,11 +752,11 @@ def test_home_rows_match_server_capabilities(monkeypatch, server_type, expected_
     monkeypatch.setitem(jellyfin_receiver._STATUS, "server_type", server_type)
     monkeypatch.setattr(
         jellyfin_receiver,
-        "_catalog_base_token_user",
-        lambda: ("http://media.local", "token", "user-1"),
+        "_catalog_request_inputs",
+        lambda: ("http://media.local", "token", "user-1", jellyfin_receiver.config_generation()),
     )
 
-    def fake_get_json(url, *, timeout, token):
+    def fake_get_json(url, *, timeout, token, generation):
         requested_urls.append(url)
         return {"Items": [{"Id": "item-1"}]}
 
@@ -858,14 +858,14 @@ def test_item_detail_requests_tmdb_provider_identity(monkeypatch) -> None:
     urls = []
     monkeypatch.setattr(
         jellyfin_receiver,
-        "_catalog_base_token_user",
-        lambda: ("http://media.local", "token", "user-1"),
+        "_catalog_request_inputs",
+        lambda: ("http://media.local", "token", "user-1", jellyfin_receiver.config_generation()),
     )
     monkeypatch.setattr(jellyfin_receiver, "_catalog_cache_get", lambda key: None)
     monkeypatch.setattr(jellyfin_receiver, "_catalog_cache_set", lambda *args, **kwargs: None)
     monkeypatch.setattr(jellyfin_receiver, "_mark_catalog_ok", lambda: None)
 
-    def get_json(url, *, timeout, token):
+    def get_json(url, *, timeout, token, generation):
         urls.append(url)
         return {
             "Id": "item-1",
@@ -1730,3 +1730,39 @@ def test_startup_metadata_fetch_preserves_in_place_track_switch(monkeypatch, tra
     assert state.NOW_PLAYING[f"jellyfin_{track}_stream_index"] == str(requested_index)
     assert ("aid", 1) in writes_at_fetch
     assert ("sid", "no") in writes_at_fetch
+
+
+def test_register_backoff_sec_clamps_exponent_for_long_outage(monkeypatch) -> None:
+    monkeypatch.setenv("RELAYTV_JELLYFIN_REGISTER_RETRY_BASE_SEC", "3")
+    monkeypatch.setenv("RELAYTV_JELLYFIN_REGISTER_RETRY_MAX_SEC", "60")
+
+    assert jellyfin_receiver._register_backoff_sec(1) == 3.0
+    assert jellyfin_receiver._register_backoff_sec(2) == 6.0
+    assert jellyfin_receiver._register_backoff_sec(6) == 60.0
+    assert jellyfin_receiver._register_backoff_sec(1025) == 60.0
+    assert jellyfin_receiver._register_backoff_sec(2000) == 60.0
+
+
+@pytest.mark.parametrize("operation", ["detail", "playback"])
+def test_fallback_uses_original_catalog_generation(monkeypatch, operation):
+    receiver = jellyfin_receiver
+    monkeypatch.setitem(receiver._STATUS, "server_url", "http://media.example")
+    monkeypatch.setattr(receiver, "_CONFIG_GENERATION", 12)
+    monkeypatch.setattr(receiver, "_catalog_cache_get", lambda key: None)
+    monkeypatch.setattr(receiver, "_catalog_cache_set", lambda *a, **kw: None)
+    monkeypatch.setattr(receiver, "_mark_catalog_error", lambda *_: None)
+    monkeypatch.setattr(receiver, "build_playback_device_profile", lambda **kw: {})
+    generations = []
+
+    def attempt(req, *, generation, **kwargs):
+        generations.append(generation)
+        if len(generations) == 1:
+            receiver._advance_config_generation()
+        raise TimeoutError("simulated upstream timeout")
+
+    monkeypatch.setattr(receiver, "_open_http", attempt)
+    if operation == "detail":
+        receiver.get_item_detail("film", user_id_override="viewer", refresh=True)
+    else:
+        receiver.resolve_playback_url("film", user_id_override="viewer")
+    assert generations == [12, 12]

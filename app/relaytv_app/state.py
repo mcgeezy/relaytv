@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import copy
 import inspect
 import os
 import json
@@ -34,6 +35,7 @@ from .settings_registry import (
     default_idle_panels as _default_idle_panels,
     default_upload_settings as _default_upload_settings,  # noqa: F401
     default_weather_settings as _default_weather_settings,
+    normalize_flag_str_01 as _normalize_flag_str_01,
     normalize_idle_panels as _normalize_idle_panels,  # noqa: F401
     normalize_idle_qr_size as _normalize_idle_qr_size,
     normalize_invidious_base as _normalize_invidious_base,
@@ -397,9 +399,11 @@ class _Publisher:
         "_write_lock",
         "_version",
         "_written",
+        "_on_commit",
     )
 
-    def __init__(self, name: str, path_getter, *, fsync: bool = False) -> None:
+    def __init__(self, name: str, path_getter, *, fsync: bool = False, on_commit=None) -> None:
+        self._on_commit = on_commit
         self._name = name
         self._path_getter = path_getter
         self._fsync = bool(fsync)
@@ -436,6 +440,10 @@ class _Publisher:
                 with self._counter_lock:
                     if version > self._written:
                         self._written = version
+                # Update rollback state before another write can succeed or fail.
+                # Do not take a store lock while holding the counter lock.
+                if self._on_commit is not None:
+                    self._on_commit(version, payload)
             return ok
 
     def superseded(self, version: int) -> bool:
@@ -447,7 +455,6 @@ class _Publisher:
 _QUEUE_PUBLISHER = _Publisher("queue", lambda: _state_path(QUEUE_STATE_FILE))
 _HISTORY_PUBLISHER = _Publisher("history", lambda: _state_path(HISTORY_STATE_FILE))
 _SESSION_PUBLISHER = _Publisher("session", lambda: _state_path(SESSION_STATE_FILE))
-_SETTINGS_PUBLISHER = _Publisher("settings", lambda: _state_path(SETTINGS_STATE_FILE), fsync=True)
 
 
 def _is_safe_thumb_filename(fn: str) -> bool:
@@ -1045,26 +1052,27 @@ SESSION_LOCK = threading.RLock()
 
 def _session_payload() -> dict:
     """Build the session snapshot. Caller must hold SESSION_LOCK."""
-    persisted_now = NOW_PLAYING
-    if isinstance(NOW_PLAYING, dict):
-        now_provider = str(NOW_PLAYING.get("provider") or "").strip().lower()
-        has_jf_item_id = bool(str(NOW_PLAYING.get("jellyfin_item_id") or "").strip())
+    now_snap = copy.deepcopy(NOW_PLAYING) if isinstance(NOW_PLAYING, dict) else NOW_PLAYING
+    persisted_now = now_snap
+    if isinstance(now_snap, dict):
+        now_provider = str(now_snap.get("provider") or "").strip().lower()
+        has_jf_item_id = bool(str(now_snap.get("jellyfin_item_id") or "").strip())
         is_external_jf = (
-            str(NOW_PLAYING.get("browse_server_id") or "").strip().lower() == "external"
+            str(now_snap.get("browse_server_id") or "").strip().lower() == "external"
         )
         if now_provider == "iptv" or (
             now_provider in ("jellyfin", "emby") and has_jf_item_id and not is_external_jf
         ):
             # Do not duplicate credential-bearing stream URLs or PlaySessionId tokens
             # into session JSON. Opaque catalog references resolve again on resume.
-            persisted_now = _persistable_history_item(NOW_PLAYING)
+            persisted_now = _persistable_history_item(now_snap)
             if isinstance(persisted_now, dict):
-                if NOW_PLAYING.get("closed") is True:
+                persisted_now = copy.deepcopy(persisted_now)
+                if now_snap.get("closed") is True:
                     persisted_now["closed"] = True
-                if NOW_PLAYING.get("closed_at") is not None:
-                    persisted_now["closed_at"] = NOW_PLAYING.get("closed_at")
-        elif "jellyfin_controlling_user_id" in NOW_PLAYING:
-            persisted_now = dict(NOW_PLAYING)
+                if now_snap.get("closed_at") is not None:
+                    persisted_now["closed_at"] = now_snap.get("closed_at")
+        elif "jellyfin_controlling_user_id" in now_snap:
             clean_uid = _normalize_jellyfin_controlling_user_id(
                 persisted_now.get("jellyfin_controlling_user_id")
             )
@@ -1121,15 +1129,23 @@ def update_session(
     """
     global SESSION_STATE, SESSION_PAUSE_REASON, SESSION_POSITION, NOW_PLAYING
     with SESSION_LOCK:
-        if session_state is not _SESSION_UNSET:
+        changed = False
+        if session_state is not _SESSION_UNSET and session_state != SESSION_STATE:
             SESSION_STATE = session_state
-        if pause_reason is not _SESSION_UNSET:
+            changed = True
+        if pause_reason is not _SESSION_UNSET and pause_reason != SESSION_PAUSE_REASON:
             SESSION_PAUSE_REASON = pause_reason
-        if session_position is not _SESSION_UNSET:
+            changed = True
+        if session_position is not _SESSION_UNSET and session_position != SESSION_POSITION:
             SESSION_POSITION = session_position
+            changed = True
         if now_playing is not _SESSION_UNSET:
-            NOW_PLAYING = now_playing
-        if not persist:
+            if (isinstance(now_playing, dict) and now_playing is NOW_PLAYING) or (
+                now_playing != NOW_PLAYING
+            ):
+                NOW_PLAYING = now_playing
+                changed = True
+        if not persist or not changed:
             return True
         version = _SESSION_PUBLISHER.reserve()
         payload = _session_payload()
@@ -1369,13 +1385,13 @@ def set_session_position(pos: float | None) -> None:
     update_session(session_position=pos)
 
 
-def set_now_playing(now: dict | None) -> None:
-    update_session(now_playing=now)
+def set_now_playing(now: dict | None, *, persist: bool = True) -> None:
+    update_session(now_playing=now, persist=persist)
 
 
 def get_now_playing() -> dict | None:
     with SESSION_LOCK:
-        return dict(NOW_PLAYING) if isinstance(NOW_PLAYING, dict) else NOW_PLAYING
+        return copy.deepcopy(NOW_PLAYING) if isinstance(NOW_PLAYING, dict) else NOW_PLAYING
 
 
 def _playback_runtime_state_info_locked(now_val: float) -> dict:
@@ -1593,9 +1609,10 @@ def _default_settings() -> dict:
             os.getenv("RELAYTV_AUDIO_LANG"), allow_off=False
         ),
         "sub_lang": _normalize_media_lang_list(os.getenv("RELAYTV_SUB_LANG"), allow_off=True),
-        "cec_enabled": (
-            os.getenv("RELAYTV_CEC") or os.getenv("RELAYTV_CEC_ENABLED") or "0"
-        ).strip(),
+        "cec_enabled": _normalize_flag_str_01(
+            os.getenv("RELAYTV_CEC") or os.getenv("RELAYTV_CEC_ENABLED") or "0",
+            default=False,
+        ),
         "tv_takeover_enabled": "1",
         "tv_pause_on_input_change": "1",
         "tv_auto_resume_on_return": "0",
@@ -1646,8 +1663,31 @@ def _default_settings() -> dict:
     }
 
 
+_SETTINGS_INFLIGHT = 0
+_SETTINGS_MUTATION_VERSION = 0
+_SETTINGS_COMMITTED_VERSION = 0
+_SETTINGS_BASE_SNAPSHOT: dict | None = None
+
+
+def _settings_committed(version: int, envelope: dict) -> None:
+    global _SETTINGS_COMMITTED_VERSION, _SETTINGS_BASE_SNAPSHOT, _SETTINGS_MUTATION_VERSION
+    with SETTINGS_LOCK:
+        _SETTINGS_COMMITTED_VERSION = version
+        if _SETTINGS_INFLIGHT:
+            _SETTINGS_BASE_SNAPSHOT = {k: v for k, v in envelope.items() if k != "schema_version"}
+            if version > _SETTINGS_MUTATION_VERSION:
+                SETTINGS.clear()
+                SETTINGS.update(_SETTINGS_BASE_SNAPSHOT)
+                _SETTINGS_MUTATION_VERSION = version
+
+
+_SETTINGS_PUBLISHER = _Publisher(
+    "settings", lambda: _state_path(SETTINGS_STATE_FILE), fsync=True, on_commit=_settings_committed
+)
+
+
 def load_settings() -> None:
-    global SETTINGS
+    global SETTINGS, _SETTINGS_BASE_SNAPSHOT
     path = _state_path(SETTINGS_STATE_FILE)
     defaults = _default_settings()
     decoded = _load_store_envelope("settings", path)
@@ -1670,6 +1710,7 @@ def load_settings() -> None:
     defaults.update(normalized)
     with SETTINGS_LOCK:
         SETTINGS = defaults
+        _SETTINGS_BASE_SNAPSHOT = dict(defaults) if _SETTINGS_INFLIGHT > 0 else None
 
 
 def persist_settings() -> bool:
@@ -1686,22 +1727,62 @@ def get_settings() -> dict:
 
 def update_settings(patch: dict) -> dict:
     """Update settings with patch dict, persist, return updated."""
-    clean = _normalize_settings_values(
-        {k: v for k, v in (patch or {}).items() if k in _ALLOWED_SETTING_KEYS},
-        ytdlp_format_normalizer=_normalize_ytdlp_format,
-        volume_default=100.0,
-    )
+    global _SETTINGS_INFLIGHT, _SETTINGS_MUTATION_VERSION
+    global _SETTINGS_BASE_SNAPSHOT
+    filtered_patch = {
+        k: v for k, v in (patch or {}).items() if k in _ALLOWED_SETTING_KEYS
+    }
     with SETTINGS_LOCK:
+        clean = _normalize_settings_values(
+            filtered_patch,
+            existing=SETTINGS,
+            ytdlp_format_normalizer=_normalize_ytdlp_format,
+            volume_default=_normalize_volume(SETTINGS.get("volume"), 100.0),
+        )
+        if _SETTINGS_INFLIGHT == 0:
+            _SETTINGS_BASE_SNAPSHOT = dict(SETTINGS)
+        _SETTINGS_INFLIGHT += 1
         SETTINGS.update(clean)
         version = _SETTINGS_PUBLISHER.reserve()
+        _SETTINGS_MUTATION_VERSION = version
         payload = dict(SETTINGS)
         envelope = wrap_settings_envelope(payload)
-    published = _SETTINGS_PUBLISHER.publish(version, envelope)
-    if not published and not _SETTINGS_PUBLISHER.superseded(version):
+
+    def _rollback_if_latest() -> None:
+        global _SETTINGS_INFLIGHT, _SETTINGS_MUTATION_VERSION, _SETTINGS_BASE_SNAPSHOT
+        with SETTINGS_LOCK:
+            if _SETTINGS_MUTATION_VERSION == version and _SETTINGS_BASE_SNAPSHOT is not None:
+                SETTINGS.clear()
+                SETTINGS.update(_SETTINGS_BASE_SNAPSHOT)
+                _SETTINGS_MUTATION_VERSION = _SETTINGS_COMMITTED_VERSION
+            _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
+            if _SETTINGS_INFLIGHT == 0:
+                _SETTINGS_BASE_SNAPSHOT = None
+
+    try:
+        published = _SETTINGS_PUBLISHER.publish(version, envelope)
+    except BaseException:
+        _rollback_if_latest()
+        raise
+
+    if published:
+        with SETTINGS_LOCK:
+            _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
+            if _SETTINGS_INFLIGHT == 0:
+                _SETTINGS_BASE_SNAPSHOT = None
+        return payload
+
+    if not _SETTINGS_PUBLISHER.superseded(version):
+        _rollback_if_latest()
         raise RuntimeError("settings persistence failed")
+
+    with SETTINGS_LOCK:
+        _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
+        if _SETTINGS_INFLIGHT == 0:
+            _SETTINGS_BASE_SNAPSHOT = None
     # A newer concurrent update may have superseded this response as well as
     # its disk write. Return the state that actually owns memory and disk.
-    return get_settings() if not published else payload
+    return get_settings()
 
 
 def _load_runtime_state() -> None:

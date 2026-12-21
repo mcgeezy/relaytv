@@ -26,6 +26,22 @@ logger = get_logger("jellyfin_receiver")
 
 _ORIG_URLOPEN = _urlrequest.urlopen
 
+# The server is operator-configured, not trusted: a wrong port, a proxy error
+# page, or a hostile host can stream without end into a small-memory device.
+# Episode lists ask for up to 5000 rows, which reaches several MiB on real
+# libraries, so the catalog cap leaves headroom above that.
+_MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_ERROR_BODY_BYTES = 8 * 1024
+
+
+def _read_bounded(resp, max_bytes: int | None = None) -> bytes:
+    """Read a whole upstream body, refusing one larger than ``max_bytes``."""
+    limit = _MAX_JSON_RESPONSE_BYTES if max_bytes is None else int(max_bytes)
+    raw = resp.read(limit + 1) or b""
+    if len(raw) > limit:
+        raise ValueError(f"upstream response exceeds {limit} bytes")
+    return raw
+
 
 def _origin_key(value: object) -> tuple[str, str, int] | None:
     parsed = url_boundary.parse_url(value)
@@ -101,6 +117,11 @@ class _SameOriginJellyfinRedirectHandler(_urlrequest.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
+# Built once: an opener carries no per-request state, and assembling its handler
+# chain for every progress tick and artwork lookup is pure overhead.
+_JELLYFIN_OPENER = url_boundary.safe_http_opener(_SameOriginJellyfinRedirectHandler())
+
+
 def _invalidate_session_auth_on_401(
     *, generation: int | None = None, token_used: str = ""
 ) -> None:
@@ -131,8 +152,7 @@ def _open_http(
     try:
         if _urlrequest.urlopen is not _ORIG_URLOPEN:
             return _urlrequest.urlopen(req, timeout=timeout)
-        opener = url_boundary.safe_http_opener(_SameOriginJellyfinRedirectHandler())
-        return opener.open(req, timeout=timeout)
+        return _JELLYFIN_OPENER.open(req, timeout=timeout)
     except _urlerror.HTTPError as exc:
         if invalidate_on_401 and int(getattr(exc, "code", 0) or 0) == 401:
             _invalidate_session_auth_on_401(generation=generation, token_used=token_used)
@@ -499,6 +519,22 @@ def _stopped_duplicate_suppressed(payload: dict[str, object], now_ts: float) -> 
     return False
 
 
+def _release_stopped_latch(payload: dict[str, object], latched_ts: float) -> None:
+    """Forget a stopped report that never reached the server.
+
+    The latch is taken before the POST so two reports in flight together still
+    collapse into one, but a failed POST delivered nothing: keeping the latch
+    would answer the retry with "duplicate" and strand the server's session.
+    """
+    global _LAST_STOPPED_SIGNATURE, _LAST_STOPPED_TS
+    sig = _stopped_signature(payload)
+    with _LOCK:
+        # A later report, or a reconnect, may own the latch by now.
+        if _LAST_STOPPED_SIGNATURE == sig and _LAST_STOPPED_TS == latched_ts:
+            _LAST_STOPPED_SIGNATURE = ""
+            _LAST_STOPPED_TS = 0.0
+
+
 def _mark_catalog_ok() -> None:
     with _LOCK:
         _STATUS["catalog_last_ok_ts"] = int(time.time())
@@ -661,7 +697,7 @@ def verify_server_user_active(user_id: str) -> bool:
             token_used=context.control_token,
             invalidate_on_401=False,
         ) as resp:
-            raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+            raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
         data = json.loads(raw) if raw.strip() else {}
         if isinstance(data, dict):
             returned_id = str(data.get("Id") or "").strip()
@@ -1038,7 +1074,7 @@ def detect_server_type(server_url: str, *, timeout_sec: float = 3.0) -> dict[str
             timeout=max(0.5, float(timeout_sec)),
             invalidate_on_401=False,
         ) as resp:
-            raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+            raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
         data = json.loads(raw) if raw.strip() else {}
         if not isinstance(data, dict):
             raise RuntimeError("system info response is not an object")
@@ -1818,7 +1854,7 @@ def get_item_metadata(
                 token_used=token,
                 invalidate_on_401=same_origin,
             ) as resp:
-                raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+                raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
             data = json.loads(raw) if raw.strip() else {}
             if not isinstance(data, dict):
                 continue
@@ -1913,7 +1949,7 @@ def get_items_metadata_batch(
                     token_used=token,
                     invalidate_on_401=same_origin,
                 ) as resp:
-                    raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+                    raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
                 data = json.loads(raw) if raw.strip() else {}
                 rows = _extract_items(data)
                 for row in rows:
@@ -1936,12 +1972,18 @@ def get_items_metadata_batch(
     return results
 
 
-def _get_json(url: str, *, timeout: float = 5.0, token: str = "") -> object:
+def _get_json(
+    url: str, *, timeout: float = 5.0, token: str = "", generation: int | None = None
+) -> object:
+    # Pinned before the request leaves: a 401 that arrives after a configuration
+    # change describes the old session and must not sign out the new one.
+    if generation is None:
+        generation = config_generation()
     req = _urlrequest.Request(url, method="GET")
     for k, v in _build_emby_headers(token=token).items():
         req.add_header(k, v)
-    with _open_http(req, timeout=timeout, token_used=token) as resp:
-        raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+    with _open_http(req, timeout=timeout, generation=generation, token_used=token) as resp:
+        raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
     if not raw.strip():
         return {}
     try:
@@ -2373,9 +2415,10 @@ def _extract_total_count(payload: object, default_count: int = 0) -> int:
     return max(0, int(default_count))
 
 
-def _catalog_base_token_user() -> tuple[str, str, str]:
+def _catalog_request_inputs() -> tuple[str, str, str, int]:
+    """Keep every fallback attempt tied to the same server configuration."""
     context = _request_context()
-    return context.server_url, context.catalog_token, context.catalog_user_id
+    return context.server_url, context.catalog_token, context.catalog_user_id, context.generation
 
 
 def _project_item_media_source(
@@ -2421,7 +2464,7 @@ def get_item_detail(
     media_source_id: str = "",
 ) -> dict[str, object]:
     iid = str(item_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     user_id = str(user_id_override or user_id or "").strip()
     if not iid or not base:
         return {}
@@ -2452,7 +2495,7 @@ def get_item_detail(
     timeout = float(os.getenv("RELAYTV_JELLYFIN_ITEM_TIMEOUT_SEC", "5"))
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             if isinstance(payload, dict) and payload:
                 item = _normalize_catalog_item(payload, base=base, token=token)
                 if str(item.get("item_id") or "").strip():
@@ -2534,7 +2577,7 @@ def resolve_playback_url(
     Returns: {"url": str, "method": str, "media_source_id": str}
     """
     iid = str(item_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     user_id = str(user_id_override or user_id or "").strip()
     if not iid or not base:
         return {"url": "", "method": "none", "media_source_id": ""}
@@ -2596,8 +2639,10 @@ def resolve_playback_url(
             req = _urlrequest.Request(req_url, method="GET")
         for k, v in _build_emby_headers(token=token).items():
             req.add_header(k, v)
-        with _open_http(req, timeout=timeout, token_used=token) as resp:
-            raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+        with _open_http(
+            req, timeout=timeout, generation=generation, token_used=token
+        ) as resp:
+            raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
         if not raw.strip():
             return {}
         try:
@@ -2780,6 +2825,7 @@ def _fetch_series_seasons(
     user_id: str,
     timeout: float,
     token: str,
+    generation: int,
 ) -> list[dict[str, object]]:
     sid = _urlparse.quote(series_id)
     uid = _urlparse.quote(user_id) if user_id else ""
@@ -2805,7 +2851,7 @@ def _fetch_series_seasons(
     by_num: dict[int, dict[str, object]] = {}
     for url in candidates:
         try:
-            rows = _extract_items(_get_json(url, timeout=timeout, token=token))
+            rows = _extract_items(_get_json(url, timeout=timeout, token=token, generation=generation))
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
@@ -2831,6 +2877,7 @@ def _fetch_series_episodes_for_season(
     fields: str,
     timeout: float,
     token: str,
+    generation: int,
 ) -> list[dict[str, object]]:
     sid = _urlparse.quote(series_id)
     seas = _urlparse.quote(season_id)
@@ -2860,7 +2907,7 @@ def _fetch_series_episodes_for_season(
     rows_by_id: dict[str, dict[str, object]] = {}
     for url in candidates:
         try:
-            rows = _extract_items(_get_json(url, timeout=timeout, token=token))
+            rows = _extract_items(_get_json(url, timeout=timeout, token=token, generation=generation))
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
@@ -2882,6 +2929,7 @@ def _fetch_series_episodes_for_season_number(
     fields: str,
     timeout: float,
     token: str,
+    generation: int,
 ) -> list[dict[str, object]]:
     uid = _urlparse.quote(user_id) if user_id else ""
     q = _urlparse.urlencode(
@@ -2904,7 +2952,7 @@ def _fetch_series_episodes_for_season_number(
     rows_by_id: dict[str, dict[str, object]] = {}
     for url in candidates:
         try:
-            rows = _extract_items(_get_json(url, timeout=timeout, token=token))
+            rows = _extract_items(_get_json(url, timeout=timeout, token=token, generation=generation))
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
@@ -2919,7 +2967,7 @@ def _fetch_series_episodes_for_season_number(
 
 def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, object]:
     iid = str(item_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not iid or not base:
         return {"prev": None, "next": None}
     cache_key = f"adjacent:{base}:{user_id}:{iid}"
@@ -3005,7 +3053,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
     rows_by_id: dict[str, dict[str, object]] = {}
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
             for row in rows:
                 rid = str(row.get("Id") or row.get("id") or "").strip()
@@ -3077,6 +3125,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
             user_id=user_id,
             timeout=timeout,
             token=token,
+            generation=generation,
         )
         if not seasons:
             probe = max(
@@ -3123,6 +3172,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
                         fields=fields,
                         timeout=timeout,
                         token=token,
+                        generation=generation,
                     )
                 else:
                     extra_rows = _fetch_series_episodes_for_season_number(
@@ -3133,6 +3183,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
                         fields=fields,
                         timeout=timeout,
                         token=token,
+                        generation=generation,
                     )
                 changed = False
                 for row in extra_rows:
@@ -3170,7 +3221,7 @@ def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dic
     if not q:
         return {"query": "", "items": [], "count": 0}
     lim = max(1, min(100, int(limit)))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {"query": q, "items": [], "count": 0}
     cache_key = f"search:{base}:{user_id}:{lim}:{q.lower()}"
@@ -3202,7 +3253,7 @@ def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dic
     items: list[dict[str, object]] = []
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             items = _extract_items(payload)
             if items:
                 break
@@ -3219,7 +3270,7 @@ def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dic
 
 def get_home_rows(*, limit: int = 24, refresh: bool = False) -> dict[str, object]:
     lim = max(1, min(60, int(limit)))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {"rows": [], "generated_ts": int(time.time())}
     server_type = str(status().get("server_type") or "jellyfin").strip().lower()
@@ -3248,7 +3299,7 @@ def get_home_rows(*, limit: int = 24, refresh: bool = False) -> dict[str, object
         timeout = float(os.getenv("RELAYTV_JELLYFIN_ITEM_TIMEOUT_SEC", "5"))
         for u in urls:
             try:
-                payload = _get_json(u, timeout=timeout, token=token)
+                payload = _get_json(u, timeout=timeout, token=token, generation=generation)
                 items = _extract_items(payload)
                 if items:
                     return items
@@ -3330,7 +3381,7 @@ def list_movies(
 ) -> dict[str, object]:
     lim = max(1, min(5000, int(limit)))
     start = max(0, int(start_index))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {
             "items": [],
@@ -3396,7 +3447,7 @@ def list_movies(
     total = 0
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
             total = _extract_total_count(payload, len(rows))
             if rows or total:
@@ -3435,7 +3486,7 @@ def list_series(
 ) -> dict[str, object]:
     lim = max(1, min(5000, int(limit)))
     start = max(0, int(start_index))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {
             "items": [],
@@ -3501,7 +3552,7 @@ def list_series(
     total = 0
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
             total = _extract_total_count(payload, len(rows))
             if rows or total:
@@ -3532,7 +3583,7 @@ def list_series(
 
 def list_series_seasons(series_id: str, *, refresh: bool = False) -> dict[str, object]:
     sid = str(series_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not sid or not base:
         return {"series_id": sid, "seasons": [], "count": 0}
 
@@ -3555,6 +3606,7 @@ def list_series_seasons(series_id: str, *, refresh: bool = False) -> dict[str, o
         user_id=user_id,
         timeout=timeout,
         token=token,
+        generation=generation,
     )
     seasons: list[dict[str, object]] = []
     for row in seasons_raw:
@@ -3600,7 +3652,7 @@ def list_series_episodes(
     user_id_override: str = "",
 ) -> dict[str, object]:
     sid = str(series_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     user_id = str(user_id_override or user_id or "").strip()
     if not sid or not base:
         return {
@@ -3643,6 +3695,7 @@ def list_series_episodes(
             fields=fields,
             timeout=timeout,
             token=token,
+            generation=generation,
         )
     elif seas_num is not None:
         rows = _fetch_series_episodes_for_season_number(
@@ -3653,6 +3706,7 @@ def list_series_episodes(
             fields=fields,
             timeout=timeout,
             token=token,
+            generation=generation,
         )
     else:
         uid = _urlparse.quote(user_id) if user_id else ""
@@ -3667,7 +3721,7 @@ def list_series_episodes(
         )
         for u in candidates:
             try:
-                rows = _extract_items(_get_json(u, timeout=timeout, token=token))
+                rows = _extract_items(_get_json(u, timeout=timeout, token=token, generation=generation))
                 if rows:
                     break
             except Exception as e:
@@ -3924,7 +3978,7 @@ def _get_json_for(context: _RequestContext, path: str, *, timeout: float = 5.0) 
         generation=context.generation,
         token_used=context.control_token,
     ) as resp:
-        raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+        raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
     if not raw.strip():
         return {}
     try:
@@ -3941,6 +3995,13 @@ def _sanitize_error_text(msg: object) -> str:
     text = re.sub(r"(?i)(api[_-]?key=)[^&\s]+", r"\1<redacted>", text)
     text = re.sub(r"(?i)(access[_-]?token=)[^&\s]+", r"\1<redacted>", text)
     text = re.sub(r"(?i)(refresh[_-]?token=)[^&\s]+", r"\1<redacted>", text)
+    text = re.sub(
+        r"(?i)(x-(?:plex|emby|mediabrowser)-token[\"']?\s*[:=]\s*[\"']?)[^&\s\"',;]+",
+        r"\1<redacted>",
+        text,
+    )
+    # Credentials embedded in a URL authority.
+    text = re.sub(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@?#]+@", r"\1<redacted>@", text)
     # Header-like/token literals.
     text = re.sub(r'(?i)(token\s*=\s*")[^"]+(")', r"\1<redacted>\2", text)
     text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1<redacted>", text)
@@ -3961,7 +4022,9 @@ def _format_http_error(exc: Exception) -> str:
     if isinstance(exc, _urlerror.HTTPError):
         body = ""
         try:
-            body = (exc.read() or b"").decode("utf-8", "ignore").strip()
+            # Only the first 500 characters are ever shown, so a longer body is
+            # cut off here rather than refused.
+            body = (exc.read(_MAX_ERROR_BODY_BYTES) or b"").decode("utf-8", "ignore").strip()
         except Exception:
             body = ""
         if body:
@@ -4020,7 +4083,7 @@ def authenticate_once(*, _context: _RequestContext | None = None) -> dict[str, o
             generation=generation,
             invalidate_on_401=False,
         ) as resp:
-            raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+            raw = (_read_bounded(resp) or b"{}").decode("utf-8", "ignore")
         data = json.loads(raw) if raw.strip() else {}
         access_token = str(data.get("AccessToken") or "").strip()
         user = data.get("User") if isinstance(data.get("User"), dict) else {}
@@ -4305,7 +4368,8 @@ def _register_backoff_sec(failures: int) -> float:
     base = max(0.5, float(os.getenv("RELAYTV_JELLYFIN_REGISTER_RETRY_BASE_SEC", "3")))
     cap = max(base, float(os.getenv("RELAYTV_JELLYFIN_REGISTER_RETRY_MAX_SEC", "60")))
     f = max(1, int(failures))
-    return min(cap, base * (2 ** (f - 1)))
+    steps = max(0, min(f - 1, 32))
+    return min(cap, base * (2**steps))
 
 
 def _schedule_register_retry(
@@ -4742,6 +4806,7 @@ def send_playback_stopped_once(payload: dict | None = None) -> dict[str, object]
     path = os.getenv("RELAYTV_JELLYFIN_STOPPED_PATH", "/Sessions/Playing/Stopped")
     url = _context_url(context, path)
     if not url:
+        _release_stopped_latch(body, now_ts)
         return {"ok": False, "reason": "no_server_url"}
     t0 = time.monotonic()
     try:
@@ -4766,6 +4831,7 @@ def send_playback_stopped_once(payload: dict | None = None) -> dict[str, object]
             return {"ok": False, "reason": "config_changed"}
         return {"ok": True, "url": url, "latency_ms": latency_ms}
     except Exception as e:
+        _release_stopped_latch(body, now_ts)
         err = _format_http_error(e)
         latency_ms = max(0, int((time.monotonic() - t0) * 1000))
 

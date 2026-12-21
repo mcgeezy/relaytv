@@ -332,3 +332,415 @@ def test_progressive_session_still_written_on_state_changes() -> None:
         index = source.index(marker)
         following = source[index : index + 400]
         assert "write_session" in following, f"{marker} does not persist immediately"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["ingest_media", "ingest_media_play", "ingest_media_play_setup"])
+async def test_cancelled_ingest_shields_finally_cleanup_and_closes_handles(
+    uploads_root, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import anyio
+    from types import SimpleNamespace
+
+    opened_handles: list[object] = []
+    real_open_temp = uploads._open_temp_upload_file
+    real_open_bin = uploads._open_binary_write
+
+    def _track_temp(target_dir: str):
+        fh, path = real_open_temp(target_dir)
+        opened_handles.append(fh)
+        return fh, path
+
+    def _track_bin(path: str):
+        fh = real_open_bin(path)
+        opened_handles.append(fh)
+        return fh
+
+    monkeypatch.setattr(uploads, "_open_temp_upload_file", _track_temp)
+    monkeypatch.setattr(uploads, "_open_binary_write", _track_bin)
+
+    ready_to_cancel = anyio.Event()
+    file_closed = False
+
+    class _InterruptibleUploadFile:
+        filename = "aborted.mp4"
+        content_type = "video/mp4"
+
+        def __init__(self) -> None:
+            self._reads = 0
+
+        async def read(self, _size: int = -1) -> bytes:
+            self._reads += 1
+            if self._reads == 1:
+                return b"x" * 4096
+            ready_to_cancel.set()
+            await anyio.sleep(30)
+            return b""
+
+        async def close(self) -> None:
+            nonlocal file_closed
+            file_closed = True
+
+    if mode == "ingest_media_play_setup":
+        setup_entered = threading.Event()
+        setup_release = threading.Event()
+
+        def _blocking_write_session(upload_id: str, session: dict) -> None:
+            setup_entered.set()
+            setup_release.wait(2.0)
+
+        monkeypatch.setattr(upload_store, "write_session", _blocking_write_session)
+
+    fake_request = SimpleNamespace(
+        url_for=lambda _name, upload_id, filename: f"http://tv.local/media/uploads/{upload_id}/{filename}"
+    )
+    fake_file = _InterruptibleUploadFile()
+
+    async def _run_handler() -> None:
+        if mode == "ingest_media":
+            await uploads.ingest_media(fake_request, file=fake_file, title="Aborted")
+        else:
+            await uploads.ingest_media_play(fake_request, file=fake_file, title="Aborted")
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_handler)
+            if mode == "ingest_media_play_setup":
+                while not setup_entered.is_set():
+                    await anyio.sleep(0.005)
+                tg.cancel_scope.cancel()
+                setup_release.set()
+            else:
+                await ready_to_cancel.wait()
+                tg.cancel_scope.cancel()
+    finally:
+        if mode == "ingest_media_play_setup":
+            setup_release.set()
+
+    assert file_closed is True
+    if mode != "ingest_media_play_setup":
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+    assert list(uploads_root.rglob("*.part")) == []
+    assert list(uploads_root.iterdir()) == []
+    assert upload_store._ACTIVE_UPLOADS == set()
+    assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+# --- SEC-11: pre-spool Content-Length, disk floor, concurrency & aggregate quota ---
+
+
+@pytest.mark.parametrize("endpoint", ["/ingest/media", "/ingest/media/enqueue", "/ingest/media/play"])
+def test_oversized_content_length_rejected_before_multipart_spool(
+    uploads_root, monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setattr(upload_store, "max_upload_bytes", lambda _settings=None: 1024)
+
+    async def _forbid_form(self, *_args, **_kwargs):
+        raise AssertionError("Request.form() must not spool oversized uploads to /tmp")
+
+    monkeypatch.setattr(StarletteRequest, "form", _forbid_form)
+
+    client = TestClient(create_app(testing=True))
+    oversized = 1024 + (2 * 1024 * 1024)
+    response = client.post(
+        endpoint,
+        content=b"0" * 64,
+        headers={
+            "Content-Type": "multipart/form-data; boundary=----RelayTVTest",
+            "Content-Length": str(oversized),
+        },
+    )
+
+    assert response.status_code == 413
+    assert getattr(upload_store, "_INFLIGHT_UPLOADS", {}) == {}
+
+
+def test_low_free_disk_floor_rejects_precheck_and_mid_upload(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections import namedtuple
+    from starlette.requests import Request as StarletteRequest
+
+    usage = namedtuple("usage", ["total", "used", "free"])
+    floor = (
+        upload_store.min_free_disk_bytes()
+        if hasattr(upload_store, "min_free_disk_bytes")
+        else 256 * 1024 * 1024
+    )
+    assert floor >= 64 * 1024 * 1024
+
+    # 1. Pre-check rejects before multipart parsing/spooling when free space is below floor.
+    monkeypatch.setattr(
+        upload_store.shutil,
+        "disk_usage",
+        lambda _path: usage(total=10 * floor, used=9 * floor, free=max(0, floor - 1024)),
+    )
+    form_called = False
+    orig_form = StarletteRequest.form
+
+    async def _spy_form(self, *args, **kwargs):
+        nonlocal form_called
+        form_called = True
+        return await orig_form(self, *args, **kwargs)
+
+    monkeypatch.setattr(StarletteRequest, "form", _spy_form)
+
+    client = TestClient(create_app(testing=True))
+    resp = _upload(client, b"a" * 4096)
+    assert resp.status_code == 507
+    assert form_called is False
+    assert upload_store._INFLIGHT_UPLOADS == {}
+
+    # 2. Mid-upload disk drop below floor rejects cleanly and removes .part file.
+    monkeypatch.setattr(StarletteRequest, "form", orig_form)
+    calls = 0
+
+    def _dropping_disk_usage(_path):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return usage(total=10 * floor, used=0, free=5 * floor)
+        return usage(total=10 * floor, used=10 * floor, free=max(0, floor - 1024))
+
+    monkeypatch.setattr(upload_store.shutil, "disk_usage", _dropping_disk_usage)
+    resp2 = _upload(client, b"b" * 4096)
+    assert resp2.status_code == 507
+    assert list(uploads_root.rglob("*.part")) == []
+    assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+@pytest.mark.anyio
+async def test_concurrent_upload_limit_rejects_excess_and_releases_slots(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    cap = (
+        upload_store.max_concurrent_uploads()
+        if hasattr(upload_store, "max_concurrent_uploads")
+        else 4
+    )
+    assert cap == 4
+
+    entered_lock = threading.Lock()
+    entered_count = 0
+    all_entered = threading.Event()
+    release = threading.Event()
+    real_write = uploads._write_chunk
+
+    def _blocking_write(handle, chunk, *, sync):
+        nonlocal entered_count
+        if chunk:
+            with entered_lock:
+                entered_count += 1
+                if entered_count >= cap:
+                    all_entered.set()
+            assert release.wait(timeout=5.0)
+        return real_write(handle, chunk, sync=sync)
+
+    monkeypatch.setattr(uploads, "_write_chunk", _blocking_write)
+    if hasattr(upload_store, "free_disk_bytes"):
+        monkeypatch.setattr(
+            upload_store, "free_disk_bytes", lambda: 10 * 1024 * 1024 * 1024
+        )
+
+    transport = httpx.ASGITransport(app=create_app(testing=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://tv.local") as client:
+        tasks = [
+            asyncio.create_task(
+                client.post(
+                    "/ingest/media",
+                    files={"file": (f"clip{i}.mp4", b"v" * 2048, "video/mp4")},
+                )
+            )
+            for i in range(cap)
+        ]
+        try:
+            deadline = time.monotonic() + 5.0
+            while not all_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert all_entered.is_set(), f"only {entered_count}/{cap} uploads entered write"
+
+            rejected = await asyncio.wait_for(
+                client.post(
+                    "/ingest/media",
+                    files={"file": ("extra.mp4", b"v" * 2048, "video/mp4")},
+                ),
+                timeout=2.0,
+            )
+            assert rejected.status_code == 429
+        finally:
+            release.set()
+
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=10.0)
+        assert [r.status_code for r in results] == [200] * cap
+        assert upload_store._INFLIGHT_UPLOADS == {}
+
+        # Slot release allows new uploads immediately.
+        monkeypatch.setattr(uploads, "_write_chunk", real_write)
+        after = await client.post(
+            "/ingest/media",
+            files={"file": ("after.mp4", b"v" * 2048, "video/mp4")},
+        )
+        assert after.status_code == 200
+        assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+@pytest.mark.anyio
+async def test_concurrent_uploads_enforce_aggregate_byte_quota(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(upload_store, "max_upload_bytes", lambda _settings=None: 64 * 1024)
+    if hasattr(upload_store, "free_disk_bytes"):
+        monkeypatch.setattr(
+            upload_store, "free_disk_bytes", lambda: 10 * 1024 * 1024 * 1024
+        )
+
+    first_in_write = threading.Event()
+    release_first = threading.Event()
+    real_write = uploads._write_chunk
+
+    def _gated_write(handle, chunk, *, sync):
+        if chunk and not first_in_write.is_set():
+            first_in_write.set()
+            assert release_first.wait(timeout=5.0)
+        return real_write(handle, chunk, sync=sync)
+
+    monkeypatch.setattr(uploads, "_write_chunk", _gated_write)
+
+    payload = b"m" * (40 * 1024)  # 40 KiB each -> 80 KiB aggregate > 64 KiB cap
+    transport = httpx.ASGITransport(app=create_app(testing=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://tv.local") as client:
+        first_task = asyncio.create_task(
+            client.post(
+                "/ingest/media",
+                files={"file": ("first.mp4", payload, "video/mp4")},
+            )
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not first_in_write.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert first_in_write.is_set()
+
+            second = await asyncio.wait_for(
+                client.post(
+                    "/ingest/media",
+                    files={"file": ("second.mp4", payload, "video/mp4")},
+                ),
+                timeout=2.0,
+            )
+            assert second.status_code == 413
+        finally:
+            release_first.set()
+
+        first = await asyncio.wait_for(first_task, timeout=10.0)
+        assert first.status_code == 200
+        assert upload_store._INFLIGHT_UPLOADS == {}
+
+        # Once the first upload finishes, the second upload now fits.
+        monkeypatch.setattr(uploads, "_write_chunk", real_write)
+        retry = await client.post(
+            "/ingest/media",
+            files={"file": ("second.mp4", payload, "video/mp4")},
+        )
+        assert retry.status_code == 200
+        assert upload_store._INFLIGHT_UPLOADS == {}
+
+    # Chunked / undeclared Content-Length uploads also enforce aggregate written bytes.
+    upload_store.reserve_upload_slot("chunked-a", expected_bytes=0, max_bytes=64 * 1024)
+    upload_store.reserve_upload_slot("chunked-b", expected_bytes=0, max_bytes=64 * 1024)
+    try:
+        upload_store.record_upload_progress("chunked-a", 40 * 1024, max_bytes=64 * 1024)
+        with pytest.raises(uploads.HTTPException) as exc:
+            upload_store.record_upload_progress("chunked-b", 40 * 1024, max_bytes=64 * 1024)
+        assert exc.value.status_code == 413
+    finally:
+        upload_store.release_upload_slot("chunked-a")
+        upload_store.release_upload_slot("chunked-b")
+    assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+def test_low_disk_admission_reclaims_expired_uploads_before_rejecting(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    expired_id = upload_store.new_upload_id()
+    meta = {
+        "id": expired_id,
+        "stored_name": "old.mp4",
+        "filename": "old.mp4",
+        "mime_type": "video/mp4",
+        "created_unix": 1.0,
+        "size_bytes": 8192,
+    }
+    upload_store.write_metadata(expired_id, meta)
+    expired_file = Path(upload_store.stored_file_path(meta))
+    expired_file.write_bytes(b"x" * 8192)
+
+    floor = upload_store.min_free_disk_bytes()
+    monkeypatch.setattr(
+        upload_store,
+        "free_disk_bytes",
+        lambda: floor + (0 if expired_file.exists() else 8192),
+    )
+
+    client = TestClient(create_app(testing=True))
+    resp = client.post(
+        "/ingest/media",
+        files={"file": ("fresh.mp4", b"y" * 200, "video/mp4")},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert not expired_file.exists()
+    assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+def test_chunked_upload_rejected_before_spool_when_quota_is_full(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    quota = 64 * 1024
+    monkeypatch.setattr(upload_store, "max_upload_bytes", lambda _settings=None: quota)
+    monkeypatch.setattr(upload_store, "free_disk_bytes", lambda: 10 * 1024 * 1024 * 1024)
+
+    form_called = False
+    orig_form = StarletteRequest.form
+
+    async def _spy_form(self, *args, **kwargs):
+        nonlocal form_called
+        form_called = True
+        return await orig_form(self, *args, **kwargs)
+
+    monkeypatch.setattr(StarletteRequest, "form", _spy_form)
+
+    upload_store.reserve_upload_slot("full-slot", expected_bytes=quota, max_bytes=quota)
+    try:
+        boundary = "----RelayTVChunkedFullQuota"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="clip.mp4"\r\n'
+            "Content-Type: video/mp4\r\n\r\n"
+            + ("z" * 128)
+            + f"\r\n--{boundary}--\r\n"
+        ).encode("utf-8")
+
+        client = TestClient(create_app(testing=True))
+        resp = client.post(
+            "/ingest/media",
+            content=iter([body]),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert resp.status_code == 413, resp.text
+        assert form_called is False
+    finally:
+        upload_store.release_upload_slot("full-slot")
+
+    assert upload_store._INFLIGHT_UPLOADS == {}

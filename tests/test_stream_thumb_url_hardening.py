@@ -186,7 +186,13 @@ def test_mpv_builders_disable_auto_user_scripts_unless_explicitly_overridden(
     assert "--load-scripts=yes" in overridden_qt
 
 
-def test_thumb_cache_blocks_redirect_to_link_local_and_file_schemes(tmp_path) -> None:
+def test_thumb_cache_blocks_redirect_to_link_local_and_file_schemes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+    import urllib.error
+
+    url_boundary.clear_connection_pool()
     target_holder = {"location": "http://169.254.169.254/latest/meta-data/"}
 
     class _RedirectHandler(http.server.BaseHTTPRequestHandler):
@@ -202,20 +208,230 @@ def test_thumb_cache_blocks_redirect_to_link_local_and_file_schemes(tmp_path) ->
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+
+    origin_host = "cdn-origin.attacker.invalid-tld"
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_connect = socket.socket.connect
+
+    def _resolve(host, p, *args, **kwargs):
+        if host == origin_host:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p or 80))]
+        return orig_getaddrinfo(host, p, *args, **kwargs)
+
+    def _connect(sock, addr):
+        if addr[0] == "93.184.216.34":
+            return orig_connect(sock, ("127.0.0.1", addr[1]))
+        return orig_connect(sock, addr)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolve)
+    monkeypatch.setattr(socket.socket, "connect", _connect)
     try:
         out = tmp_path / "thumb.bin"
         assert thumb_cache._download_to("http://169.254.169.254/direct.jpg", str(out)) is False
         assert thumb_cache._download_to("file:///etc/passwd", str(out)) is False
+        # Loopback is unconditionally rejected in thumb_cache even with allow_private=True.
+        assert thumb_cache._download_to(f"http://127.0.0.1:{port}/thumb.jpg", str(out)) is False
+        assert (
+            thumb_cache._download_to(
+                f"http://127.0.0.1:{port}/thumb.jpg", str(out), allow_private=True
+            )
+            is False
+        )
 
         with pytest.raises(urllib.error.URLError):
-            thumb_cache._download_to(f"http://127.0.0.1:{port}/thumb.jpg", str(out))
+            thumb_cache._download_to(f"http://{origin_host}:{port}/thumb.jpg", str(out))
 
         target_holder["location"] = "file:///etc/passwd"
         with pytest.raises(urllib.error.URLError):
-            thumb_cache._download_to(f"http://127.0.0.1:{port}/thumb2.jpg", str(out))
+            thumb_cache._download_to(f"http://{origin_host}:{port}/thumb2.jpg", str(out))
+
+        target_holder["location"] = f"http://127.0.0.1:{port}/snapshot"
+        with pytest.raises(urllib.error.URLError):
+            thumb_cache._download_to(
+                f"http://{origin_host}:{port}/thumb3.jpg", str(out), allow_private=True
+            )
+
+        target_holder["location"] = "http://192.168.1.50/cam.jpg"
+        with pytest.raises(urllib.error.URLError):
+            thumb_cache._download_to(f"http://{origin_host}:{port}/thumb4.jpg", str(out))
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_thumb_cache_forbids_loopback_scopes_lan_to_local_providers_and_whitelists_ffmpeg(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import socket
+
+    url_boundary.clear_connection_pool()
+    thumb_dir = tmp_path / "thumbs"
+    thumb_dir.mkdir()
+    monkeypatch.setattr(thumb_cache, "THUMB_DIR", str(thumb_dir), raising=False)
+    monkeypatch.setattr(thumb_cache, "start_worker", lambda: None)
+    thumb_cache.reset_thumb_tracking_for_tests()
+
+    # 1. Loopback is never allowed, even when allow_private=True or provider="jellyfin".
+    for loop_url in (
+        "http://127.0.0.1:8787/snapshot",
+        "http://127.0.1.1:8080/snap.jpg",
+        "http://127.255.255.254/snap.jpg",
+        "http://[::1]:8787/snapshot",
+        "http://[::ffff:127.0.0.1]:8787/snapshot",
+        "http://[::ffff:127.10.20.30]/snapshot",
+        "http://[::ffff:0:127.0.0.1]/snapshot",
+    ):
+        assert thumb_cache._is_allowed_thumb_url(loop_url, allow_private=False) is False
+        assert thumb_cache._is_allowed_thumb_url(loop_url, allow_private=True) is False
+        jf_item = {"provider": "jellyfin", "jellyfin_item_id": "1", "thumbnail": loop_url}
+        thumb_cache.attach_local_thumbnail(jf_item)
+        assert "thumbnail_local" not in jf_item
+        assert thumb_cache.get_thumb_src(thumb_cache.thumb_id(loop_url)) is None
+
+    # 2. External/public/unknown providers reject private LAN thumbnails, while local media
+    #    server providers (jellyfin, emby, plex, iptv) allow non-loopback private LAN.
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    class _LanImageHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png_bytes)))
+            self.end_headers()
+            self.wfile.write(png_bytes)
+
+        def log_message(self, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LanImageHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_connect = socket.socket.connect
+    rebind_ext_calls: list[str] = []
+    rebind_jf_calls: list[str] = []
+    blocked_connects: list[str] = []
+
+    def _resolve(host, p, *args, **kwargs):
+        if host == "rebind-ext.attacker.invalid-tld":
+            ip = "93.184.216.34" if not rebind_ext_calls else "192.168.1.50"
+            rebind_ext_calls.append(ip)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p or port))]
+        if host == "rebind-jf.attacker.invalid-tld":
+            ip = "192.168.1.50" if not rebind_jf_calls else "127.0.0.1"
+            rebind_jf_calls.append(ip)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p or port))]
+        return orig_getaddrinfo(host, p, *args, **kwargs)
+
+    def _connect(sock, addr):
+        if addr[0] == "192.168.1.50" and addr[1] == port:
+            return orig_connect(sock, ("127.0.0.1", port))
+        blocked_connects.append(addr[0])
+        return orig_connect(sock, addr)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolve)
+    monkeypatch.setattr(socket.socket, "connect", _connect)
+    try:
+        lan_url = f"http://192.168.1.50:{port}/Items/42/Images/Primary"
+        for ext_provider in (
+            "youtube",
+            "rumble",
+            "twitch",
+            "tiktok",
+            "bitchute",
+            "odysee",
+            "vimeo",
+            "other",
+            "",
+        ):
+            thumb_cache.reset_thumb_tracking_for_tests()
+            ext_item = {"thumbnail": lan_url}
+            if ext_provider:
+                ext_item["provider"] = ext_provider
+            thumb_cache.attach_local_thumbnail(ext_item)
+            assert "thumbnail_local" not in ext_item
+            assert thumb_cache.get_thumb_src(thumb_cache.thumb_id(lan_url)) is None
+            assert (
+                thumb_cache._download_to(lan_url, str(tmp_path / "blocked.png"))
+                is False
+            )
+
+        # Connect-time DNS rebinding from public IP -> private LAN IP is blocked for external items.
+        import urllib.error
+
+        with pytest.raises(urllib.error.URLError):
+            thumb_cache._download_to(
+                f"http://rebind-ext.attacker.invalid-tld:{port}/cam.png",
+                str(tmp_path / "rebind_ext.png"),
+            )
+        assert rebind_ext_calls == ["93.184.216.34", "192.168.1.50"]
+
+        # Connect-time DNS rebinding from LAN IP -> loopback is blocked even for allow_private=True.
+        with pytest.raises(urllib.error.URLError):
+            thumb_cache._download_to(
+                f"http://rebind-jf.attacker.invalid-tld:{port}/Items/1/Images/Primary",
+                str(tmp_path / "rebind_jf.png"),
+                allow_private=True,
+            )
+        assert rebind_jf_calls == ["192.168.1.50", "127.0.0.1"]
+        assert "127.0.0.1" not in blocked_connects
+
+        # Legitimate local media server providers materialize LAN thumbnails cleanly.
+        for local_item in (
+            {"provider": "jellyfin", "thumbnail": f"{lan_url}?v=jf"},
+            {"provider": "emby", "thumbnail": f"{lan_url}?v=emby"},
+            {"provider": "plex", "thumbnail": f"http://192.168.1.50:{port}/library/metadata/1/thumb"},
+            {"provider": "iptv", "thumbnail": f"http://192.168.1.50:{port}/logos/news.png"},
+            {"item_id": "42", "thumbnail": f"{lan_url}?v=card"},
+        ):
+            thumb_cache.reset_thumb_tracking_for_tests()
+            url_val = str(local_item["thumbnail"])
+            tid = thumb_cache.thumb_id(url_val)
+            thumb_cache.attach_local_thumbnail(local_item)
+            assert thumb_cache.get_thumb_src(tid) == url_val
+            assert thumb_cache._thumb_allows_private(tid) is True
+            # Release the background-worker claim (worker startup is stubbed here) so
+            # ensure_cached_sync exercises the synchronous LAN fetch + normalize path.
+            thumb_cache._release_thumb(tid, failed=False)
+            assert thumb_cache.ensure_cached_sync(tid, timeout_s=2.0) is True
+            assert os.path.isfile(thumb_cache.local_abs_path(tid))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # 3. Verify _normalize_to_jpg passes -protocol_whitelist file to ffmpeg.
+    src_png = tmp_path / "input.png"
+    dst_jpg = tmp_path / "output.jpg"
+    src_png.write_bytes(png_bytes)
+
+    recorded_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):
+        recorded_cmds.append(list(cmd))
+        if shutil.which("ffmpeg"):
+            return real_run(cmd, *args, **kwargs)
+        dst_jpg.write_bytes(b"\xff\xd8\xff\xd9")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(thumb_cache.subprocess, "run", _spy_run)
+    assert thumb_cache._normalize_to_jpg(str(src_png), str(dst_jpg)) is True
+    assert len(recorded_cmds) == 1
+    argv = recorded_cmds[0]
+    pw_idx = argv.index("-protocol_whitelist")
+    in_idx = argv.index("-i")
+    assert argv[pw_idx + 1] == "file"
+    assert pw_idx < in_idx
+    assert dst_jpg.is_file() and dst_jpg.stat().st_size > 0
 
 
 def test_thumb_cache_rejects_non_image_fallback_and_serves_nosniff(

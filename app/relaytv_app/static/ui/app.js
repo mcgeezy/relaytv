@@ -284,7 +284,9 @@ function _setAddHelper(msg, kind){
     el.textContent = String(msg).trim();
     return;
   }
-  el.textContent = String(el.getAttribute('data-default') || '').trim();
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const fallback = String(el.getAttribute('data-default') || '').trim();
+  el.textContent = String(tt('link.tip_clipboard_paste_works_automatically', null, fallback) || fallback).trim();
 }
 
 async function openAddUrl(){
@@ -1273,9 +1275,17 @@ function initRemoteVolumeSlider(){
     }
   } catch (_e) {}
 
-  const commit = async () => {
+  let lastCommittedVal = null;
+  let lastCommittedAt = 0;
+  const commit = async (ev) => {
     const val = Math.max(0, Math.min(200, Number(slider.value || 0)));
+    const now = Date.now();
     slider.__draggingVolume = false;
+    if (ev && (ev.type === 'change' || ev.type === 'pointerup') && lastCommittedVal === val && (now - lastCommittedAt) < 250) {
+      return;
+    }
+    lastCommittedVal = val;
+    lastCommittedAt = now;
     _renderRemoteVolume(val, {source:'user'});
     await post('/volume', {set: val}, {idempotent: true});
   };
@@ -1400,16 +1410,16 @@ function initScrubber(){
       if (typeof ev.preventDefault === 'function') ev.preventDefault();
       __scrubbing = false;
 
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+
       try { bar.releasePointerCapture(pointerId); } catch (_) {}
 
       // Commit seek on release
       const pct = _pctFromClientX(ev.clientX);
       _setProgressFill(pct);
       await _commitSeekFromPct(pct);
-
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
     };
 
     window.addEventListener('pointermove', onMove);
@@ -2436,6 +2446,7 @@ function connectUiEventStream(){
 // --- History modal (hidden by default)
 async function fetchHistory(){
   const r = await fetch('/history', {cache:'no-store'});
+  if (!r || !r.ok) throw new Error(`HTTP ${r ? r.status : 'error'}`);
   return await r.json();
 }
 
@@ -2709,13 +2720,28 @@ function closeHistory(opts){
   if (typeof _flushDeferredStatusRender === 'function') _flushDeferredStatusRender();
 }
 
+let __historyRenderSeq = 0;
+
 async function renderHistory(){
   const list = document.getElementById('histList');
   if (!list) return;
-  list.innerHTML = '';
+  const seq = ++__historyRenderSeq;
 
-  const data = await fetchHistory();
-  const items = data.history || [];
+  let data;
+  try {
+    data = await fetchHistory();
+  } catch (_e) {
+    if (seq !== __historyRenderSeq) return;
+    list.innerHTML = '';
+    const err = document.createElement('div');
+    err.className = 'muted';
+    err.textContent = _t('errors.generic', null, 'Something went wrong');
+    list.appendChild(err);
+    return;
+  }
+  if (seq !== __historyRenderSeq) return;
+  list.innerHTML = '';
+  const items = (data && Array.isArray(data.history)) ? data.history : [];
   if (!items.length){
     const empty = document.createElement('div');
     empty.className = 'muted';
@@ -2815,9 +2841,12 @@ async function renderHistory(){
     play.disabled = !available;
     play.onclick = async () => {
       if (!available) return;
-      await fetch('/history/play', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: idx})});
-      closeHistory();
-      await refresh();
+      try {
+        const res = await fetch('/history/play', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: idx})});
+        if (!res || !res.ok) return;
+        closeHistory();
+        await refresh();
+      } catch (_e) {}
     };
 
     const queue = document.createElement('button');
@@ -2826,10 +2855,13 @@ async function renderHistory(){
     queue.disabled = !available;
     queue.onclick = async () => {
       if (!available) return;
-      // Requeue by index so the server uses its stored (unredacted) URL —
-      // the url in this payload is display-safe and may lack credentials.
-      await fetch('/history/requeue', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: idx})});
-      await refresh();
+      try {
+        // Requeue by index so the server uses its stored (unredacted) URL —
+        // the url in this payload is display-safe and may lack credentials.
+        const res = await fetch('/history/requeue', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: idx})});
+        if (!res || !res.ok) return;
+        await refresh();
+      } catch (_e) {}
     };
 
     btns.appendChild(play);
@@ -2874,8 +2906,11 @@ function bindHistoryUi(){
     delete clearBtn.dataset.armed;
     clearBtn.textContent = clearBtn.dataset.label || _t('common.clear', null, 'Clear');
     clearBtn.classList.remove('armed');
-    await fetch('/history/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body: '{}'});
-    await renderHistory();
+    try {
+      const res = await fetch('/history/clear', {method:'POST', headers:{'Content-Type':'application/json'}, body: '{}'});
+      if (!res || !res.ok) return;
+      await renderHistory();
+    } catch (_e) {}
   };
   if (bd) bd.addEventListener('click', (e) => {
     if (e.target === bd) closeHistory();
@@ -3458,11 +3493,21 @@ async function geocodeWeatherCity(cityQuery){
 
   const lookup = async (lang) => {
     const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=${encodeURIComponent(lang)}&format=json`;
-    const r = await fetch(url, {cache:'no-store'});
-    if (!r.ok) return {ok: false, first: null};
-    const j = await r.json();
-    const first = (j && Array.isArray(j.results) && j.results.length) ? j.results[0] : null;
-    return {ok: true, first};
+    const hasAbort = typeof AbortController === 'function' && typeof setTimeout === 'function' && typeof clearTimeout === 'function';
+    const controller = hasAbort ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_e) {} }, 8000) : 0;
+    try {
+      const opts = controller ? {cache:'no-store', signal: controller.signal} : {cache:'no-store'};
+      const r = await fetch(url, opts);
+      if (!r || !r.ok) return {ok: false, first: null};
+      const j = await r.json();
+      const first = (j && Array.isArray(j.results) && j.results.length) ? j.results[0] : null;
+      return {ok: true, first};
+    } catch (_e) {
+      return {ok: false, first: null};
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 
   let attempt = await lookup(geoLang);
@@ -3505,11 +3550,21 @@ async function geocodeWeatherCandidates(cityQuery, maxCount){
 
   const lookup = async (lang) => {
     const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=${limit}&language=${encodeURIComponent(lang)}&format=json`;
-    const r = await fetch(url, {cache:'no-store'});
-    if (!r.ok) return {ok: false, list: []};
-    const j = await r.json();
-    const list = (j && Array.isArray(j.results)) ? j.results : [];
-    return {ok: true, list};
+    const hasAbort = typeof AbortController === 'function' && typeof setTimeout === 'function' && typeof clearTimeout === 'function';
+    const controller = hasAbort ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_e) {} }, 8000) : 0;
+    try {
+      const opts = controller ? {cache:'no-store', signal: controller.signal} : {cache:'no-store'};
+      const r = await fetch(url, opts);
+      if (!r || !r.ok) return {ok: false, list: []};
+      const j = await r.json();
+      const list = (j && Array.isArray(j.results)) ? j.results : [];
+      return {ok: true, list};
+    } catch (_e) {
+      return {ok: false, list: []};
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 
   let attempt = await lookup(geoLang);
@@ -3600,6 +3655,15 @@ function jellyfinCredentialsError({enabled, server, shared, apiKey, clearApiKey,
 }
 
 let __plexLinkFlowId = '';
+
+function _settingsErrorMessage(body, status){
+  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+  const detail = body && body.detail;
+  if (detail && typeof detail === 'object' && detail.message) return String(detail.message);
+  if (typeof detail === 'string' && detail) return detail;
+  const base = tt('settings.save_failed', null, 'Failed to save settings');
+  return status ? `${base} (HTTP ${status}).` : `${base}.`;
+}
 
 function _plexErrorMessage(body, status){
   const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
@@ -4634,10 +4698,18 @@ async function loadSettingsUi(){
   }
 
   const seq = ++__settingsLoadSeq;
+  // Save stays disabled until the form has been filled from a real snapshot.
+  const hasSnapshot = typeof __settingsBaseline !== 'undefined' && !!__settingsBaseline;
+  const loadSaveBtn = document.getElementById('settingsSaveBtn');
+  const loadApplyBtn = document.getElementById('settingsApplyStayBtn');
+  if (!hasSnapshot) {
+    if (loadSaveBtn) loadSaveBtn.disabled = true;
+    if (loadApplyBtn) loadApplyBtn.disabled = true;
+  }
   const safeWrap = (fn) => Promise.resolve().then(fn).catch(() => null);
   const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes, capsRes, iptvSourcesRes] = await Promise.all([
     safeWrap(() => fetch('/devices')),
-    fetch('/settings'),
+    fetch('/settings').catch(() => null),
     safeWrap(() => fetch('/tv/status')),
     safeWrap(() => fetch('/integrations/jellyfin/status')),
     safeWrap(() => fetch('/integrations/plex/status')),
@@ -4649,7 +4721,19 @@ async function loadSettingsUi(){
   if (typeof _refreshBrowseServersSettings === 'function') _refreshBrowseServersSettings();
   if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   const dev = (devRes && devRes.ok) ? await devRes.json().catch(() => ({})) : {};
-  const cur = await setRes.json();
+  // An error body is not a settings snapshot: rendering it would show blank
+  // defaults that a later Save would write over the real configuration.
+  const cur = (setRes && setRes.ok) ? await setRes.json().catch(() => null) : null;
+  const errorBanner = document.getElementById('settingsErrorBanner');
+  if (!cur || typeof cur !== 'object') {
+    if (seq !== __settingsLoadSeq) return;
+    if (typeof _showSettingsError === 'function') {
+      const reason = (setRes && setRes.status) ? `HTTP ${setRes.status}` : _tt('common.unavailable', null, 'Unavailable');
+      _showSettingsError(_tt('settings.load_failed', {error: reason}, `Could not load settings (${reason}). Close and reopen Settings to retry.`));
+      if (errorBanner) errorBanner.__loadError = true;
+    }
+    return;
+  }
   try {
     if (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.setBootSettings === 'function') {
       window.RelayTvApi.setBootSettings(cur);
@@ -4667,7 +4751,15 @@ async function loadSettingsUi(){
   const seerrUsers = (seerrUsersRes && seerrUsersRes.ok) ? await seerrUsersRes.json().catch(() => null) : null;
   const runtimeCaps = (capsRes && capsRes.ok) ? await capsRes.json().catch(() => null) : null;
   const iptvSourcesBody = (iptvSourcesRes && iptvSourcesRes.ok) ? await iptvSourcesRes.json().catch(() => null) : null;
-  if (seq !== __settingsLoadSeq || (!preserveDirty && __settingsDirty)) return;
+  if (seq !== __settingsLoadSeq) return;
+  if (!preserveDirty && __settingsDirty) {
+    if (!hasSnapshot && typeof _showSettingsError === 'function') {
+      const reason = _tt('common.unavailable', null, 'Unavailable');
+      _showSettingsError(_tt('settings.load_failed', {error: reason}, 'Close and reopen Settings to retry.'));
+      if (errorBanner) errorBanner.__loadError = true;
+    }
+    return;
+  }
 
   const deviceName = document.getElementById('setDeviceName');
   const audioDev = document.getElementById('setAudioDev');
@@ -5087,6 +5179,12 @@ async function loadSettingsUi(){
   if (typeof _syncSettingsProgressiveDisclosure === 'function') {
     _syncSettingsProgressiveDisclosure();
   }
+  if (loadSaveBtn) loadSaveBtn.disabled = false;
+  if (loadApplyBtn) loadApplyBtn.disabled = false;
+  if (errorBanner && errorBanner.__loadError) {
+    errorBanner.__loadError = false;
+    if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
+  }
   if (preserveDirty && typeof _recomputeSettingsDirty === 'function' && __settingsBaseline) {
     _recomputeSettingsDirty();
   } else {
@@ -5437,11 +5535,15 @@ function bindSettingsUi(){
     const reqSeq = ++__weatherGeocodeSeq;
     setWeatherLocationMeta(_tt('settings.looking_up_city', null, 'Looking up city…'));
     let list = [];
-    if (typeof geocodeWeatherCandidates === 'function') {
-      list = await geocodeWeatherCandidates(city, 5);
-    } else if (typeof geocodeWeatherCity === 'function') {
-      const single = await geocodeWeatherCity(city);
-      if (single) list = [single];
+    try {
+      if (typeof geocodeWeatherCandidates === 'function') {
+        list = await geocodeWeatherCandidates(city, 5);
+      } else if (typeof geocodeWeatherCity === 'function') {
+        const single = await geocodeWeatherCity(city);
+        if (single) list = [single];
+      }
+    } catch (_e) {
+      list = [];
     }
     if (reqSeq !== __weatherGeocodeSeq) return;
     if (!list.length) {
@@ -5947,61 +6049,14 @@ function bindSettingsUi(){
 
   if (jfCacheClearBtn) jfCacheClearBtn.onclick = clearJellyfinCatalogCache;
 
+  let __settingsSaveInFlight = false;
   async function _submitSettingsSave(saveOpts){
+    if (__settingsSaveInFlight || !__settingsBaseline) return false;
+    __settingsSaveInFlight = true;
+    if (saveBtn) saveBtn.disabled = true;
+    if (applyStayBtn) applyStayBtn.disabled = true;
     const closeOnSuccess = !(saveOpts && saveOpts.closeOnSuccess === false);
     if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
-
-    const deviceName = (document.getElementById('setDeviceName')?.value || '').trim();
-    const audioDev = document.getElementById('setAudioDev')?.value || '';
-    const qual = document.getElementById('setQuality')?.value || '';
-    const ytUseInvidious = !!document.getElementById('setYtUseInvidious')?.checked;
-    const ytInvidiousBase = (document.getElementById('setYtInvidiousBase')?.value || '').trim();
-    const ytdlpAutoUpdate = !!document.getElementById('setYtdlpAutoUpdate')?.checked;
-    const audioLang = (typeof _readMediaLangField === 'function')
-      ? _readMediaLangField(document.getElementById('setAudioLang'), document.getElementById('setAudioLangCustom'))
-      : '';
-    const subs = (typeof _readMediaLangField === 'function')
-      ? _readMediaLangField(document.getElementById('setSubs'), document.getElementById('setSubsCustom'))
-      : '';
-    const cecEnabled = !!document.getElementById('setCecEnabled')?.checked;
-    const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled')?.checked !== false;
-    const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange')?.checked !== false;
-    const tvAutoResumeOnReturn = !!document.getElementById('setTvAutoResumeOnReturn')?.checked;
-    const idleDashboardEnabled = document.getElementById('setIdleDashboardEnabled')?.checked !== false;
-    const idleNotificationsEnabled = document.getElementById('setIdleNotificationsEnabled')?.checked !== false;
-    const idleQrEnabled = !!document.getElementById('setIdleQrEnabled')?.checked;
-    const idleQrSize = Number(document.getElementById('setIdleQrSize')?.value || '168');
-    const idleQrSizeSafe = Number.isFinite(idleQrSize) ? Math.max(96, Math.min(280, Math.round(idleQrSize))) : 168;
-    const weatherDays = Number(document.getElementById('setWeatherDays')?.value || '7');
-    const uploadMaxSize = Number(document.getElementById('setUploadMaxSize')?.value || '5');
-    const uploadRetentionHours = Number(document.getElementById('setUploadRetentionHours')?.value || '24');
-    const jfEnabled = !!document.getElementById('setJfEnabled')?.checked;
-    const jfServer = (document.getElementById('setJfServerUrl')?.value || '').trim();
-    const jfAuthMode = document.getElementById('setJfSharedCastEnabled')?.checked ? 'shared_api_key' : 'user_login';
-    const jfCastAttrRaw = String(document.getElementById('setJfCastWatchAttribution')?.value || 'initiating_user').trim().toLowerCase();
-    const jfCastAttr = jfCastAttrRaw === 'off' ? 'off' : 'initiating_user';
-    const jfApiKey = (document.getElementById('setJfApiKey')?.value || '').trim();
-    const jfClearApiKey = !!document.getElementById('setJfClearApiKey')?.checked;
-    const jfApiKeyConfigured = (document.getElementById('setJfApiKeyState')?.getAttribute('data-configured') || '') === '1';
-    const jfUser = (document.getElementById('setJfUsername')?.value || '').trim();
-    const jfUserId = (document.getElementById('setJfUserId')?.value || '').trim();
-    const jfPass = (document.getElementById('setJfPassword')?.value || '').trim();
-    const jfClearPw = !!document.getElementById('setJfClearPassword')?.checked;
-    const jfPwConfigured = (document.getElementById('setJfPasswordState')?.getAttribute('data-configured') || '') === '1';
-    const jfAudioLang = (document.getElementById('setJfAudioLang')?.value || '').trim().toLowerCase();
-    const jfSubLang = (document.getElementById('setJfSubLang')?.value || '').trim().toLowerCase();
-    const jfPlaybackMode = (document.getElementById('setJfPlaybackMode')?.value || 'auto').trim().toLowerCase();
-    const plexEnabled = !!document.getElementById('setPlexEnabled')?.checked;
-    const plexMachineId = String(document.getElementById('setPlexServer')?.value || '').trim();
-    const plexPlaybackMode = String(document.getElementById('setPlexPlaybackMode')?.value || 'auto').trim().toLowerCase();
-    const plexMaxBitrate = Number(document.getElementById('setPlexMaxBitrate')?.value || '0');
-    const seerrEnabled = !!document.getElementById('setSeerrEnabled')?.checked;
-    const seerrServerUrl = String(document.getElementById('setSeerrServerUrl')?.value || '').trim();
-    const seerrApiKey = String(document.getElementById('setSeerrApiKey')?.value || '').trim();
-    const seerrClearApiKey = !!document.getElementById('setSeerrClearApiKey')?.checked;
-    const seerrApiKeyConfigured = document.getElementById('setSeerrApiKeyState')?.getAttribute('data-configured') === '1';
-    const seerrRequestMode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
-    const seerrRequestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
 
     const failValidation = (msg, focusId) => {
       if (typeof _showSettingsError === 'function' && document.getElementById('settingsErrorBanner')) {
@@ -6012,114 +6067,169 @@ function bindSettingsUi(){
       return false;
     };
 
-    const typedCity = (weatherCityInput?.value || '').trim();
-    if (typedCity && typedCity !== String(WEATHER_LOCATION_STATE.location_name || '').trim()) {
-      ++__weatherGeocodeSeq;
-      if (typeof geocodeWeatherCity === 'function') {
-        const found = await geocodeWeatherCity(typedCity);
-        if (!found) {
-          const msg = _tt('settings.city_not_found', null, 'City not found. Try adding state/country.');
-          if (typeof setWeatherLocationMeta === 'function') setWeatherLocationMeta(msg, 'err');
-          return failValidation(msg, 'setWeatherCity');
-        }
-        if (typeof setWeatherLocation === 'function') {
-          setWeatherLocation(found.location_name, found.latitude, found.longitude);
-        }
-        if (typeof setWeatherLocationMeta === 'function' && typeof weatherLocationSummary === 'function') {
-          setWeatherLocationMeta(weatherLocationSummary(found.location_name, found.latitude, found.longitude));
+    try {
+      const deviceName = (document.getElementById('setDeviceName')?.value || '').trim();
+      const audioDev = document.getElementById('setAudioDev')?.value || '';
+      const qual = document.getElementById('setQuality')?.value || '';
+      const ytUseInvidious = !!document.getElementById('setYtUseInvidious')?.checked;
+      const ytInvidiousBase = (document.getElementById('setYtInvidiousBase')?.value || '').trim();
+      const ytdlpAutoUpdate = !!document.getElementById('setYtdlpAutoUpdate')?.checked;
+      const audioLang = (typeof _readMediaLangField === 'function')
+        ? _readMediaLangField(document.getElementById('setAudioLang'), document.getElementById('setAudioLangCustom'))
+        : '';
+      const subs = (typeof _readMediaLangField === 'function')
+        ? _readMediaLangField(document.getElementById('setSubs'), document.getElementById('setSubsCustom'))
+        : '';
+      const cecEnabled = !!document.getElementById('setCecEnabled')?.checked;
+      const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled')?.checked !== false;
+      const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange')?.checked !== false;
+      const tvAutoResumeOnReturn = !!document.getElementById('setTvAutoResumeOnReturn')?.checked;
+      const idleDashboardEnabled = document.getElementById('setIdleDashboardEnabled')?.checked !== false;
+      const idleNotificationsEnabled = document.getElementById('setIdleNotificationsEnabled')?.checked !== false;
+      const idleQrEnabled = !!document.getElementById('setIdleQrEnabled')?.checked;
+      const idleQrSize = Number(document.getElementById('setIdleQrSize')?.value || '168');
+      const idleQrSizeSafe = Number.isFinite(idleQrSize) ? Math.max(96, Math.min(280, Math.round(idleQrSize))) : 168;
+      const weatherDays = Number(document.getElementById('setWeatherDays')?.value || '7');
+      const uploadMaxSize = Number(document.getElementById('setUploadMaxSize')?.value || '5');
+      const uploadRetentionHours = Number(document.getElementById('setUploadRetentionHours')?.value || '24');
+      const jfEnabled = !!document.getElementById('setJfEnabled')?.checked;
+      const jfServer = (document.getElementById('setJfServerUrl')?.value || '').trim();
+      const jfAuthMode = document.getElementById('setJfSharedCastEnabled')?.checked ? 'shared_api_key' : 'user_login';
+      const jfCastAttrRaw = String(document.getElementById('setJfCastWatchAttribution')?.value || 'initiating_user').trim().toLowerCase();
+      const jfCastAttr = jfCastAttrRaw === 'off' ? 'off' : 'initiating_user';
+      const jfApiKey = (document.getElementById('setJfApiKey')?.value || '').trim();
+      const jfClearApiKey = !!document.getElementById('setJfClearApiKey')?.checked;
+      const jfApiKeyConfigured = (document.getElementById('setJfApiKeyState')?.getAttribute('data-configured') || '') === '1';
+      const jfUser = (document.getElementById('setJfUsername')?.value || '').trim();
+      const jfUserId = (document.getElementById('setJfUserId')?.value || '').trim();
+      const jfPass = (document.getElementById('setJfPassword')?.value || '').trim();
+      const jfClearPw = !!document.getElementById('setJfClearPassword')?.checked;
+      const jfPwConfigured = (document.getElementById('setJfPasswordState')?.getAttribute('data-configured') || '') === '1';
+      const jfAudioLang = (document.getElementById('setJfAudioLang')?.value || '').trim().toLowerCase();
+      const jfSubLang = (document.getElementById('setJfSubLang')?.value || '').trim().toLowerCase();
+      const jfPlaybackMode = (document.getElementById('setJfPlaybackMode')?.value || 'auto').trim().toLowerCase();
+      const plexEnabled = !!document.getElementById('setPlexEnabled')?.checked;
+      const plexMachineId = String(document.getElementById('setPlexServer')?.value || '').trim();
+      const plexPlaybackMode = String(document.getElementById('setPlexPlaybackMode')?.value || 'auto').trim().toLowerCase();
+      const plexMaxBitrate = Number(document.getElementById('setPlexMaxBitrate')?.value || '0');
+      const seerrEnabled = !!document.getElementById('setSeerrEnabled')?.checked;
+      const seerrServerUrl = String(document.getElementById('setSeerrServerUrl')?.value || '').trim();
+      const seerrApiKey = String(document.getElementById('setSeerrApiKey')?.value || '').trim();
+      const seerrClearApiKey = !!document.getElementById('setSeerrClearApiKey')?.checked;
+      const seerrApiKeyConfigured = document.getElementById('setSeerrApiKeyState')?.getAttribute('data-configured') === '1';
+      const seerrRequestMode = String(document.getElementById('setSeerrRequestMode')?.value || 'disabled');
+      const seerrRequestUserRaw = String(document.getElementById('setSeerrRequestUser')?.value || '').trim();
+
+      const typedCity = (weatherCityInput?.value || '').trim();
+      if (typedCity && typedCity !== String(WEATHER_LOCATION_STATE.location_name || '').trim()) {
+        ++__weatherGeocodeSeq;
+        if (typeof geocodeWeatherCity === 'function') {
+          let found = null;
+          try {
+            found = await geocodeWeatherCity(typedCity);
+          } catch (_e) {
+            found = null;
+          }
+          if (!found) {
+            const msg = _tt('settings.city_not_found', null, 'City not found. Try adding state/country.');
+            if (typeof setWeatherLocationMeta === 'function') setWeatherLocationMeta(msg, 'err');
+            return failValidation(msg, 'setWeatherCity');
+          }
+          if (typeof setWeatherLocation === 'function') {
+            setWeatherLocation(found.location_name, found.latitude, found.longitude);
+          }
+          if (typeof setWeatherLocationMeta === 'function' && typeof weatherLocationSummary === 'function') {
+            setWeatherLocationMeta(weatherLocationSummary(found.location_name, found.latitude, found.longitude));
+          }
         }
       }
-    }
-    if (ytUseInvidious && !ytInvidiousBase) {
-      return failValidation(
-        _tt('settings.invidious_required', null, 'Invidious server URL is required when YouTube Invidious mode is enabled.'),
-        'setYtInvidiousBase',
-      );
-    }
-    const jfError = jellyfinCredentialsError({
-      enabled: jfEnabled, server: jfServer, shared: jfAuthMode === 'shared_api_key',
-      apiKey: jfApiKey, clearApiKey: jfClearApiKey, apiKeyConfigured: jfApiKeyConfigured,
-      user: jfUser, password: jfPass, clearPassword: jfClearPw, passwordConfigured: jfPwConfigured,
-    });
-    if (jfError) {
-      const jfFocus = !jfServer ? 'setJfServerUrl' : (jfAuthMode === 'shared_api_key' && !jfApiKey && (!jfApiKeyConfigured || jfClearApiKey) ? 'setJfApiKey' : 'setJfUsername');
-      return failValidation(jfError, jfFocus);
-    }
-    if (seerrEnabled && !seerrServerUrl) {
-      return failValidation(_tt('settings.seerr_url_required', null, 'Seerr server URL is required.'), 'setSeerrServerUrl');
-    }
-    if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) {
-      return failValidation(_tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.'), 'setSeerrApiKey');
-    }
+      if (ytUseInvidious && !ytInvidiousBase) {
+        return failValidation(
+          _tt('settings.invidious_required', null, 'Invidious server URL is required when YouTube Invidious mode is enabled.'),
+          'setYtInvidiousBase',
+        );
+      }
+      const jfError = jellyfinCredentialsError({
+        enabled: jfEnabled, server: jfServer, shared: jfAuthMode === 'shared_api_key',
+        apiKey: jfApiKey, clearApiKey: jfClearApiKey, apiKeyConfigured: jfApiKeyConfigured,
+        user: jfUser, password: jfPass, clearPassword: jfClearPw, passwordConfigured: jfPwConfigured,
+      });
+      if (jfError) {
+        const jfFocus = !jfServer ? 'setJfServerUrl' : (jfAuthMode === 'shared_api_key' && !jfApiKey && (!jfApiKeyConfigured || jfClearApiKey) ? 'setJfApiKey' : 'setJfUsername');
+        return failValidation(jfError, jfFocus);
+      }
+      if (seerrEnabled && !seerrServerUrl) {
+        return failValidation(_tt('settings.seerr_url_required', null, 'Seerr server URL is required.'), 'setSeerrServerUrl');
+      }
+      if (seerrEnabled && seerrRequestMode !== 'caller_session' && !seerrApiKey && (!seerrApiKeyConfigured || seerrClearApiKey)) {
+        return failValidation(_tt('settings.seerr_key_required', null, 'Seerr API key is required for shared browsing.'), 'setSeerrApiKey');
+      }
 
-    const shouldRestartStream = (typeof _hasStreamRestartChanges === 'function')
-      ? _hasStreamRestartChanges(plexMachineId)
-      : false;
+      const shouldRestartStream = (typeof _hasStreamRestartChanges === 'function')
+        ? _hasStreamRestartChanges(plexMachineId)
+        : false;
 
-    const payload = {
-      device_name: deviceName || 'RelayTV',
-      ...((typeof _readDeviceLocaleSettings === 'function') ? _readDeviceLocaleSettings() : {}),
-      audio_device: audioDev,
-      quality_mode: (qual ? 'manual' : 'auto_profile'),
-      quality_cap: (qual && qual !== 'worst') ? qual : '',
-      ytdlp_format: (qual && typeof qualityToFormat === 'function' ? qualityToFormat(qual) : ''),
-      youtube_use_invidious: ytUseInvidious,
-      youtube_invidious_base: ytInvidiousBase,
-      ytdlp_auto_update_enabled: ytdlpAutoUpdate,
-      audio_lang: audioLang,
-      sub_lang: subs,
-      idle_dashboard_enabled: idleDashboardEnabled,
-      idle_notifications_enabled: idleNotificationsEnabled,
-      idle_qr_enabled: idleQrEnabled,
-      idle_qr_size: idleQrSizeSafe,
-      idle_panels: (typeof collectIdlePanelSettings === 'function') ? collectIdlePanelSettings() : {},
-      weather: {
-        forecast_days: [1,3,7].includes(weatherDays) ? weatherDays : 7,
-        latitude: Number.isFinite(WEATHER_LOCATION_STATE.latitude) ? WEATHER_LOCATION_STATE.latitude : 40.7128,
-        longitude: Number.isFinite(WEATHER_LOCATION_STATE.longitude) ? WEATHER_LOCATION_STATE.longitude : -74.006,
-        location_name: (WEATHER_LOCATION_STATE.location_name || typedCity || 'New York, NY').trim()
-      },
-      uploads: {
-        max_size_gb: Number.isFinite(uploadMaxSize) ? Math.max(0.25, Math.min(500, Number(uploadMaxSize.toFixed(2)))) : 5,
-        retention_hours: Number.isFinite(uploadRetentionHours) ? Math.max(1, Math.min(2160, Math.round(uploadRetentionHours))) : 24
-      },
-      iptv_enabled: !!document.getElementById('setIptvEnabled')?.checked,
-      jellyfin_enabled: jfEnabled,
-      jellyfin_server_url: jfServer,
-      jellyfin_auth_mode: jfAuthMode,
-      jellyfin_cast_watch_attribution: jfCastAttr,
-      jellyfin_username: jfUser,
-      jellyfin_user_id: jfUserId,
-      jellyfin_audio_lang: jfAudioLang,
-      jellyfin_sub_lang: jfSubLang,
-      jellyfin_playback_mode: (jfPlaybackMode === 'direct' || jfPlaybackMode === 'transcode') ? jfPlaybackMode : 'auto',
-      plex_enabled: plexEnabled,
-      plex_playback_mode: (plexPlaybackMode === 'direct' || plexPlaybackMode === 'transcode') ? plexPlaybackMode : 'auto',
-      plex_max_bitrate: [4000, 8000, 12000, 20000].includes(plexMaxBitrate) ? plexMaxBitrate : 0,
-      seerr_enabled: seerrEnabled,
-      seerr_server_url: seerrServerUrl,
-      seerr_request_mode: seerrRequestMode,
-      seerr_request_user_id: seerrRequestUserRaw ? Number(seerrRequestUserRaw) : null,
-      apply_now: shouldRestartStream,
-    };
-    const tvControl = {
-      cec_enabled: cecEnabled ? '1' : '0',
-      tv_takeover_enabled: tvTakeoverEnabled ? '1' : '0',
-      tv_pause_on_input_change: tvPauseOnInputChange ? '1' : '0',
-      tv_auto_resume_on_return: tvAutoResumeOnReturn ? '1' : '0',
-    };
-    const tvBaseline = SETTINGS_TV_CONTROL_BASELINE || {};
-    Object.entries(tvControl).forEach(([key, value]) => {
-      if (tvBaseline[key] !== undefined && value !== tvBaseline[key]) payload[key] = value;
-    });
-    if (jfApiKey || jfClearApiKey) payload.jellyfin_api_key = jfClearApiKey ? '' : jfApiKey;
-    if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
-    if (seerrApiKey) payload.seerr_api_key = seerrApiKey;
-    if (seerrClearApiKey) payload.seerr_api_key_clear = true;
+      const payload = {
+        device_name: deviceName || 'RelayTV',
+        ...((typeof _readDeviceLocaleSettings === 'function') ? _readDeviceLocaleSettings() : {}),
+        audio_device: audioDev,
+        quality_mode: (qual ? 'manual' : 'auto_profile'),
+        quality_cap: (qual && qual !== 'worst') ? qual : '',
+        ytdlp_format: (qual && typeof qualityToFormat === 'function' ? qualityToFormat(qual) : ''),
+        youtube_use_invidious: ytUseInvidious,
+        youtube_invidious_base: ytInvidiousBase,
+        ytdlp_auto_update_enabled: ytdlpAutoUpdate,
+        audio_lang: audioLang,
+        sub_lang: subs,
+        idle_dashboard_enabled: idleDashboardEnabled,
+        idle_notifications_enabled: idleNotificationsEnabled,
+        idle_qr_enabled: idleQrEnabled,
+        idle_qr_size: idleQrSizeSafe,
+        idle_panels: (typeof collectIdlePanelSettings === 'function') ? collectIdlePanelSettings() : {},
+        weather: {
+          forecast_days: [1,3,7].includes(weatherDays) ? weatherDays : 7,
+          latitude: Number.isFinite(WEATHER_LOCATION_STATE.latitude) ? WEATHER_LOCATION_STATE.latitude : 40.7128,
+          longitude: Number.isFinite(WEATHER_LOCATION_STATE.longitude) ? WEATHER_LOCATION_STATE.longitude : -74.006,
+          location_name: (WEATHER_LOCATION_STATE.location_name || typedCity || 'New York, NY').trim()
+        },
+        uploads: {
+          max_size_gb: Number.isFinite(uploadMaxSize) ? Math.max(0.25, Math.min(500, Number(uploadMaxSize.toFixed(2)))) : 5,
+          retention_hours: Number.isFinite(uploadRetentionHours) ? Math.max(1, Math.min(2160, Math.round(uploadRetentionHours))) : 24
+        },
+        iptv_enabled: !!document.getElementById('setIptvEnabled')?.checked,
+        jellyfin_enabled: jfEnabled,
+        jellyfin_server_url: jfServer,
+        jellyfin_auth_mode: jfAuthMode,
+        jellyfin_cast_watch_attribution: jfCastAttr,
+        jellyfin_username: jfUser,
+        jellyfin_user_id: jfUserId,
+        jellyfin_audio_lang: jfAudioLang,
+        jellyfin_sub_lang: jfSubLang,
+        jellyfin_playback_mode: (jfPlaybackMode === 'direct' || jfPlaybackMode === 'transcode') ? jfPlaybackMode : 'auto',
+        plex_enabled: plexEnabled,
+        plex_playback_mode: (plexPlaybackMode === 'direct' || plexPlaybackMode === 'transcode') ? plexPlaybackMode : 'auto',
+        plex_max_bitrate: [4000, 8000, 12000, 20000].includes(plexMaxBitrate) ? plexMaxBitrate : 0,
+        seerr_enabled: seerrEnabled,
+        seerr_server_url: seerrServerUrl,
+        seerr_request_mode: seerrRequestMode,
+        seerr_request_user_id: seerrRequestUserRaw ? Number(seerrRequestUserRaw) : null,
+        apply_now: shouldRestartStream,
+      };
+      const tvControl = {
+        cec_enabled: cecEnabled ? '1' : '0',
+        tv_takeover_enabled: tvTakeoverEnabled ? '1' : '0',
+        tv_pause_on_input_change: tvPauseOnInputChange ? '1' : '0',
+        tv_auto_resume_on_return: tvAutoResumeOnReturn ? '1' : '0',
+      };
+      const tvBaseline = SETTINGS_TV_CONTROL_BASELINE || {};
+      Object.entries(tvControl).forEach(([key, value]) => {
+        if (tvBaseline[key] !== undefined && value !== tvBaseline[key]) payload[key] = value;
+      });
+      if (jfApiKey || jfClearApiKey) payload.jellyfin_api_key = jfClearApiKey ? '' : jfApiKey;
+      if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
+      if (seerrApiKey) payload.seerr_api_key = seerrApiKey;
+      if (seerrClearApiKey) payload.seerr_api_key_clear = true;
 
-    if (saveBtn) saveBtn.disabled = true;
-    if (applyStayBtn) applyStayBtn.disabled = true;
-    try {
       try {
         await selectPlexServerIfChanged(plexMachineId);
       } catch (error) {
@@ -6131,7 +6241,7 @@ function bindSettingsUi(){
       const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
       const settingsBody = await r.json().catch(() => ({}));
       if (!r.ok) {
-        return failValidation(_plexErrorMessage(settingsBody, r.status));
+        return failValidation(_settingsErrorMessage(settingsBody, r.status));
       }
       __settingsDirty = false;
       if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
@@ -6153,7 +6263,10 @@ function bindSettingsUi(){
         }
       }
       return true;
+    } catch (error) {
+      return failValidation(error && error.message ? error.message : _settingsErrorMessage(null, 0));
     } finally {
+      __settingsSaveInFlight = false;
       if (saveBtn) saveBtn.disabled = false;
       if (applyStayBtn) applyStayBtn.disabled = false;
     }

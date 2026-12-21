@@ -9,7 +9,9 @@ Runs a single Qt process that owns both:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import json  # noqa: F401
+import locale
 import os
 import platform
 from .config import (
@@ -1191,6 +1193,8 @@ def _configure_toplevel_overlay_window(
     widget.setAttribute(qt_ns.WA_TranslucentBackground, True)
     if not use_wayland_window_flags:
         widget.setAttribute(qt_ns.WA_TransparentForMouseEvents, True)
+        # The widget attribute alone does not pass clicks to other X11 windows.
+        widget.setWindowFlags(flags | qt_ns.WindowTransparentForInput)
 
 
 def _attach_overlay_lifecycle(
@@ -1436,8 +1440,6 @@ def _setup_cursor_management(
     cursor_force_hide_timer = None
     cursor_sweep_timer = None
     cursor_force_hide_remaining = 0
-    cursor_widgets: list = []
-    cursor_widget_ids: set[int] = set()
     _cursor_debug(
         "startup "
         f"mode={cursor_mode} enabled={cursor_management_enabled} "
@@ -1461,43 +1463,19 @@ def _setup_cursor_management(
         except Exception:
             pass
 
-    def _register_cursor_widget(widget) -> None:
-        if widget is None:
-            return
-        try:
-            wid = id(widget)
-            if wid in cursor_widget_ids:
-                return
-            cursor_widget_ids.add(wid)
-            cursor_widgets.append(widget)
-            _cursor_debug(
-                f"register-widget class={widget.__class__.__name__} name={widget.objectName() or '-'}"
-            )
-        except Exception:
-            pass
-
-    def _register_cursor_widget_tree(widget) -> None:
-        if widget is None:
-            return
-        _register_cursor_widget(widget)
-        try:
-            for child in widget.findChildren(qwidget_cls):
-                _register_cursor_widget(child)
-        except Exception:
-            pass
-
-    def _register_all_cursor_widgets() -> None:
+    def _live_cursor_widgets() -> list:
+        # Queried on demand: holding our own references would keep every
+        # ephemeral toast/weather widget's wrapper alive forever.
         QApplication = qapp_cls
         try:
-            for widget in QApplication.allWidgets():
-                _register_cursor_widget(widget)
+            return list(QApplication.allWidgets())
         except Exception:
-            pass
+            return []
 
     def _live_cursor_windows() -> list[tuple[object, str]]:
         out: list[tuple[object, str]] = []
         seen: set[int] = set()
-        for widget in list(cursor_widgets):
+        for widget in _live_cursor_widgets():
             try:
                 handle = widget.windowHandle()
             except Exception:
@@ -1568,7 +1546,8 @@ def _setup_cursor_management(
             pass
         if cursor_hidden:
             _restore_app_cursor()
-            for widget in cursor_widgets:
+            widgets = _live_cursor_widgets()
+            for widget in widgets:
                 try:
                     widget.unsetCursor()
                     _cursor_debug(
@@ -1594,7 +1573,7 @@ def _setup_cursor_management(
                         f"owner={owner} err={exc!r}"
                     )
             cursor_hidden = False
-            _cursor_debug(f"show reason={reason} widgets={len(cursor_widgets)}")
+            _cursor_debug(f"show reason={reason} widgets={len(widgets)}")
         try:
             if cursor_hide_timer is not None:
                 cursor_hide_timer.start(cursor_autohide_timeout_ms)
@@ -1609,9 +1588,9 @@ def _setup_cursor_management(
         if not cursor_management_enabled:
             return
         try:
-            _register_all_cursor_widgets()
             _set_app_blank_cursor()
-            for widget in cursor_widgets:
+            widgets = _live_cursor_widgets()
+            for widget in widgets:
                 try:
                     widget.setCursor(qcursor_cls(qt_ns.BlankCursor))
                     _cursor_debug(
@@ -1637,9 +1616,9 @@ def _setup_cursor_management(
                         f"owner={owner} err={exc!r}"
                     )
             if not cursor_hidden:
-                _cursor_debug(f"hide reason={reason} widgets={len(cursor_widgets)}")
+                _cursor_debug(f"hide reason={reason} widgets={len(widgets)}")
             else:
-                _cursor_debug(f"rehide reason={reason} widgets={len(cursor_widgets)}")
+                _cursor_debug(f"rehide reason={reason} widgets={len(widgets)}")
             cursor_hidden = True
             try:
                 if (
@@ -1681,18 +1660,13 @@ def _setup_cursor_management(
     resize_filter = resize_filter_cls(layout_overlay, parent=win)
     video_widget.installEventFilter(resize_filter)
     win.installEventFilter(resize_filter)
-    _register_cursor_widget_tree(win)
-    _register_cursor_widget_tree(video_widget)
     _set_mouse_tracking(win)
     _set_mouse_tracking(video_widget)
     if overlay_win is not None:
-        _register_cursor_widget_tree(overlay_win)
         _set_mouse_tracking(overlay_win)
     if native_idle_host is not None:
-        _register_cursor_widget_tree(native_idle_host)
         _set_mouse_tracking(native_idle_host)
     if native_toast_host is not None:
-        _register_cursor_widget_tree(native_toast_host)
         _set_mouse_tracking(native_toast_host)
     cursor_filter = None
     if cursor_management_enabled:
@@ -1714,7 +1688,6 @@ def _setup_cursor_management(
         _install_cursor_filter(native_idle_host, cursor_filter)
         _install_cursor_filter(native_toast_host, cursor_filter)
         if overlay is not None:
-            _register_cursor_widget_tree(overlay)
             _install_cursor_filter(overlay, cursor_filter)
         if cursor_persistent_hidden:
             cursor_sweep_timer = qtimer_cls(win)
@@ -1729,6 +1702,65 @@ def _setup_cursor_management(
         "cursor_filter": cursor_filter,
         "timers": (cursor_hide_timer, cursor_force_hide_timer, cursor_sweep_timer),
     }
+
+
+@contextmanager
+def _install_shutdown_signals(on_shutdown, *, notifier_cls, timer_cls):
+    """Run ``on_shutdown`` from the Qt event loop on SIGTERM/SIGINT.
+
+    Shutdown takes the control socket queue lock and frees GL resources, so it
+    must never run inside a signal handler that may have interrupted either.
+    Restore the previous handlers and wakeup fd before closing the sockets.
+    """
+    signals = (signal.SIGTERM, signal.SIGINT)
+    received: list[int] = []
+
+    def _record(signum, _frame=None) -> None:
+        received.append(int(signum))
+
+    with ExitStack() as stack:
+        try:
+            rsock, wsock = socket.socketpair()
+            stack.callback(rsock.close)
+            stack.callback(wsock.close)
+            rsock.setblocking(False)
+            wsock.setblocking(False)
+            previous_fd = signal.set_wakeup_fd(wsock.fileno(), warn_on_full_buffer=False)
+            stack.callback(signal.set_wakeup_fd, previous_fd)
+            notifier = notifier_cls(rsock.fileno(), notifier_cls.Type.Read)
+
+            def _on_wakeup(*_a) -> None:
+                # Entering Python here also runs any pending _record handler.
+                try:
+                    data = rsock.recv(4096)
+                except OSError:
+                    data = b""
+                if received or any(int(sig) in data for sig in signals):
+                    received.clear()
+                    on_shutdown()
+
+            notifier.activated.connect(_on_wakeup)
+            stack.callback(notifier.setEnabled, False)
+            source = notifier
+        except Exception as exc:
+            logger.warning("qt_shell_signal_wakeup_unavailable error=%s", exc)
+            stack.close()
+            # Fallback: the handler only records; a timer acts on it in the loop.
+            timer = timer_cls()
+
+            def _poll() -> None:
+                if received:
+                    received.clear()
+                    on_shutdown()
+
+            timer.timeout.connect(_poll)
+            timer.start(200)
+            stack.callback(timer.stop)
+            source = timer
+        for sig in signals:
+            previous = signal.signal(sig, _record)
+            stack.callback(signal.signal, sig, previous)
+        yield source
 
 
 def _make_socket_control_dispatcher(
@@ -1843,7 +1875,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Qt, QUrl, Signal
+        from PySide6.QtCore import (
+            QFileSystemWatcher,
+            QObject,
+            QSocketNotifier,
+            QTimer,
+            Qt,
+            QUrl,
+            Signal,
+        )
         from PySide6.QtGui import QCursor, QGuiApplication
         from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
         from .qt_shell_widgets import (
@@ -1871,6 +1911,8 @@ def main(argv: list[str] | None = None) -> int:
             overlay_enabled = False
 
     app = QApplication([sys.argv[0]])
+    # QApplication adopts the user's locale; libmpv refuses a non-C LC_NUMERIC.
+    locale.setlocale(locale.LC_NUMERIC, "C")
 
     win = QMainWindow()
     win.setWindowTitle(args.window_title)
@@ -2324,14 +2366,18 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         try:
+            # The render context must be freed, with GL current, before mpv.
+            release = getattr(video_widget, "release_render_context", None)
+            if callable(release):
+                release()
+        except Exception:
+            pass
+        try:
             if libmpv_player is not None:
                 libmpv_player.terminate()
         except Exception:
             pass
         app.quit()
-
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
 
     active_engine = libmpv_player if libmpv_player is not None else subprocess_engine
     assert active_engine is not None
@@ -2464,9 +2510,12 @@ def main(argv: list[str] | None = None) -> int:
     timer.timeout.connect(_heartbeat)
     timer.start(300)
 
-    rc = app.exec()
-    _cleanup_stale_runtime_files(runtime_status_file)
-    _shutdown()
+    with _install_shutdown_signals(_shutdown, notifier_cls=QSocketNotifier, timer_cls=QTimer):
+        try:
+            rc = app.exec()
+        finally:
+            _cleanup_stale_runtime_files(runtime_status_file)
+            _shutdown()
     _ = (
         overlay_raise_timer,
         overlay_watchdog_timer,

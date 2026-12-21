@@ -55,6 +55,9 @@ PROBE_TIMEOUT_SEC = 3.0
 # a failure, because the import may well have landed. Live testing hit exactly
 # that at 10s (sender gave up at 10.0s, receiver committed at 11.0s).
 SEND_TIMEOUT_SEC = 30.0
+_PEER_IDENTITY_MISMATCH_ERROR = (
+    "device identity mismatch; address belongs to a different device"
+)
 
 _LOCK = threading.RLock()
 
@@ -407,9 +410,15 @@ def _record_contact(
             else:
                 record["last_error"] = str(error or "unreachable")
             if identity:
-                if identity.get("device_id"):
-                    record["device_id"] = str(identity["device_id"])
-                if identity.get("version"):
+                existing_device_id = str(record.get("device_id") or "").strip()
+                incoming_device_id = str(identity.get("device_id") or "").strip()
+                if ok and incoming_device_id and not existing_device_id:
+                    record["device_id"] = incoming_device_id
+                if (
+                    ok
+                    and identity.get("version")
+                    and (not existing_device_id or incoming_device_id == existing_device_id)
+                ):
                     record["version"] = str(identity["version"])
             changed = True
             break
@@ -505,9 +514,10 @@ def _request(
 
 
 def probe_identity(base_url: str, *, token: str = "") -> dict[str, str]:
-    """Fetch a peer's identity, proving it is a reachable RelayTV device."""
+    """Fetch a peer's identity anonymously, proving it is a reachable RelayTV device."""
+    del token  # /peers/identity is anonymous; never disclose bearer credentials on probe.
     normalized = normalize_base_url(base_url)
-    payload = _request(normalized, "/peers/identity", token=token)
+    payload = _request(normalized, "/peers/identity", token="")
     device_id_value = str(payload.get("device_id") or "").strip()
     if not device_id_value:
         raise PeerError("that address is not a RelayTV device", status_code=502)
@@ -519,13 +529,21 @@ def probe_identity(base_url: str, *, token: str = "") -> dict[str, str]:
     }
 
 
+def _verify_record_identity(record: dict, identity: dict[str, str]) -> None:
+    expected_id = str(record.get("device_id") or "").strip()
+    actual_id = str(identity.get("device_id") or "").strip()
+    if expected_id and actual_id != expected_id:
+        raise PeerError(_PEER_IDENTITY_MISMATCH_ERROR, status_code=502)
+    if not expected_id and actual_id and actual_id == device_identity.device_id():
+        raise PeerError("that address is this device", status_code=502)
+
+
 def probe_peer(peer_id: str) -> dict:
-    """Probe a saved peer and fold the result into its stored record."""
+    """Probe a saved peer anonymously and fold the result into its stored record."""
     record = require_record(peer_id)
     try:
-        identity = probe_identity(
-            str(record.get("base_url") or ""), token=str(record.get("token") or "")
-        )
+        identity = probe_identity(str(record.get("base_url") or ""))
+        _verify_record_identity(record, identity)
     except PeerError as exc:
         _record_contact(peer_id, ok=False, error=exc.message)
         return {"online": False, "error": exc.message, "peer": public_peer(require_record(peer_id))}
@@ -723,18 +741,24 @@ def sender_payload() -> dict[str, str]:
 
 def _post_to_peer(peer_id: str, record: dict, path: str, payload: dict) -> dict:
     """POST to a peer, recording the outcome on its registry entry."""
+    base_url = str(record.get("base_url") or "")
+    token = str(record.get("token") or "").strip()
+    verified_identity: dict[str, str] | None = None
     try:
+        if token:
+            verified_identity = probe_identity(base_url)
+            _verify_record_identity(record, verified_identity)
         response = _request(
-            str(record.get("base_url") or ""),
+            base_url,
             path,
-            token=str(record.get("token") or ""),
+            token=token,
             payload=payload,
             timeout=SEND_TIMEOUT_SEC,
         )
     except PeerError as exc:
         _record_contact(peer_id, ok=False, error=exc.message)
         raise
-    _record_contact(peer_id, ok=True)
+    _record_contact(peer_id, ok=True, identity=verified_identity)
     return response
 
 

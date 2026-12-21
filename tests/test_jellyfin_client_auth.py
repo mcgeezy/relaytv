@@ -62,7 +62,7 @@ def shared_client(monkeypatch):
         def __exit__(self, *_args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return json.dumps(self.body).encode()
 
     def urlopen(req, timeout=5):

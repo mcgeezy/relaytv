@@ -39,7 +39,7 @@ class _FakeHttpResponse:
         else:
             self._body = bytes(payload)
 
-    def read(self) -> bytes:
+    def read(self, _limit: int = -1) -> bytes:
         return self._body
 
     def __enter__(self):

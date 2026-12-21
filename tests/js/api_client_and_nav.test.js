@@ -1032,3 +1032,155 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
   assert.equal(vm.runInContext('_overlayWsPlaybackActive', sandbox), false);
   assert.ok(vm.runInContext('_statusPollTimer', sandbox) !== null);
 });
+
+test('x11_overlay.js stale watchdog spares a freshly opened transport', async () => {
+  const dom = createFakeDom();
+  dom.makeNode('div', 'toasts');
+  const timers = new Map();
+  let nextTimer = 1;
+  const pollUrls = [];
+  const sockets = [];
+
+  class FakeWebSocket {
+    constructor(url, proto){
+      this.url = url;
+      this.proto = proto;
+      sockets.push(this);
+    }
+    close(){}
+  }
+
+  const overlaySource = OVERLAY_JS
+    .replace('__I18N_BOOTSTRAP__', JSON.stringify({ locale: 'en', dir: 'ltr', messages: {} }))
+    .replace('__OVERLAY_ALLOW_IMAGES__', 'false')
+    .replace('__OVERLAY_CLIENT_TOKEN__', 'test-token')
+    .replace(/__PLAYBACK_NOTIFY_DISPLAY_SEC__/g, '4.5')
+    .replace(/__PLAYBACK_NOTIFY_FADE_MS__/g, '560');
+
+  const sandbox = {
+    AbortController,
+    URL,
+    Date: class extends Date {
+      static now(){ return sandbox.__nowMs; }
+    },
+    __nowMs: 1000,
+    Set,
+    Map,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    encodeURIComponent,
+    document: dom.doc,
+    window: {
+      innerWidth: 1920,
+      innerHeight: 1080,
+      location: { href: 'http://127.0.0.1:8787/x11/overlay', protocol: 'http:' },
+      addEventListener(){},
+      WebSocket: FakeWebSocket,
+    },
+    WebSocket: FakeWebSocket,
+    setTimeout(fn, ms){
+      const id = nextTimer++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id){ timers.delete(id); },
+    setIntervalFns: [],
+    setInterval(fn, ms){
+      sandbox.setIntervalFns.push({ fn, ms });
+      return sandbox.setIntervalFns.length;
+    },
+    clearInterval(){},
+    fetch: async (url) => {
+      const u = String(url);
+      if (u === '/realtime/capabilities') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            protocol_version: 1,
+            websocket: { enabled: true, overlay: '/x11/overlay/ws' },
+            sse: { enabled: true, overlay: '/x11/overlay/events' },
+            heartbeat_sec: 5,
+          }),
+        };
+      }
+      if (u === '/playback/state' || u === '/status') {
+        pollUrls.push(u);
+        return { ok: true, status: 200, json: async () => ({ state: 'playing', playing: true, idle_dashboard_enabled: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.window.document = dom.doc;
+  sandbox.window.fetch = sandbox.fetch;
+  vm.createContext(sandbox);
+  vm.runInContext(REALTIME_JS, sandbox, { filename: 'realtime_transport.js' });
+  // A short-lived WebSocket puts the policy in cooldown, so reconnect may use SSE.
+  sandbox.EventSource = class { close(){} };
+  vm.runInContext(overlaySource, sandbox, { filename: 'x11_overlay.js' });
+  const flush = () => new Promise((r) => setImmediate(r));
+  await flush();
+  await flush();
+  const watchdog = sandbox.setIntervalFns.find((entry) => entry.ms === 10000);
+
+  // Reconnect long after the last event: the new socket has delivered nothing yet.
+  sandbox.__nowMs = 60000;
+  sockets[0].onclose();
+  for (const [id, timer] of Array.from(timers)) {
+    if (timer.fn.toString().includes('connectEvents')) { timers.delete(id); timer.fn(); }
+  }
+  await flush();
+  await flush();
+  const active = () => vm.runInContext('_overlayRealtimeTransport && _overlayRealtimeTransport.handle', sandbox);
+  const reconnected = active();
+  assert.ok(reconnected && reconnected !== sockets[0], 'overlay must have reconnected');
+
+  sandbox.__nowMs = 65000;
+  watchdog.fn();
+  assert.equal(active(), reconnected);
+
+  // A transport that stays silent for the whole grace period is still retired.
+  sandbox.__nowMs = 76000;
+  watchdog.fn();
+  assert.equal(vm.runInContext('_overlayRealtimeTransport', sandbox), null);
+});
+
+test('Enter on the API token Cancel button cancels instead of saving', async () => {
+  const calls = [];
+  const env = loadApiClient({
+    fetch: async (url, init) => {
+      calls.push(init && init.headers ? init.headers.get('Authorization') : null);
+      return {
+        ok: false,
+        status: 401,
+        headers: new Headers({ 'www-authenticate': 'Bearer realm="relaytv"' }),
+        json: async () => ({ detail: 'api token required' }),
+      };
+    },
+  });
+  const pending = env.client.fetch('/status');
+  await new Promise((r) => setImmediate(r));
+  env.dom.byId.get('relaytvApiTokenModalInput').value = 'typed-but-cancelled';
+  const cancel = env.dom.byId.get('relaytvApiTokenCancelBtn');
+
+  let prevented = false;
+  env.dom.doc.dispatchEvent('keydown', {
+    key: 'Enter',
+    target: cancel,
+    preventDefault: () => { prevented = true; },
+  });
+  // Left alone, the browser turns Enter on a focused button into its click.
+  assert.equal(prevented, false);
+  cancel.dispatchEvent('click');
+  await pending;
+
+  assert.equal(env.client.getToken(), '');
+  assert.equal(calls.length, 1, 'a cancelled prompt must not retry');
+});

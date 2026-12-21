@@ -15,6 +15,7 @@ import re
 import socket
 import threading
 import time
+from collections import deque
 from typing import Any, Callable
 
 from fastapi import HTTPException
@@ -379,6 +380,35 @@ def read_mpv_failure_reason(
     return reason or probe_reason
 
 
+_IPC_REQUEST_ID_LOCK = threading.Lock()
+_IPC_REQUEST_ID_SEQ = 0
+
+
+def _next_ipc_request_id() -> int:
+    global _IPC_REQUEST_ID_SEQ
+    with _IPC_REQUEST_ID_LOCK:
+        _IPC_REQUEST_ID_SEQ += 1
+        return _IPC_REQUEST_ID_SEQ
+
+
+def _prepare_ipc_payload(payload: dict) -> tuple[dict, Any]:
+    outgoing = dict(payload)
+    if "request_id" in outgoing and outgoing["request_id"] is not None:
+        req_id = outgoing["request_id"]
+    else:
+        req_id = _next_ipc_request_id()
+        outgoing["request_id"] = req_id
+    return outgoing, req_id
+
+
+def _is_ipc_event_message(obj: Any, expected_ids: set[Any] | None = None) -> bool:
+    if not isinstance(obj, dict) or "event" not in obj:
+        return False
+    if expected_ids and "request_id" in obj and obj["request_id"] in expected_ids:
+        return False
+    return True
+
+
 def mpv_ipc_request(
     ipc_path: str,
     payload: dict,
@@ -397,26 +427,78 @@ def mpv_ipc_request(
             status_code=409, detail="mpv IPC socket not available (is it playing?)"
         )
 
-    data = (json.dumps(payload) + "\n").encode("utf-8")
+    outgoing, req_id = _prepare_ipc_payload(payload)
+    expected_ids = {req_id}
+    data = (json.dumps(outgoing) + "\n").encode("utf-8")
     max_attempts = max(1, int(mpv_ipc_retry_count() if attempts is None else attempts))
     retry_backoff = (
         mpv_ipc_retry_backoff_sec() if backoff is None else max(0.0, float(backoff))
     )
     last_exc: Exception | None = None
-    resp = b""
+    result: dict | None = None
     for attempt in range(max_attempts):
         try:
+            deadline = time.monotonic() + max(0.01, float(timeout))
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(timeout)
+                s.settimeout(max(0.01, deadline - time.monotonic()))
                 s.connect(ipc_path)
                 s.sendall(data)
-                # mpv responses are single-line JSON
-                resp = b""
-                while not resp.endswith(b"\n"):
+                buf = b""
+                result = None
+                eof = False
+                while result is None:
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        text = line.decode("utf-8", "replace")
+                        try:
+                            parsed = json.loads(text)
+                        except Exception:
+                            result = {"raw": text}
+                            break
+                        if _is_ipc_event_message(parsed, expected_ids):
+                            continue
+                        if (
+                            isinstance(parsed, dict)
+                            and "request_id" in parsed
+                            and parsed["request_id"] is not None
+                            and parsed["request_id"] != req_id
+                        ):
+                            continue
+                        result = parsed if isinstance(parsed, dict) else {"raw": text}
+                        break
+                    if result is not None:
+                        break
+                    if eof:
+                        trailing = buf.strip()
+                        if trailing:
+                            text = trailing.decode("utf-8", "replace")
+                            try:
+                                parsed = json.loads(text)
+                            except Exception:
+                                result = {"raw": text}
+                            else:
+                                if not _is_ipc_event_message(parsed, expected_ids) and not (
+                                    isinstance(parsed, dict)
+                                    and "request_id" in parsed
+                                    and parsed["request_id"] is not None
+                                    and parsed["request_id"] != req_id
+                                ):
+                                    result = (
+                                        parsed if isinstance(parsed, dict) else {"raw": text}
+                                    )
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("mpv IPC timed out")
+                    s.settimeout(remaining)
                     chunk = s.recv(4096)
                     if not chunk:
-                        break
-                    resp += chunk
+                        eof = True
+                        continue
+                    buf += chunk
             last_exc = None
             break
         except (OSError, ConnectionError, TimeoutError, socket.timeout) as exc:
@@ -427,10 +509,7 @@ def mpv_ipc_request(
     if last_exc is not None:
         raise HTTPException(status_code=409, detail=f"mpv IPC not available: {last_exc}")
 
-    try:
-        return json.loads(resp.decode("utf-8", "replace").strip() or "{}")
-    except Exception:
-        return {"raw": resp.decode("utf-8", "replace")}
+    return result if result is not None else {}
 
 
 def mpv_ipc_request_many(
@@ -449,6 +528,8 @@ def mpv_ipc_request_many(
             status_code=409, detail="mpv IPC socket not available (is it playing?)"
         )
 
+    prepared = [_prepare_ipc_payload(p) for p in payloads]
+    encoded_batch = b"".join((json.dumps(p) + "\n").encode("utf-8") for p, _ in prepared)
     max_attempts = max(1, int(mpv_ipc_retry_count() if attempts is None else attempts))
     retry_backoff = (
         mpv_ipc_retry_backoff_sec() if backoff is None else max(0.0, float(backoff))
@@ -456,29 +537,89 @@ def mpv_ipc_request_many(
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
         try:
+            deadline = time.monotonic() + max(0.01, float(timeout))
+            s.settimeout(max(0.01, deadline - time.monotonic()))
             s.connect(ipc_path)
-            for p in payloads:
-                s.sendall((json.dumps(p) + "\n").encode("utf-8"))
+            s.sendall(encoded_batch)
+
+            pending_by_id: dict[Any, deque[int]] = {}
+            for idx, (_, req_id) in enumerate(prepared):
+                pending_by_id.setdefault(req_id, deque()).append(idx)
+            expected_ids = set(pending_by_id.keys())
+            results: list[dict | None] = [None] * len(prepared)
+            received = 0
+
+            def _assign_next_unmatched(entry: dict) -> None:
+                nonlocal received
+                for idx, current in enumerate(results):
+                    if current is None:
+                        results[idx] = entry
+                        req_id_for_idx = prepared[idx][1]
+                        queue = pending_by_id.get(req_id_for_idx)
+                        if queue:
+                            try:
+                                queue.remove(idx)
+                            except ValueError:
+                                pass
+                        received += 1
+                        return
+
+            def _handle_line(raw_line: bytes) -> None:
+                nonlocal received
+                line = raw_line.strip()
+                if not line:
+                    return
+                try:
+                    parsed = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    _assign_next_unmatched({"error": "parse_error"})
+                    return
+                if _is_ipc_event_message(parsed, expected_ids):
+                    return
+                if (
+                    isinstance(parsed, dict)
+                    and "request_id" in parsed
+                    and parsed["request_id"] is not None
+                ):
+                    rid = parsed["request_id"]
+                    queue = pending_by_id.get(rid)
+                    if queue:
+                        idx = queue.popleft()
+                        results[idx] = parsed
+                        received += 1
+                    return
+                _assign_next_unmatched(
+                    parsed if isinstance(parsed, dict) else {"error": "parse_error"}
+                )
 
             buf = b""
-            out: list[dict] = []
-            while len(out) < len(payloads):
+            eof = False
+            while received < len(prepared):
+                while b"\n" in buf and received < len(prepared):
+                    raw_line, buf = buf.split(b"\n", 1)
+                    _handle_line(raw_line)
+                if received >= len(prepared):
+                    break
+                if eof:
+                    if buf.strip():
+                        _handle_line(buf)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("mpv IPC timed out")
+                s.settimeout(remaining)
                 chunk = s.recv(4096)
                 if not chunk:
-                    break
+                    eof = True
+                    continue
                 buf += chunk
-                while b"\n" in buf and len(out) < len(payloads):
-                    line, buf = buf.split(b"\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        out.append(json.loads(line.decode("utf-8", "replace")))
-                    except Exception:
-                        out.append({"error": "parse_error"})
-            return out
+
+            if received == 0:
+                return []
+            return [
+                r if r is not None else {"error": "missing_response"} for r in results
+            ]
         except (OSError, ConnectionError, TimeoutError, socket.timeout) as exc:
             last_exc = exc
             if attempt + 1 >= max_attempts:

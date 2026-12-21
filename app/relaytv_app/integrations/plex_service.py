@@ -829,6 +829,10 @@ class PlexCatalogService:
         query: dict[str, object],
     ) -> str:
         payload = session.client.get(TRANSCODE_DECISION_PATH, query=query)
+        return self._decision_from_payload(payload, query)
+
+    def _decision_from_payload(self, payload: object, query: dict[str, object]) -> str:
+        """Read ``direct``, ``remux`` or ``transcode`` out of a decision response."""
         container = self._container(payload)
         direct_code = _integer(container.get("directPlayDecisionCode"), -1)
         records = self._records(container, "Metadata") or self._records(
@@ -1510,12 +1514,23 @@ def emit_timeline_hint(
             _TIMELINE_LAST.pop(oldest, None)
         snapshot = dict(now)
 
+    def _forget_unsent_stop() -> None:
+        # Stopped is reported once per item, so a failed report must not count
+        # as that one: Plex would show the item playing until it timed out.
+        if state_name != "stopped":
+            return
+        with _TIMELINE_LOCK:
+            latest = _TIMELINE_LAST.get(identity)
+            if latest is not None and latest[3] == sequence:
+                _TIMELINE_LAST.pop(identity, None)
+
     def _run() -> None:
         with _TIMELINE_SEND_LOCK:
             with _TIMELINE_LOCK:
                 latest = _TIMELINE_LAST.get(identity)
                 if latest is None or latest[3] != sequence:
                     return
+            sent = False
             try:
                 catalog_service.report_timeline(
                     snapshot,
@@ -1523,8 +1538,12 @@ def emit_timeline_hint(
                     position_sec=pos,
                     duration_sec=duration,
                 )
+                sent = True
             except (PlexError, ValueError):
                 return
+            finally:
+                if not sent:
+                    _forget_unsent_stop()
 
     try:
         threading.Thread(
@@ -1533,5 +1552,6 @@ def emit_timeline_hint(
             name="relaytv-plex-timeline",
         ).start()
     except Exception:
+        _forget_unsent_stop()
         return False
     return True

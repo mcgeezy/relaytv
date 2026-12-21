@@ -62,7 +62,9 @@ def test_cross_site_rejects_port_confusion_on_omitted_standard_host_port(
     monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
     monkeypatch.setattr(player, "is_playing", lambda: False)
     runtime_config.refresh_from_env()
-    client = TestClient(create_app(testing=True))
+    app = create_app(testing=True)
+    http = TestClient(app)
+    https = TestClient(app, base_url="https://tv.example.com")
 
     # Foreign port on same IP/host when browser omits :80 / :443 on Host must be rejected.
     for headers in (
@@ -73,6 +75,7 @@ def test_cross_site_rejects_port_confusion_on_omitted_standard_host_port(
         {"Host": "192.168.1.50:8787", "Origin": "http://192.168.1.50"},
         {"Host": "192.168.1.50:8787", "Referer": "http://192.168.1.50/evil"},
     ):
+        client = https if headers["Host"] == "tv.example.com" else http
         post_resp = client.post("/clear", headers=headers)
         assert post_resp.status_code == 403, headers
         snap_resp = client.get("/snapshot", headers=headers)
@@ -86,6 +89,7 @@ def test_cross_site_rejects_port_confusion_on_omitted_standard_host_port(
         {"Host": "tv.example.com", "Referer": "https://tv.example.com/ui"},
         {"Host": "192.168.1.50:8787", "Origin": "http://192.168.1.50:8787"},
     ):
+        client = https if ok_headers["Host"] == "tv.example.com" else http
         assert client.post("/clear", headers=ok_headers).status_code == 200, ok_headers
         assert client.get("/snapshot", headers=ok_headers).status_code == 409, ok_headers
 

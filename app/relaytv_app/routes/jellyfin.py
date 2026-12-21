@@ -4,7 +4,7 @@ import time
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, FiniteFloat
 
 from .. import playback_service, state
 from ..integrations import browse_service, jellyfin_receiver, jellyfin_service
@@ -57,7 +57,7 @@ class JellyfinSubtitleSelectReq(BaseModel):
 class JellyfinCommandReq(BaseModel):
     action: str | None = None
     url: str | None = None
-    start_pos: float | None = None
+    start_pos: FiniteFloat | None = None
     use_ytdlp: bool = True
     payload: dict | None = None
 
@@ -65,7 +65,7 @@ class JellyfinCommandReq(BaseModel):
 class JellyfinItemActionReq(BaseModel):
     item_id: str
     command: str = "play_now"  # play_now|play_next|play_last|resume
-    resume_pos: float | None = None
+    resume_pos: FiniteFloat | None = None
     media_source_id: str = ""
     audio_stream_index: str = ""
     subtitle_stream_index: str = ""

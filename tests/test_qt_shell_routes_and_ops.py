@@ -234,3 +234,32 @@ def test_idle_settings_sync_skips_stop_all_when_playback_intent_resolving(monkey
     )
     routes._sync_idle_visual_surfaces_after_settings()
     assert stops == []
+
+
+def test_native_queue_toast_registers_lan_artwork_with_provider(monkeypatch):
+    from relaytv_app import thumb_cache
+
+    url = "http://192.168.1.50:8096/Items/42/Images/Primary"
+    tid = thumb_cache.thumb_id(url)
+    monkeypatch.setattr(thumb_cache, "_SRC_BY_ID", {})
+    monkeypatch.setattr(thumb_cache, "_ALLOW_PRIVATE_BY_ID", {})
+    failed = {tid: 1.0}
+    monkeypatch.setattr(thumb_cache, "_FAILED_AT", failed)
+    monkeypatch.setattr(thumb_cache, "start_worker", lambda: None)
+    monkeypatch.setattr(thumb_cache, "_claim_thumb", lambda key: False)
+    monkeypatch.setattr(routes, "_overlay_prefers_native_qt_toast", lambda *_: True)
+    monkeypatch.setattr(overlay_mod, "ensure_cached_sync", thumb_cache._thumb_allows_private)
+    assert routes._native_qt_toast_image_url(url) is None
+    images = []
+
+    def capture(**kwargs):
+        images.append(overlay_mod._native_qt_toast_image_url(
+            kwargs["image_url"], media_item=kwargs["media_item"]
+        ))
+
+    monkeypatch.setattr(routes, "_push_overlay_toast", capture)
+    item = {"provider": "jellyfin", "thumbnail": url, "title": "Film"}
+    overlay_mod._push_queue_added_toast(item, "Film")
+    assert images == [f"/thumbs/{tid}.jpg"]
+    assert tid not in failed
+    assert "thumbnail_local" not in item

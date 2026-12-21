@@ -3,9 +3,12 @@ import contextvars
 import os
 import tempfile
 import time
+import uuid
 
+import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from .. import playback_service, public_media, state, upload_store
@@ -23,7 +26,84 @@ from .overlay import (
 from .realtime import _ui_event_push_queue as _realtime_ui_event_push_queue
 
 
-router = APIRouter()
+_ADMITTED_UPLOAD_SLOT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_ADMITTED_UPLOAD_SLOT", default=None
+)
+
+
+def _parse_content_length(request: object) -> int | None:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    raw = str(headers.get("content-length") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    if value < 0:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length header")
+    return value
+
+
+async def _admit_upload_request(request: object, settings_snapshot: dict | None = None) -> str:
+    """Enforce pre-spool Content-Length, concurrency cap, aggregate quota, and disk floor."""
+    snapshot = (
+        settings_snapshot
+        if isinstance(settings_snapshot, dict)
+        else (state.get_settings() if hasattr(state, "get_settings") else {})
+    )
+    max_bytes = upload_store.max_upload_bytes(snapshot)
+    content_length = _parse_content_length(request)
+    overhead = upload_store.multipart_overhead_bytes()
+    if content_length is not None and content_length > (max_bytes + overhead):
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded media exceeds configured storage size limit",
+        )
+    expected_bytes = min(content_length, max_bytes) if content_length is not None else 0
+    slot_id = f"slot_{uuid.uuid4().hex[:16]}"
+    for attempt in range(2):
+        free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+        try:
+            upload_store.reserve_upload_slot(
+                slot_id,
+                expected_bytes=expected_bytes,
+                max_bytes=max_bytes,
+                free_bytes=free_bytes,
+            )
+            break
+        except HTTPException as exc:
+            if exc.status_code != 507 or attempt:
+                raise
+            # Expired files can keep us below the disk floor indefinitely if
+            # admission never reaches the handler's routine cleanup.
+            await run_in_threadpool(upload_store.cleanup_uploads, snapshot)
+    return slot_id
+
+
+class _UploadPrecheckRoute(APIRoute):
+    """Run upload admission checks before FastAPI parses and spools multipart bodies."""
+
+    def get_route_handler(self):
+        original_route_handler = super().get_route_handler()
+
+        async def custom_route_handler(request: Request):
+            if request.method != "POST":
+                return await original_route_handler(request)
+            slot_id = await _admit_upload_request(request)
+            token = _ADMITTED_UPLOAD_SLOT.set(slot_id)
+            try:
+                return await original_route_handler(request)
+            finally:
+                _ADMITTED_UPLOAD_SLOT.reset(token)
+                upload_store.release_upload_slot(slot_id)
+
+        return custom_route_handler
+
+
+router = APIRouter(route_class=_UploadPrecheckRoute)
 logger = get_logger("routes.uploads")
 
 # Ingestion runs on the event loop, so every blocking call here stalls HTTP
@@ -98,11 +178,17 @@ def get_uploaded_media(upload_id: str, filename: str):
     path = upload_store.stored_file_path(meta)
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=410, detail="Uploaded media expired or removed")
+    media_type = upload_store.canonical_upload_mime_type(
+        meta.get("mime_type"), expected_name
+    )
     return FileResponse(
         path,
-        media_type=str(meta.get("mime_type") or "application/octet-stream"),
+        media_type=media_type,
         filename=str(meta.get("filename") or expected_name),
-        headers={"Cache-Control": "private, max-age=60"},
+        headers={
+            "Cache-Control": "private, max-age=60",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -153,13 +239,14 @@ def _uploaded_media_meta(
     content_type: str,
     size_bytes: int = 0,
 ) -> dict:
+    canonical_mime = upload_store.canonical_upload_mime_type(content_type, public_name)
     return {
         "id": upload_id,
         "filename": os.path.basename(filename or public_name),
         "public_name": public_name,
         "stored_name": public_name,
         "title": title,
-        "mime_type": content_type,
+        "mime_type": canonical_mime,
         "size_bytes": int(size_bytes),
         "created_unix": float(time.time()),
     }
@@ -226,6 +313,9 @@ async def ingest_media(
         )
 
     max_bytes = upload_store.max_upload_bytes(settings_snapshot)
+    admitted_slot = _ADMITTED_UPLOAD_SLOT.get()
+    owns_upload_slot = not admitted_slot
+    slot_id = admitted_slot or await _admit_upload_request(request, settings_snapshot)
     pre_registered_id = _PRE_REGISTERED_UPLOAD_ID.get()
     owns_active_upload = not pre_registered_id
     upload_id = pre_registered_id or upload_store.new_upload_id()
@@ -251,6 +341,13 @@ async def ingest_media(
                     status_code=413,
                     detail="Uploaded media exceeds configured storage size limit",
                 )
+            free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+            upload_store.record_upload_progress(
+                slot_id,
+                size_bytes,
+                max_bytes=max_bytes,
+                free_bytes=free_bytes,
+            )
             await run_in_threadpool(_write_chunk, out, chunk, sync=False)
         # One sync at the end: the file is not readable by anything until
         # the os.replace below publishes it.
@@ -261,19 +358,15 @@ async def ingest_media(
             raise HTTPException(status_code=400, detail="Uploaded media is empty")
         await run_in_threadpool(os.replace, tmp_path, final_path)
         tmp_path = ""
-        media_title = (
-            str(title or "").strip() or os.path.basename(filename or public_name) or public_name
+        media_title = _uploaded_media_title(title, filename, public_name)
+        meta = _uploaded_media_meta(
+            upload_id,
+            filename=filename,
+            public_name=public_name,
+            title=media_title,
+            content_type=content_type,
+            size_bytes=size_bytes,
         )
-        meta = {
-            "id": upload_id,
-            "filename": os.path.basename(filename or public_name),
-            "public_name": public_name,
-            "stored_name": public_name,
-            "title": media_title,
-            "mime_type": content_type,
-            "size_bytes": int(size_bytes),
-            "created_unix": float(time.time()),
-        }
         await run_in_threadpool(upload_store.write_metadata, upload_id, meta)
         media_url = str(
             request.url_for("get_uploaded_media", upload_id=upload_id, filename=public_name)
@@ -296,25 +389,28 @@ async def ingest_media(
         raise HTTPException(status_code=500, detail="Failed storing uploaded media") from exc
     finally:
         try:
-            if out is not None:
+            with anyio.CancelScope(shield=True):
+                if out is not None:
+                    try:
+                        await run_in_threadpool(_close_file_handle, out)
+                    except Exception:
+                        pass
                 try:
-                    await run_in_threadpool(_close_file_handle, out)
+                    await file.close()
                 except Exception:
                     pass
-            try:
-                await file.close()
-            except Exception:
-                pass
-            if tmp_path:
-                await run_in_threadpool(_cleanup_tmp_file, tmp_path)
-            if not stored_ok:
-                try:
-                    await run_in_threadpool(upload_store.delete_upload, upload_id)
-                except Exception:
-                    pass
+                if tmp_path:
+                    await run_in_threadpool(_cleanup_tmp_file, tmp_path)
+                if not stored_ok:
+                    try:
+                        await run_in_threadpool(upload_store.delete_upload, upload_id)
+                    except Exception:
+                        pass
         finally:
             if owns_active_upload:
                 upload_store.unregister_active_upload(upload_id)
+            if owns_upload_slot:
+                upload_store.release_upload_slot(slot_id)
 
 
 @router.post("/ingest/media/enqueue")
@@ -354,6 +450,9 @@ async def ingest_media_play(
         )
 
     max_bytes = upload_store.max_upload_bytes(settings_snapshot)
+    admitted_slot = _ADMITTED_UPLOAD_SLOT.get()
+    owns_upload_slot = not admitted_slot
+    slot_id = admitted_slot or await _admit_upload_request(request, settings_snapshot)
     upload_id = upload_store.new_upload_id()
     public_name = upload_store.sanitize_upload_filename(filename, content_type=content_type)
     media_title = _uploaded_media_title(title, filename, public_name)
@@ -377,13 +476,21 @@ async def ingest_media_play(
         session = upload_store.new_play_session(meta)
         session["path"] = final_path
         await run_in_threadpool(upload_store.write_session, upload_id, session)
-    except Exception:
-        await run_in_threadpool(upload_store.delete_upload, upload_id)
-        upload_store.unregister_active_upload(upload_id)
-        raise
     except BaseException:
-        # Cancellation cannot leave an id permanently protected from cleanup.
+        # Cancellation or setup failure cannot leave an orphan directory or an
+        # id permanently protected from cleanup.
+        with anyio.CancelScope(shield=True):
+            try:
+                await file.close()
+            except Exception:
+                pass
+            try:
+                await run_in_threadpool(upload_store.delete_upload, upload_id)
+            except Exception:
+                pass
         upload_store.unregister_active_upload(upload_id)
+        if owns_upload_slot:
+            upload_store.release_upload_slot(slot_id)
         raise
     size_bytes = 0
     progressive_started = False
@@ -409,6 +516,13 @@ async def ingest_media_play(
                     status_code=413,
                     detail="Uploaded media exceeds configured storage size limit",
                 )
+            free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+            upload_store.record_upload_progress(
+                slot_id,
+                size_bytes,
+                max_bytes=max_bytes,
+                free_bytes=free_bytes,
+            )
             # Progressive playback reads this file while it is being
             # written, so the bytes must reach the filesystem every chunk.
             # Forcing them all the way to the platter every chunk is what
@@ -465,7 +579,7 @@ async def ingest_media_play(
                 fallback_reason = str(reason or "").strip() or "fallback_full_upload"
                 session = upload_store.mark_session_fallback(session, fallback_reason)
                 await run_in_threadpool(upload_store.write_session, upload_id, session)
-                _progressive_fallback_toast()
+                await run_in_threadpool(_progressive_fallback_toast)
                 fallback_toast_sent = True
 
         # Final durable sync: the file is complete and playback may still
@@ -485,7 +599,7 @@ async def ingest_media_play(
         item = await run_in_threadpool(upload_store.build_item, meta, absolute_url=media_url)
         if not progressive_started:
             if session.get("fallback_to_full_upload") is True and not fallback_toast_sent:
-                _progressive_fallback_toast()
+                await run_in_threadpool(_progressive_fallback_toast)
                 fallback_toast_sent = True
             item["_local_stream_path"] = final_path
             now_playing = await _play_uploaded_item(item, mode="ingest_media_play")
@@ -502,7 +616,9 @@ async def ingest_media_play(
             "media_path": upload_store.upload_public_path(upload_id, public_name),
             "url": media_url,
             "item": final_item,
-            "now_playing": now_playing,
+            "now_playing": public_media.public_media_item(
+                upload_store.annotate_item(now_playing)
+            ),
             "playback_mode": playback_mode,
             "fallback_reason": fallback_reason,
             "cleanup": cleanup_result,
@@ -516,19 +632,22 @@ async def ingest_media_play(
         ) from exc
     finally:
         try:
-            if out is not None:
+            with anyio.CancelScope(shield=True):
+                if out is not None:
+                    try:
+                        await run_in_threadpool(_close_file_handle, out)
+                    except Exception:
+                        pass
                 try:
-                    await run_in_threadpool(_close_file_handle, out)
+                    await file.close()
                 except Exception:
                     pass
-            try:
-                await file.close()
-            except Exception:
-                pass
-            if not stored_ok:
-                try:
-                    await run_in_threadpool(upload_store.delete_upload, upload_id)
-                except Exception:
-                    pass
+                if not stored_ok:
+                    try:
+                        await run_in_threadpool(upload_store.delete_upload, upload_id)
+                    except Exception:
+                        pass
         finally:
             upload_store.unregister_active_upload(upload_id)
+            if owns_upload_slot:
+                upload_store.release_upload_slot(slot_id)

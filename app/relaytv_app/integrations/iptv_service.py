@@ -14,11 +14,11 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from fastapi import HTTPException
 
-from .. import playback_service, url_boundary
+from .. import playback_service, public_media, url_boundary
 from ..config import env_int, env_str, runtime_config
 from ..debug import get_logger
 from .iptv_store import CatalogPublishRetired, IptvStore
@@ -45,7 +45,13 @@ _WORKER_THREAD: threading.Thread | None = None
 
 _ATTR_RE = re.compile(r"([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|'([^']*)'|([^\s,]*))")
 _SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']|\"[^\"]*\"|'[^']*')*),(.*)$")
+_MAX_CHANNEL_HEADER_CHARS = 512
 _HLS_SOURCE_TAGS = ("#EXT-X-TARGETDURATION", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA-SEQUENCE")
+# Cap synchronous parse-time DNS lookups so large playlists with thousands of
+# unique subdomains cannot stall workers under source_lock; playback, channel
+# probes, and connect-time dialing still enforce full DNS validation lazily.
+_PARSE_DNS_MAX_LOOKUPS = 64
+_PARSE_DNS_TIME_BUDGET_SEC = 2.0
 
 
 DIRECTORY: tuple[dict[str, object], ...] = (
@@ -298,6 +304,35 @@ def delete_source(source_id: str) -> None:
         raise HTTPException(status_code=404, detail="IPTV source not found")
 
 
+def _safe_header_value(value: object) -> str:
+    """Reduce a playlist-supplied header to what an HTTP client can send.
+
+    ``http.client`` raises on control characters and on anything outside
+    Latin-1, so one odd line would leave its channel permanently unplayable.
+    """
+    text = "".join(
+        ch for ch in str(value or "") if " " <= ch <= "\xff" and not "\x7f" <= ch <= "\x9f"
+    )
+    return text.strip()[:_MAX_CHANNEL_HEADER_CHARS].strip()
+
+
+def _public_logo_url(raw: str) -> str:
+    """Drop signing tokens from a logo URL, leaving any other URL as written.
+
+    Sanitizing also re-encodes the query, which some image hosts reject, so the
+    result is used only when something was actually removed.
+    """
+    cleaned = public_media.sanitize_public_url(raw)
+    before, after = urlsplit(raw), urlsplit(cleaned)
+    unchanged = (
+        not before.fragment
+        and before.path == after.path
+        and parse_qsl(before.query, keep_blank_values=True)
+        == parse_qsl(after.query, keep_blank_values=True)
+    )
+    return raw if unchanged else cleaned
+
+
 def _split_extinf(text: str) -> tuple[str, str]:
     m = _SPLIT_EXTINF_RE.match(text)
     if m:
@@ -320,13 +355,40 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
 
     attr_re_findall = _ATTR_RE.findall
     resolved_forbidden_cache: dict[str, bool] = {}
+    dns_lookups = 0
+    dns_elapsed_sec = 0.0
+    dns_budget_exhausted = False
+    dns_max_lookups = max(0, int(_PARSE_DNS_MAX_LOOKUPS))
+    dns_time_budget = max(0.0, float(_PARSE_DNS_TIME_BUDGET_SEC))
 
     def _has_forbidden_resolved(hostname: str) -> bool:
+        nonlocal dns_lookups, dns_elapsed_sec, dns_budget_exhausted
         key = hostname.strip().lower().rstrip(".")
         cached = resolved_forbidden_cache.get(key)
         if cached is not None:
             return cached
+        # Valid IP literals already passed is_forbidden_ip_literal() above and
+        # require no DNS resolution; avoid consuming parse-time DNS budget.
+        ip_candidate = key[1:-1] if key.startswith("[") and key.endswith("]") else key
+        try:
+            ipaddress.ip_address(ip_candidate.split("%", 1)[0])
+            resolved_forbidden_cache[key] = False
+            return False
+        except ValueError:
+            pass
+        if dns_budget_exhausted or dns_lookups >= dns_max_lookups or dns_elapsed_sec >= dns_time_budget:
+            if not dns_budget_exhausted:
+                dns_budget_exhausted = True
+                logger.debug(
+                    "iptv_parse_dns_budget_reached lookups=%d elapsed_sec=%.3f",
+                    dns_lookups,
+                    dns_elapsed_sec,
+                )
+            return False
+        started = time.monotonic()
         verdict = bool(url_boundary.has_forbidden_resolved_address(hostname))
+        dns_elapsed_sec += max(0.0, time.monotonic() - started)
+        dns_lookups += 1
         resolved_forbidden_cache[key] = verdict
         return verdict
 
@@ -346,12 +408,15 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
                 logo_parsed is None
                 or logo_parsed.scheme not in {"http", "https"}
                 or not logo_parsed.hostname
+                or logo_parsed.username
+                or logo_parsed.password
                 or url_boundary.is_forbidden_ip_literal(logo_parsed.hostname)
                 or _has_forbidden_resolved(logo_parsed.hostname)
             ):
                 safe_logo = ""
             else:
-                safe_logo = raw_logo
+                # Logos are handed to every browser, so drop signing tokens too.
+                safe_logo = _public_logo_url(raw_logo)
             pending = {
                 "name": title or attrs.get("tvg-name") or "Untitled channel",
                 "tvg_id": attrs.get("tvg-id", ""),
@@ -372,9 +437,9 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
             key, _, value = option.partition("=")
             normalized = key.strip().lower()
             if normalized in {"http-user-agent", "user-agent"}:
-                pending["user_agent"] = value.strip()
+                pending["user_agent"] = _safe_header_value(value)
             elif normalized in {"http-referrer", "http-referer", "referrer", "referer"}:
-                pending["referrer"] = value.strip()
+                pending["referrer"] = _safe_header_value(value)
             continue
         if line.startswith("#"):
             continue
@@ -479,7 +544,11 @@ def _ip_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             embedded.append(ip.sixtofour)
         if ip.teredo is not None:
             embedded.extend(ip.teredo)
-        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+        if (
+            ip in _NAT64_WELL_KNOWN
+            or ip in _NAT64_LOCAL
+            or ip in url_boundary._IPV4_TRANSLATED
+        ):
             embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         if int(ip) <= 0xFFFFFFFF and not ip.is_loopback and not ip.is_unspecified:
             embedded.append(ipaddress.IPv4Address(int(ip)))
@@ -552,19 +621,31 @@ class _PublicOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urljoin(req.full_url, str(newurl or ""))
         _assert_fetch_target_allowed(resolved)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        return url_boundary.strip_cross_origin_redirect_headers(
+            req.full_url, resolved, redirected
+        )
 
 
-_FETCH_OPENER = url_boundary.safe_http_opener(_PublicOnlyRedirectHandler())
+_PUBLIC_FETCH_OPENER = url_boundary.safe_http_opener(
+    _PublicOnlyRedirectHandler(), allow_private=False
+)
+_PRIVATE_FETCH_OPENER = url_boundary.safe_http_opener(
+    _PublicOnlyRedirectHandler(), allow_private=True
+)
+_FETCH_OPENER = _PUBLIC_FETCH_OPENER
 _DEFAULT_FETCH_OPENER = _FETCH_OPENER
 
 
 def _open_fetch_request(request: urllib.request.Request, *, timeout: float):
+    from ..api_auth import configured_api_token
+
     if _FETCH_OPENER is not _DEFAULT_FETCH_OPENER:
         return _FETCH_OPENER.open(request, timeout=timeout)
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(request, timeout=timeout)
-    return _FETCH_OPENER.open(request, timeout=timeout)
+    opener = _PRIVATE_FETCH_OPENER if configured_api_token() else _PUBLIC_FETCH_OPENER
+    return opener.open(request, timeout=timeout)
 
 
 def _fetch_source(source: dict[str, object]) -> tuple[str, str, str, bool]:
@@ -728,15 +809,30 @@ def _playable_item(source_id: str, channel_id: str) -> dict[str, object]:
     ):
         raise HTTPException(status_code=400, detail="IPTV channel stream URL is forbidden")
     headers: dict[str, str] = {}
-    if channel.get("user_agent"):
-        headers["User-Agent"] = str(channel["user_agent"])
-    if channel.get("referrer"):
-        headers["Referer"] = str(channel["referrer"])
+    # Cleaned again on use: rows stored before the parser did this stay in the
+    # catalog for as long as the playlist keeps answering 304.
+    if user_agent := _safe_header_value(channel.get("user_agent")):
+        headers["User-Agent"] = user_agent
+    if referrer := _safe_header_value(channel.get("referrer")):
+        headers["Referer"] = referrer
+    logo_url = str(channel.get("logo_url") or "").strip()
+    if logo_url:
+        parsed_logo = url_boundary.parse_url(logo_url)
+        if (
+            parsed_logo is None
+            or parsed_logo.scheme not in {"http", "https"}
+            or not parsed_logo.hostname
+            or parsed_logo.username
+            or parsed_logo.password
+            or url_boundary.is_forbidden_ip_literal(parsed_logo.hostname)
+            or url_boundary.has_forbidden_resolved_address(parsed_logo.hostname)
+        ):
+            logo_url = ""
     return {
         "provider": "iptv",
         "title": str(channel.get("name") or "IPTV channel"),
         "channel": str(channel.get("group_title") or "IPTV"),
-        "thumbnail": str(channel.get("logo_url") or ""),
+        "thumbnail": logo_url,
         "url": stream_url,
         "iptv_source_id": source_id,
         "iptv_channel_id": channel_id,
@@ -798,9 +894,9 @@ def check_channel(
     if channel is None:
         raise HTTPException(status_code=404, detail="IPTV channel not found")
     url = str(channel.get("stream_url") or "")
-    headers = {"User-Agent": str(channel.get("user_agent") or "RelayTV/1.0")}
-    if channel.get("referrer"):
-        headers["Referer"] = str(channel["referrer"])
+    headers = {"User-Agent": _safe_header_value(channel.get("user_agent")) or "RelayTV/1.0"}
+    if referrer := _safe_header_value(channel.get("referrer")):
+        headers["Referer"] = referrer
     request = urllib.request.Request(url, headers=headers)
     timeout = env_int("RELAYTV_IPTV_PROBE_TIMEOUT_SEC", 8, minimum=2, maximum=30)
     available = False
@@ -826,7 +922,9 @@ def check_channel(
             channel_id,
         )
         return {"source_id": source_id, "channel_id": channel_id, "retired": True}
-    assert updated is not None
+    if updated is None:
+        # The probe takes seconds; the source or channel was removed meanwhile.
+        raise HTTPException(status_code=404, detail="IPTV channel not found")
     return updated
 
 

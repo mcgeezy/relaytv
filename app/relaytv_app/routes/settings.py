@@ -5,7 +5,7 @@ import tempfile
 import threading
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import (
     devices,
@@ -77,7 +77,7 @@ class SettingsReq(BaseModel):
     tv_takeover_enabled: str | None = None
     tv_pause_on_input_change: str | None = None
     tv_auto_resume_on_return: str | None = None
-    volume: float | None = None
+    volume: float | None = Field(default=None, allow_inf_nan=False)
     idle_dashboard_enabled: bool | None = None
     idle_notifications_enabled: bool | None = None
     idle_qr_enabled: bool | None = None
@@ -364,6 +364,78 @@ def clear_youtube_cookies():
     }
 
 
+def _apply_live_audio_language(
+    existing: dict | None,
+    updated: dict,
+    now: dict | None,
+    *,
+    keep_explicit_track: bool,
+) -> None:
+    """Apply a changed audio preference to the item that is playing now.
+
+    ``keep_explicit_track`` leaves a Jellyfin audio stream chosen for this play alone;
+    the source-specific override replaces it instead.
+    """
+    now = now if isinstance(now, dict) else {}
+    provider = str(now.get("provider") or "").strip().lower()
+    effective = player.apply_live_audio_preference(
+        {**(existing or {}), **updated}, provider=provider
+    )
+    if provider not in {"jellyfin", "emby"} or not effective:
+        return
+    if keep_explicit_track and str(now.get("jellyfin_audio_stream_index") or "").strip():
+        return
+    try:
+        from ..integrations import jellyfin_service
+
+        jellyfin_service.try_set_mpv_audio_track(language=effective)
+    except Exception:
+        pass
+
+
+def _apply_live_subtitle_language(
+    existing: dict | None,
+    updated: dict,
+    now: dict | None,
+    *,
+    keep_explicit_track: bool,
+) -> None:
+    """Apply a changed subtitle preference to the item that is playing now.
+
+    ``keep_explicit_track`` leaves a Jellyfin subtitle stream chosen for this play
+    alone; the source-specific override replaces it instead.
+    """
+    now = now if isinstance(now, dict) else {}
+    provider = str(now.get("provider") or "").strip().lower()
+    effective, restored = player.apply_live_subtitle_preference(
+        {**(existing or {}), **updated},
+        provider=provider,
+        previous_settings=existing,
+    )
+    if provider not in {"jellyfin", "emby"}:
+        return
+    stream_index = str(now.get("jellyfin_subtitle_stream_index") or "").strip()
+    track: dict[str, object] | None = None
+    if stream_index and (keep_explicit_track or not effective):
+        # Leaving "off" hands selection back to mpv, so put the chosen stream back.
+        # Conversions renumber streams, and "-1" may only record the old "off".
+        converted = str(now.get("jellyfin_stream_mode") or "").lower() in {"transcode", "remux"}
+        if restored and stream_index.isdecimal() and not converted:
+            track = {"preferred_stream_index": int(stream_index)}
+    elif effective == "off":
+        track = {"language": "", "off": True}
+    elif effective:
+        track = {"language": effective, "off": False}
+    if track is None:
+        return
+    try:
+        from ..integrations import jellyfin_service
+
+        jellyfin_service.try_set_mpv_subtitle_track(**track)
+    except Exception:
+        pass
+
+
 def _should_restart_active_playback(
     requested_keys: set[str],
     *,
@@ -459,16 +531,15 @@ def _update_settings_locked(req: SettingsReq):
         if old_jf_url and _server_origin(old_jf_url) != _server_origin(
             patch["jellyfin_server_url"]
         ):
-            if "jellyfin_api_key" not in requested_keys and (existing or {}).get(
-                "jellyfin_api_key"
+            for cred_key in (
+                "jellyfin_api_key",
+                "jellyfin_password",
+                "jellyfin_username",
+                "jellyfin_user_id",
             ):
-                patch["jellyfin_api_key"] = ""
-                requested_keys.add("jellyfin_api_key")
-            if "jellyfin_password" not in requested_keys and (existing or {}).get(
-                "jellyfin_password"
-            ):
-                patch["jellyfin_password"] = ""
-                requested_keys.add("jellyfin_password")
+                if cred_key not in requested_keys and (existing or {}).get(cred_key):
+                    patch[cred_key] = ""
+                    requested_keys.add(cred_key)
     if "seerr_server_url" in requested_keys:
         try:
             normalized_seerr_url = normalize_server_url(patch.get("seerr_server_url"))
@@ -735,59 +806,32 @@ def _update_settings_locked(req: SettingsReq):
             else (existing or {}).get("jellyfin_sub_lang"),
             allow_off=True,
         )
-        has_explicit_jf_audio = bool(
-            is_jf_now
-            and str((cur_now or {}).get("jellyfin_audio_stream_index") or "").strip() != ""
-        )
-        has_explicit_jf_sub = bool(
-            is_jf_now
-            and str((cur_now or {}).get("jellyfin_subtitle_stream_index") or "").strip() != ""
+        # A full form includes both preferences. Only an actual change to
+        # the provider override should replace a per-item track selection.
+        jf_sub_changed = is_jf_now and "jellyfin_sub_lang" in requested_keys and (
+            effective_jf_sub_override
+            != normalize_media_lang_list((existing or {}).get("jellyfin_sub_lang"), allow_off=True)
         )
         try:
             if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
-                cur_audio = normalize_media_lang_list(updated.get("audio_lang"), allow_off=False)
                 if not (is_jf_now and effective_jf_audio_override):
-                    formatted_audio = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                        cur_audio
+                    _apply_live_audio_language(
+                        existing, updated, cur_now, keep_explicit_track=True
                     )
-                    player.mpv_set("alang", formatted_audio)
-                    if is_jf_now and cur_audio and not has_explicit_jf_audio:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_audio_track(language=cur_audio)
-                        except Exception:
-                            pass
                 live_applied.append("audio_lang")
         except Exception:
             live_apply_failed.append("audio_lang")
         try:
             if "sub_lang" in requested_keys and updated.get("sub_lang") is not None:
-                cur_sub = normalize_media_lang_list(updated.get("sub_lang"), allow_off=True)
-                if not (is_jf_now and effective_jf_sub_override):
-                    sub_off = cur_sub == "off"
-                    if sub_off:
-                        player.mpv_set("sub-auto", "no")
-                        player.mpv_set("slang", "")
-                        player.mpv_set("sid", "no")
-                    elif not cur_sub:
-                        player.mpv_set("slang", "")
-                    else:
-                        formatted_sub = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                            cur_sub
-                        )
-                        player.mpv_set("sub-auto", "fuzzy")
-                        player.mpv_set("slang", formatted_sub)
-                    if is_jf_now and (sub_off or cur_sub) and not has_explicit_jf_sub:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_subtitle_track(
-                                language="" if sub_off else cur_sub,
-                                off=sub_off,
-                            )
-                        except Exception:
-                            pass
+                if (
+                    not jf_sub_changed
+                    and not (is_jf_now and effective_jf_sub_override)
+                    and normalize_media_lang_list(updated["sub_lang"], allow_off=True)
+                    != normalize_media_lang_list((existing or {}).get("sub_lang"), allow_off=True)
+                ):
+                    _apply_live_subtitle_language(
+                        existing, updated, cur_now, keep_explicit_track=True
+                    )
                 live_applied.append("sub_lang")
         except Exception:
             live_apply_failed.append("sub_lang")
@@ -796,27 +840,10 @@ def _update_settings_locked(req: SettingsReq):
                 "jellyfin_audio_lang" in requested_keys
                 and updated.get("jellyfin_audio_lang") is not None
             ):
-                cur_audio = normalize_media_lang_list(
-                    updated.get("jellyfin_audio_lang"), allow_off=False
-                )
                 if is_jf_now:
-                    effective_audio = cur_audio or normalize_media_lang_list(
-                        updated.get("audio_lang")
-                        if "audio_lang" in updated
-                        else (existing or {}).get("audio_lang"),
-                        allow_off=False,
+                    _apply_live_audio_language(
+                        existing, updated, cur_now, keep_explicit_track=False
                     )
-                    formatted_audio = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                        effective_audio
-                    )
-                    player.mpv_set("alang", formatted_audio)
-                    if effective_audio:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_audio_track(language=effective_audio)
-                        except Exception:
-                            pass
                 live_applied.append("jellyfin_audio_lang")
         except Exception:
             live_apply_failed.append("jellyfin_audio_lang")
@@ -825,38 +852,10 @@ def _update_settings_locked(req: SettingsReq):
                 "jellyfin_sub_lang" in requested_keys
                 and updated.get("jellyfin_sub_lang") is not None
             ):
-                cur_sub = normalize_media_lang_list(
-                    updated.get("jellyfin_sub_lang"), allow_off=True
-                )
-                if is_jf_now:
-                    effective_sub = cur_sub or normalize_media_lang_list(
-                        updated.get("sub_lang")
-                        if "sub_lang" in updated
-                        else (existing or {}).get("sub_lang"),
-                        allow_off=True,
+                if jf_sub_changed:
+                    _apply_live_subtitle_language(
+                        existing, updated, cur_now, keep_explicit_track=False
                     )
-                    sub_off = effective_sub == "off"
-                    if sub_off:
-                        player.mpv_set("sub-auto", "no")
-                        player.mpv_set("slang", "")
-                        player.mpv_set("sid", "no")
-                    elif effective_sub:
-                        formatted_sub = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                            effective_sub
-                        )
-                        if formatted_sub:
-                            player.mpv_set("sub-auto", "fuzzy")
-                            player.mpv_set("slang", formatted_sub)
-                    if sub_off or effective_sub:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_subtitle_track(
-                                language="" if sub_off else effective_sub,
-                                off=sub_off,
-                            )
-                        except Exception:
-                            pass
                 live_applied.append("jellyfin_sub_lang")
         except Exception:
             live_apply_failed.append("jellyfin_sub_lang")

@@ -744,3 +744,279 @@ def test_get_now_playing_returns_shallow_copy_under_session_lock(
         holder.join(timeout=2.0)
     reader.join(timeout=2.0)
     assert reader_done.is_set()
+
+
+def test_update_session_skips_persistence_when_values_unchanged(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writes: list[dict] = []
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", None, raising=False)
+    monkeypatch.setattr(state, "SESSION_POSITION", 12.5, raising=False)
+    now = {"title": "Sample"}
+    monkeypatch.setattr(state, "NOW_PLAYING", now, raising=False)
+    monkeypatch.setattr(
+        state,
+        "_persist_session_payload",
+        lambda payload, version=None: writes.append(payload) or True,
+    )
+
+    state.set_session_state("playing")
+    state.update_session(
+        session_state="playing",
+        pause_reason=None,
+        session_position=12.5,
+        now_playing={"title": "Sample"},
+    )
+    assert writes == []
+
+    # In-place mutation of NOW_PLAYING passed back still persists.
+    now["resume_pos"] = 25.0
+    state.set_now_playing(now)
+    assert len(writes) == 1
+
+    # Actual field transition persists once.
+    state.set_session_state("paused")
+    assert len(writes) == 2
+    assert writes[-1]["session_state"] == "paused"
+
+
+def test_update_settings_rolls_back_in_memory_state_on_disk_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    initial = {"volume": 65.0, "device_name": "Living Room"}
+    monkeypatch.setattr(state, "SETTINGS", dict(initial), raising=False)
+
+    # Case 1: _atomic_write_json returns False (e.g. ENOSPC handled inside atomic write).
+    monkeypatch.setattr(state, "_atomic_write_json", lambda *args, **kwargs: False)
+    with pytest.raises(RuntimeError, match="settings persistence failed"):
+        state.update_settings({"volume": 25, "device_name": "Corrupted"})
+    assert state.get_settings() == initial
+
+    # Case 2: underlying disk write raises OSError directly.
+    def _raise_enospc(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(state, "_atomic_write_json", _raise_enospc)
+    with pytest.raises(OSError, match="No space left on device"):
+        state.update_settings({"volume": 10})
+    assert state.get_settings() == initial
+
+
+def test_update_settings_failed_write_does_not_roll_back_already_published_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed concurrent write must not roll back an older write that already published."""
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json", raising=False)
+    state.reset_persistence_health_for_tests()
+    state.load_settings()
+
+    baseline = state.update_settings({"volume": 50, "device_name": "Initial"})
+    assert baseline["volume"] == 50.0
+
+    pub = state._SETTINGS_PUBLISHER
+    real_publish = state._Publisher.publish
+    first_published = threading.Event()
+    release_first = threading.Event()
+
+    def wrapped_publish(self, version: int, envelope: dict) -> bool:
+        if self is not pub:
+            return real_publish(self, version, envelope)
+        tname = threading.current_thread().name
+        if tname == "second":
+            return False
+        result = real_publish(self, version, envelope)
+        if tname == "first":
+            first_published.set()
+            assert release_first.wait(timeout=5.0), "timed out waiting to release first writer"
+        return result
+
+    monkeypatch.setattr(state._Publisher, "publish", wrapped_publish)
+
+    results: dict[str, dict] = {}
+    errors: dict[str, BaseException] = {}
+
+    def run_update(name: str, patch: dict[str, object]) -> None:
+        try:
+            results[name] = state.update_settings(patch)
+        except BaseException as exc:  # pragma: no cover - verified explicitly below
+            errors[name] = exc
+
+    t1 = threading.Thread(target=run_update, args=("first", {"volume": 60}), name="first", daemon=True)
+    t2 = threading.Thread(
+        target=run_update, args=("second", {"device_name": "B"}), name="second", daemon=True
+    )
+    t3 = threading.Thread(
+        target=run_update, args=("third", {"device_name": "C"}), name="third", daemon=True
+    )
+
+    try:
+        t1.start()
+        assert first_published.wait(timeout=5.0), "first update never completed disk publish"
+
+        t2.start()
+        t2.join(timeout=5.0)
+        assert not t2.is_alive()
+
+        t3.start()
+        t3.join(timeout=5.0)
+        assert not t3.is_alive()
+    finally:
+        release_first.set()
+        t1.join(timeout=5.0)
+        if t2.ident is not None:
+            t2.join(timeout=2.0)
+        if t3.ident is not None:
+            t3.join(timeout=2.0)
+
+    assert not t1.is_alive()
+    assert "first" not in errors
+    assert isinstance(errors.get("second"), RuntimeError)
+    assert "settings persistence failed" in str(errors["second"])
+    assert "third" not in errors
+
+    assert results["first"]["volume"] == 60.0
+    assert results["third"]["volume"] == 60.0
+    assert results["third"]["device_name"] == "C"
+
+    final_mem = state.get_settings()
+    assert final_mem["volume"] == 60.0
+    assert final_mem["device_name"] == "C"
+
+    raw_disk = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    disk_settings = raw_disk.get("settings", raw_disk)
+    assert disk_settings["volume"] == 60.0
+    assert disk_settings["device_name"] == "C"
+
+
+def test_persist_session_deep_copies_now_playing_and_upgraded_spool_replaces_dict_immutably(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORE-7: _session_payload deep-copies NOW_PLAYING; _record_upgraded_postlive_spool replaces dict."""
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    live_now = {
+        "provider": "youtube",
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "stream": "http://127.0.0.1:8787/postlive/tok_core7.mkv",
+        "http_headers": {"User-Agent": "RelayTV/1.0"},
+        "audio_streams": [{"index": 1, "lang": "eng"}],
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", live_now, raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+
+    captured_payloads: list[dict] = []
+
+    def spy_persist_payload(payload: dict, version: int | None = None) -> bool:
+        del version
+        # Mutate live_now and its nested structures outside SESSION_LOCK during serialization.
+        live_now["concurrent_extra"] = "boom"
+        live_now["http_headers"]["X-Mutated"] = "1"
+        live_now["audio_streams"].append({"index": 2, "lang": "jpn"})
+        serialized = json.dumps(payload)
+        captured_payloads.append(json.loads(serialized))
+        return True
+
+    monkeypatch.setattr(state, "_persist_session_payload", spy_persist_payload)
+    assert state.persist_session() is True
+    snap_now = captured_payloads[0]["now_playing"]
+    assert "concurrent_extra" not in snap_now
+    assert "X-Mutated" not in snap_now["http_headers"]
+    assert len(snap_now["audio_streams"]) == 1
+
+    # _record_upgraded_postlive_spool must replace state.NOW_PLAYING with a new dict rather than
+    # mutating an unlocked snapshot reference in place.
+    clean_now = {
+        "provider": "youtube",
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "stream": "http://127.0.0.1:8787/postlive/tok_core7.mkv",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", clean_now, raising=False)
+    monkeypatch.setattr(state, "_persist_session_payload", lambda *_a, **_k: True)
+    prior_ref = state.NOW_PLAYING
+
+    player._record_upgraded_postlive_spool("tok_core7", "/tmp/upgraded_spool.mkv")
+
+    assert "_postlive_spool_path" not in prior_ref, "NOW_PLAYING dict was mutated in place"
+    assert state.NOW_PLAYING is not prior_ref
+    assert state.NOW_PLAYING["_postlive_spool_path"] == "/tmp/upgraded_spool.mkv"
+
+
+def test_update_settings_partial_patch_preserves_companion_context_and_canonicalizes_cec_tv_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORE-13: Partial update_settings preserves companion context and normalizes CEC/TV flags."""
+    from relaytv_app.settings_registry import redact_settings_for_client
+
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    state.reset_persistence_health_for_tests()
+    state.load_settings()
+
+    state.update_settings(
+        {
+            "jellyfin_api_key": "persisted-jf-key",
+            "jellyfin_auth_mode": "shared_api_key",
+            "seerr_shared_requests_enabled": True,
+            "seerr_request_mode": "shared_admin",
+        }
+    )
+
+    # Partial patches omitting jellyfin_api_key / seerr_shared_requests_enabled must see
+    # existing SETTINGS rather than losing companion context.
+    after_jf = state.update_settings({"jellyfin_auth_mode": ""})
+    assert after_jf["jellyfin_auth_mode"] == "shared_api_key"
+    assert after_jf["jellyfin_api_key"] == "persisted-jf-key"
+
+    after_seerr = state.update_settings({"seerr_request_mode": ""})
+    assert after_seerr["seerr_request_mode"] == "shared_admin"
+    assert after_seerr["seerr_shared_requests_enabled"] is True
+
+    # Explicit override to user_login still works when api_key is configured.
+    after_explicit = state.update_settings({"jellyfin_auth_mode": "user_login"})
+    assert after_explicit["jellyfin_auth_mode"] == "user_login"
+
+    # Canonical '1'/'0' normalization for CEC/TV flags across bool, int, and string spellings.
+    flags = state.update_settings(
+        {
+            "cec_enabled": True,
+            "tv_takeover_enabled": "false",
+            "tv_pause_on_input_change": 0,
+            "tv_auto_resume_on_return": " YES ",
+        }
+    )
+    assert flags["cec_enabled"] == "1"
+    assert flags["tv_takeover_enabled"] == "0"
+    assert flags["tv_pause_on_input_change"] == "0"
+    assert flags["tv_auto_resume_on_return"] == "1"
+
+    # Empty/None values fall back to each flag's canonical default ('0', '1', '1', '0').
+    defaults = state.update_settings(
+        {
+            "cec_enabled": "",
+            "tv_takeover_enabled": "",
+            "tv_pause_on_input_change": None,
+            "tv_auto_resume_on_return": None,
+        }
+    )
+    assert defaults["cec_enabled"] == "0"
+    assert defaults["tv_takeover_enabled"] == "1"
+    assert defaults["tv_pause_on_input_change"] == "1"
+    assert defaults["tv_auto_resume_on_return"] == "0"
+
+    redacted = redact_settings_for_client(
+        {
+            "cec_enabled": "on",
+            "tv_takeover_enabled": False,
+            "tv_pause_on_input_change": "yes",
+            "tv_auto_resume_on_return": "off",
+        }
+    )
+    assert redacted["cec_enabled"] == "1"
+    assert redacted["tv_takeover_enabled"] == "0"
+    assert redacted["tv_pause_on_input_change"] == "1"
+    assert redacted["tv_auto_resume_on_return"] == "0"

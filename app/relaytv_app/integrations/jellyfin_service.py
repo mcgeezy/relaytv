@@ -2767,6 +2767,22 @@ def enrich_now_stream_metadata(
     return out
 
 
+def _mpv_track_matches_stream_index(row: dict, stream_index: int | None) -> bool:
+    """Return whether an mpv track is the given Jellyfin source stream.
+
+    ``ff-index`` is authoritative; ``src-id`` (a one-based demuxer id) only stands
+    in when mpv does not report one.
+    """
+    if stream_index is None:
+        return False
+    for key, offset in (("ff-index", 0), ("src-id", 1)):
+        try:
+            return int(row.get(key)) - offset == stream_index
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _try_set_mpv_track(
     *,
     kind: Literal["audio", "subtitle"],
@@ -2784,11 +2800,7 @@ def _try_set_mpv_track(
     )
     if is_subtitle and off:
         try:
-            player.mpv_set("sid", "no")
-            try:
-                player.mpv_set("sub-visibility", False)
-            except Exception:
-                pass
+            player.disable_live_subtitle_track()
             return True
         except Exception:
             return False
@@ -2805,7 +2817,7 @@ def _try_set_mpv_track(
     if not isinstance(track_list, list):
         return False
 
-    candidates: list[tuple[int, int]] = []
+    candidates: list[tuple[bool, int, int]] = []
     for idx, row in enumerate(track_list):
         if not isinstance(row, dict) or not matches_type(row.get("type")):
             continue
@@ -2815,24 +2827,10 @@ def _try_set_mpv_track(
             continue
         if tid <= 0:
             continue
-        src_id = None
-        ff_index = None
-        try:
-            src_id = int(row.get("src-id"))
-        except Exception:
-            src_id = None
-        try:
-            ff_index = int(row.get("ff-index"))
-        except Exception:
-            ff_index = None
         lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
         title = str(row.get("title") or row.get("name") or "").strip().lower()
         score = 0
-        if preferred_stream_index is not None:
-            if ff_index is not None and ff_index == preferred_stream_index:
-                score += 20
-            if src_id is not None and (src_id - 1) == preferred_stream_index:
-                score += 18
+        exact_stream = _mpv_track_matches_stream_index(row, preferred_stream_index)
         if target_langs:
             for rank, pref_tag in enumerate(target_langs):
                 match_rank = media_lang_match_rank(pref_tag, lang)
@@ -2845,14 +2843,15 @@ def _try_set_mpv_track(
             elif target_display_tokens:
                 token_hits = sum(1 for tok in target_display_tokens if tok in title)
                 score += min(3, token_hits)
-        if score <= 0:
+        if not exact_stream and score <= 0:
             continue
-        # Stable tie-break by track order.
-        candidates.append((score * 1000 - idx, tid))
+        # The requested stream outranks any language or title score: Jellyfin and
+        # mpv can disagree about a track's tags. Stable tie-break by track order.
+        candidates.append((exact_stream, score * 1000 - idx, tid))
     if not candidates:
         return False
     candidates.sort(reverse=True)
-    selected_tid = int(candidates[0][1])
+    selected_tid = int(candidates[0][2])
 
     try:
         player.mpv_set(prop_name, selected_tid)
@@ -2875,21 +2874,11 @@ def _try_set_mpv_track(
                 continue
             if not bool(row.get("selected")):
                 continue
-            src_id = None
-            ff_index = None
-            try:
-                src_id = int(row.get("src-id"))
-            except Exception:
-                src_id = None
-            try:
-                ff_index = int(row.get("ff-index"))
-            except Exception:
-                ff_index = None
             if preferred_stream_index is not None:
-                if ff_index is not None and ff_index == preferred_stream_index:
+                # A language or title match would report success for the wrong track.
+                if _mpv_track_matches_stream_index(row, preferred_stream_index):
                     return True
-                if src_id is not None and (src_id - 1) == preferred_stream_index:
-                    return True
+                continue
             lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
             title = str(row.get("title") or row.get("name") or "").strip().lower()
             if target_langs and any(_language_matches(pref_tag, lang) for pref_tag in target_langs):
@@ -4228,7 +4217,9 @@ def stopped_snapshot(
     return stopped_snapshot_from_now(now, position_sec, duration_sec)
 
 
-def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> None:
+def emit_stopped_payload(
+    payload: dict | None, *, now: dict | None = None, playback_intent: int | None = None
+) -> None:
     global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
     if not isinstance(payload, dict) or not payload:
         return
@@ -4250,7 +4241,11 @@ def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> No
             _extract_play_session_id_from_url(str((now_snapshot or {}).get("url") or "")),
         ]
     )
-    stopped_intent = _current_playback_intent_safe()
+    # The intent lock is not reentrant: a caller reporting from inside an owned
+    # playback effect already holds it and must say which intent it owns.
+    stopped_intent = (
+        _current_playback_intent_safe() if playback_intent is None else playback_intent
+    )
     with _OUTBOUND_REPORT_STATE_LOCK:
         _OUTBOUND_REPORT_SEQ += 1
         seq = _OUTBOUND_REPORT_SEQ
@@ -5208,6 +5203,7 @@ def handle_command(
                             duration=ui["notification_display_sec"](),
                             level="info",
                             icon="share",
+                            media_item=lead,
                             image_url=(lead.get("thumbnail") if isinstance(lead, dict) else None),
                         )
                     except Exception:
@@ -5381,6 +5377,10 @@ def handle_command(
                     play_target["jellyfin_audio_stream_index"] = audio_stream_index
                 if subtitle_stream_index is not None:
                     play_target["jellyfin_subtitle_stream_index"] = subtitle_stream_index
+            # Claimed here rather than read back afterwards: a Stop landing
+            # between play_now returning and a read would hand us its own
+            # generation, and everything below would then overwrite it.
+            play_intent = player.claim_playback_intent()
             now = playback_service.play_now(
                 play_target,
                 use_resolver=bool(req.use_ytdlp),
@@ -5388,7 +5388,9 @@ def handle_command(
                 clear_queue=clear_queue_for_play,
                 mode="jellyfin_play",
                 start_pos=start_sec,
+                playback_intent=play_intent,
             )
+            superseded = False
             # Preserve Jellyfin identifiers for progress/session reporting.
             if isinstance(now, dict):
                 now = dict(now)
@@ -5417,24 +5419,29 @@ def handle_command(
                     )
                     if play_session_id:
                         now["jellyfin_play_session_id"] = play_session_id
-                    try:
-                        detail = _get_item_detail_for_source(
-                            item_id,
-                            media_source_id=media_source_id,
-                            user_id_override=command_user_id,
-                        )
-                    except Exception:
-                        detail = {}
+                    # Reuse the detail fetched before playback. Going back to
+                    # the server here would hold a stale ``now`` for seconds;
+                    # when there is no detail to reuse, the startup-track
+                    # worker fills it in under this same intent.
                     now = enrich_now_stream_metadata(
                         now,
-                        detail=detail if isinstance(detail, dict) else {},
+                        detail=_project_detail_media_source(resolved_detail, media_source_id),
                         audio_stream_index=audio_stream_index,
                         subtitle_stream_index=subtitle_stream_index,
                     )
-                playback_service.update_now_playing(now)
+                published_now = now
+                superseded = not player.apply_playback_intent(
+                    play_intent, lambda: playback_service.update_now_playing(published_now)
+                )
+            else:
+                superseded = not player.playback_intent_current(play_intent)
             # Playlist-style play command support: enqueue remaining ItemIds.
             cancelled_remaining = False
-            if item_ids and len(item_ids) > 1:
+            if superseded:
+                # The rest of the list belonged to a play that no longer owns
+                # the TV; it must not trail behind a Stop or someone else's cast.
+                cancelled_remaining = bool(item_ids and len(item_ids) > 1)
+            elif item_ids and len(item_ids) > 1:
                 extra_items = (
                     playlist_items[1:]
                     if len(playlist_items) > 1
@@ -5459,10 +5466,19 @@ def handle_command(
                     elif queued and not still_owned():
                         cancelled_remaining = True
                         queued = []
-                    if queued:
+                    queue_snapshot: list[dict] = []
+
+                    def _commit_remaining() -> None:
                         with playback_service.queue_commit():
                             state.QUEUE.extend(queued)
-                            queue_snapshot = list(state.QUEUE)
+                            queue_snapshot.extend(state.QUEUE)
+
+                    if queued and not player.apply_playback_intent(
+                        play_intent, _commit_remaining
+                    ):
+                        cancelled_remaining = True
+                        queued = []
+                    if queued:
                         try:
                             state.persist_queue()
                         except Exception:
@@ -5480,9 +5496,27 @@ def handle_command(
                 except playback_service.QueueImportCancelled:
                     cancelled_remaining = True
                     queued = []
-            if isinstance(stopped_payload, dict) and stopped_payload:
-                emit_stopped_payload(stopped_payload, now=replaced_now)
-            emit_playback_start_hint()
+
+            def _announce_playback() -> None:
+                if isinstance(stopped_payload, dict) and stopped_payload:
+                    emit_stopped_payload(
+                        stopped_payload, now=replaced_now, playback_intent=play_intent
+                    )
+                emit_playback_start_hint()
+
+            # Both reports advance the shared outbound sequence, so a retired
+            # play announcing itself would silence the start or stopped report
+            # of whatever replaced it.
+            if superseded or not player.apply_playback_intent(play_intent, _announce_playback):
+                logger.info("jellyfin_play_superseded item_id=%s", item_id)
+                current = state.NOW_PLAYING
+                return {
+                    "ok": True,
+                    "action": "play",
+                    "now_playing": current if isinstance(current, dict) else None,
+                    "superseded": True,
+                    **({"cancelled": True, "queued_count": 0} if cancelled_remaining else {}),
+                }
             ui["jellyfin_event"](
                 "play", refresh_active_tab=True, refresh_status=True, reason=play_mode or "play"
             )
