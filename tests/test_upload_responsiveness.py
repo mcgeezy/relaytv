@@ -332,3 +332,95 @@ def test_progressive_session_still_written_on_state_changes() -> None:
         index = source.index(marker)
         following = source[index : index + 400]
         assert "write_session" in following, f"{marker} does not persist immediately"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["ingest_media", "ingest_media_play", "ingest_media_play_setup"])
+async def test_cancelled_ingest_shields_finally_cleanup_and_closes_handles(
+    uploads_root, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import anyio
+    from types import SimpleNamespace
+
+    opened_handles: list[object] = []
+    real_open_temp = uploads._open_temp_upload_file
+    real_open_bin = uploads._open_binary_write
+
+    def _track_temp(target_dir: str):
+        fh, path = real_open_temp(target_dir)
+        opened_handles.append(fh)
+        return fh, path
+
+    def _track_bin(path: str):
+        fh = real_open_bin(path)
+        opened_handles.append(fh)
+        return fh
+
+    monkeypatch.setattr(uploads, "_open_temp_upload_file", _track_temp)
+    monkeypatch.setattr(uploads, "_open_binary_write", _track_bin)
+
+    ready_to_cancel = anyio.Event()
+    file_closed = False
+
+    class _InterruptibleUploadFile:
+        filename = "aborted.mp4"
+        content_type = "video/mp4"
+
+        def __init__(self) -> None:
+            self._reads = 0
+
+        async def read(self, _size: int = -1) -> bytes:
+            self._reads += 1
+            if self._reads == 1:
+                return b"x" * 4096
+            ready_to_cancel.set()
+            await anyio.sleep(30)
+            return b""
+
+        async def close(self) -> None:
+            nonlocal file_closed
+            file_closed = True
+
+    if mode == "ingest_media_play_setup":
+        setup_entered = threading.Event()
+        setup_release = threading.Event()
+
+        def _blocking_write_session(upload_id: str, session: dict) -> None:
+            setup_entered.set()
+            setup_release.wait(2.0)
+
+        monkeypatch.setattr(upload_store, "write_session", _blocking_write_session)
+
+    fake_request = SimpleNamespace(
+        url_for=lambda _name, upload_id, filename: f"http://tv.local/media/uploads/{upload_id}/{filename}"
+    )
+    fake_file = _InterruptibleUploadFile()
+
+    async def _run_handler() -> None:
+        if mode == "ingest_media":
+            await uploads.ingest_media(fake_request, file=fake_file, title="Aborted")
+        else:
+            await uploads.ingest_media_play(fake_request, file=fake_file, title="Aborted")
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_run_handler)
+            if mode == "ingest_media_play_setup":
+                while not setup_entered.is_set():
+                    await anyio.sleep(0.005)
+                tg.cancel_scope.cancel()
+                setup_release.set()
+            else:
+                await ready_to_cancel.wait()
+                tg.cancel_scope.cancel()
+    finally:
+        if mode == "ingest_media_play_setup":
+            setup_release.set()
+
+    assert file_closed is True
+    if mode != "ingest_media_play_setup":
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+    assert list(uploads_root.rglob("*.part")) == []
+    assert list(uploads_root.iterdir()) == []
+    assert upload_store._ACTIVE_UPLOADS == set()

@@ -87,6 +87,9 @@ def parse_url(value: object) -> ParsedUrl | None:
         parts = urlsplit(raw)
     except Exception:
         return None
+    raw_netloc = parts.netloc or ""
+    if "\\" in raw_netloc:
+        return None
     try:
         # The accessor that validates. Both of these raise ValueError:
         # a non-numeric port, and one outside 0-65535.
@@ -100,7 +103,7 @@ def parse_url(value: object) -> ParsedUrl | None:
         scheme=(parts.scheme or "").lower(),
         hostname=hostname.lower().rstrip("."),
         port=port,
-        raw_netloc=parts.netloc or "",
+        raw_netloc=raw_netloc,
         path=parts.path or "",
         query=parts.query or "",
         fragment=parts.fragment or "",
@@ -130,7 +133,12 @@ def host_matches_any(host: str, domains: tuple[str, ...]) -> bool:
 
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_IPV4_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "cookie"}
+)
 _NON_CANONICAL_NUMERIC_HOST = re.compile(
     r"^(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*$"
 )
@@ -164,6 +172,7 @@ def _is_forbidden_ip_obj(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     allow_private: bool = True,
+    allow_loopback: bool = True,
 ) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         embedded: list[ipaddress.IPv4Address] = []
@@ -173,16 +182,25 @@ def _is_forbidden_ip_obj(
             embedded.append(ip.sixtofour)
         if ip.teredo is not None:
             embedded.extend(ip.teredo)
-        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _IPV4_TRANSLATED:
             embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         if int(ip) <= 0xFFFFFFFF and not ip.is_loopback and not ip.is_unspecified:
             # Deprecated IPv4-compatible IPv6 literal such as [::169.254.169.254].
             embedded.append(ipaddress.IPv4Address(int(ip)))
-        if any(_is_forbidden_ip_obj(v4, allow_private=allow_private) for v4 in embedded):
+        if any(
+            _is_forbidden_ip_obj(
+                v4, allow_private=allow_private, allow_loopback=allow_loopback
+            )
+            for v4 in embedded
+        ):
             return True
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         return True
-    if isinstance(ip, ipaddress.IPv4Address) and ip.packed[0] == 0:
+    if isinstance(ip, ipaddress.IPv4Address) and (
+        ip.packed[0] == 0 or ip == _IPV4_LIMITED_BROADCAST
+    ):
+        return True
+    if not allow_loopback and ip.is_loopback:
         return True
     if not allow_private:
         if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
@@ -192,17 +210,25 @@ def _is_forbidden_ip_obj(
     return False
 
 
-def is_forbidden_ip_literal(hostname: object, *, allow_private: bool = True) -> bool:
+def is_forbidden_ip_literal(
+    hostname: object,
+    *,
+    allow_private: bool = True,
+    allow_loopback: bool = True,
+) -> bool:
     """Return True when ``hostname`` is a forbidden or non-canonical IP literal.
 
     When ``allow_private`` is True (default), private RFC1918 LAN addresses and
     loopback are permitted so local media servers (Jellyfin/Emby/Plex, IPTV
     proxies, NAS shares, and same-host relays) continue working while cloud
     metadata / link-local (169.254.0.0/16, fe80::/10), unspecified
-    (0.0.0.0/8, ::), multicast, NAT64/6to4/Teredo/IPv4-compatible wrappers,
-    and non-canonical BSD ``inet_aton`` IPv4 forms (hex, octal, integer,
-    shorthand) are rejected. When ``allow_private`` is False, private,
-    loopback, CGNAT, reserved, and non-global addresses are also rejected.
+    (0.0.0.0/8, ::), broadcast, multicast, NAT64/SIIT/6to4/Teredo/IPv4-compatible
+    wrappers, and non-canonical BSD ``inet_aton`` IPv4 forms (hex, octal,
+    integer, shorthand) are rejected. When ``allow_loopback`` is False,
+    loopback addresses (127.0.0.0/8, ::1, and IPv6-embedded loopback) are
+    rejected even when private LAN addresses are allowed. When ``allow_private``
+    is False, private, loopback, CGNAT, reserved, and non-global addresses are
+    also rejected.
     """
     raw = str(hostname or "").strip().lower().rstrip(".")
     if raw.startswith("[") and raw.endswith("]"):
@@ -221,11 +247,16 @@ def is_forbidden_ip_literal(hostname: object, *, allow_private: bool = True) -> 
         except OSError:
             return False
         return True
-    return _is_forbidden_ip_obj(ip, allow_private=allow_private)
+    return _is_forbidden_ip_obj(
+        ip, allow_private=allow_private, allow_loopback=allow_loopback
+    )
 
 
 def has_forbidden_resolved_address(
-    hostname: object, *, allow_private: bool = True
+    hostname: object,
+    *,
+    allow_private: bool = True,
+    allow_loopback: bool = True,
 ) -> bool:
     """Return True when ``hostname`` is or resolves in DNS to a forbidden IP."""
     raw = str(hostname or "").strip().lower().rstrip(".")
@@ -233,7 +264,9 @@ def has_forbidden_resolved_address(
         raw = raw[1:-1]
     if not raw:
         return False
-    if is_forbidden_ip_literal(raw, allow_private=allow_private):
+    if is_forbidden_ip_literal(
+        raw, allow_private=allow_private, allow_loopback=allow_loopback
+    ):
         return True
     addr_candidate = raw.split("%", 1)[0]
     try:
@@ -250,49 +283,99 @@ def has_forbidden_resolved_address(
     for _family, _socktype, _proto, _canon, sockaddr in infos:
         if not sockaddr:
             continue
-        if is_forbidden_ip_literal(sockaddr[0], allow_private=allow_private):
+        if is_forbidden_ip_literal(
+            sockaddr[0], allow_private=allow_private, allow_loopback=allow_loopback
+        ):
             return True
     return False
 
 
 def is_syntactically_allowed_outbound_http_url(
-    value: object, *, allow_private: bool = True
+    value: object,
+    *,
+    allow_private: bool = True,
+    allow_loopback: bool = True,
 ) -> bool:
     """Return True when ``value`` has a permitted http(s) scheme, host, and IP literal (no DNS)."""
     parsed = parse_url(value)
     if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
-    if is_forbidden_ip_literal(parsed.hostname, allow_private=allow_private):
-        return False
-    return True
-
-
-def is_allowed_outbound_http_url(
-    value: object, *, allow_private: bool = True
-) -> bool:
-    """Return True when ``value`` is an http(s) URL with a permitted host and DNS target."""
-    if not is_syntactically_allowed_outbound_http_url(value, allow_private=allow_private):
-        return False
-    parsed = parse_url(value)
-    if parsed is None or has_forbidden_resolved_address(
-        parsed.hostname, allow_private=allow_private
+    if is_forbidden_ip_literal(
+        parsed.hostname, allow_private=allow_private, allow_loopback=allow_loopback
     ):
         return False
     return True
 
 
+def is_allowed_outbound_http_url(
+    value: object,
+    *,
+    allow_private: bool = True,
+    allow_loopback: bool = True,
+) -> bool:
+    """Return True when ``value`` is an http(s) URL with a permitted host and DNS target."""
+    if not is_syntactically_allowed_outbound_http_url(
+        value, allow_private=allow_private, allow_loopback=allow_loopback
+    ):
+        return False
+    parsed = parse_url(value)
+    if parsed is None or has_forbidden_resolved_address(
+        parsed.hostname, allow_private=allow_private, allow_loopback=allow_loopback
+    ):
+        return False
+    return True
+
+
+def _http_origin_key(value: object) -> tuple[str, str, int] | None:
+    parsed = parse_url(value)
+    if parsed is None or parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    default_port = 443 if parsed.scheme == "https" else 80
+    return (
+        parsed.scheme,
+        parsed.hostname,
+        int(parsed.port if parsed.port is not None else default_port),
+    )
+
+
+def strip_cross_origin_redirect_headers(
+    source_url: object,
+    target_url: object,
+    redirected_req: urllib.request.Request | None,
+) -> urllib.request.Request | None:
+    """Drop ambient auth/cookie headers when an HTTP redirect crosses origins."""
+    if redirected_req is None:
+        return None
+    src_origin = _http_origin_key(source_url)
+    dst_origin = _http_origin_key(target_url)
+    if src_origin is not None and dst_origin is not None and src_origin == dst_origin:
+        return redirected_req
+    for hdr_map in (redirected_req.headers, redirected_req.unredirected_hdrs):
+        for key in [k for k in hdr_map if str(k).lower() in _SENSITIVE_REDIRECT_HEADERS]:
+            hdr_map.pop(key, None)
+    return redirected_req
+
+
 class SafeHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject HTTP redirects to non-http(s) schemes or forbidden IP/DNS targets."""
 
-    def __init__(self, *, allow_private: bool = True) -> None:
+    def __init__(
+        self, *, allow_private: bool = True, allow_loopback: bool = True
+    ) -> None:
         super().__init__()
         self._allow_private = bool(allow_private)
+        self._allow_loopback = bool(allow_loopback)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urljoin(req.full_url, str(newurl or ""))
-        if not is_allowed_outbound_http_url(resolved, allow_private=self._allow_private):
+        if not is_allowed_outbound_http_url(
+            resolved,
+            allow_private=self._allow_private,
+            allow_loopback=self._allow_loopback,
+        ):
             raise urllib.error.URLError("Blocked unsafe redirect target")
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        return strip_cross_origin_redirect_headers(req.full_url, resolved, redirected)
 
 
 def _safe_create_connection(
@@ -301,14 +384,20 @@ def _safe_create_connection(
     source_address=None,
     *,
     allow_private: bool = True,
+    allow_loopback: bool = True,
 ):
     """Validate and connect the same DNS answers, without a second lookup."""
     host, port = address
-    if is_forbidden_ip_literal(host, allow_private=allow_private):
+    if is_forbidden_ip_literal(
+        host, allow_private=allow_private, allow_loopback=allow_loopback
+    ):
         raise OSError("Blocked unsafe connection target")
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     if not infos or any(
-        is_forbidden_ip_literal(info[4][0], allow_private=allow_private) for info in infos
+        is_forbidden_ip_literal(
+            info[4][0], allow_private=allow_private, allow_loopback=allow_loopback
+        )
+        for info in infos
     ):
         raise OSError("Blocked unsafe connection target")
     last_error = None
@@ -365,7 +454,7 @@ def _socket_is_stale(sock) -> bool:
     return False
 
 
-_PoolKey = tuple[str, str, int, bool, int]
+_PoolKey = tuple[str, str, int, bool, bool, int]
 
 
 class _OutboundConnectionPool:
@@ -573,48 +662,68 @@ class _PooledHTTPResponse(http.client.HTTPResponse):
 class _SafeHTTPConnection(http.client.HTTPConnection):
     response_class = _PooledHTTPResponse
 
-    def __init__(self, *args, allow_private: bool = True, **kwargs):
+    def __init__(
+        self,
+        *args,
+        allow_private: bool = True,
+        allow_loopback: bool = True,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self._allow_private = bool(allow_private)
-        self._create_connection = (
-            (
+        self._allow_loopback = bool(allow_loopback)
+        if self._allow_private and self._allow_loopback:
+            self._create_connection = (
                 lambda address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None: (
                     _safe_create_connection(address, timeout, source_address)
                 )
             )
-            if self._allow_private
-            else (
+        else:
+            self._create_connection = (
                 lambda address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None: (
                     _safe_create_connection(
-                        address, timeout, source_address, allow_private=False
+                        address,
+                        timeout,
+                        source_address,
+                        allow_private=self._allow_private,
+                        allow_loopback=self._allow_loopback,
                     )
                 )
             )
-        )
 
 
 class _SafeHTTPSConnection(http.client.HTTPSConnection):
     response_class = _PooledHTTPResponse
 
-    def __init__(self, *args, allow_private: bool = True, **kwargs):
+    def __init__(
+        self,
+        *args,
+        allow_private: bool = True,
+        allow_loopback: bool = True,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self._allow_private = bool(allow_private)
+        self._allow_loopback = bool(allow_loopback)
         # Keep the original host for TLS SNI and certificate verification.
-        self._create_connection = (
-            (
+        if self._allow_private and self._allow_loopback:
+            self._create_connection = (
                 lambda address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None: (
                     _safe_create_connection(address, timeout, source_address)
                 )
             )
-            if self._allow_private
-            else (
+        else:
+            self._create_connection = (
                 lambda address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None: (
                     _safe_create_connection(
-                        address, timeout, source_address, allow_private=False
+                        address,
+                        timeout,
+                        source_address,
+                        allow_private=self._allow_private,
+                        allow_loopback=self._allow_loopback,
                     )
                 )
             )
-        )
 
 
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
@@ -631,6 +740,9 @@ class _SafeKeepAliveMixin:
         allow_private = bool(
             http_conn_args.pop("allow_private", getattr(self, "_allow_private", True))
         )
+        allow_loopback = bool(
+            http_conn_args.pop("allow_loopback", getattr(self, "_allow_loopback", True))
+        )
         ssl_context = http_conn_args.get("context")
         scheme = "https" if issubclass(http_class, http.client.HTTPSConnection) else "http"
         parsed = parse_url(f"{scheme}://{host}")
@@ -646,6 +758,7 @@ class _SafeKeepAliveMixin:
             parsed.hostname,
             port,
             allow_private,
+            allow_loopback,
             id(ssl_context) if ssl_context is not None else 0,
         )
 
@@ -685,6 +798,7 @@ class _SafeKeepAliveMixin:
                 conn_kwargs = dict(http_conn_args)
                 if issubclass(http_class, (_SafeHTTPConnection, _SafeHTTPSConnection)):
                     conn_kwargs["allow_private"] = allow_private
+                    conn_kwargs["allow_loopback"] = allow_loopback
                 conn = http_class(host, timeout=req.timeout, **conn_kwargs)
                 conn.set_debuglevel(self._debuglevel)
                 if req._tunnel_host:
@@ -769,15 +883,23 @@ class _SafeKeepAliveMixin:
 
 
 class SafeKeepAliveHTTPHandler(_SafeKeepAliveMixin, urllib.request.HTTPHandler):
-    def __init__(self, debuglevel: int = 0, *, allow_private: bool = True) -> None:
+    def __init__(
+        self,
+        debuglevel: int = 0,
+        *,
+        allow_private: bool = True,
+        allow_loopback: bool = True,
+    ) -> None:
         super().__init__(debuglevel=debuglevel)
         self._allow_private = bool(allow_private)
+        self._allow_loopback = bool(allow_loopback)
 
     def http_open(self, req):
         return self.do_open(
             _SafeHTTPConnection,
             req,
             allow_private=self._allow_private,
+            allow_loopback=self._allow_loopback,
         )
 
 
@@ -789,6 +911,7 @@ class SafeKeepAliveHTTPSHandler(_SafeKeepAliveMixin, urllib.request.HTTPSHandler
         check_hostname=None,
         *,
         allow_private: bool = True,
+        allow_loopback: bool = True,
     ) -> None:
         if context is None and check_hostname is None:
             context = _default_https_context()
@@ -798,6 +921,7 @@ class SafeKeepAliveHTTPSHandler(_SafeKeepAliveMixin, urllib.request.HTTPSHandler
             check_hostname=check_hostname,
         )
         self._allow_private = bool(allow_private)
+        self._allow_loopback = bool(allow_loopback)
 
     def https_open(self, req):
         return self.do_open(
@@ -805,6 +929,7 @@ class SafeKeepAliveHTTPSHandler(_SafeKeepAliveMixin, urllib.request.HTTPSHandler
             req,
             context=self._context,
             allow_private=self._allow_private,
+            allow_loopback=self._allow_loopback,
         )
 
 
@@ -812,7 +937,11 @@ _SafeHTTPHandler = SafeKeepAliveHTTPHandler
 _SafeHTTPSHandler = SafeKeepAliveHTTPSHandler
 
 
-def safe_http_opener(*redirect_handlers, allow_private: bool = True):
+def safe_http_opener(
+    *redirect_handlers,
+    allow_private: bool = True,
+    allow_loopback: bool = True,
+):
     """Build a direct opener that checks the actual socket addresses on every hop.
 
     Ambient proxies cannot enforce this boundary: they resolve the destination
@@ -820,9 +949,20 @@ def safe_http_opener(*redirect_handlers, allow_private: bool = True):
     """
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
-        SafeKeepAliveHTTPHandler(allow_private=allow_private),
-        SafeKeepAliveHTTPSHandler(allow_private=allow_private),
-        *(redirect_handlers or (SafeHttpRedirectHandler(allow_private=allow_private),)),
+        SafeKeepAliveHTTPHandler(
+            allow_private=allow_private, allow_loopback=allow_loopback
+        ),
+        SafeKeepAliveHTTPSHandler(
+            allow_private=allow_private, allow_loopback=allow_loopback
+        ),
+        *(
+            redirect_handlers
+            or (
+                SafeHttpRedirectHandler(
+                    allow_private=allow_private, allow_loopback=allow_loopback
+                ),
+            )
+        ),
     )
 
 

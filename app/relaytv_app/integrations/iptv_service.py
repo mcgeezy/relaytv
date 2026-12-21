@@ -479,7 +479,11 @@ def _ip_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             embedded.append(ip.sixtofour)
         if ip.teredo is not None:
             embedded.extend(ip.teredo)
-        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+        if (
+            ip in _NAT64_WELL_KNOWN
+            or ip in _NAT64_LOCAL
+            or ip in url_boundary._IPV4_TRANSLATED
+        ):
             embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         if int(ip) <= 0xFFFFFFFF and not ip.is_loopback and not ip.is_unspecified:
             embedded.append(ipaddress.IPv4Address(int(ip)))
@@ -552,19 +556,31 @@ class _PublicOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urljoin(req.full_url, str(newurl or ""))
         _assert_fetch_target_allowed(resolved)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved)
+        return url_boundary.strip_cross_origin_redirect_headers(
+            req.full_url, resolved, redirected
+        )
 
 
-_FETCH_OPENER = url_boundary.safe_http_opener(_PublicOnlyRedirectHandler())
+_PUBLIC_FETCH_OPENER = url_boundary.safe_http_opener(
+    _PublicOnlyRedirectHandler(), allow_private=False
+)
+_PRIVATE_FETCH_OPENER = url_boundary.safe_http_opener(
+    _PublicOnlyRedirectHandler(), allow_private=True
+)
+_FETCH_OPENER = _PUBLIC_FETCH_OPENER
 _DEFAULT_FETCH_OPENER = _FETCH_OPENER
 
 
 def _open_fetch_request(request: urllib.request.Request, *, timeout: float):
+    from ..api_auth import configured_api_token
+
     if _FETCH_OPENER is not _DEFAULT_FETCH_OPENER:
         return _FETCH_OPENER.open(request, timeout=timeout)
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(request, timeout=timeout)
-    return _FETCH_OPENER.open(request, timeout=timeout)
+    opener = _PRIVATE_FETCH_OPENER if configured_api_token() else _PUBLIC_FETCH_OPENER
+    return opener.open(request, timeout=timeout)
 
 
 def _fetch_source(source: dict[str, object]) -> tuple[str, str, str, bool]:

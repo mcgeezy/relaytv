@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 
+import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
@@ -98,11 +99,17 @@ def get_uploaded_media(upload_id: str, filename: str):
     path = upload_store.stored_file_path(meta)
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=410, detail="Uploaded media expired or removed")
+    media_type = upload_store.canonical_upload_mime_type(
+        meta.get("mime_type"), expected_name
+    )
     return FileResponse(
         path,
-        media_type=str(meta.get("mime_type") or "application/octet-stream"),
+        media_type=media_type,
         filename=str(meta.get("filename") or expected_name),
-        headers={"Cache-Control": "private, max-age=60"},
+        headers={
+            "Cache-Control": "private, max-age=60",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -153,13 +160,14 @@ def _uploaded_media_meta(
     content_type: str,
     size_bytes: int = 0,
 ) -> dict:
+    canonical_mime = upload_store.canonical_upload_mime_type(content_type, public_name)
     return {
         "id": upload_id,
         "filename": os.path.basename(filename or public_name),
         "public_name": public_name,
         "stored_name": public_name,
         "title": title,
-        "mime_type": content_type,
+        "mime_type": canonical_mime,
         "size_bytes": int(size_bytes),
         "created_unix": float(time.time()),
     }
@@ -261,19 +269,15 @@ async def ingest_media(
             raise HTTPException(status_code=400, detail="Uploaded media is empty")
         await run_in_threadpool(os.replace, tmp_path, final_path)
         tmp_path = ""
-        media_title = (
-            str(title or "").strip() or os.path.basename(filename or public_name) or public_name
+        media_title = _uploaded_media_title(title, filename, public_name)
+        meta = _uploaded_media_meta(
+            upload_id,
+            filename=filename,
+            public_name=public_name,
+            title=media_title,
+            content_type=content_type,
+            size_bytes=size_bytes,
         )
-        meta = {
-            "id": upload_id,
-            "filename": os.path.basename(filename or public_name),
-            "public_name": public_name,
-            "stored_name": public_name,
-            "title": media_title,
-            "mime_type": content_type,
-            "size_bytes": int(size_bytes),
-            "created_unix": float(time.time()),
-        }
         await run_in_threadpool(upload_store.write_metadata, upload_id, meta)
         media_url = str(
             request.url_for("get_uploaded_media", upload_id=upload_id, filename=public_name)
@@ -296,22 +300,23 @@ async def ingest_media(
         raise HTTPException(status_code=500, detail="Failed storing uploaded media") from exc
     finally:
         try:
-            if out is not None:
+            with anyio.CancelScope(shield=True):
+                if out is not None:
+                    try:
+                        await run_in_threadpool(_close_file_handle, out)
+                    except Exception:
+                        pass
                 try:
-                    await run_in_threadpool(_close_file_handle, out)
+                    await file.close()
                 except Exception:
                     pass
-            try:
-                await file.close()
-            except Exception:
-                pass
-            if tmp_path:
-                await run_in_threadpool(_cleanup_tmp_file, tmp_path)
-            if not stored_ok:
-                try:
-                    await run_in_threadpool(upload_store.delete_upload, upload_id)
-                except Exception:
-                    pass
+                if tmp_path:
+                    await run_in_threadpool(_cleanup_tmp_file, tmp_path)
+                if not stored_ok:
+                    try:
+                        await run_in_threadpool(upload_store.delete_upload, upload_id)
+                    except Exception:
+                        pass
         finally:
             if owns_active_upload:
                 upload_store.unregister_active_upload(upload_id)
@@ -377,12 +382,18 @@ async def ingest_media_play(
         session = upload_store.new_play_session(meta)
         session["path"] = final_path
         await run_in_threadpool(upload_store.write_session, upload_id, session)
-    except Exception:
-        await run_in_threadpool(upload_store.delete_upload, upload_id)
-        upload_store.unregister_active_upload(upload_id)
-        raise
     except BaseException:
-        # Cancellation cannot leave an id permanently protected from cleanup.
+        # Cancellation or setup failure cannot leave an orphan directory or an
+        # id permanently protected from cleanup.
+        with anyio.CancelScope(shield=True):
+            try:
+                await file.close()
+            except Exception:
+                pass
+            try:
+                await run_in_threadpool(upload_store.delete_upload, upload_id)
+            except Exception:
+                pass
         upload_store.unregister_active_upload(upload_id)
         raise
     size_bytes = 0
@@ -516,19 +527,20 @@ async def ingest_media_play(
         ) from exc
     finally:
         try:
-            if out is not None:
+            with anyio.CancelScope(shield=True):
+                if out is not None:
+                    try:
+                        await run_in_threadpool(_close_file_handle, out)
+                    except Exception:
+                        pass
                 try:
-                    await run_in_threadpool(_close_file_handle, out)
+                    await file.close()
                 except Exception:
                     pass
-            try:
-                await file.close()
-            except Exception:
-                pass
-            if not stored_ok:
-                try:
-                    await run_in_threadpool(upload_store.delete_upload, upload_id)
-                except Exception:
-                    pass
+                if not stored_ok:
+                    try:
+                        await run_in_threadpool(upload_store.delete_upload, upload_id)
+                    except Exception:
+                        pass
         finally:
             upload_store.unregister_active_upload(upload_id)

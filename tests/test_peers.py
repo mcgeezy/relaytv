@@ -1290,3 +1290,124 @@ def test_other_providers_still_travel_alongside_a_plex_item() -> None:
     assert [entry["url"] for entry in entries] == ["https://example.com/clip.mp4"]
     assert sources == [web]
     assert len(skipped) == 1
+
+
+def test_identity_probes_never_leak_token_and_device_id_mismatch_blocks_writes(
+    peers_file,
+) -> None:
+    import http.server
+    from relaytv_app import url_boundary
+
+    url_boundary.clear_connection_pool()
+    secret_token = "peer-bearer-top-secret-999"
+    state_holder = {
+        "device_id": "trusted-bedroom-tv",
+        "device_name": "Bedroom TV",
+        "version": "0.14.1",
+    }
+    observed_requests: list[tuple[str, str, str]] = []
+
+    class _PeerServerHandler(http.server.BaseHTTPRequestHandler):
+        def _record_and_reply(self, method: str, payload: dict) -> None:
+            if "Content-Length" in self.headers:
+                self.rfile.read(int(self.headers["Content-Length"]))
+            auth = str(self.headers.get("Authorization") or "")
+            observed_requests.append((method, self.path, auth))
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/peers/identity":
+                self._record_and_reply("GET", dict(state_holder))
+                return
+            self.send_error(404)
+
+        def do_POST(self):  # noqa: N802
+            if self.path in ("/queue/import", "/queue/handoff"):
+                self._record_and_reply(
+                    "POST",
+                    {"status": "imported", "playing": True, "accepted": 1, "queue_length": 1, "results": []},
+                )
+                return
+            self.send_error(404)
+
+        def log_message(self, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PeerServerHandler)
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Direct probe_identity with token argument never sends Authorization header.
+        ident = peers.probe_identity(base_url, token=secret_token)
+        assert ident["device_id"] == "trusted-bedroom-tv"
+        assert observed_requests == [("GET", "/peers/identity", "")]
+
+        # 2. add_peer and probe_peer never send Authorization on GET /peers/identity.
+        observed_requests.clear()
+        saved = peers.add_peer(base_url=base_url, name="Bedroom", token=secret_token)
+        assert saved["device_id"] == "trusted-bedroom-tv"
+        probed_ok = peers.probe_peer(saved["id"])
+        assert probed_ok["online"] is True
+        assert observed_requests == [
+            ("GET", "/peers/identity", ""),
+            ("GET", "/peers/identity", ""),
+        ]
+
+        # 3. Legitimate authenticated write verifies identity anonymously first, then sends token.
+        observed_requests.clear()
+        send_res, _accepted = peers.send_queue(
+            saved["id"], items=[{"url": "https://example.com/a.mp4", "title": "A"}]
+        )
+        assert send_res["accepted"] == 1
+        assert observed_requests == [
+            ("GET", "/peers/identity", ""),
+            ("POST", "/queue/import", f"Bearer {secret_token}"),
+        ]
+
+        # 4. IP reassignment / impostor device_id: refuse overwrite & never transmit bearer token!
+        observed_requests.clear()
+        state_holder["device_id"] = "rogue-impostor-device"
+        state_holder["device_name"] = "Impostor"
+
+        probed_bad = peers.probe_peer(saved["id"])
+        assert probed_bad["online"] is False
+        assert "mismatch" in probed_bad["error"].lower()
+        assert secret_token not in probed_bad["error"]
+        assert peers.get_record(saved["id"])["device_id"] == "trusted-bedroom-tv"
+        assert observed_requests == [("GET", "/peers/identity", "")]
+
+        observed_requests.clear()
+        with pytest.raises(peers.PeerError) as send_exc:
+            peers.send_queue(
+                saved["id"], items=[{"url": "https://example.com/b.mp4", "title": "B"}]
+            )
+        assert "mismatch" in send_exc.value.message.lower()
+        assert secret_token not in send_exc.value.message
+        assert observed_requests == [("GET", "/peers/identity", "")]
+        stored_after = peers.get_record(saved["id"])
+        assert stored_after["device_id"] == "trusted-bedroom-tv"
+        assert "mismatch" in stored_after["last_error"].lower()
+
+        # 5. Legitimate first-contact pairing when added with verify=False still pins device_id.
+        peers.remove_peer(saved["id"])
+        state_holder["device_id"] = "first-contact-peer"
+        unverified = peers.add_peer(
+            base_url=base_url, name="Kitchen", token=secret_token, verify=False
+        )
+        assert unverified["device_id"] == ""
+        observed_requests.clear()
+        paired = peers.probe_peer(unverified["id"])
+        assert paired["online"] is True
+        assert paired["peer"]["device_id"] == "first-contact-peer"
+        assert peers.get_record(unverified["id"])["device_id"] == "first-contact-peer"
+        assert observed_requests == [("GET", "/peers/identity", "")]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

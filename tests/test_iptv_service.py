@@ -442,3 +442,113 @@ def test_padded_m3u_attributes_preserve_group_filtering(iptv_tmp, quote):
     assert catalog["total"] == 1
     assert catalog["groups"] == ["News"]
     assert catalog["items"][0]["tvg_id"] == "news.example"
+
+
+@pytest.mark.parametrize("rebound_ip", ["127.0.0.1", "192.168.1.10", "100.64.0.10"])
+def test_fetch_source_blocks_connect_time_dns_rebinding_when_token_unset(
+    iptv_tmp, monkeypatch, rebound_ip: str
+) -> None:
+    import socket
+    from relaytv_app import url_boundary
+
+    monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
+    runtime_config.refresh_from_env()
+    url_boundary.clear_connection_pool()
+
+    target_host = "iptv-rebind.attacker.invalid-tld"
+    lookups: list[str] = []
+    connect_targets: list[object] = []
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _rebind_getaddrinfo(host, port, *args, **kwargs):
+        if host != target_host:
+            return orig_getaddrinfo(host, port, *args, **kwargs)
+        # First two lookups (_assert_fetch_target_allowed: has_forbidden_resolved_address +
+        # _fetch_target_host_is_public) see a public IP; the third lookup (connect-time
+        # _safe_create_connection) rebinds to private/loopback/CGNAT.
+        ip = "93.184.216.34" if len(lookups) < 2 else rebound_ip
+        lookups.append(ip)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port or 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _rebind_getaddrinfo)
+    monkeypatch.setattr(
+        socket.socket,
+        "connect",
+        lambda self, addr: connect_targets.append(addr),
+    )
+
+    with pytest.raises(ValueError, match="playlist fetch failed"):
+        iptv_service._fetch_source(
+            {"kind": "url", "location": f"http://{target_host}/list.m3u"}
+        )
+
+    assert lookups == ["93.184.216.34", "93.184.216.34", rebound_ip]
+    assert connect_targets == [], f"connect-time rebind to {rebound_ip} was not blocked"
+
+
+def test_fetch_source_uses_private_opener_only_when_api_token_configured(
+    iptv_tmp, monkeypatch
+) -> None:
+    import http.server
+    import socket
+    import threading
+    from relaytv_app import url_boundary
+
+    class _PlaylistHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = PLAYLIST.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/x-mpegurl; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PlaylistHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url_boundary.clear_connection_pool()
+        monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
+        runtime_config.refresh_from_env()
+        with pytest.raises(ValueError):
+            iptv_service._fetch_source(
+                {"kind": "url", "location": f"http://127.0.0.1:{port}/list.m3u"}
+            )
+
+        monkeypatch.setenv("RELAYTV_API_TOKEN", "operator-secret-token")
+        runtime_config.refresh_from_env()
+        text, _etag, _lm, not_modified, _final = iptv_service._fetch_source(
+            {"kind": "url", "location": f"http://127.0.0.1:{port}/list.m3u"}
+        )
+        assert not_modified is False
+        assert "Example News" in text
+
+        # Even with RELAYTV_API_TOKEN configured, connect-time rebinding to link-local is blocked.
+        url_boundary.clear_connection_pool()
+        rebind_host = "token-rebind.attacker.invalid-tld"
+        lookups: list[str] = []
+        connects: list[object] = []
+        orig_getaddrinfo = socket.getaddrinfo
+
+        def _metadata_rebind(host, p, *args, **kwargs):
+            if host != rebind_host:
+                return orig_getaddrinfo(host, p, *args, **kwargs)
+            ip = "192.168.1.50" if not lookups else "169.254.169.254"
+            lookups.append(ip)
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, p or 80))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _metadata_rebind)
+        monkeypatch.setattr(socket.socket, "connect", lambda self, addr: connects.append(addr))
+        with pytest.raises(ValueError, match="playlist fetch failed"):
+            iptv_service._fetch_source(
+                {"kind": "url", "location": f"http://{rebind_host}:{port}/list.m3u"}
+            )
+        assert connects == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
