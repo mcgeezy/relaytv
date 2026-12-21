@@ -14,11 +14,11 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urljoin, urlsplit
 
 from fastapi import HTTPException
 
-from .. import playback_service, url_boundary
+from .. import playback_service, public_media, url_boundary
 from ..config import env_int, env_str, runtime_config
 from ..debug import get_logger
 from .iptv_store import CatalogPublishRetired, IptvStore
@@ -45,6 +45,7 @@ _WORKER_THREAD: threading.Thread | None = None
 
 _ATTR_RE = re.compile(r"([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|'([^']*)'|([^\s,]*))")
 _SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']|\"[^\"]*\"|'[^']*')*),(.*)$")
+_MAX_CHANNEL_HEADER_CHARS = 512
 _HLS_SOURCE_TAGS = ("#EXT-X-TARGETDURATION", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA-SEQUENCE")
 
 
@@ -298,6 +299,35 @@ def delete_source(source_id: str) -> None:
         raise HTTPException(status_code=404, detail="IPTV source not found")
 
 
+def _safe_header_value(value: object) -> str:
+    """Reduce a playlist-supplied header to what an HTTP client can send.
+
+    ``http.client`` raises on control characters and on anything outside
+    Latin-1, so one odd line would leave its channel permanently unplayable.
+    """
+    text = "".join(
+        ch for ch in str(value or "") if " " <= ch <= "\xff" and not "\x7f" <= ch <= "\x9f"
+    )
+    return text.strip()[:_MAX_CHANNEL_HEADER_CHARS].strip()
+
+
+def _public_logo_url(raw: str) -> str:
+    """Drop signing tokens from a logo URL, leaving any other URL as written.
+
+    Sanitizing also re-encodes the query, which some image hosts reject, so the
+    result is used only when something was actually removed.
+    """
+    cleaned = public_media.sanitize_public_url(raw)
+    before, after = urlsplit(raw), urlsplit(cleaned)
+    unchanged = (
+        not before.fragment
+        and before.path == after.path
+        and parse_qsl(before.query, keep_blank_values=True)
+        == parse_qsl(after.query, keep_blank_values=True)
+    )
+    return raw if unchanged else cleaned
+
+
 def _split_extinf(text: str) -> tuple[str, str]:
     m = _SPLIT_EXTINF_RE.match(text)
     if m:
@@ -346,12 +376,15 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
                 logo_parsed is None
                 or logo_parsed.scheme not in {"http", "https"}
                 or not logo_parsed.hostname
+                or logo_parsed.username
+                or logo_parsed.password
                 or url_boundary.is_forbidden_ip_literal(logo_parsed.hostname)
                 or _has_forbidden_resolved(logo_parsed.hostname)
             ):
                 safe_logo = ""
             else:
-                safe_logo = raw_logo
+                # Logos are handed to every browser, so drop signing tokens too.
+                safe_logo = _public_logo_url(raw_logo)
             pending = {
                 "name": title or attrs.get("tvg-name") or "Untitled channel",
                 "tvg_id": attrs.get("tvg-id", ""),
@@ -372,9 +405,9 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
             key, _, value = option.partition("=")
             normalized = key.strip().lower()
             if normalized in {"http-user-agent", "user-agent"}:
-                pending["user_agent"] = value.strip()
+                pending["user_agent"] = _safe_header_value(value)
             elif normalized in {"http-referrer", "http-referer", "referrer", "referer"}:
-                pending["referrer"] = value.strip()
+                pending["referrer"] = _safe_header_value(value)
             continue
         if line.startswith("#"):
             continue
@@ -744,10 +777,12 @@ def _playable_item(source_id: str, channel_id: str) -> dict[str, object]:
     ):
         raise HTTPException(status_code=400, detail="IPTV channel stream URL is forbidden")
     headers: dict[str, str] = {}
-    if channel.get("user_agent"):
-        headers["User-Agent"] = str(channel["user_agent"])
-    if channel.get("referrer"):
-        headers["Referer"] = str(channel["referrer"])
+    # Cleaned again on use: rows stored before the parser did this stay in the
+    # catalog for as long as the playlist keeps answering 304.
+    if user_agent := _safe_header_value(channel.get("user_agent")):
+        headers["User-Agent"] = user_agent
+    if referrer := _safe_header_value(channel.get("referrer")):
+        headers["Referer"] = referrer
     return {
         "provider": "iptv",
         "title": str(channel.get("name") or "IPTV channel"),
@@ -814,9 +849,9 @@ def check_channel(
     if channel is None:
         raise HTTPException(status_code=404, detail="IPTV channel not found")
     url = str(channel.get("stream_url") or "")
-    headers = {"User-Agent": str(channel.get("user_agent") or "RelayTV/1.0")}
-    if channel.get("referrer"):
-        headers["Referer"] = str(channel["referrer"])
+    headers = {"User-Agent": _safe_header_value(channel.get("user_agent")) or "RelayTV/1.0"}
+    if referrer := _safe_header_value(channel.get("referrer")):
+        headers["Referer"] = referrer
     request = urllib.request.Request(url, headers=headers)
     timeout = env_int("RELAYTV_IPTV_PROBE_TIMEOUT_SEC", 8, minimum=2, maximum=30)
     available = False
@@ -842,7 +877,9 @@ def check_channel(
             channel_id,
         )
         return {"source_id": source_id, "channel_id": channel_id, "retired": True}
-    assert updated is not None
+    if updated is None:
+        # The probe takes seconds; the source or channel was removed meanwhile.
+        raise HTTPException(status_code=404, detail="IPTV channel not found")
     return updated
 
 

@@ -643,7 +643,7 @@ def test_bounded_http_json_reads_enforce_caps(monkeypatch: pytest.MonkeyPatch) -
         def __exit__(self, *_exc):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return b'{"title": "OK"}'
 
     monkeypatch.setattr(

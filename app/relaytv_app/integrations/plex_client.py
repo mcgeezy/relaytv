@@ -127,21 +127,34 @@ def normalize_server_url(value: object) -> str:
     return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, "", "", ""))
 
 
-def _origin(url: str) -> tuple[str, str, int]:
-    parsed = urllib.parse.urlsplit(url)
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """Return the exact origin, or ``None`` when the URL is malformed."""
+    parsed = url_boundary.parse_url(url)
+    if parsed is None or not parsed.hostname:
+        return None
     port = parsed.port
     if port is None:
-        port = 443 if parsed.scheme.lower() == "https" else 80
-    return parsed.scheme.lower(), str(parsed.hostname or "").lower(), port
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname, port
+
+
+def _redirect_target(base: str, location: object) -> str:
+    try:
+        return urllib.parse.urljoin(base, str(location or ""))
+    except ValueError:
+        return ""
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Follow Plex compatibility redirects only when credentials stay on-origin."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
-        absolute = urllib.parse.urljoin(req.full_url, str(newurl or ""))
-        if _origin(absolute) != _origin(req.full_url) or not url_boundary.is_allowed_outbound_http_url(
-            absolute
+        absolute = _redirect_target(req.full_url, newurl)
+        target_origin = _origin(absolute)
+        if (
+            target_origin is None
+            or target_origin != _origin(req.full_url)
+            or not url_boundary.is_allowed_outbound_http_url(absolute)
         ):
             raise urllib.error.HTTPError(
                 req.full_url,
@@ -394,7 +407,9 @@ class PlexClient:
                 "Plex did not respond before the timeout",
                 status_code=504,
             ) from None
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, OSError, ValueError):
+            # urllib parses a Location header itself, before our redirect
+            # handler sees it, and raises ValueError when it is malformed.
             raise PlexError(
                 "plex_unreachable",
                 "Plex could not be reached",
@@ -518,7 +533,9 @@ class PlexClient:
                 "Plex did not respond before the timeout",
                 status_code=504,
             ) from None
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, OSError, ValueError):
+            # urllib parses a Location header itself, before our redirect
+            # handler sees it, and raises ValueError when it is malformed.
             raise PlexError(
                 "plex_unreachable",
                 "Plex could not be reached",

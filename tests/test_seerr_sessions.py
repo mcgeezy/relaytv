@@ -179,10 +179,12 @@ def test_session_is_retired_when_server_or_mode_changes(monkeypatch) -> None:
     assert seerr_sessions.resolve(session_id) is None
 
 
-def test_quick_connect_store_rejects_unbounded_flow_growth(monkeypatch) -> None:
+def test_quick_connect_evicts_the_oldest_flow_instead_of_locking_out(monkeypatch) -> None:
     monkeypatch.setattr(seerr_sessions.SeerrConfig, "current", lambda: _Config())
-    now = 100.0
-    monkeypatch.setattr(seerr_sessions.time, "monotonic", lambda: now)
+    monkeypatch.setattr(
+        seerr_sessions, "_initiate_upstream", lambda _config: ("123456", "abcdef1234567890")
+    )
+    monkeypatch.setattr(seerr_sessions.time, "monotonic", lambda: 100.0)
     for index in range(seerr_sessions.MAX_FLOWS):
         seerr_sessions._FLOWS[f"flow-{index}"] = seerr_sessions._Flow(
             secret="abcdef1234567890",
@@ -190,8 +192,53 @@ def test_quick_connect_store_rejects_unbounded_flow_growth(monkeypatch) -> None:
             expires_at=200.0,
         )
 
-    with pytest.raises(SeerrError) as exc_info:
-        seerr_sessions.initiate()
+    started = seerr_sessions.initiate()
 
-    assert getattr(exc_info.value, "code", "") == "seerr_session_capacity"
+    assert started["flow_id"] in seerr_sessions._FLOWS
     assert len(seerr_sessions._FLOWS) == seerr_sessions.MAX_FLOWS
+    assert "flow-0" not in seerr_sessions._FLOWS
+    assert "flow-1" in seerr_sessions._FLOWS
+
+
+def test_completing_sign_in_at_capacity_evicts_the_oldest_session(monkeypatch) -> None:
+    class _Client:
+        def __init__(self, config, **kwargs):
+            pass
+
+        def get(self, path, **kwargs):
+            return {"authenticated": True}
+
+        def request_json_response(self, method, path, **kwargs):
+            return SeerrJsonResponse(
+                data={"id": 7, "displayName": "Alex", "username": "alex"},
+                status=200,
+                set_cookies=(
+                    "connect.sid=stale; Path=/",
+                    "other=kept; Path=/",
+                    "connect.sid=fresh; Path=/",
+                ),
+            )
+
+    monkeypatch.setattr(seerr_sessions.SeerrConfig, "current", lambda: _Config())
+    monkeypatch.setattr(seerr_sessions, "SeerrClient", _Client)
+    monkeypatch.setattr(seerr_sessions.time, "monotonic", lambda: 100.0)
+    flow_id = "F" * 43
+    seerr_sessions._FLOWS[flow_id] = seerr_sessions._Flow(
+        secret="abcdef1234567890", server_url="https://seerr.example", expires_at=200.0
+    )
+    for index in range(seerr_sessions.MAX_SESSIONS):
+        seerr_sessions._SESSIONS[f"session-{index}"] = seerr_sessions.CallerSession(
+            cookie="connect.sid=x",
+            server_url="https://seerr.example",
+            identity={"id": 1},
+            expires_at=200.0,
+        )
+
+    session_id, result = seerr_sessions.complete(flow_id)
+
+    assert result["connected"] is True
+    assert len(seerr_sessions._SESSIONS) == seerr_sessions.MAX_SESSIONS
+    assert "session-0" not in seerr_sessions._SESSIONS
+    # A cookie the server cleared and reset in one response is sent once, as
+    # its final value.
+    assert seerr_sessions._SESSIONS[session_id].cookie == "connect.sid=fresh; other=kept"

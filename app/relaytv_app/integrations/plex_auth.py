@@ -29,6 +29,7 @@ AUTH_STATE_FILE = "plex_auth.json"
 AUTH_STATE_VERSION = 1
 PLEX_CLOUD_URL = "https://clients.plex.tv"
 FLOW_MAX_AGE_SEC = 30 * 60
+MAX_LINK_FLOWS = 32
 REFRESH_WINDOW_SEC = 24 * 60 * 60
 JWT_SCOPE = "username,email,friendly_name,restricted,anonymous,joinedAt"
 
@@ -264,6 +265,11 @@ class PlexAuthManager:
                     "Plex account linking was cancelled",
                     status_code=409,
                 )
+            self._prune_flows_locked()
+            # Abandoned links live for half an hour. Drop the oldest rather than
+            # refuse, so they cannot keep the operator from linking.
+            while len(self._flows) >= MAX_LINK_FLOWS:
+                self._flows.pop(next(iter(self._flows)))
             self._flows[flow.flow_id] = flow
         query = urllib.parse.urlencode(
             {

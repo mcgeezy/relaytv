@@ -44,7 +44,7 @@ class _FakeHttpResp:
             else json.dumps(payload if payload is not None else {}).encode("utf-8")
         )
 
-    def read(self) -> bytes:
+    def read(self, _limit: int = -1) -> bytes:
         return self._raw
 
     def __enter__(self) -> "_FakeHttpResp":

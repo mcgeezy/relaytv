@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import base64
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -165,6 +167,11 @@ def decode_item_id(item_id: str) -> tuple[str, str]:
     return "jf_primary", raw
 
 
+def _safe_error(exc: object) -> str:
+    """Exception text fit for a log line: upstream errors quote request URLs."""
+    return jellyfin_receiver._sanitize_error_text(exc)
+
+
 def _record_latency(
     server_id: str,
     latency_ms: float | None,
@@ -187,7 +194,7 @@ def _record_latency(
             "latency_ms": smoothed,
             "connected": bool(connected),
             "last_checked_ts": int(time.time()),
-            "last_error": str(error or "").strip(),
+            "last_error": jellyfin_receiver._sanitize_error_text(error),
             "server_name": str(server_name or prev.get("server_name") or "").strip(),
         }
 
@@ -256,6 +263,8 @@ def _public_server_entry(entry: dict[str, Any]) -> dict[str, Any]:
         if connected is None:
             connected = bool(entry.get("connected", False))
         last_error = str(metrics.get("last_error") or entry.get("last_error") or "") if not connected else ""
+    # Entries can also carry an error recorded by another module.
+    last_error = jellyfin_receiver._sanitize_error_text(last_error)
     return {
         "id": sid,
         "name": str(entry.get("name") or metrics.get("server_name") or sid),
@@ -660,7 +669,7 @@ def _custom_jf_get_json(url: str, *, token: str = "", timeout: float = 5.0) -> A
     for k, v in _custom_jf_headers(token).items():
         req.add_header(k, v)
     with _open_custom_jf_request(req, timeout=timeout) as resp:
-        raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+        raw = (jellyfin_receiver._read_bounded(resp) or b"{}").decode("utf-8", "ignore")
     return json.loads(raw) if raw.strip() else {}
 
 
@@ -677,7 +686,7 @@ def _custom_jf_post_json(
         req.add_header(k, v)
     req.add_header("Content-Type", "application/json")
     with _open_custom_jf_request(req, timeout=timeout) as resp:
-        raw = (resp.read() or b"").decode("utf-8", "ignore")
+        raw = jellyfin_receiver._read_bounded(resp).decode("utf-8", "ignore")
     return json.loads(raw) if raw.strip() else {}
 
 
@@ -775,14 +784,14 @@ def _resolve_custom_jf_auth(server: dict[str, Any]) -> tuple[str, str, str]:
         req.add_header("X-Emby-Authorization", identity)
         try:
             with _open_custom_jf_request(req, timeout=4.0) as resp:
-                raw = (resp.read() or b"{}").decode("utf-8", "ignore")
+                raw = (jellyfin_receiver._read_bounded(resp) or b"{}").decode("utf-8", "ignore")
             data = json.loads(raw) if raw.strip() else {}
             if isinstance(data, dict):
                 token = str(data.get("AccessToken") or token).strip()
                 user_obj = data.get("User") if isinstance(data.get("User"), dict) else {}
                 user_id = str(user_obj.get("Id") or user_id).strip()
         except Exception as exc:
-            logger.debug("custom_jf_auth_failed server=%s err=%s", sid, exc)
+            logger.debug("custom_jf_auth_failed server=%s err=%s", sid, _safe_error(exc))
 
     if token and not user_id and base:
         try:
@@ -869,6 +878,64 @@ def probe_single_server(server: dict[str, Any]) -> dict[str, Any]:
     return _public_server_entry(server)
 
 
+# Per-request timeouts do not bound a page load: one server call can chain
+# several requests, a re-login, and pagination, and a body that trickles in
+# resets the socket timeout with every byte.
+_FANOUT_TIMEOUT_SEC = 8.0
+# Only while no server at all has answered. Giving up at the first deadline
+# would then protect nobody and turn a slow library into an empty one.
+_FANOUT_FIRST_RESULT_TIMEOUT_SEC = 30.0
+_FANOUT_MAX_WORKERS = 32
+
+
+def _fan_out(
+    calls: list[tuple[str, Callable[[], Any]]], *, operation: str, record_timeout: bool = True
+) -> list[Any]:
+    """Run one call per server and return what arrived in time, in call order.
+
+    A server past the deadline is left to finish on its own thread; its result
+    is dropped and the page is built from the servers that did answer.
+    """
+    if not calls:
+        return []
+    # One worker per server: sharing a smaller pool would queue a healthy
+    # server behind hung ones, which is the stall this exists to prevent.
+    pool = ThreadPoolExecutor(
+        max_workers=min(_FANOUT_MAX_WORKERS, len(calls)), thread_name_prefix="relaytv-browse"
+    )
+    try:
+        futures = [(sid, pool.submit(call)) for sid, call in calls]
+        started = time.monotonic()
+        done, pending = wait([fut for _sid, fut in futures], timeout=_FANOUT_TIMEOUT_SEC)
+        if pending and not done:
+            remaining = _FANOUT_FIRST_RESULT_TIMEOUT_SEC - (time.monotonic() - started)
+            done, pending = wait(
+                pending, timeout=max(0.0, remaining), return_when=FIRST_COMPLETED
+            )
+        results: list[Any] = []
+        for sid, fut in futures:
+            if fut in pending:
+                logger.warning("browse_server_timeout server=%s operation=%s", sid, operation)
+                if record_timeout:
+                    _record_latency(
+                        sid, None, connected=False, error="Media server took too long to respond"
+                    )
+                continue
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                logger.debug(
+                    "browse_fanout_failed server=%s operation=%s err=%s",
+                    sid,
+                    operation,
+                    _safe_error(exc),
+                )
+        return results
+    finally:
+        # Never wait here: joining the workers would restore the stall.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def probe_all_servers(server_id: str = "") -> dict[str, Any]:
     servers = _collect_configured_servers(include_disabled=True)
     targets = [
@@ -876,14 +943,10 @@ def probe_all_servers(server_id: str = "") -> dict[str, Any]:
         for s in servers
         if (not server_id or str(s.get("id") or "") == server_id) and bool(s.get("enabled", True))
     ]
-    if targets:
-        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-            futures = [pool.submit(probe_single_server, s) for s in targets]
-            for fut in as_completed(futures):
-                try:
-                    fut.result()
-                except Exception:
-                    pass
+    _fan_out(
+        [(str(s.get("id") or ""), partial(probe_single_server, s)) for s in targets],
+        operation="probe",
+    )
     summary = list_servers_public()
     target_ids = {str(server.get("id") or "") for server in targets}
     results = [server for server in summary["servers"] if server["id"] in target_ids]
@@ -1142,53 +1205,149 @@ def _resolve_item_latency_and_source(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+@dataclass(eq=False)
+class _DedupeGroup:
+    """Copies of one title, with the facts that decide who else may join."""
+
+    key: str
+    items: list[dict[str, Any]] = field(default_factory=list)
+    source_ids: set[str] = field(default_factory=set)
+    tmdb_ids: set[int] = field(default_factory=set)
+    years: set[str] = field(default_factory=set)
+    lookups: set[tuple[str, ...]] = field(default_factory=set)
+
+    def accepts(self, *, source_id: str, tmdb_id: int | None, year: str) -> bool:
+        # One server lists each title once, so a second entry from it is a
+        # different thing: a remake, another cut, or a namesake.
+        if source_id and source_id in self.source_ids:
+            return False
+        if tmdb_id and self.tmdb_ids:
+            return tmdb_id in self.tmdb_ids
+        return not year or not self.years or year in self.years
+
+
+class _DedupeBucket:
+    """Groups sharing one lookup key, in the order they were first seen."""
+
+    def __init__(self) -> None:
+        self.groups: list[_DedupeGroup] = []
+        # Per source, how many leading groups already hold a copy from it.
+        # Sources are only ever added to a group, so this never moves back and
+        # a server with thousands of same-titled videos stays linear.
+        self._leading_full: dict[str, int] = {}
+
+    def find(self, *, source_id: str, tmdb_id: int | None, year: str) -> _DedupeGroup | None:
+        start = 0
+        if source_id:
+            start = self._leading_full.get(source_id, 0)
+            while start < len(self.groups) and source_id in self.groups[start].source_ids:
+                start += 1
+            self._leading_full[source_id] = start
+        for index in range(start, len(self.groups)):
+            group = self.groups[index]
+            if group.accepts(source_id=source_id, tmdb_id=tmdb_id, year=year):
+                return group
+        return None
+
+
+def _primary_plex_item_paths(items: list[dict[str, Any]]) -> dict[str, str]:
+    """Map primary Plex references to the stable item path behind each one.
+
+    Those references are encrypted with a fresh nonce for every response, so
+    one movie listed in two hubs arrives under two different ids.
+    """
+    raw_ids = {
+        decode_item_id(str(it.get("item_id") or ""))[1]
+        for it in items
+        if str(it.get("source_id") or "") == "plex_primary"
+    }
+    raw_ids.discard("")
+    if len(raw_ids) < 2:
+        return {}
+    catalog = plex_service.catalog_service
+    try:
+        session = catalog.auth_manager.selected_server_session()
+    except Exception:
+        return {}
+    paths: dict[str, str] = {}
+    for raw_id in raw_ids:
+        try:
+            paths[raw_id] = str(catalog._resolve(session, raw_id, expected_kind="item")["path"])
+        except Exception:
+            continue
+    return paths
+
+
+def _group_duplicate_items(items: list[dict[str, Any]]) -> list[_DedupeGroup]:
+    groups: list[_DedupeGroup] = []
+    by_identity: dict[tuple[str, str, str], _DedupeGroup] = {}
+    buckets: dict[tuple[str, ...], _DedupeBucket] = {}
+    used_keys: dict[str, int] = {}
+    plex_paths = _primary_plex_item_paths(items)
+
+    for item in items:
+        itype = str(item.get("type") or "").strip().lower()
+        if itype == "show":
+            itype = "series"
+        sid = str(item.get("source_id") or "").strip()
+        key = _dedupe_key_for_item(item)
+        raw_id = decode_item_id(str(item.get("item_id") or ""))[1]
+        if sid == "plex_primary":
+            # An unreadable reference cannot prove two entries differ.
+            raw_id = plex_paths.get(raw_id) or f"unresolved:{key}"
+        identity = (sid, itype, raw_id)
+        tmdb_id = _safe_int(item.get("tmdb_id")) or None
+        # Also index by title so copies lacking a year or tmdb_id still match.
+        lookups: list[tuple[str, ...]] = [("key", key)]
+        year = ""
+        if itype in {"movie", "series"}:
+            year = _extract_year(item.get("year")) or _extract_year(item.get("subtitle"))
+            title_norm = _normalize_title_key(item.get("title"))
+            if title_norm:
+                lookups.append(("title", itype, title_norm))
+
+        group = by_identity.get(identity) if raw_id else None
+        if group is None:
+            for lookup in lookups:
+                bucket = buckets.get(lookup)
+                if bucket is not None:
+                    group = bucket.find(source_id=sid, tmdb_id=tmdb_id, year=year)
+                if group is not None:
+                    break
+        if group is None:
+            # Distinct titles can share a key; each needs its own overlay slot.
+            seen = used_keys.get(key, 0)
+            used_keys[key] = seen + 1
+            group = _DedupeGroup(key=f"{key}#{seen}" if seen else key)
+            groups.append(group)
+
+        if sid:
+            group.source_ids.add(sid)
+        if tmdb_id:
+            group.tmdb_ids.add(tmdb_id)
+        if year:
+            group.years.add(year)
+        group.items.append(item)
+        if raw_id:
+            by_identity.setdefault(identity, group)
+        for lookup in lookups:
+            if lookup not in group.lookups:
+                group.lookups.add(lookup)
+                buckets.setdefault(lookup, _DedupeBucket()).groups.append(group)
+    return groups
+
+
 def deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deduplicate items across servers, selecting the lowest-latency server's copy."""
-    groups: dict[str, list[dict[str, Any]]] = {}
-    order_keys: list[str] = []
-
-    for raw_item in items:
-        if not isinstance(raw_item, dict):
-            continue
-        item = _resolve_item_latency_and_source(raw_item)
-        itype = str(item.get("type") or "").strip().lower()
-        t_norm = _normalize_title_key(item.get("title"))
-        key = _dedupe_key_for_item(item)
-        # Also match if an existing group has same type + title_norm when one copy lacks year or tmdb_id
-        matched_key = key
-        if key not in groups and itype in {"movie", "series"} and t_norm:
-            year = _extract_year(item.get("year")) or _extract_year(item.get("subtitle"))
-            alt_no_year = f"{itype}:{t_norm}"
-            if alt_no_year in groups:
-                matched_key = alt_no_year
-            elif not year:
-                for existing_k in order_keys:
-                    if existing_k.startswith(f"{itype}:{t_norm}:"):
-                        matched_key = existing_k
-                        break
-            else:
-                # Check if any existing group has same title+year even if keyed by tmdb
-                for existing_k, g_items in groups.items():
-                    first = g_items[0]
-                    if (
-                        str(first.get("type") or "").lower() == itype
-                        and _normalize_title_key(first.get("title")) == t_norm
-                    ):
-                        first_yr = _extract_year(first.get("year")) or _extract_year(
-                            first.get("subtitle")
-                        )
-                        if not first_yr or first_yr == year:
-                            matched_key = existing_k
-                            break
-
-        if matched_key not in groups:
-            groups[matched_key] = []
-            order_keys.append(matched_key)
-        groups[matched_key].append(item)
+    groups = _group_duplicate_items(
+        [_resolve_item_latency_and_source(it) for it in items if isinstance(it, dict)]
+    )
+    registered: set[str] = set()
 
     deduped: list[dict[str, Any]] = []
-    for k in order_keys:
-        candidates = groups[k]
+    for group in groups:
+        k = group.key
+        candidates = group.items
         if len(candidates) == 1:
             single = dict(candidates[0])
             single["source_count"] = 1
@@ -1198,7 +1357,9 @@ def deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             with _SERIES_GROUP_LOCK:
                 _DEDUPED_ITEMS.pop(single["item_id"], None)
                 previous_ids = _DEDUPE_KEY_TO_ITEM_IDS.pop(k, set())
-                for previous_id in previous_ids:
+                # A namesake may hold this key now and have held another last
+                # time; what this pass already registered is current.
+                for previous_id in previous_ids - registered:
                     _DEDUPED_ITEMS.pop(previous_id, None)
             deduped.append(single)
             continue
@@ -1224,9 +1385,9 @@ def deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 best_resume = alt_res
             if alt_prog > best_progress:
                 best_progress = alt_prog
-            for field in ("overview", "year", "runtime_sec", "backdrop", "poster", "thumbnail"):
-                if not winner.get(field) and alt.get(field):
-                    winner[field] = alt[field]
+            for name in ("overview", "year", "runtime_sec", "backdrop", "poster", "thumbnail"):
+                if not winner.get(name) and alt.get(name):
+                    winner[name] = alt[name]
         if best_resume > 0:
             winner["resume_pos"] = best_resume
         if best_progress > 0:
@@ -1257,6 +1418,7 @@ def deduplicate_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if str(winner.get("type") or "").lower() == "series":
             _register_series_group(winner["item_id"], sorted_cands)
         _register_deduped_item(winner, dedupe_key=k)
+        registered.add(str(winner.get("item_id") or ""))
         deduped.append(winner)
 
     return deduped
@@ -1319,9 +1481,9 @@ def _apply_deduped_item_overlay(item: dict[str, Any]) -> dict[str, Any]:
         out["alternate_sources"] = copy.deepcopy(overlay.get("alternate_sources") or [])
         if overlay.get("library_name"):
             out["library_name"] = overlay["library_name"]
-    for field in ("overview", "year", "runtime_sec", "backdrop", "poster", "thumbnail"):
-        if not out.get(field) and overlay.get(field):
-            out[field] = overlay[field]
+    for name in ("overview", "year", "runtime_sec", "backdrop", "poster", "thumbnail"):
+        if not out.get(name) and overlay.get(name):
+            out[name] = overlay[name]
     return out
 
 
@@ -1511,7 +1673,7 @@ def _fetch_server_home_buckets(
             return buckets
     except Exception as exc:
         _record_latency(sid, None, connected=False, error=str(exc))
-        logger.warning("browse_home_server_failed server=%s err=%s", sid, exc)
+        logger.warning("browse_home_server_failed server=%s err=%s", sid, _safe_error(exc))
     return buckets
 
 
@@ -1705,19 +1867,18 @@ def get_unified_home(*, limit: int = 24, refresh: bool = False) -> dict[str, Any
         "recently_added_movies": [],
         "recently_added_tv": [],
     }
-    if servers:
-        with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
-            futs = [
-                pool.submit(_fetch_server_home_buckets, s, limit=lim, refresh=refresh)
-                for s in servers
-            ]
-            for fut in as_completed(futs):
-                try:
-                    res = fut.result()
-                    for key in merged:
-                        merged[key].extend(res.get(key) or [])
-                except Exception:
-                    pass
+    for res in _fan_out(
+        [
+            (
+                str(s.get("id") or ""),
+                partial(_fetch_server_home_buckets, s, limit=lim, refresh=refresh),
+            )
+            for s in servers
+        ],
+        operation="home",
+    ):
+        for key in merged:
+            merged[key].extend(res.get(key) or [])
 
     # If a server didn't populate recently_added_movies or recently_added_tv from home hubs,
     # backfill from unified movies / series when empty.
@@ -2041,7 +2202,7 @@ def _fetch_server_catalog_items(
             return adapted, len(adapted) if starts_with else max(total_count, len(adapted))
     except Exception as exc:
         _record_latency(sid, None, connected=False, error=str(exc))
-        logger.warning("browse_catalog_failed server=%s kind=%s err=%s", sid, kind, exc)
+        logger.warning("browse_catalog_failed server=%s kind=%s err=%s", sid, kind, _safe_error(exc))
     return [], 0
 
 
@@ -2125,10 +2286,12 @@ def _list_unified_catalog(
     per_server_items: list[list[dict[str, Any]]] = []
     unseen_count = 0
 
-    if servers:
-        with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
-            futs = [
-                pool.submit(
+    # Results keep server order across pages, regardless of response timing.
+    for items, count in _fan_out(
+        [
+            (
+                str(s.get("id") or ""),
+                partial(
                     _fetch_server_catalog_items,
                     s,
                     kind=kind,
@@ -2137,18 +2300,15 @@ def _list_unified_catalog(
                     start=start_idx,
                     starts_with=letter,
                     refresh=refresh,
-                )
-                for s in servers
-            ]
-            # Preserve server order across pages, regardless of response timing.
-            for fut in futs:
-                try:
-                    items, count = fut.result()
-                    unseen_count += max(0, count - len(items))
-                    if items:
-                        per_server_items.append(items)
-                except Exception:
-                    pass
+                ),
+            )
+            for s in servers
+        ],
+        operation="catalog",
+    ):
+        unseen_count += max(0, count - len(items))
+        if items:
+            per_server_items.append(items)
 
     # Interleave items round-robin across servers before deduplicating so "added" sort stays fair
     combined: list[dict[str, Any]] = []
@@ -2280,8 +2440,9 @@ def _series_member_seasons(
     series_id: str, *, refresh: bool = False
 ) -> list[dict[str, Any]]:
     members = _series_member_sources(series_id)
-    out: list[dict[str, Any]] = []
-    for server, raw_sid in members:
+
+    def _member_seasons(server: dict[str, Any], raw_sid: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
         sid = str(server.get("id") or "")
         stype = str(server.get("type") or "jellyfin").lower()
         lat = get_server_metrics(sid).get("latency_ms")
@@ -2316,7 +2477,7 @@ def _series_member_seasons(
             elif stype in {"jellyfin", "emby"}:
                 base, token, uid = _resolve_custom_jf_auth(server)
                 if not base:
-                    continue
+                    return out
                 seasons_raw = jellyfin_receiver._fetch_series_seasons(
                     base=base, series_id=raw_sid, user_id=uid, timeout=4.5, token=token
                 )
@@ -2362,8 +2523,17 @@ def _series_member_seasons(
                         }
                     )
         except Exception as exc:
-            logger.debug("browse_seasons_failed server=%s err=%s", sid, exc)
-    return out
+            logger.debug("browse_seasons_failed server=%s err=%s", sid, _safe_error(exc))
+        return out
+
+    results = _fan_out(
+        [
+            (str(server.get("id") or ""), partial(_member_seasons, server, raw_sid))
+            for server, raw_sid in members
+        ],
+        operation="seasons",
+    )
+    return [season for seasons in results for season in seasons]
 
 
 def list_unified_series_episodes(
@@ -2374,11 +2544,11 @@ def list_unified_series_episodes(
     refresh: bool = False,
 ) -> dict[str, Any]:
     members = _series_member_sources(series_id)
-    all_episodes: list[dict[str, Any]] = []
     wanted_season = _safe_int(season_number)
     wanted_season_srv, wanted_season_raw = decode_item_id(season_id) if season_id else ("", "")
 
-    for server, raw_sid in members:
+    def _member_episodes(server: dict[str, Any], raw_sid: str) -> list[dict[str, Any]]:
+        all_episodes: list[dict[str, Any]] = []
         sid = str(server.get("id") or "")
         stype = str(server.get("type") or "jellyfin").lower()
         lat = get_server_metrics(sid).get("latency_ms")
@@ -2456,7 +2626,7 @@ def list_unified_series_episodes(
 
                 rows, base, token, _uid = _call_custom_jf_with_reauth(server, _fetch_episodes)
                 if not base or rows is None:
-                    continue
+                    return all_episodes
                 for r in rows:
                     norm = jellyfin_receiver._normalize_catalog_item(r, base=base, token=token)
                     tagged = _tag_item_source(norm, server, latency_ms=lat)
@@ -2483,9 +2653,17 @@ def list_unified_series_episodes(
                             adapted["series_id"] = series_id
                             all_episodes.append(adapted)
         except Exception as exc:
-            logger.debug("browse_episodes_failed server=%s err=%s", sid, exc)
+            logger.debug("browse_episodes_failed server=%s err=%s", sid, _safe_error(exc))
+        return all_episodes
 
-    deduped = deduplicate_items(all_episodes)
+    results = _fan_out(
+        [
+            (str(server.get("id") or ""), partial(_member_episodes, server, raw_sid))
+            for server, raw_sid in members
+        ],
+        operation="episodes",
+    )
+    deduped = deduplicate_items([ep for episodes in results for ep in episodes])
     deduped.sort(
         key=lambda x: (
             _safe_int(x.get("season_number")) if _safe_int(x.get("season_number")) is not None else 10000,
@@ -2513,7 +2691,6 @@ def search_unified_catalog(
         return {"ok": True, "query": "", "items": [], "count": 0, "connected": True}
     lim = max(1, min(100, int(limit)))
     servers = _active_servers()
-    results_per_server: list[list[dict[str, Any]]] = []
 
     def _search_one(server: dict[str, Any]) -> list[dict[str, Any]]:
         sid = str(server.get("id") or "")
@@ -2591,19 +2768,13 @@ def search_unified_catalog(
                 return out
         except Exception as exc:
             _record_latency(sid, None, connected=False, error=str(exc))
-            logger.debug("browse_search_failed server=%s err=%s", sid, exc)
+            logger.debug("browse_search_failed server=%s err=%s", sid, _safe_error(exc))
         return []
 
-    if servers:
-        with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
-            futs = [pool.submit(_search_one, s) for s in servers]
-            for fut in as_completed(futs):
-                try:
-                    res = fut.result()
-                    if res:
-                        results_per_server.append(res)
-                except Exception:
-                    pass
+    results_per_server = _fan_out(
+        [(str(s.get("id") or ""), partial(_search_one, s)) for s in servers],
+        operation="search",
+    )
 
     combined: list[dict[str, Any]] = []
     max_len = max((len(lst) for lst in results_per_server), default=0)
@@ -3466,7 +3637,7 @@ def report_custom_jellyfin_playback_event(
             ensure_custom_jf_progress_ticker()
         return True
     except Exception as exc:
-        logger.debug("custom_jf_report_failed server=%s event=%s err=%s", sid, event, exc)
+        logger.debug("custom_jf_report_failed server=%s event=%s err=%s", sid, event, _safe_error(exc))
         return False
 
 
@@ -3664,11 +3835,34 @@ def resolve_custom_plex_playback_item(
     if max_bitrate not in {4000, 8000, 12000, 20000}:
         max_bitrate = 0
 
+    # "Subtitles off" names no stream; mpv handles it without a conversion.
+    has_explicit_tracks = bool(audio_id or (subtitle_id and eff_sub_id))
+    if playback_mode == "direct" and has_explicit_tracks:
+        raise PlexError(
+            "plex_track_requires_transcode",
+            "Plex track selection requires Automatic or Always transcode playback",
+            status_code=400,
+        )
     profile_requires_transcode = (
         playback_mode == "auto"
         and plex_service.PlexCatalogService._profile_requires_transcode(media, part)
     )
-    needs_transcode = playback_mode == "transcode" or profile_requires_transcode
+    # An unknown bitrate cannot be shown to fit under the cap, so ask the server.
+    media_bitrate = _safe_int(media.get("bitrate")) or 0
+    may_exceed_bitrate = (
+        playback_mode == "auto"
+        and max_bitrate > 0
+        and not 0 < media_bitrate <= max_bitrate
+    )
+    needs_transcode = playback_mode != "direct" and (
+        playback_mode == "transcode"
+        or profile_requires_transcode
+        or has_explicit_tracks
+        or may_exceed_bitrate
+    )
+    # This TV cannot play the original file, or was told not to: with no
+    # conversion there is nothing to fall back to.
+    conversion_required = playback_mode == "transcode" or profile_requires_transcode
 
     stream_mode = "direct"
     signed_target_path = part_path
@@ -3692,65 +3886,54 @@ def resolve_custom_plex_playback_item(
                 break
         item_key = plex_service._safe_upstream_path(records[0].get("key") or path) or path
         session_id = str(uuid.uuid4())
-        decision_query = plex_service.catalog_service._transcode_query(
-            item_key,
-            media_index=media_index,
-            part_index=part_index,
-            session_id=session_id,
-            start_pos=start_pos,
-            direct_play=False,
-            media=media,
-            max_bitrate=max_bitrate,
-            audio_stream_id=eff_audio_id,
-            subtitle_stream_id=eff_sub_id,
-        )
+        # Only the bitrate is in question here, so the server may still answer
+        # that the original fits. Automatic track preferences then stay with
+        # mpv and join the query only if a conversion is really needed.
+        can_direct_play = not conversion_required and not has_explicit_tracks
+        catalog = plex_service.catalog_service
+
+        def _decide(*, direct_play: bool) -> tuple[str, dict[str, object]]:
+            query = catalog._transcode_query(
+                item_key,
+                media_index=media_index,
+                part_index=part_index,
+                session_id=session_id,
+                start_pos=start_pos,
+                direct_play=direct_play,
+                media=media,
+                max_bitrate=max_bitrate,
+                audio_stream_id="" if direct_play else eff_audio_id,
+                subtitle_stream_id="" if direct_play else eff_sub_id,
+            )
+            payload = client.get(plex_service.TRANSCODE_DECISION_PATH, query=query)
+            return catalog._decision_from_payload(payload, query), query
+
         try:
-            decision_payload = client.get(
-                plex_service.TRANSCODE_DECISION_PATH, query=decision_query
-            )
-            mc = (
-                decision_payload.get("MediaContainer")
-                if isinstance(decision_payload, dict)
-                and isinstance(decision_payload.get("MediaContainer"), dict)
-                else {}
-            )
-            dec_recs = mc.get("Metadata") or mc.get("Video") or []
-            dec_media = (
-                dec_recs[0].get("Media")
-                if isinstance(dec_recs, list) and dec_recs and isinstance(dec_recs[0], dict)
-                else []
-            )
-            dec_parts = (
-                dec_media[0].get("Part")
-                if isinstance(dec_media, list) and dec_media and isinstance(dec_media[0], dict)
-                else []
-            )
-            stream_decisions = {
-                str(s.get("decision") or "").lower()
-                for s in (
-                    dec_parts[0].get("Stream")
-                    if isinstance(dec_parts, list) and dec_parts and isinstance(dec_parts[0], dict)
-                    else []
+            decision, decision_query = _decide(direct_play=can_direct_play)
+            if decision != "direct" and can_direct_play and (eff_audio_id or eff_sub_id):
+                decision, decision_query = _decide(direct_play=False)
+            if decision != "direct":
+                stream_mode = decision
+                signed_target_path = (
+                    f"{plex_service.TRANSCODE_START_PATH}?{_urlparse.urlencode(decision_query)}"
                 )
-                if isinstance(s, dict) and _safe_int(s.get("streamType")) in {1, 2}
-            }
-            stream_mode = (
-                "remux" if stream_decisions and stream_decisions <= {"copy"} else "transcode"
-            )
-            signed_target_path = (
-                f"{plex_service.TRANSCODE_START_PATH}?{_urlparse.urlencode(decision_query)}"
-            )
-            transcode_session_id = session_id
-        except PlexError:
-            if playback_mode == "transcode":
-                raise
-        except Exception:
-            if playback_mode == "transcode":
+                transcode_session_id = session_id
+        except Exception as exc:
+            if conversion_required:
+                if isinstance(exc, PlexError):
+                    raise
                 raise PlexError(
                     "plex_media_incompatible",
                     "Plex could not prepare this item for transcode playback",
                     status_code=502,
                 ) from None
+            # The original is playable here, and mpv selects tracks by the
+            # language recorded below.
+            logger.warning(
+                "custom_plex_decision_failed server=%s fallback=direct err=%s",
+                sid,
+                _safe_error(exc),
+            )
 
     if transcode_session_id:
         with _CUSTOM_PLEX_TRANSCODE_LOCK:
