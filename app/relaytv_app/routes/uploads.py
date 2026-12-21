@@ -3,10 +3,12 @@ import contextvars
 import os
 import tempfile
 import time
+import uuid
 
 import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from .. import playback_service, public_media, state, upload_store
@@ -24,7 +26,75 @@ from .overlay import (
 from .realtime import _ui_event_push_queue as _realtime_ui_event_push_queue
 
 
-router = APIRouter()
+_ADMITTED_UPLOAD_SLOT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_ADMITTED_UPLOAD_SLOT", default=None
+)
+
+
+def _parse_content_length(request: object) -> int | None:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return None
+    raw = str(headers.get("content-length") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    if value < 0:
+        raise HTTPException(status_code=400, detail="Invalid Content-Length header")
+    return value
+
+
+async def _admit_upload_request(request: object, settings_snapshot: dict | None = None) -> str:
+    """Enforce pre-spool Content-Length, concurrency cap, aggregate quota, and disk floor."""
+    snapshot = (
+        settings_snapshot
+        if isinstance(settings_snapshot, dict)
+        else (state.get_settings() if hasattr(state, "get_settings") else {})
+    )
+    max_bytes = upload_store.max_upload_bytes(snapshot)
+    content_length = _parse_content_length(request)
+    overhead = upload_store.multipart_overhead_bytes()
+    if content_length is not None and content_length > (max_bytes + overhead):
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded media exceeds configured storage size limit",
+        )
+    expected_bytes = min(content_length, max_bytes) if content_length is not None else 0
+    free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+    slot_id = f"slot_{uuid.uuid4().hex[:16]}"
+    upload_store.reserve_upload_slot(
+        slot_id,
+        expected_bytes=expected_bytes,
+        max_bytes=max_bytes,
+        free_bytes=free_bytes,
+    )
+    return slot_id
+
+
+class _UploadPrecheckRoute(APIRoute):
+    """Run upload admission checks before FastAPI parses and spools multipart bodies."""
+
+    def get_route_handler(self):
+        original_route_handler = super().get_route_handler()
+
+        async def custom_route_handler(request: Request):
+            if request.method != "POST":
+                return await original_route_handler(request)
+            slot_id = await _admit_upload_request(request)
+            token = _ADMITTED_UPLOAD_SLOT.set(slot_id)
+            try:
+                return await original_route_handler(request)
+            finally:
+                _ADMITTED_UPLOAD_SLOT.reset(token)
+                upload_store.release_upload_slot(slot_id)
+
+        return custom_route_handler
+
+
+router = APIRouter(route_class=_UploadPrecheckRoute)
 logger = get_logger("routes.uploads")
 
 # Ingestion runs on the event loop, so every blocking call here stalls HTTP
@@ -234,6 +304,9 @@ async def ingest_media(
         )
 
     max_bytes = upload_store.max_upload_bytes(settings_snapshot)
+    admitted_slot = _ADMITTED_UPLOAD_SLOT.get()
+    owns_upload_slot = not admitted_slot
+    slot_id = admitted_slot or await _admit_upload_request(request, settings_snapshot)
     pre_registered_id = _PRE_REGISTERED_UPLOAD_ID.get()
     owns_active_upload = not pre_registered_id
     upload_id = pre_registered_id or upload_store.new_upload_id()
@@ -259,6 +332,13 @@ async def ingest_media(
                     status_code=413,
                     detail="Uploaded media exceeds configured storage size limit",
                 )
+            free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+            upload_store.record_upload_progress(
+                slot_id,
+                size_bytes,
+                max_bytes=max_bytes,
+                free_bytes=free_bytes,
+            )
             await run_in_threadpool(_write_chunk, out, chunk, sync=False)
         # One sync at the end: the file is not readable by anything until
         # the os.replace below publishes it.
@@ -320,6 +400,8 @@ async def ingest_media(
         finally:
             if owns_active_upload:
                 upload_store.unregister_active_upload(upload_id)
+            if owns_upload_slot:
+                upload_store.release_upload_slot(slot_id)
 
 
 @router.post("/ingest/media/enqueue")
@@ -359,6 +441,9 @@ async def ingest_media_play(
         )
 
     max_bytes = upload_store.max_upload_bytes(settings_snapshot)
+    admitted_slot = _ADMITTED_UPLOAD_SLOT.get()
+    owns_upload_slot = not admitted_slot
+    slot_id = admitted_slot or await _admit_upload_request(request, settings_snapshot)
     upload_id = upload_store.new_upload_id()
     public_name = upload_store.sanitize_upload_filename(filename, content_type=content_type)
     media_title = _uploaded_media_title(title, filename, public_name)
@@ -395,6 +480,8 @@ async def ingest_media_play(
             except Exception:
                 pass
         upload_store.unregister_active_upload(upload_id)
+        if owns_upload_slot:
+            upload_store.release_upload_slot(slot_id)
         raise
     size_bytes = 0
     progressive_started = False
@@ -420,6 +507,13 @@ async def ingest_media_play(
                     status_code=413,
                     detail="Uploaded media exceeds configured storage size limit",
                 )
+            free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+            upload_store.record_upload_progress(
+                slot_id,
+                size_bytes,
+                max_bytes=max_bytes,
+                free_bytes=free_bytes,
+            )
             # Progressive playback reads this file while it is being
             # written, so the bytes must reach the filesystem every chunk.
             # Forcing them all the way to the platter every chunk is what
@@ -546,3 +640,5 @@ async def ingest_media_play(
                         pass
         finally:
             upload_store.unregister_active_upload(upload_id)
+            if owns_upload_slot:
+                upload_store.release_upload_slot(slot_id)

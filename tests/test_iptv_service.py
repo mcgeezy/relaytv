@@ -618,3 +618,102 @@ def test_iptv_store_closes_connections_enables_wal_and_precreates_0600(tmp_path,
     finally:
         check_conn.close()
     assert journal_mode == "wal"
+
+
+def test_parse_m3u_bounds_dns_lookups_and_enforces_deferred_hosts_on_use(
+    iptv_tmp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """INT-7: huge unique-subdomain playlists cannot stall parse_m3u with unbounded DNS."""
+    import time
+    from fastapi import HTTPException
+
+    lookup_calls: list[str] = []
+
+    def _fake_forbidden_resolved(hostname: object) -> bool:
+        host = str(hostname or "").strip().lower().rstrip(".")
+        lookup_calls.append(host)
+        return host in {"rebind-after-budget.internal", "logo-rebind-after-budget.internal"}
+
+    monkeypatch.setattr(
+        iptv_service.url_boundary,
+        "has_forbidden_resolved_address",
+        _fake_forbidden_resolved,
+    )
+
+    budget = int(getattr(iptv_service, "_PARSE_DNS_MAX_LOOKUPS", 64))
+    assert 1 <= budget <= 128
+
+    lines = ["#EXTM3U"]
+    for i in range(budget + 40):
+        lines.append(
+            f'#EXTINF:-1 tvg-id="ch{i}" tvg-logo="https://logo-{i}.example.test/i.png",Ch {i}'
+        )
+        lines.append(f"https://stream-{i}.example.test/live.m3u8")
+    # After DNS budget is exhausted:
+    # 1. Forbidden IP literals must STILL be rejected immediately at parse time.
+    lines.append("#EXTINF:-1,Literal Metadata Blocked")
+    lines.append("http://169.254.169.254/latest/meta-data/")
+    # 2. A hostname resolving to a forbidden IP is deferred during parse, then blocked on use.
+    lines.append(
+        '#EXTINF:-1 tvg-id="rebind" tvg-logo="https://logo-rebind-after-budget.internal/x.png",Deferred Rebind'
+    )
+    lines.append("https://rebind-after-budget.internal/live.m3u8")
+    # 3. A valid stream with a deferred forbidden logo must have its logo stripped on use.
+    lines.append(
+        '#EXTINF:-1 tvg-id="badlogo" tvg-logo="https://logo-rebind-after-budget.internal/x.png",Deferred Bad Logo'
+    )
+    lines.append("https://ok-after-budget.example.test/live.m3u8")
+
+    playlist = "\n".join(lines) + "\n"
+    entries = iptv_service.parse_m3u(playlist)
+
+    assert len(lookup_calls) == budget, f"expected at most {budget} lookups, got {len(lookup_calls)}"
+    names = [str(e["name"]) for e in entries]
+    assert "Literal Metadata Blocked" not in names
+    assert "Deferred Rebind" in names
+    assert "Deferred Bad Logo" in names
+
+    # Store and verify lazy enforcement at playback and channel-check time.
+    source = iptv_service.create_source(name="Huge", content=playlist)
+    sid = str(source["id"])
+    lookup_calls.clear()
+    iptv_service.refresh_source(sid)
+    assert len(lookup_calls) == budget
+
+    catalog = iptv_service.list_channels(source_id=sid, limit=budget + 100)["items"]
+    rebind_ch = next(c for c in catalog if c["name"] == "Deferred Rebind")
+    badlogo_ch = next(c for c in catalog if c["name"] == "Deferred Bad Logo")
+
+    with pytest.raises(HTTPException) as play_exc:
+        iptv_service.channel_action(sid, str(rebind_ch["channel_id"]), "play_now")
+    assert play_exc.value.status_code == 400
+
+    class _ForbidProbe:
+        def open(self, *_a, **_kw):
+            raise AssertionError("deferred forbidden host must never be probed")
+
+    monkeypatch.setattr(iptv_service, "_FETCH_OPENER", _ForbidProbe())
+    checked = iptv_service.check_channel(sid, str(rebind_ch["channel_id"]))
+    assert checked["availability"] == "suspect"
+
+    playable = iptv_service._playable_item(sid, str(badlogo_ch["channel_id"]))
+    assert playable["thumbnail"] == ""
+
+    # Time budget also caps slow synchronous DNS responses during parse_m3u.
+    slow_calls: list[str] = []
+
+    def _slow_dns(hostname: object) -> bool:
+        slow_calls.append(str(hostname))
+        time.sleep(0.05)
+        return False
+
+    monkeypatch.setattr(
+        iptv_service.url_boundary, "has_forbidden_resolved_address", _slow_dns
+    )
+    monkeypatch.setattr(iptv_service, "_PARSE_DNS_TIME_BUDGET_SEC", 0.12)
+    t0 = time.monotonic()
+    slow_entries = iptv_service.parse_m3u(playlist)
+    elapsed = time.monotonic() - t0
+    assert len(slow_entries) == len(entries)
+    assert 1 <= len(slow_calls) <= 6
+    assert elapsed < 1.0

@@ -47,6 +47,11 @@ _ATTR_RE = re.compile(r"([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|'([^']*)'|([^\s,]*))")
 _SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']|\"[^\"]*\"|'[^']*')*),(.*)$")
 _MAX_CHANNEL_HEADER_CHARS = 512
 _HLS_SOURCE_TAGS = ("#EXT-X-TARGETDURATION", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA-SEQUENCE")
+# Cap synchronous parse-time DNS lookups so large playlists with thousands of
+# unique subdomains cannot stall workers under source_lock; playback, channel
+# probes, and connect-time dialing still enforce full DNS validation lazily.
+_PARSE_DNS_MAX_LOOKUPS = 64
+_PARSE_DNS_TIME_BUDGET_SEC = 2.0
 
 
 DIRECTORY: tuple[dict[str, object], ...] = (
@@ -350,13 +355,40 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
 
     attr_re_findall = _ATTR_RE.findall
     resolved_forbidden_cache: dict[str, bool] = {}
+    dns_lookups = 0
+    dns_elapsed_sec = 0.0
+    dns_budget_exhausted = False
+    dns_max_lookups = max(0, int(_PARSE_DNS_MAX_LOOKUPS))
+    dns_time_budget = max(0.0, float(_PARSE_DNS_TIME_BUDGET_SEC))
 
     def _has_forbidden_resolved(hostname: str) -> bool:
+        nonlocal dns_lookups, dns_elapsed_sec, dns_budget_exhausted
         key = hostname.strip().lower().rstrip(".")
         cached = resolved_forbidden_cache.get(key)
         if cached is not None:
             return cached
+        # Valid IP literals already passed is_forbidden_ip_literal() above and
+        # require no DNS resolution; avoid consuming parse-time DNS budget.
+        ip_candidate = key[1:-1] if key.startswith("[") and key.endswith("]") else key
+        try:
+            ipaddress.ip_address(ip_candidate.split("%", 1)[0])
+            resolved_forbidden_cache[key] = False
+            return False
+        except ValueError:
+            pass
+        if dns_budget_exhausted or dns_lookups >= dns_max_lookups or dns_elapsed_sec >= dns_time_budget:
+            if not dns_budget_exhausted:
+                dns_budget_exhausted = True
+                logger.debug(
+                    "iptv_parse_dns_budget_reached lookups=%d elapsed_sec=%.3f",
+                    dns_lookups,
+                    dns_elapsed_sec,
+                )
+            return False
+        started = time.monotonic()
         verdict = bool(url_boundary.has_forbidden_resolved_address(hostname))
+        dns_elapsed_sec += max(0.0, time.monotonic() - started)
+        dns_lookups += 1
         resolved_forbidden_cache[key] = verdict
         return verdict
 
@@ -783,11 +815,24 @@ def _playable_item(source_id: str, channel_id: str) -> dict[str, object]:
         headers["User-Agent"] = user_agent
     if referrer := _safe_header_value(channel.get("referrer")):
         headers["Referer"] = referrer
+    logo_url = str(channel.get("logo_url") or "").strip()
+    if logo_url:
+        parsed_logo = url_boundary.parse_url(logo_url)
+        if (
+            parsed_logo is None
+            or parsed_logo.scheme not in {"http", "https"}
+            or not parsed_logo.hostname
+            or parsed_logo.username
+            or parsed_logo.password
+            or url_boundary.is_forbidden_ip_literal(parsed_logo.hostname)
+            or url_boundary.has_forbidden_resolved_address(parsed_logo.hostname)
+        ):
+            logo_url = ""
     return {
         "provider": "iptv",
         "title": str(channel.get("name") or "IPTV channel"),
         "channel": str(channel.get("group_title") or "IPTV"),
-        "thumbnail": str(channel.get("logo_url") or ""),
+        "thumbnail": logo_url,
         "url": stream_url,
         "iptv_source_id": source_id,
         "iptv_channel_id": channel_id,

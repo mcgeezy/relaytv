@@ -32,6 +32,11 @@ logger = get_logger("uploads")
 _UPLOAD_LOCK = threading.Lock()
 _ACTIVE_UPLOADS_LOCK = threading.Lock()
 _ACTIVE_UPLOADS: set[str] = set()
+# Maps in-flight admission slot_id -> [reserved_bytes, written_bytes].
+_INFLIGHT_UPLOADS: dict[str, list[int]] = {}
+_MAX_CONCURRENT_UPLOADS = 4
+_MIN_FREE_DISK_BYTES = 256 * 1024 * 1024
+_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 _FORWARD_BACKUP_CHECKED_LOCK = threading.Lock()
 _FORWARD_BACKUP_CHECKED_PATHS: set[str] = set()
 _CLEANUP_WORKER_STARTED = False
@@ -139,6 +144,131 @@ def unregister_active_upload(upload_id: str) -> None:
 def _upload_is_active(upload_id: str) -> bool:
     with _ACTIVE_UPLOADS_LOCK:
         return str(upload_id or "").strip() in _ACTIVE_UPLOADS
+
+
+def max_concurrent_uploads() -> int:
+    return max(1, int(_MAX_CONCURRENT_UPLOADS))
+
+
+def min_free_disk_bytes() -> int:
+    return max(0, int(_MIN_FREE_DISK_BYTES))
+
+
+def multipart_overhead_bytes() -> int:
+    return max(0, int(_MULTIPART_OVERHEAD_BYTES))
+
+
+def free_disk_bytes() -> int | None:
+    """Return free bytes on the filesystem backing uploads_root(), or None."""
+    candidate = os.path.abspath(uploads_root())
+    while candidate and not os.path.exists(candidate):
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            candidate = "/"
+            break
+        candidate = parent
+    try:
+        return int(shutil.disk_usage(candidate or "/").free)
+    except OSError:
+        return None
+
+
+def reserve_upload_slot(
+    slot_id: str,
+    *,
+    expected_bytes: int = 0,
+    max_bytes: int,
+    free_bytes: int | None = None,
+) -> None:
+    """Atomically enforce concurrency cap, aggregate byte quota, and disk floor."""
+    key = str(slot_id or "").strip()
+    if not key:
+        raise ValueError("slot_id is required")
+    need = max(0, int(expected_bytes))
+    limit = max(1, int(max_bytes))
+    floor = min_free_disk_bytes()
+    with _ACTIVE_UPLOADS_LOCK:
+        if key not in _INFLIGHT_UPLOADS and len(_INFLIGHT_UPLOADS) >= max_concurrent_uploads():
+            raise HTTPException(
+                status_code=429,
+                detail="Too many concurrent uploads in progress",
+            )
+        other_total = sum(
+            max(reserved, written)
+            for other_key, (reserved, written) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        other_unwritten = sum(
+            max(0, reserved - written)
+            for other_key, (reserved, written) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        if need > 0 and (other_total + need) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail="Concurrent uploads exceed configured storage size limit",
+            )
+        if free_bytes is not None and (int(free_bytes) - other_unwritten - need) < floor:
+            raise HTTPException(
+                status_code=507,
+                detail="Insufficient free disk space for upload",
+            )
+        _INFLIGHT_UPLOADS[key] = [need, 0]
+
+
+def record_upload_progress(
+    slot_id: str,
+    written_bytes: int,
+    *,
+    max_bytes: int,
+    free_bytes: int | None = None,
+) -> None:
+    """Update an in-flight upload's written byte count and re-check aggregate bounds."""
+    key = str(slot_id or "").strip()
+    written = max(0, int(written_bytes))
+    limit = max(1, int(max_bytes))
+    floor = min_free_disk_bytes()
+    if written > limit:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded media exceeds configured storage size limit",
+        )
+    with _ACTIVE_UPLOADS_LOCK:
+        entry = _INFLIGHT_UPLOADS.get(key)
+        prev_reserved = entry[0] if entry is not None else 0
+        prev_written = entry[1] if entry is not None else 0
+        delta = max(0, written - prev_written)
+        other_total = sum(
+            max(reserved, done)
+            for other_key, (reserved, done) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        other_unwritten = sum(
+            max(0, reserved - done)
+            for other_key, (reserved, done) in _INFLIGHT_UPLOADS.items()
+            if other_key != key
+        )
+        effective_this = max(prev_reserved, written)
+        if (other_total + effective_this) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail="Concurrent uploads exceed configured storage size limit",
+            )
+        if free_bytes is not None and (int(free_bytes) - other_unwritten - delta) < floor:
+            raise HTTPException(
+                status_code=507,
+                detail="Insufficient free disk space for upload",
+            )
+        if entry is not None:
+            entry[0] = effective_this
+            entry[1] = written
+        elif key:
+            _INFLIGHT_UPLOADS[key] = [effective_this, written]
+
+
+def release_upload_slot(slot_id: str) -> None:
+    with _ACTIVE_UPLOADS_LOCK:
+        _INFLIGHT_UPLOADS.pop(str(slot_id or "").strip(), None)
 
 
 # Upload ids are generated, never supplied: new_upload_id() has produced

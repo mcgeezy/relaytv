@@ -827,3 +827,38 @@ def test_validate_script_does_not_reparse_paths_through_a_shell(tmp_path):
     assert "app:it's|-m pytest -q" in (tmp_path / "calls.log").read_text()
 
 
+@pytest.mark.parametrize("flag", ["--native-playback", "--stable-playback"])
+def test_host_ops_deprecated_playback_flags_warn_clearly(host_ops, flag: str) -> None:
+    res = host_ops.run(f"main up --x11-native {flag}")
+    assert res.returncode == 0, res.stderr
+    assert f"WARN: {flag} is deprecated and has no effect" in res.stderr
+    assert "RELAYTV_QT_RUNTIME_MODE" in res.stderr
+    assert res.stderr.count("is deprecated and has no effect") == 1
+
+
+def test_host_ops_run_compose_up_warns_on_direct_deprecated_arg(host_ops) -> None:
+    res = host_ops.run('run_compose_up 0 0 "" "1"')
+    assert res.returncode == 0, res.stderr
+    assert "WARN: run_compose_up native_playback argument (1) is deprecated" in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("logs relaytv --since", "logs: --since requires a value"),
+        ("logs --tail", "logs: --tail requires a value"),
+        ("native-ready --wait", "native-ready: --wait requires a value"),
+        ("acceptance --youtube-url", "acceptance: --youtube-url requires a value"),
+        ("toast-burst --count", "toast-burst: --count requires a value"),
+        ("soak --sec", "soak: --sec requires a value"),
+        ("soak --report", "soak: --report requires a value"),
+    ],
+)
+def test_host_ops_missing_option_values_fail_cleanly_instead_of_shift_crash(
+    host_ops, args: str, expected: str
+) -> None:
+    res = host_ops.run(f"main {args}")
+    assert res.returncode == 2, f"expected exit 2, got {res.returncode}: stderr={res.stderr!r}"
+    assert expected in res.stderr
+
+
