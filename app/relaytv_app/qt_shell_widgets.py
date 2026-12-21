@@ -1036,7 +1036,32 @@ class _LibMpvVideoWidget(QOpenGLWidget):
         except Exception:
             return 0
 
+    def release_render_context(self) -> None:
+        """Free the mpv render context with this widget's GL context current."""
+        release = getattr(self._player, "release_render_context", None)
+        if not callable(release) or not self._player.render_context_ready():
+            return
+        current = False
+        try:
+            self.makeCurrent()
+            current = True
+        except Exception as exc:
+            _eprint(f"qt-shell libmpv makeCurrent failed: {exc}")
+        try:
+            release()
+        finally:
+            if current:
+                try:
+                    self.doneCurrent()
+                except Exception:
+                    pass
+
     def initializeGL(self) -> None:  # noqa: N802
+        try:
+            # Runs once per GL context, so a recreated context re-hooks itself.
+            self.context().aboutToBeDestroyed.connect(self.release_render_context)
+        except Exception as exc:
+            _eprint(f"qt-shell libmpv context teardown hook failed: {exc}")
         try:
             self._player.init_render_context(
                 self._get_proc_address,
@@ -1051,17 +1076,24 @@ class _LibMpvVideoWidget(QOpenGLWidget):
         try:
             # Always clear to opaque black first so idle/transition frames
             # never reveal the compositor/desktop through this surface.
+            # The default FBO is sized in device pixels, not logical ones.
+            try:
+                ratio = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            except Exception:
+                ratio = 1.0
+            width = int(round(self.width() * ratio))
+            height = int(round(self.height() * ratio))
             ctx = QOpenGLContext.currentContext()
             if ctx is not None:
                 f = ctx.functions()
-                f.glViewport(0, 0, int(self.width()), int(self.height()))
+                f.glViewport(0, 0, width, height)
                 f.glClearColor(0.0, 0.0, 0.0, 1.0)
                 f.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
             if self._player.render_context_ready():
                 self._player.render(
                     fbo=int(self.defaultFramebufferObject()),
-                    width=int(self.width()),
-                    height=int(self.height()),
+                    width=width,
+                    height=height,
                 )
         except Exception as exc:
             if not self._render_error_logged:
@@ -1073,6 +1105,10 @@ class _LibMpvVideoWidget(QOpenGLWidget):
             self._render_timer.stop()
         except Exception:
             pass
+        try:
+            self.release_render_context()
+        except Exception as exc:
+            _eprint(f"qt-shell libmpv render context release failed: {exc}")
         super().closeEvent(event)
 
 

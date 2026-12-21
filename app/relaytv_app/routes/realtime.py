@@ -67,7 +67,7 @@ def _x11_overlay_push(event: dict) -> None:
     realtime_hub.publish(OVERLAY_CHANNEL, str(event.get("type") or "toast"), event)
 
 
-async def _x11_overlay_sse() -> object:
+async def _x11_overlay_sse(request: Request | None = None) -> object:
     """Server-Sent Events stream for X11 overlay."""
 
     async def gen():
@@ -87,8 +87,12 @@ async def _x11_overlay_sse() -> object:
             hello = _json.dumps({"type": "hello", "ts": time.time()})
             yield f"data: {hello}\n\n"
             while True:
+                if request is not None and await request.is_disconnected():
+                    break
                 try:
-                    message = await asyncio.wait_for(subscription.get(), timeout=15.0)
+                    message = await asyncio.wait_for(
+                        subscription.get(), timeout=float(HEARTBEAT_SEC)
+                    )
                     payload = _json.dumps(message.data, separators=(",", ":"), ensure_ascii=False)
                     yield f"data: {payload}\n\n"
                 except asyncio.TimeoutError:
@@ -114,7 +118,11 @@ async def _x11_overlay_sse() -> object:
             except Exception:
                 pass
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:

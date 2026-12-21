@@ -5,16 +5,25 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import gc
 import json
+import locale
+import os
 from pathlib import Path
+import select
+import signal
 import socket
+import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
+import weakref
 
 import pytest
 
-from relaytv_app import player, qt_shell_app, qt_shell_engine
+import relaytv_app
+from relaytv_app import overlay_app, player, qt_shell_app, qt_shell_engine
 from relaytv_app.qt_shell_engine import (
     CANONICAL_SNAPSHOT_KEYS,
     MPV_RENDER_UPDATE_FRAME,
@@ -1296,3 +1305,469 @@ def test_subprocess_engine_load_stream_fails_when_batched_set_property_fails(
             )
     finally:
         server.close()
+
+
+# --- P0 shell stability: teardown, HiDPI, signals, leaks, click-through ----------
+
+
+class _RecordingRenderLib:
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def mpv_render_context_create(self, out_ctx_ptr, _handle, _params) -> int:
+        out_ctx_ptr._obj.value = 777
+        self.log.append("create")
+        return 0
+
+    def mpv_render_context_set_update_callback(self, _ctx, _cb, _cb_ctx) -> None:
+        pass
+
+    def mpv_render_context_free(self, _ctx) -> None:
+        self.log.append("free")
+
+    def mpv_terminate_destroy(self, _handle) -> None:
+        self.log.append("destroy")
+
+
+class _Slot:
+    def __init__(self) -> None:
+        self.slots: list = []
+
+    def connect(self, slot, *_a) -> None:
+        self.slots.append(slot)
+
+    def emit(self) -> None:
+        for slot in list(self.slots):
+            slot()
+
+
+def _video_widget_class(log: list[str], viewports: list, *, ratio: float = 1.0):
+    classes = _extract_main_classes("_LibMpvVideoWidget")
+
+    class _GLWidget:
+        def __init__(self, _parent=None) -> None:
+            self.about_to_be_destroyed = _Slot()
+
+        def setObjectName(self, _name) -> None:  # noqa: N802
+            pass
+
+        def setStyleSheet(self, _css) -> None:  # noqa: N802
+            pass
+
+        def update(self) -> None:
+            pass
+
+        def context(self):
+            return SimpleNamespace(aboutToBeDestroyed=self.about_to_be_destroyed)
+
+        def makeCurrent(self) -> None:  # noqa: N802
+            log.append("makeCurrent")
+
+        def doneCurrent(self) -> None:  # noqa: N802
+            log.append("doneCurrent")
+
+        def devicePixelRatioF(self) -> float:  # noqa: N802
+            return ratio
+
+        def width(self) -> int:
+            return 1280
+
+        def height(self) -> int:
+            return 720
+
+        def defaultFramebufferObject(self) -> int:  # noqa: N802
+            return 3
+
+        def closeEvent(self, _event) -> None:  # noqa: N802
+            pass
+
+    functions = SimpleNamespace(
+        glViewport=lambda *a: viewports.append(a),
+        glClearColor=lambda *a: None,
+        glClear=lambda *a: None,
+    )
+
+    class _Timer:
+        def __init__(self, _parent=None) -> None:
+            self.timeout = _Slot()
+
+        def setInterval(self, _ms) -> None:  # noqa: N802
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    ns = dict(qt_shell_app.__dict__)
+    ns.update(
+        {
+            "ctypes": ctypes,
+            "QOpenGLWidget": _GLWidget,
+            "QOpenGLContext": SimpleNamespace(
+                currentContext=lambda: SimpleNamespace(functions=lambda: functions)
+            ),
+            "QTimer": _Timer,
+            "Qt": SimpleNamespace(QueuedConnection="QUEUED"),
+            "_LibMpvFrameBridge": lambda _parent: SimpleNamespace(frame_ready=_Slot()),
+        }
+    )
+    module = ast.Module(body=[classes["_LibMpvVideoWidget"]], type_ignores=[])
+    exec(compile(module, "<libmpv_widget>", "exec"), ns)
+    return ns["_LibMpvVideoWidget"]
+
+
+def test_libmpv_widget_releases_render_context_with_gl_current_and_reinitializes() -> None:
+    log: list[str] = []
+    engine = LibMpvEngine(debug=False)
+    engine._lib = _RecordingRenderLib(log)
+    engine._handle = ctypes.c_void_p(123)
+    widget = _video_widget_class(log, [])(None, engine)
+
+    widget.initializeGL()
+    assert engine.render_context_ready() is True
+
+    # Qt destroying the GL context frees the render context while it is current.
+    log.clear()
+    widget.about_to_be_destroyed.emit()
+    assert log == ["makeCurrent", "free", "doneCurrent"]
+    assert engine.render_context_ready() is False
+
+    # A recreated context gets a fresh render context.
+    log.clear()
+    widget.initializeGL()
+    assert log == ["create"]
+    assert engine.render_context_ready() is True
+
+    log.clear()
+    widget.closeEvent(None)
+    engine.terminate()
+    assert log == ["makeCurrent", "free", "doneCurrent", "destroy"]
+
+
+def test_libmpv_widget_paints_in_device_pixels_on_hidpi() -> None:
+    viewports: list = []
+    renders: list[dict] = []
+    player_stub = SimpleNamespace(
+        render_context_ready=lambda: True, render=lambda **kw: renders.append(kw)
+    )
+    widget = _video_widget_class([], viewports, ratio=1.5)(None, player_stub)
+
+    widget.paintGL()
+
+    assert viewports == [(0, 0, 1920, 1080)]
+    assert renders == [{"fbo": 3, "width": 1920, "height": 1080}]
+
+
+def test_libmpv_engine_failed_start_destroys_the_mpv_handle() -> None:
+    log: list[str] = []
+
+    class _FailingStartLib(_RecordingRenderLib):
+        def mpv_create(self) -> int:
+            return 321
+
+        def mpv_set_option_string(self, *_a) -> int:
+            return 0
+
+        def mpv_initialize(self, _handle) -> int:
+            return -1
+
+        def mpv_error_string(self, _rc) -> bytes:
+            return b"boom"
+
+    engine = LibMpvEngine(debug=False)
+    engine._bind_api = lambda: setattr(engine, "_lib", _FailingStartLib(log))
+
+    with pytest.raises(RuntimeError, match="mpv_initialize failed"):
+        engine.start(
+            stream="",
+            audio=None,
+            start_pos=None,
+            ipc_path=None,
+            audio_device=None,
+            sub_lang=None,
+            volume=None,
+            ytdl_enabled=False,
+            ytdl_path=None,
+            ytdl_format=None,
+            ytdl_raw_options=None,
+            user_agent=None,
+            referrer=None,
+        )
+
+    assert log == ["destroy"]
+    assert not engine._handle
+
+
+@pytest.fixture
+def restore_signals():
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    previous_fd = signal.set_wakeup_fd(-1)
+    yield
+    signal.set_wakeup_fd(previous_fd)
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
+def test_sigterm_only_wakes_the_event_loop_which_then_runs_shutdown(restore_signals) -> None:
+    calls: list[str] = []
+    notifiers: list = []
+
+    class _Notifier:
+        Type = SimpleNamespace(Read="read")
+
+        def __init__(self, fd, kind) -> None:
+            self.fd = fd
+            self.activated = _Slot()
+            notifiers.append(self)
+
+    keepalive = qt_shell_app._install_shutdown_signals(
+        lambda: calls.append("shutdown"), notifier_cls=_Notifier, timer_cls=None
+    )
+    os.kill(os.getpid(), signal.SIGTERM)
+
+    assert calls == [], "shutdown must not run inside the signal handler"
+    assert select.select([notifiers[0].fd], [], [], 1.0)[0], "wakeup fd was not written"
+    notifiers[0].activated.emit()
+    assert calls == ["shutdown"]
+    assert keepalive is not None
+
+
+def test_shutdown_signals_fall_back_to_a_timer_without_wakeup_fd(
+    restore_signals, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    class _Timer:
+        def __init__(self) -> None:
+            self.timeout = _Slot()
+
+        def start(self, _ms) -> None:
+            pass
+
+    def _unavailable(*_a, **_k):
+        raise ValueError("no wakeup fd")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(signal, "set_wakeup_fd", _unavailable)
+        timer = qt_shell_app._install_shutdown_signals(
+            lambda: calls.append("shutdown"), notifier_cls=None, timer_cls=_Timer
+        )
+    os.kill(os.getpid(), signal.SIGINT)
+
+    assert calls == []
+    timer.timeout.emit()
+    timer.timeout.emit()
+    assert calls == ["shutdown"]
+
+
+def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log: list[str] = []
+
+    qt_widgets = MagicMock()
+
+    def _qapplication(*_a):
+        locale.setlocale(locale.LC_NUMERIC, "C.UTF-8")  # as Qt adopts the user's locale
+        app = MagicMock()
+        app.exec.return_value = 0
+        return app
+
+    qt_widgets.QApplication.side_effect = _qapplication
+
+    class _Player:
+        def __init__(self, **_k) -> None:
+            pass
+
+        def start(self, **_k) -> None:
+            log.append(f"start LC_NUMERIC={locale.setlocale(locale.LC_NUMERIC)}")
+
+        def terminate(self) -> None:
+            log.append("terminate")
+
+        def runtime_snapshot(self) -> dict:
+            return {}
+
+    widgets = MagicMock()
+    widgets._LibMpvVideoWidget.return_value.release_render_context.side_effect = (
+        lambda: log.append("release")
+    )
+    for name, module in {
+        "PySide6": MagicMock(),
+        "PySide6.QtCore": MagicMock(),
+        "PySide6.QtGui": MagicMock(),
+        "PySide6.QtWidgets": qt_widgets,
+        "relaytv_app.qt_shell_widgets": widgets,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(relaytv_app, "qt_shell_widgets", widgets, raising=False)
+    monkeypatch.setattr(qt_shell_app, "_QtLibMpvPlayer", _Player)
+    monkeypatch.setattr(qt_shell_app, "_libmpv_enabled", lambda: True)
+    monkeypatch.setattr(qt_shell_app, "_qt_runtime_status_file", lambda: "")
+    monkeypatch.setattr(qt_shell_app, "_qt_runtime_control_file", lambda: "")
+    monkeypatch.setattr(qt_shell_app, "_cleanup_stale_runtime_files", lambda *_a: None)
+    monkeypatch.setattr(qt_shell_app, "_setup_cursor_management", lambda **_k: {"enabled": False})
+    monkeypatch.setattr(qt_shell_app, "_install_shutdown_signals", lambda *_a, **_k: None)
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_ENABLED", "0")
+    previous = locale.setlocale(locale.LC_NUMERIC)
+    try:
+        assert qt_shell_app.main([]) == 0
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, previous)
+
+    assert log == ["start LC_NUMERIC=C", "release", "terminate"]
+
+
+def test_cursor_management_does_not_retain_destroyed_widgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Widget:
+        def setMouseTracking(self, _on) -> None:  # noqa: N802
+            pass
+
+        def installEventFilter(self, _f) -> None:  # noqa: N802
+            pass
+
+        def findChildren(self, _cls) -> list:  # noqa: N802
+            return []
+
+        def setCursor(self, _cursor) -> None:  # noqa: N802
+            pass
+
+        def windowHandle(self):  # noqa: N802
+            return None
+
+        def objectName(self) -> str:  # noqa: N802
+            return ""
+
+    live: list = []
+    app_cls = SimpleNamespace(allWidgets=lambda: list(live), overrideCursor=lambda: None)
+
+    class _Timer:
+        def __init__(self, _parent=None) -> None:
+            self.timeout = _Slot()
+
+        def setSingleShot(self, _on) -> None:  # noqa: N802
+            pass
+
+        def setInterval(self, _ms) -> None:  # noqa: N802
+            pass
+
+        def start(self, *_a) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "hidden")
+    state = qt_shell_app._setup_cursor_management(
+        app=MagicMock(),
+        win=_Widget(),
+        video_widget=_Widget(),
+        overlay_win=None,
+        overlay=None,
+        native_idle_host=None,
+        native_toast_host=None,
+        headless_qpa=False,
+        qpa_platform="xcb",
+        is_wayland=False,
+        layout_overlay=lambda: None,
+        qt_ns=SimpleNamespace(BlankCursor=1),
+        qapp_cls=app_cls,
+        qgui_cls=SimpleNamespace(topLevelWindows=lambda: []),
+        qcursor_cls=lambda _shape: object(),
+        qwidget_cls=_Widget,
+        qtimer_cls=_Timer,
+        resize_filter_cls=lambda *_a, **_k: object(),
+        cursor_filter_cls=lambda **_k: object(),
+    )
+    toast = _Widget()
+    live.append(toast)
+    state["hide_cursor"](reason="sweep")
+    ref = weakref.ref(toast)
+
+    live.remove(toast)
+    del toast
+    gc.collect()
+
+    assert ref() is None
+
+
+@pytest.mark.parametrize("wayland", [False, True])
+def test_toplevel_overlay_is_input_transparent_on_x11(wayland: bool) -> None:
+    qt_ns = SimpleNamespace(
+        FramelessWindowHint=1,
+        WindowStaysOnTopHint=2,
+        Window=4,
+        Tool=8,
+        X11BypassWindowManagerHint=16,
+        WindowTransparentForInput=32,
+        WA_TranslucentBackground="translucent",
+        WA_TransparentForMouseEvents="mouse",
+    )
+    widget = MagicMock()
+
+    qt_shell_app._configure_toplevel_overlay_window(
+        widget, qt_ns=qt_ns, use_wayland_window_flags=wayland
+    )
+
+    flags = widget.setWindowFlags.call_args.args[0]
+    assert bool(flags & 32) is (not wayland)
+    assert flags & 1
+
+
+def test_gtk_overlay_click_through_uses_an_empty_cairo_region(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gtk = MagicMock()
+    repository = MagicMock()
+    del repository.Gdk.Region  # removed in GTK 3
+    repository.Gtk = gtk
+    empty_region = object()
+    gi = MagicMock()
+    gi.repository = repository
+    monkeypatch.setitem(sys.modules, "gi", gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    monkeypatch.setitem(sys.modules, "cairo", SimpleNamespace(Region=lambda: empty_region))
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    assert overlay_app._run_gtk_overlay("http://x", click_through=True) == 0
+    win = gtk.Window.return_value
+    for call in win.connect.call_args_list:
+        if call.args[0] == "realize":
+            call.args[1]()
+
+    win.get_window.return_value.input_shape_combine_region.assert_called_once_with(
+        empty_region, 0, 0
+    )
+
+
+@pytest.mark.parametrize("click_through", [True, False])
+def test_qt_overlay_window_flags_follow_click_through(
+    monkeypatch: pytest.MonkeyPatch, click_through: bool
+) -> None:
+    qt_core = MagicMock()
+    qt = qt_core.Qt
+    qt.FramelessWindowHint, qt.WindowStaysOnTopHint, qt.Tool = 1, 2, 4
+    qt.X11BypassWindowManagerHint, qt.WindowTransparentForInput = 8, 16
+    qt_widgets = MagicMock()
+    qt_widgets.QApplication.return_value.exec.return_value = 0
+    for name, module in {
+        "PySide6": MagicMock(),
+        "PySide6.QtCore": qt_core,
+        "PySide6.QtGui": MagicMock(),
+        "PySide6.QtWidgets": qt_widgets,
+        "PySide6.QtWebEngineCore": MagicMock(),
+        "PySide6.QtWebEngineWidgets": MagicMock(),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_SOFTWARE", "0")
+
+    assert overlay_app._run_qt_overlay("http://x", click_through=click_through) == 0
+
+    flags = qt_widgets.QMainWindow.return_value.setWindowFlags.call_args.args[0]
+    assert bool(flags & 16) is click_through

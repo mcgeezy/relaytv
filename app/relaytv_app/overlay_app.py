@@ -74,9 +74,12 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
     app = QApplication([sys.argv[0]])
     win = QMainWindow()
     win.setWindowTitle("RelayTV Overlay")
-    win.setWindowFlags(
+    flags = (
         Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.X11BypassWindowManagerHint
     )
+    if click_through:
+        flags |= Qt.WindowTransparentForInput
+    win.setWindowFlags(flags)
     win.setAttribute(Qt.WA_TranslucentBackground, True)
     win.setAttribute(Qt.WA_ShowWithoutActivating, True)
     if click_through:
@@ -238,10 +241,11 @@ def _run_gtk_overlay(url: str, *, click_through: bool) -> int:
             if not gdk_win:
                 return
             # Empty input shape region -> all input passes through.
-            region = Gdk.Region()  # empty
-            gdk_win.input_shape_combine_region(region, 0, 0)
-        except Exception:
-            pass
+            import cairo
+
+            gdk_win.input_shape_combine_region(cairo.Region(), 0, 0)
+        except Exception as exc:
+            _eprint("Overlay click-through unavailable:", exc)
 
     win.connect("realize", lambda *_: _enable_click_through())
 
