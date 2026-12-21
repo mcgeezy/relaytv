@@ -381,6 +381,33 @@ def normalize_media_lang_list(value: object, *, allow_off: bool = False) -> str:
     return ",".join(tags)
 
 
+def warn_subtitle_no_means_norwegian(settings: Mapping[str, object]) -> list[str]:
+    """Warn at startup about subtitle preferences set to exactly ``no``.
+
+    Up to v0.13 ``no`` turned subtitles off; it is now the ISO-639-1 tag for
+    Norwegian. A stored ``no`` may mean either, so it is reported, not migrated.
+    Returns the affected setting names.
+    """
+    snapshot = runtime_config.snapshot()
+    affected: list[str] = []
+    for key, env_name in (
+        ("sub_lang", "RELAYTV_SUB_LANG"),
+        ("jellyfin_sub_lang", "RELAYTV_JELLYFIN_SUB_LANG"),
+    ):
+        value = settings.get(key) or snapshot.raw(env_name)
+        if normalize_media_lang_list(value, allow_off=True) != "no":
+            continue
+        affected.append(key)
+        logger.warning(
+            "subtitle_language_no_means_norwegian setting=%s env=%s: 'no' now selects "
+            "Norwegian subtitles; use 'off' to disable subtitles, or 'nor' to keep "
+            "Norwegian without this warning",
+            key,
+            env_name,
+        )
+    return affected
+
+
 def parse_media_lang_priority(
     value: object, *, allow_off: bool = False
 ) -> tuple[list[str], bool]:

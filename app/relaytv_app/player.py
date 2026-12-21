@@ -1073,7 +1073,8 @@ def _start_qt_shell(
     if audio_dev:
         args.append(f"--audio-device={audio_dev}")
     if sub_lang:
-        sub_off = sub_lang.lower() in {"off", "none", "disabled", "no", "false", "0"}
+        # Already normalized: "no" here is Norwegian, never an off spelling.
+        sub_off = sub_lang == "off"
         if not sub_off:
             formatted_sub = _format_mpv_lang_list(sub_lang)
             if formatted_sub:
@@ -3602,6 +3603,55 @@ def _sync_mpv_language_preferences(
                 mpv_set(prop, value)
             except Exception:
                 pass
+
+
+def apply_live_subtitle_preference(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+    previous_settings: dict[str, Any] | None = None,
+) -> tuple[str, bool]:
+    """Apply a changed subtitle preference to live mpv and record it for the next load.
+
+    The loader only re-enables subtitles when ``_LAST_MPV_SUB_FORCED_OFF`` says mpv
+    was left at ``sid=no``, so every live change has to go through here rather than
+    setting the properties directly. ``previous_settings`` covers an "off" that
+    reached mpv without that bookkeeping (the Jellyfin track picker).
+
+    Returns ``(effective_sub_lang, restored)``, where ``restored`` means this change
+    left "off" and track selection was handed back to mpv. Raises if mpv rejects a
+    property; the forced-off flag then stays set so the next load retries the reset.
+    """
+    global _LAST_MPV_SUB_FORCED_OFF
+    from . import mpv_options
+
+    sub_lang = _effective_sub_lang(settings, provider=provider)
+    sub_off = sub_lang == "off"
+    was_off = _LAST_MPV_SUB_FORCED_OFF or (
+        isinstance(previous_settings, dict)
+        and _effective_sub_lang(previous_settings, provider=provider) == "off"
+    )
+    updates, next_sub_off = mpv_options.compute_load_stream_property_updates(
+        {
+            "sub_off": sub_off,
+            "sub_lang": "" if sub_off else _format_mpv_lang_list(sub_lang),
+        },
+        sub_forced_off=was_off,
+    )
+    restored = was_off and not sub_off
+    if restored:
+        # Turning a Jellyfin subtitle track off also hides subtitles.
+        updates.append(("sub-visibility", True))
+
+    _LAST_MPV_SUB_FORCED_OFF = was_off or sub_off
+    for prop, value in updates:
+        mpv_set(prop, value)
+    if sub_lang:
+        _ACTIVE_LANG_OVERRIDES["sub_lang"] = sub_lang
+    else:
+        _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
+    _LAST_MPV_SUB_FORCED_OFF = next_sub_off
+    return sub_lang, restored
 
 
 def _apply_startup_mpv_runtime_settings(
