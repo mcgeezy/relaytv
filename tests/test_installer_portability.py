@@ -603,6 +603,20 @@ def test_host_installer_preserves_documented_operator_settings_across_reruns(
     assert env_text.count("MPV_AUDIO_DEVICE=") == 1
 
 
+def _write_failing_sudo_stub(bin_dir: Path, log_path: Path | None = None) -> Path:
+    """Install a failing `sudo` shim so tests never escape to real host sudo."""
+    fake_sudo = bin_dir / "sudo"
+    if log_path is not None:
+        fake_sudo.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(log_path))}\nexit 1\n',
+            encoding="utf-8",
+        )
+    else:
+        fake_sudo.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
+    return fake_sudo
+
+
 def test_non_tty_detached_sessions_do_not_crash_on_dev_tty(tmp_path: Path) -> None:
     if shutil.which("setsid") is None:
         pytest.skip("setsid is unavailable")
@@ -610,9 +624,16 @@ def test_non_tty_detached_sessions_do_not_crash_on_dev_tty(tmp_path: Path) -> No
     # 1. Root bootstrap without --dir/--yes in a session with no controlling TTY.
     boot_dir = tmp_path / "boot-cwd"
     boot_dir.mkdir()
+    boot_bin = tmp_path / "boot-bin"
+    boot_bin.mkdir()
+    _write_failing_sudo_stub(boot_bin)
+    boot_env = os.environ.copy()
+    boot_env["PATH"] = f"{boot_bin}:{boot_env.get('PATH', '')}"
+    boot_env["RELAYTV_BOOTSTRAP_DISCOVER_DOCKER"] = "0"
     boot = subprocess.run(
         ["setsid", "/bin/bash", str(ROOT_DIR / "install.sh")],
         cwd=boot_dir,
+        env=boot_env,
         stdin=subprocess.DEVNULL,
         check=False,
         capture_output=True,
@@ -854,8 +875,13 @@ def test_feature_branch_checkout_defaults_image_ref_to_latest(tmp_path: Path) ->
 def test_bootstrap_refuses_implicit_home_install_with_yes(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
     fake_home.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_failing_sudo_stub(fake_bin)
     env = os.environ.copy()
     env["HOME"] = str(fake_home)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["RELAYTV_BOOTSTRAP_DISCOVER_DOCKER"] = "0"
     env.pop("RELAYTV_INSTALL_DIR", None)
 
     result = subprocess.run(
@@ -968,6 +994,7 @@ def test_bootstrap_distinguishes_saved_cec_from_explicit_choice(
         command = fake_bin / name
         command.write_text(content)
         command.chmod(0o755)
+    _write_failing_sudo_stub(fake_bin)
     env = {k: v for k, v in os.environ.items() if not k.startswith("RELAYTV_")}
     env.update(
         PATH=f"{fake_bin}:{env.get('PATH', '')}",
@@ -1150,6 +1177,7 @@ def test_bootstrap_branch_main_unpins_saved_tag_and_empty_cec_env_preserves_save
         command = fake_bin / name
         command.write_text(content, encoding="utf-8")
         command.chmod(0o755)
+    _write_failing_sudo_stub(fake_bin)
     env = {k: v for k, v in os.environ.items() if not k.startswith("RELAYTV_")}
     env.update(
         PATH=f"{fake_bin}:{env.get('PATH', '')}",
@@ -1455,6 +1483,7 @@ def _write_stateful_fake_docker_and_curl(
         encoding="utf-8",
     )
     fake_curl.chmod(0o755)
+    _write_failing_sudo_stub(fake_bin, state_dir / "sudo_calls.log")
 
 
 def _populate_remote_bundle(remote_dir: Path, compose_comment: str = "# v1 release") -> None:
@@ -1702,6 +1731,8 @@ def test_bootstrap_discovers_existing_install_from_outside_dir_and_supports_upda
     assert list(fake_home.iterdir()) == []
 
     # 2. --update --yes falls back to ~/relaytv when Docker container label is absent.
+    sudo_stub = fake_bin / "sudo"
+    assert sudo_stub.is_file() and os.access(sudo_stub, os.X_OK)
     (state_dir / "container_image_id").unlink()
     home_install = fake_home / "relaytv"
     (home_install / "scripts").mkdir(parents=True)
@@ -1723,6 +1754,9 @@ def test_bootstrap_discovers_existing_install_from_outside_dir_and_supports_upda
         "# discovered v2\n"
     )
     assert list(elsewhere.iterdir()) == []
+    if os.geteuid() != 0:
+        sudo_calls = (state_dir / "sudo_calls.log").read_text(encoding="utf-8")
+        assert "-n docker inspect relaytv" in sudo_calls
 
     # 3. Saved ~/relaytv/install.sh invoked directly from elsewhere targets its own directory.
     _populate_remote_bundle(remote_dir, "# local-self-update v3")
@@ -2434,6 +2468,7 @@ def test_bootstrap_review_regressions(tmp_path: Path) -> None:
     branch_bin = tmp_path / "branch-bin"
     branch_bin.mkdir()
     shutil.copy2(fake_bin / "docker", branch_bin / "docker")
+    _write_failing_sudo_stub(branch_bin)
     for tool in ("loginctl", "systemctl"):
         (branch_bin / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (branch_bin / tool).chmod(0o755)
@@ -2507,6 +2542,7 @@ def test_bootstrap_review_regressions(tmp_path: Path) -> None:
     trunc_bin = tmp_path / "trunc-bin"
     trunc_bin.mkdir()
     shutil.copy2(fake_bin / "docker", trunc_bin / "docker")
+    _write_failing_sudo_stub(trunc_bin)
     full_install_lines = (ROOT_DIR / "install.sh").read_text(encoding="utf-8").splitlines()
     truncated_payload = "\n".join(full_install_lines[:60]) + "\nif [\n"
     assert "--update" in truncated_payload
@@ -2602,6 +2638,73 @@ def test_bootstrap_review_regressions(tmp_path: Path) -> None:
     )
     assert ib_res.returncode != 0
     assert "source-build compose file" in ib_res.stderr
+
+
+def test_detect_render_gid_ignores_root_gid_zero_and_falls_back(tmp_path: Path) -> None:
+    dri_dir = tmp_path / "dri"
+    dri_dir.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+
+    detect_fn = _extract_fn(ROOT_DIR / "scripts" / "install.sh", "detect_render_gid").replace(
+        "/dev/dri/renderD128 /dev/dri/renderD*",
+        f"{shlex.quote(str(dri_dir / 'renderD128'))} {shlex.quote(str(dri_dir))}/renderD*",
+    )
+
+    def _run_detect(stat_map: dict[str, str], getent_gid: str | None) -> str:
+        cases = "\n".join(
+            f'  {shlex.quote(path)}) printf "%s\\n" {shlex.quote(gid)} ;;'
+            for path, gid in stat_map.items()
+        )
+        stat_shim = fake_bin / "stat"
+        stat_shim.write_text(
+            "#!/bin/sh\n"
+            'target="${3:-}"\n'
+            'case "$target" in\n'
+            f"{cases}\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        stat_shim.chmod(0o755)
+        getent_shim = fake_bin / "getent"
+        if getent_gid is not None:
+            getent_shim.write_text(
+                f"#!/bin/sh\nprintf 'render:x:%s:\\n' {shlex.quote(getent_gid)}\n",
+                encoding="utf-8",
+            )
+            getent_shim.chmod(0o755)
+        elif getent_shim.exists():
+            getent_shim.unlink()
+        env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
+        res = subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\n{detect_fn}\ndetect_render_gid"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        return res.stdout
+
+    node128 = dri_dir / "renderD128"
+    node129 = dri_dir / "renderD129"
+    node128.touch()
+
+    # 1. renderD128 owned by root (GID 0) is skipped; falls back to getent render group.
+    assert _run_detect({str(node128): "0"}, "105") == "105"
+
+    # 2. Both render node and getent render group returning GID 0 fall back to 992.
+    assert _run_detect({str(node128): "0"}, "0") == "992"
+
+    # 3. Skips root-owned renderD128 and selects subsequent non-root render node.
+    node129.touch()
+    assert _run_detect({str(node128): "0", str(node129): "107"}, "105") == "107"
+
+    # 4. When no render nodes exist, getent GID 0 is ignored and falls back to 992.
+    node128.unlink()
+    node129.unlink()
+    assert _run_detect({}, "0") == "992"
 
 
 def _extract_fn(script_path: Path, func_name: str) -> str:
