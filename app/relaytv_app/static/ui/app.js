@@ -4634,10 +4634,18 @@ async function loadSettingsUi(){
   }
 
   const seq = ++__settingsLoadSeq;
+  // Save stays disabled until the form has been filled from a real snapshot.
+  const hasSnapshot = typeof __settingsBaseline !== 'undefined' && !!__settingsBaseline;
+  const loadSaveBtn = document.getElementById('settingsSaveBtn');
+  const loadApplyBtn = document.getElementById('settingsApplyStayBtn');
+  if (!hasSnapshot) {
+    if (loadSaveBtn) loadSaveBtn.disabled = true;
+    if (loadApplyBtn) loadApplyBtn.disabled = true;
+  }
   const safeWrap = (fn) => Promise.resolve().then(fn).catch(() => null);
   const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes, capsRes, iptvSourcesRes] = await Promise.all([
     safeWrap(() => fetch('/devices')),
-    fetch('/settings'),
+    fetch('/settings').catch(() => null),
     safeWrap(() => fetch('/tv/status')),
     safeWrap(() => fetch('/integrations/jellyfin/status')),
     safeWrap(() => fetch('/integrations/plex/status')),
@@ -4649,7 +4657,19 @@ async function loadSettingsUi(){
   if (typeof _refreshBrowseServersSettings === 'function') _refreshBrowseServersSettings();
   if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   const dev = (devRes && devRes.ok) ? await devRes.json().catch(() => ({})) : {};
-  const cur = await setRes.json();
+  // An error body is not a settings snapshot: rendering it would show blank
+  // defaults that a later Save would write over the real configuration.
+  const cur = (setRes && setRes.ok) ? await setRes.json().catch(() => null) : null;
+  const errorBanner = document.getElementById('settingsErrorBanner');
+  if (!cur || typeof cur !== 'object') {
+    if (seq !== __settingsLoadSeq) return;
+    if (typeof _showSettingsError === 'function') {
+      const reason = (setRes && setRes.status) ? `HTTP ${setRes.status}` : _tt('common.unavailable', null, 'Unavailable');
+      _showSettingsError(_tt('settings.load_failed', {error: reason}, `Could not load settings (${reason}). Close and reopen Settings to retry.`));
+      if (errorBanner) errorBanner.__loadError = true;
+    }
+    return;
+  }
   try {
     if (typeof window !== 'undefined' && window && window.RelayTvApi && typeof window.RelayTvApi.setBootSettings === 'function') {
       window.RelayTvApi.setBootSettings(cur);
@@ -4667,7 +4687,14 @@ async function loadSettingsUi(){
   const seerrUsers = (seerrUsersRes && seerrUsersRes.ok) ? await seerrUsersRes.json().catch(() => null) : null;
   const runtimeCaps = (capsRes && capsRes.ok) ? await capsRes.json().catch(() => null) : null;
   const iptvSourcesBody = (iptvSourcesRes && iptvSourcesRes.ok) ? await iptvSourcesRes.json().catch(() => null) : null;
-  if (seq !== __settingsLoadSeq || (!preserveDirty && __settingsDirty)) return;
+  if (seq !== __settingsLoadSeq) return;
+  if (loadSaveBtn) loadSaveBtn.disabled = false;
+  if (loadApplyBtn) loadApplyBtn.disabled = false;
+  if (errorBanner && errorBanner.__loadError) {
+    errorBanner.__loadError = false;
+    if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
+  }
+  if (!preserveDirty && __settingsDirty) return;
 
   const deviceName = document.getElementById('setDeviceName');
   const audioDev = document.getElementById('setAudioDev');

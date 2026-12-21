@@ -192,18 +192,20 @@ function closeJellyfinShell(opts){
     try { history.back(); } catch (_e) {}
     return;
   }
+  _jfAbortBrowseRequest();
   _jfSetShellVisible(false);
   _jfCloseDetailPanel({fromNav:true});
   if (!fromNav && force && wasVisible && __uiNavDepth > 0) {
     const layersToPop = Math.min(__uiNavDepth, wasDetailOpen ? 2 : 1);
+    __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
+    const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
+    if (hasForcePopCounter) __uiNavPendingForcePops += 1;
     try {
-      if (layersToPop > 1 && typeof history.go === 'function') {
-        __uiNavDepth = Math.max(0, __uiNavDepth - (layersToPop - 1));
-        history.go(-layersToPop);
-      } else if (layersToPop >= 1) {
-        history.back();
-      }
-    } catch (_e) {}
+      if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
+      else history.back();
+    } catch (_e) {
+      if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
+    }
   }
   const target =
     (__jfLastFocus && typeof __jfLastFocus.focus === 'function') ? __jfLastFocus :
@@ -1230,6 +1232,8 @@ function _jfAbortBrowseRequest(){
   }
   _jfCancelCatalogPagination();
   __jfBrowseRequestId += 1;
+  // The superseded series-detail load can no longer clear its own busy flag.
+  __jfBusy = false;
 }
 
 function _jfBeginBrowseRequest(){

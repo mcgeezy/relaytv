@@ -338,7 +338,7 @@
             if (typeof event.stopPropagation === 'function') event.stopPropagation();
             if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
             settle('');
-          } else if (event.key === 'Enter') {
+          } else if (event.key === 'Enter' && event.target === input) {
             if (typeof event.preventDefault === 'function') event.preventDefault();
             if (typeof event.stopPropagation === 'function') event.stopPropagation();
             if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();

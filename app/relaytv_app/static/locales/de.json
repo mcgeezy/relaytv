@@ -950,6 +950,7 @@
   "settings.link_an_account_to_load": "Konto verknüpfen, um Server zu laden",
   "settings.link_on_plex_s_site": "Auf der Plex-Website verknüpfen. RelayTV fragt niemals nach deinem Plex-Passwort und speichert es nicht.",
   "settings.link_plex_account": "Plex-Konto verknüpfen",
+  "settings.load_failed": "Einstellungen konnten nicht geladen werden ({error}). Schließe die Einstellungen und öffne sie erneut.",
   "settings.local_connections_are_preferred_relay": "Lokale Verbindungen werden bevorzugt. Relay-Verbindungen sind ausgeschlossen.",
   "settings.looking_up_city": "Stadt wird gesucht…",
   "settings.manage_iptv_playlists": "IPTV-Wiedergabelisten verwalten →",

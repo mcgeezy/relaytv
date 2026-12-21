@@ -37,6 +37,7 @@
     let _overlayRealtimeRetryTimer = 0;
     let _overlayRealtimeFailures = 0;
     let _overlayLastEventTs = Date.now();
+    let _overlayTransportBornTs = 0;
     let _overlayReportedState = '';
     const _overlayRealtimePolicy = RelayTVRealtime.createPolicy({
       fallbackCapabilities:{
@@ -543,6 +544,7 @@
       try{ es = new EventSource(path); }catch(_e){ scheduleOverlayRealtimeRetry(); return; }
       const active = {kind:'sse', handle:es, generation};
       _overlayRealtimeTransport = active;
+      _overlayTransportBornTs = Date.now();
       es.onmessage = (ev)=>{
         if(_overlayRealtimeTransport !== active || generation !== _overlayRealtimeGeneration) return;
         try{ dispatchOverlayRealtime(JSON.parse(ev.data || '{}'), 'sse'); }catch(_e){}
@@ -570,6 +572,7 @@
         websocketAttempt:_overlayRealtimePolicy.createWebSocketAttempt(capabilities),
       };
       _overlayRealtimeTransport = active;
+      _overlayTransportBornTs = Date.now();
       socket.onmessage = (ev)=>{
         if(_overlayRealtimeTransport !== active || generation !== _overlayRealtimeGeneration) return;
         let envelope = null;
@@ -620,6 +623,8 @@
       const active = _overlayRealtimeTransport;
       if(!active) return;
       if((Date.now() - _overlayLastEventTs) < 15000) return;
+      // A fresh connection has not had a chance to deliver an event yet.
+      if((Date.now() - _overlayTransportBornTs) < 15000) return;
       reportOverlayState('stale', 'stream_stale', active.kind, 'stream_stale', true);
       retireOverlayRealtime(active, 'stream_stale', 'stale');
     }, 10000);

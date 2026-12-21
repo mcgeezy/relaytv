@@ -977,6 +977,7 @@
   "settings.link_an_account_to_load": "קשרו חשבון כדי לטעון שרתים",
   "settings.link_on_plex_s_site": "הקישור מתבצע באתר של Plex. RelayTV לעולם אינה מבקשת או שומרת את סיסמת ה-Plex שלכם.",
   "settings.link_plex_account": "קישור חשבון Plex",
+  "settings.load_failed": "לא ניתן לטעון את ההגדרות ({error}). סגרו ופתחו שוב את ההגדרות כדי לנסות שוב.",
   "settings.local_connections_are_preferred_relay": "חיבורים מקומיים מועדפים. חיבורי ממסר (Relay) אינם נכללים.",
   "settings.looking_up_city": "מחפש עיר…",
   "settings.manage_iptv_playlists": "ניהול רשימות IPTV ←",
