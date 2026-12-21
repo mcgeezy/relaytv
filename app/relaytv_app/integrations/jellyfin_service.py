@@ -4221,7 +4221,9 @@ def stopped_snapshot(
     return stopped_snapshot_from_now(now, position_sec, duration_sec)
 
 
-def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> None:
+def emit_stopped_payload(
+    payload: dict | None, *, now: dict | None = None, playback_intent: int | None = None
+) -> None:
     global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
     if not isinstance(payload, dict) or not payload:
         return
@@ -4243,7 +4245,11 @@ def emit_stopped_payload(payload: dict | None, *, now: dict | None = None) -> No
             _extract_play_session_id_from_url(str((now_snapshot or {}).get("url") or "")),
         ]
     )
-    stopped_intent = _current_playback_intent_safe()
+    # The intent lock is not reentrant: a caller reporting from inside an owned
+    # playback effect already holds it and must say which intent it owns.
+    stopped_intent = (
+        _current_playback_intent_safe() if playback_intent is None else playback_intent
+    )
     with _OUTBOUND_REPORT_STATE_LOCK:
         _OUTBOUND_REPORT_SEQ += 1
         seq = _OUTBOUND_REPORT_SEQ
@@ -5374,6 +5380,10 @@ def handle_command(
                     play_target["jellyfin_audio_stream_index"] = audio_stream_index
                 if subtitle_stream_index is not None:
                     play_target["jellyfin_subtitle_stream_index"] = subtitle_stream_index
+            # Claimed here rather than read back afterwards: a Stop landing
+            # between play_now returning and a read would hand us its own
+            # generation, and everything below would then overwrite it.
+            play_intent = player.claim_playback_intent()
             now = playback_service.play_now(
                 play_target,
                 use_resolver=bool(req.use_ytdlp),
@@ -5381,7 +5391,9 @@ def handle_command(
                 clear_queue=clear_queue_for_play,
                 mode="jellyfin_play",
                 start_pos=start_sec,
+                playback_intent=play_intent,
             )
+            superseded = False
             # Preserve Jellyfin identifiers for progress/session reporting.
             if isinstance(now, dict):
                 now = dict(now)
@@ -5410,24 +5422,29 @@ def handle_command(
                     )
                     if play_session_id:
                         now["jellyfin_play_session_id"] = play_session_id
-                    try:
-                        detail = _get_item_detail_for_source(
-                            item_id,
-                            media_source_id=media_source_id,
-                            user_id_override=command_user_id,
-                        )
-                    except Exception:
-                        detail = {}
+                    # Reuse the detail fetched before playback. Going back to
+                    # the server here would hold a stale ``now`` for seconds;
+                    # when there is no detail to reuse, the startup-track
+                    # worker fills it in under this same intent.
                     now = enrich_now_stream_metadata(
                         now,
-                        detail=detail if isinstance(detail, dict) else {},
+                        detail=_project_detail_media_source(resolved_detail, media_source_id),
                         audio_stream_index=audio_stream_index,
                         subtitle_stream_index=subtitle_stream_index,
                     )
-                playback_service.update_now_playing(now)
+                published_now = now
+                superseded = not player.apply_playback_intent(
+                    play_intent, lambda: playback_service.update_now_playing(published_now)
+                )
+            else:
+                superseded = not player.playback_intent_current(play_intent)
             # Playlist-style play command support: enqueue remaining ItemIds.
             cancelled_remaining = False
-            if item_ids and len(item_ids) > 1:
+            if superseded:
+                # The rest of the list belonged to a play that no longer owns
+                # the TV; it must not trail behind a Stop or someone else's cast.
+                cancelled_remaining = bool(item_ids and len(item_ids) > 1)
+            elif item_ids and len(item_ids) > 1:
                 extra_items = (
                     playlist_items[1:]
                     if len(playlist_items) > 1
@@ -5452,10 +5469,19 @@ def handle_command(
                     elif queued and not still_owned():
                         cancelled_remaining = True
                         queued = []
-                    if queued:
+                    queue_snapshot: list[dict] = []
+
+                    def _commit_remaining() -> None:
                         with playback_service.queue_commit():
                             state.QUEUE.extend(queued)
-                            queue_snapshot = list(state.QUEUE)
+                            queue_snapshot.extend(state.QUEUE)
+
+                    if queued and not player.apply_playback_intent(
+                        play_intent, _commit_remaining
+                    ):
+                        cancelled_remaining = True
+                        queued = []
+                    if queued:
                         try:
                             state.persist_queue()
                         except Exception:
@@ -5473,9 +5499,27 @@ def handle_command(
                 except playback_service.QueueImportCancelled:
                     cancelled_remaining = True
                     queued = []
-            if isinstance(stopped_payload, dict) and stopped_payload:
-                emit_stopped_payload(stopped_payload, now=replaced_now)
-            emit_playback_start_hint()
+
+            def _announce_playback() -> None:
+                if isinstance(stopped_payload, dict) and stopped_payload:
+                    emit_stopped_payload(
+                        stopped_payload, now=replaced_now, playback_intent=play_intent
+                    )
+                emit_playback_start_hint()
+
+            # Both reports advance the shared outbound sequence, so a retired
+            # play announcing itself would silence the start or stopped report
+            # of whatever replaced it.
+            if superseded or not player.apply_playback_intent(play_intent, _announce_playback):
+                logger.info("jellyfin_play_superseded item_id=%s", item_id)
+                current = state.NOW_PLAYING
+                return {
+                    "ok": True,
+                    "action": "play",
+                    "now_playing": current if isinstance(current, dict) else None,
+                    "superseded": True,
+                    **({"cancelled": True, "queued_count": 0} if cancelled_remaining else {}),
+                }
             ui["jellyfin_event"](
                 "play", refresh_active_tab=True, refresh_status=True, reason=play_mode or "play"
             )

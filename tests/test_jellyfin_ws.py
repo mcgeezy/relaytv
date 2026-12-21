@@ -210,7 +210,7 @@ def test_backoff_survives_a_very_long_outage() -> None:
         assert jellyfin_ws.backoff_sec(failures) == 60.0
 
 
-def test_a_slow_command_does_not_stall_keepalives() -> None:
+def test_a_slow_command_does_not_stall_keepalives(monkeypatch) -> None:
     """Starting mpv takes seconds; the reader must not wait for it.
 
     If commands ran inline, this ForceKeepAlive would go unanswered for the
@@ -226,6 +226,7 @@ def test_a_slow_command_does_not_stall_keepalives() -> None:
 
     jellyfin_receiver.register_command_sink(_slow_sink)
     session = _session()
+    monkeypatch.setattr(jellyfin_ws, "_CURRENT", session)
     try:
         worker = threading.Thread(target=jellyfin_ws._command_worker, args=(session,), daemon=True)
         worker.start()
@@ -245,10 +246,11 @@ def test_a_slow_command_does_not_stall_keepalives() -> None:
         jellyfin_receiver.register_command_sink(None)
 
 
-def test_command_backlog_is_bounded() -> None:
+def test_command_backlog_is_bounded(monkeypatch) -> None:
     """A burst while playback is starting is dropped, not replayed later."""
     session = jellyfin_ws._Session(("u", "d", "f"))
     session.commands = jellyfin_ws.queue.Queue(maxsize=2)
+    monkeypatch.setattr(jellyfin_ws, "_CURRENT", session)
     for _ in range(5):
         jellyfin_ws._submit(session, "play", {})
     assert jellyfin_ws.status()["commands_dropped"] == 3
@@ -582,7 +584,9 @@ def test_identity_change_restarts_the_socket(monkeypatch) -> None:
     # Pretend that session is now live.
     live = jellyfin_ws._Session(identity["value"])
     live.reader = threading.Thread(target=lambda: time.sleep(2.0), daemon=True)
+    live.worker = threading.Thread(target=lambda: time.sleep(2.0), daemon=True)
     live.reader.start()
+    live.worker.start()
     jellyfin_ws._CURRENT = live
     try:
         jellyfin_ws.ensure_running()
@@ -1308,7 +1312,7 @@ def test_shared_metadata_uses_the_controlling_user_context(monkeypatch) -> None:
         def __exit__(self, *_args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return json.dumps({"Id": "movie-id", "Name": "Visible Movie", "Type": "Movie"}).encode()
 
     def _open(req, timeout=5):
@@ -1388,7 +1392,7 @@ def test_authentication_cannot_publish_after_its_snapshot_is_disconnected(monkey
         def __exit__(self, *_args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return json.dumps(
                 {
                     "AccessToken": "old-token",

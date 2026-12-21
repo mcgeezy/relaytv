@@ -223,7 +223,7 @@ def test_get_item_metadata_never_falls_back_to_primary_token_for_cross_origin_ov
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return b'{"Name": "Public Foreign Item"}'
 
     def _fake_urlopen(req, timeout=5.0):
@@ -1224,7 +1224,7 @@ def test_jellyfin_duration_sec_audio_switch_redaction_transcode_nocache_and_ws_b
         def __exit__(self, *args):
             return False
 
-        def read(self):
+        def read(self, _limit: int = -1):
             return self._raw
 
     def _fake_pb_urlopen(req, timeout=5.0):
