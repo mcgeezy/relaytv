@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 from functools import wraps
+import math
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
+from starlette.background import BackgroundTask
 
 from ..debug import get_logger
 from ..integrations import browse_service, jellyfin_receiver
@@ -54,10 +56,21 @@ class BrowseProbeReq(BaseModel):
 class BrowseItemActionReq(BaseModel):
     item_id: str
     command: str = "play_now"
-    resume_pos: float | None = None
+    resume_pos: float | None = Field(default=None, allow_inf_nan=False)
     version_id: str = ""
     audio_id: str = ""
     subtitle_id: str = ""
+
+    @field_validator("resume_pos", mode="before")
+    @classmethod
+    def _validate_finite_resume_pos(cls, v: object) -> object:
+        if isinstance(v, float) and not math.isfinite(v):
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+        if isinstance(v, str) and v.strip().lower() in {
+            "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
+        }:
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+        return v
 
 
 @router.get("/browse/status")
@@ -303,9 +316,11 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 
 
 def _require_loopback_client(request: Request) -> None:
-    client = request.client
+    client = getattr(request, "client", None)
     host = str(client.host if client is not None else "").strip().lower()
-    if host in _LOOPBACK_HOSTS or host == "testclient":
+    if host in _LOOPBACK_HOSTS:
+        return
+    if host == "testclient" and getattr(getattr(request.app, "state", None), "testing", False):
         return
     raise HTTPException(status_code=403, detail="Stream proxy is local-only")
 
@@ -329,11 +344,16 @@ def browse_stream(
         )
     except PlexError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
-    headers = dict(stream.headers)
-    headers["Cache-Control"] = "private, no-store"
-    headers["X-Content-Type-Options"] = "nosniff"
-    return StreamingResponse(
-        stream.iter_bytes(),
-        status_code=stream.status_code,
-        headers=headers,
-    )
+    try:
+        headers = dict(stream.headers)
+        headers["Cache-Control"] = "private, no-store"
+        headers["X-Content-Type-Options"] = "nosniff"
+        return StreamingResponse(
+            stream.iter_bytes(),
+            status_code=stream.status_code,
+            headers=headers,
+            background=BackgroundTask(stream.close),
+        )
+    except Exception:
+        stream.close()
+        raise

@@ -476,7 +476,7 @@ async def ingest_media_play(
                 fallback_reason = str(reason or "").strip() or "fallback_full_upload"
                 session = upload_store.mark_session_fallback(session, fallback_reason)
                 await run_in_threadpool(upload_store.write_session, upload_id, session)
-                _progressive_fallback_toast()
+                await run_in_threadpool(_progressive_fallback_toast)
                 fallback_toast_sent = True
 
         # Final durable sync: the file is complete and playback may still
@@ -496,7 +496,7 @@ async def ingest_media_play(
         item = await run_in_threadpool(upload_store.build_item, meta, absolute_url=media_url)
         if not progressive_started:
             if session.get("fallback_to_full_upload") is True and not fallback_toast_sent:
-                _progressive_fallback_toast()
+                await run_in_threadpool(_progressive_fallback_toast)
                 fallback_toast_sent = True
             item["_local_stream_path"] = final_path
             now_playing = await _play_uploaded_item(item, mode="ingest_media_play")
@@ -513,7 +513,9 @@ async def ingest_media_play(
             "media_path": upload_store.upload_public_path(upload_id, public_name),
             "url": media_url,
             "item": final_item,
-            "now_playing": now_playing,
+            "now_playing": public_media.public_media_item(
+                upload_store.annotate_item(now_playing)
+            ),
             "playback_mode": playback_mode,
             "fallback_reason": fallback_reason,
             "cleanup": cleanup_result,

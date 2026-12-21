@@ -8,6 +8,7 @@ import secrets
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
+from starlette.background import BackgroundTask
 
 from ..integrations import plex_auth, plex_service
 from ..integrations.plex_client import PlexError
@@ -56,7 +57,9 @@ _LOOPBACK_STREAM_HOSTS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 def _require_loopback_client(request: Request) -> None:
     client = getattr(request, "client", None)
     host = str(getattr(client, "host", "") or "").strip().lower()
-    if host in _LOOPBACK_STREAM_HOSTS or host == "testclient":
+    if host in _LOOPBACK_STREAM_HOSTS:
+        return
+    if host == "testclient" and getattr(getattr(request.app, "state", None), "testing", False):
         return
     raise HTTPException(status_code=403, detail="Stream proxy is local-only")
 
@@ -278,14 +281,19 @@ def plex_stream(stream_id: str, request: Request):
         )
     except PlexError as exc:
         raise _http_error(exc) from None
-    headers = dict(stream.headers)
-    headers["Cache-Control"] = "private, no-store"
-    headers["X-Content-Type-Options"] = "nosniff"
-    return StreamingResponse(
-        stream.iter_bytes(),
-        status_code=stream.status_code,
-        headers=headers,
-    )
+    try:
+        headers = dict(stream.headers)
+        headers["Cache-Control"] = "private, no-store"
+        headers["X-Content-Type-Options"] = "nosniff"
+        return StreamingResponse(
+            stream.iter_bytes(),
+            status_code=stream.status_code,
+            headers=headers,
+            background=BackgroundTask(stream.close),
+        )
+    except Exception:
+        stream.close()
+        raise
 
 
 @router.post("/plex/items/action")

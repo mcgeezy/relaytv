@@ -754,15 +754,25 @@ def test_prose_and_angle_wrapped_rtsp_urls_never_leak_credentials_across_routes(
     class _NoopThread:
         def __init__(self, target=None, daemon=True, **_kw):
             self._target = target
+            self.daemon = daemon
 
         def start(self):
             return None
 
+        def cancel(self):
+            return None
+
+    class _NoopTimer(_NoopThread):
+        def __init__(self, interval, function, *_args, **_kw):
+            super().__init__(target=function)
+            self.interval = interval
+
     monkeypatch.setattr(
         playback_routes,
         "_threading_module",
-        lambda: type("_T", (), {"Thread": _NoopThread})(),
+        lambda: type("_T", (), {"Thread": _NoopThread, "Timer": _NoopTimer})(),
     )
+    playback_routes.cancel_scheduled_play_at_timers()
 
     client = TestClient(create_app(testing=True))
     prose_url = "Front door: rtsp://admin:supersecret@192.168.1.50:554/front_door?password=qsec"
@@ -790,11 +800,17 @@ def test_prose_and_angle_wrapped_rtsp_urls_never_leak_credentials_across_routes(
     assert "supersecret" not in r_enq.text
     assert "qsec" not in r_enq.text
 
-    r_play_at = client.post("/play_at", json={"url": angle_url, "start_at": 9999999999.0})
-    assert r_play_at.status_code == 200
-    assert r_play_at.json()["url"] == "rtsps://nvr.lan:7441/porch"
-    assert "supersecret" not in r_play_at.text
-    assert "qsec" not in r_play_at.text
+    try:
+        r_play_at = client.post(
+            "/play_at",
+            json={"url": angle_url, "start_at": playback_routes.time.time() + 3600.0},
+        )
+        assert r_play_at.status_code == 200
+        assert r_play_at.json()["url"] == "rtsps://nvr.lan:7441/porch"
+        assert "supersecret" not in r_play_at.text
+        assert "qsec" not in r_play_at.text
+    finally:
+        playback_routes.cancel_scheduled_play_at_timers()
 
     # Also test fallback toast sanitization when item has no title and raw prose/URL fallback.
     label, _thumb = app_routes._queue_toast_payload({"url": prose_url}, prose_url)

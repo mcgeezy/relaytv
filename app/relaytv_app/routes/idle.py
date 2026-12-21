@@ -7,6 +7,7 @@ import datetime
 import json as _json
 import os
 import re
+import threading
 import time
 import urllib.request
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -27,6 +28,13 @@ from ._shared import (
 from .assets import _resolve_static_asset
 
 router = APIRouter()
+
+_WEATHER_CACHE_TTL_SEC = 300.0
+_WEATHER_MAX_RESPONSE_BYTES = 256 * 1024
+_WEATHER_CACHE_LOCK = threading.Lock()
+_WEATHER_FETCH_LOCK = threading.Lock()
+_WEATHER_CACHE: dict[str, tuple[float, object]] = {}
+_QR_MAX_URL_LENGTH = 512
 
 
 def _idle_weather_proxy_url(settings_payload: dict | None) -> str:
@@ -237,13 +245,31 @@ def get_idle_weather():
     if not (isinstance(weather_panel, dict) and weather_panel.get("enabled")):
         raise HTTPException(status_code=404, detail="weather panel disabled")
     proxy_url_fn = _routes_seam("_idle_weather_proxy_url", _idle_weather_proxy_url)
-    req = urllib.request.Request(proxy_url_fn(settings), headers={"User-Agent": "RelayTV/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            payload = _json.loads(response.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
-        logger.warning("idle_weather_proxy_failed error=%s", exc)
-        raise HTTPException(status_code=502, detail="weather fetch failed") from exc
+    proxy_url = proxy_url_fn(settings)
+    now_mono = time.monotonic()
+    with _WEATHER_CACHE_LOCK:
+        cached = _WEATHER_CACHE.get(proxy_url)
+        if cached is not None and (now_mono - cached[0]) < _WEATHER_CACHE_TTL_SEC:
+            return JSONResponse(cached[1])
+    with _WEATHER_FETCH_LOCK:
+        now_mono = time.monotonic()
+        with _WEATHER_CACHE_LOCK:
+            cached = _WEATHER_CACHE.get(proxy_url)
+            if cached is not None and (now_mono - cached[0]) < _WEATHER_CACHE_TTL_SEC:
+                return JSONResponse(cached[1])
+        req = urllib.request.Request(proxy_url, headers={"User-Agent": "RelayTV/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                raw = response.read(_WEATHER_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _WEATHER_MAX_RESPONSE_BYTES:
+                    raise ValueError("weather response exceeded maximum size")
+                payload = _json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            logger.warning("idle_weather_proxy_failed error=%s", exc)
+            raise HTTPException(status_code=502, detail="weather fetch failed") from exc
+        with _WEATHER_CACHE_LOCK:
+            _WEATHER_CACHE.clear()
+            _WEATHER_CACHE[proxy_url] = (time.monotonic(), payload)
     return JSONResponse(payload)
 
 
@@ -252,15 +278,27 @@ def qr_connect_svg(request: Request, u: str | None = None, logo: int = 1):
     target = str(u or "").strip()
     if not target:
         target = _routes_seam("_best_connect_url", _best_connect_url)(request)
-    # Normalize to a UI endpoint so scans always land on the remote UI.
+    if len(target) > _QR_MAX_URL_LENGTH:
+        raise HTTPException(status_code=400, detail="QR target URL is too long")
     try:
         parsed = urlsplit(target)
-        if not parsed.path or parsed.path == "/":
-            target = urlunsplit((parsed.scheme, parsed.netloc, "/ui", "", ""))
-    except Exception:
-        pass
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid QR target URL") from None
+    scheme = (parsed.scheme or "").strip().lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="QR target URL must use http or https")
+    # Normalize to a UI endpoint so scans always land on the remote UI.
+    if not parsed.path or parsed.path == "/":
+        target = urlunsplit((scheme, parsed.netloc, "/ui", "", ""))
     render_fn = _routes_seam("_render_connect_qr_svg", _render_connect_qr_svg)
-    svg = render_fn(target, include_logo=(int(logo) != 0))
+    try:
+        svg = render_fn(target, include_logo=(int(logo) != 0))
+    except Exception as exc:
+        if type(exc).__name__ == "DataOverflowError":
+            raise HTTPException(
+                status_code=400, detail="QR target URL exceeds QR capacity"
+            ) from None
+        raise
     return Response(
         svg,
         media_type="image/svg+xml",

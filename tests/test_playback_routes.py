@@ -70,31 +70,49 @@ def test_next_route_advances_queue_and_hides_internal_method(monkeypatch) -> Non
 
 
 def test_play_at_route_schedules_delayed_play(monkeypatch) -> None:
-    thread_calls: list[dict[str, object]] = []
+    timer_calls: list[dict[str, object]] = []
 
-    class FakeThread:
-        def __init__(self, *, target, args=(), daemon=None, **kwargs):
-            thread_calls.append(
-                {"target": target, "args": args, "daemon": daemon, "kwargs": kwargs}
+    class FakeTimer:
+        def __init__(self, interval, function, args=None, kwargs=None):
+            self.daemon = False
+            timer_calls.append(
+                {
+                    "interval": interval,
+                    "function": function,
+                    "args": args,
+                    "kwargs": kwargs,
+                    "timer": self,
+                }
             )
 
         def start(self):
-            thread_calls[-1]["started"] = True
+            timer_calls[-1]["started"] = True
+            timer_calls[-1]["daemon"] = self.daemon
 
-    monkeypatch.setattr(routes.threading, "Thread", FakeThread)
+        def cancel(self):
+            timer_calls[-1]["cancelled"] = True
 
-    client = TestClient(create_app(testing=True))
-    response = client.post(
-        "/play_at",
-        json={"url": "https://example.com/future.mp4", "start_at": routes.time.time() + 60.0},
-    )
+    from relaytv_app.routes import playback as playback_routes
 
-    assert response.status_code == 200
-    body = response.json()
-    assert body["ok"] is True
-    assert body["url"] == "https://example.com/future.mp4"
-    assert thread_calls[-1]["daemon"] is True
-    assert thread_calls[-1]["started"] is True
+    playback_routes.cancel_scheduled_play_at_timers()
+    monkeypatch.setattr(routes.threading, "Timer", FakeTimer)
+
+    try:
+        client = TestClient(create_app(testing=True))
+        response = client.post(
+            "/play_at",
+            json={"url": "https://example.com/future.mp4", "start_at": routes.time.time() + 60.0},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is True
+        assert body["url"] == "https://example.com/future.mp4"
+        assert timer_calls[-1]["daemon"] is True
+        assert timer_calls[-1]["started"] is True
+        assert 0.0 < float(timer_calls[-1]["interval"]) <= 61.0
+    finally:
+        playback_routes.cancel_scheduled_play_at_timers()
 
 
 def test_previous_route_restarts_current_item_when_position_is_past_threshold(monkeypatch) -> None:

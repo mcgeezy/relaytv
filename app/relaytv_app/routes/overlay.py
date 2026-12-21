@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 import socket
@@ -12,7 +13,7 @@ import time
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from .. import api_auth, config, i18n, playback_service, player, public_media, state, url_boundary, video_profile, x11_overlay
 from ..debug import debug_log
@@ -48,7 +49,7 @@ router = APIRouter()
 class OverlayReq(BaseModel):
     title: str | None = None
     text: str | None = None
-    duration: float = 5.0
+    duration: float = Field(default=5.0, allow_inf_nan=False)
     position: str = "top-left"
     style: dict | None = None
     image_url: str | None = None
@@ -56,6 +57,17 @@ class OverlayReq(BaseModel):
     icon: str | None = None
     link_url: str | None = None
     link_text: str | None = None
+
+    @field_validator("duration", mode="before")
+    @classmethod
+    def _validate_finite_duration(cls, v: object) -> object:
+        if isinstance(v, float) and not math.isfinite(v):
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+        if isinstance(v, str) and v.strip().lower() in {
+            "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
+        }:
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+        return v
 
 
 class OverlayClientStateReq(BaseModel):
@@ -223,6 +235,7 @@ def _push_overlay_toast(
     link_text: str | None = None,
     position: str = "top-left",
     style: dict | None = None,
+    allow_native_qt: bool = True,
 ) -> str:
     """Deliver a toast through the active notification runtime."""
     image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(image_url)
@@ -251,7 +264,7 @@ def _push_overlay_toast(
     prefers_native = _routes_seam(
         "_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast
     )
-    if prefers_native(image_url):
+    if allow_native_qt and prefers_native(image_url):
         try:
             result = player.qt_shell_runtime_overlay_toast(
                 title=clean_title,
@@ -619,6 +632,7 @@ def overlay(req: OverlayReq):
                     link_text=req.link_text,
                     position=req.position,
                     style=req.style,
+                    allow_native_qt=False,
                 )
                 delivery_mode = "overlay_fallback"
         else:
@@ -647,6 +661,7 @@ def overlay(req: OverlayReq):
                 link_text=req.link_text,
                 position=req.position,
                 style=req.style,
+                allow_native_qt=False,
             )
             delivery_mode = "overlay_fallback"
         except Exception:
@@ -684,8 +699,22 @@ def notify(req: OverlayReq):
     return _routes_seam("overlay", overlay)(req)
 
 
+_LOOPBACK_OVERLAY_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+
+
+def _overlay_request_is_loopback(request: Request | None) -> bool:
+    if request is None:
+        return False
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "").strip().lower()
+    if host in _LOOPBACK_OVERLAY_HOSTS:
+        return True
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    return host == "testclient" and bool(getattr(app_state, "testing", False))
+
+
 @router.get("/x11/overlay")
-def x11_overlay_page():
+def x11_overlay_page(request: Request = None):  # type: ignore[assignment]
     """Transparent X11 overlay page (hidden while playing; toast-capable)."""
     html_lang, html_dir, i18n_payload = _routes_seam("_tv_i18n_bootstrap", _tv_i18n_bootstrap)()
     html = _x11_overlay_html()
@@ -701,7 +730,10 @@ def x11_overlay_page():
     html = html.replace("__OVERLAY_DEBUG_BG__", _overlay_debug_bg_css())
     allow_images = _routes_seam("_overlay_allow_images", _overlay_allow_images)()
     html = html.replace("__OVERLAY_ALLOW_IMAGES__", "true" if allow_images else "false")
-    html = html.replace("__OVERLAY_CLIENT_TOKEN__", api_auth.overlay_client_token())
+    overlay_token = (
+        api_auth.overlay_client_token() if _overlay_request_is_loopback(request) else ""
+    )
+    html = html.replace("__OVERLAY_CLIENT_TOKEN__", overlay_token)
     html = html.replace("__IDLE_CACHE_BUSTER__", str(int(time.time() * 1000)))
     html = html.replace("__UI_ASSET_V__", _routes_seam("_ui_asset_version", _ui_asset_version)())
     return HTMLResponse(

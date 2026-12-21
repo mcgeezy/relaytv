@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import math
 import threading
 import time
 import uuid
@@ -9,7 +10,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from .. import player, playback_service, public_media, resolver, state
 from ..integrations import iptv_service
@@ -50,10 +51,43 @@ from .status import _playback_state_fast_snapshot as _status_playback_state_fast
 
 router = APIRouter()
 
+_PLAY_AT_MAX_DELAY_SEC = 86400.0
+_PLAY_AT_MAX_PENDING = 16
+_PLAY_AT_TIMERS_LOCK = threading.Lock()
+_PLAY_AT_TIMERS: dict[str, threading.Timer] = {}
+
+
+def cancel_scheduled_play_at_timers() -> int:
+    """Cancel and clear all pending /play_at timers."""
+    with _PLAY_AT_TIMERS_LOCK:
+        timers = list(_PLAY_AT_TIMERS.values())
+        _PLAY_AT_TIMERS.clear()
+    for timer in timers:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
+    return len(timers)
+
+
+def _reject_non_finite_float(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise HTTPException(status_code=422, detail="Input must be a finite number")
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+    return value
+
 
 class VolumeReq(BaseModel):
-    delta: float | None = None
-    set: float | None = None
+    delta: float | None = Field(default=None, allow_inf_nan=False)
+    set: float | None = Field(default=None, allow_inf_nan=False)
+
+    @field_validator("delta", "set", mode="before")
+    @classmethod
+    def _validate_finite(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class MuteReq(BaseModel):
@@ -61,12 +95,22 @@ class MuteReq(BaseModel):
 
 
 class SeekReq(BaseModel):
-    sec: float
+    sec: float = Field(allow_inf_nan=False)
+
+    @field_validator("sec", mode="before")
+    @classmethod
+    def _validate_finite(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class SeekAbsReq(BaseModel):
-    sec: float | None = None
+    sec: float | None = Field(default=None, allow_inf_nan=False)
     live: bool = False
+
+    @field_validator("sec", mode="before")
+    @classmethod
+    def _validate_finite(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class PlayReq(BaseModel):
@@ -93,14 +137,19 @@ class PlayNowReq(BaseModel):
     thumbnail: str | None = None
     thumbnail_local: str | None = None
     channel: str | None = None
-    resume_pos: float | None = None
+    resume_pos: float | None = Field(default=None, allow_inf_nan=False)
     history_id: str | None = None
     resolved_source_url: str | None = None
     resolved_stream: str | None = None
     resolved_audio: str | None = None
-    resolved_at: float | None = None
+    resolved_at: float | None = Field(default=None, allow_inf_nan=False)
     playlist_mode: Literal["auto", "video", "playlist"] = "auto"
     request_id: UUID | None = None
+
+    @field_validator("resume_pos", "resolved_at", mode="before")
+    @classmethod
+    def _validate_finite(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class ShareReq(BaseModel):
@@ -115,13 +164,23 @@ class PlayTemporaryReq(BaseModel):
     url: str
     resume: bool = True
     resume_mode: str = "auto"
-    timeout_sec: float | None = 15.0
-    volume_override: float | None = None
+    timeout_sec: float | None = Field(default=15.0, allow_inf_nan=False)
+    volume_override: float | None = Field(default=None, allow_inf_nan=False)
+
+    @field_validator("timeout_sec", "volume_override", mode="before")
+    @classmethod
+    def _validate_finite(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class PlayAtReq(BaseModel):
     url: str
-    start_at: float
+    start_at: float = Field(allow_inf_nan=False)
+
+    @field_validator("start_at", mode="before")
+    @classmethod
+    def _validate_finite(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 def _control_ack_payload(result: dict | None) -> dict[str, object]:
@@ -648,11 +707,18 @@ def play_temporary_cancel():
 @router.post("/play_at")
 def play_at(req: PlayAtReq):
     validated_url = resolver.validate_user_url(req.url or "")
+    delay = float(req.start_at) - time.time()
+    if delay > _PLAY_AT_MAX_DELAY_SEC:
+        raise HTTPException(
+            status_code=400,
+            detail=f"start_at cannot be more than {int(_PLAY_AT_MAX_DELAY_SEC)} seconds in the future",
+        )
+    delay = max(0.0, delay)
+    timer_id = uuid.uuid4().hex
 
     def _delayed_play() -> None:
-        delay = max(0.0, float(req.start_at) - time.time())
-        if delay > 0:
-            time.sleep(delay)
+        with _PLAY_AT_TIMERS_LOCK:
+            _PLAY_AT_TIMERS.pop(timer_id, None)
         try:
             playback_service.play_now(
                 validated_url, use_resolver=True, cec=False, clear_queue=False, mode="play_at"
@@ -660,7 +726,21 @@ def play_at(req: PlayAtReq):
         except Exception as e:
             _logger().warning("play_at_failed start_at=%s error=%s", req.start_at, e)
 
-    _threading_module().Thread(target=_delayed_play, daemon=True).start()
+    timer = _threading_module().Timer(delay, _delayed_play)
+    timer.daemon = True
+    with _PLAY_AT_TIMERS_LOCK:
+        if len(_PLAY_AT_TIMERS) >= _PLAY_AT_MAX_PENDING:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many scheduled play_at requests",
+            )
+        _PLAY_AT_TIMERS[timer_id] = timer
+    try:
+        timer.start()
+    except Exception:
+        with _PLAY_AT_TIMERS_LOCK:
+            _PLAY_AT_TIMERS.pop(timer_id, None)
+        raise
     return {
         "ok": True,
         "url": public_media.sanitize_public_url(validated_url),
