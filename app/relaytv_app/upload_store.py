@@ -153,11 +153,10 @@ def is_valid_upload_id(upload_id: object) -> bool:
 
 
 def _is_contained(path: str, root: str) -> bool:
-    """Return True when ``path`` resolves inside ``root``."""
+    """Return True when ``path`` resolves inside ``root``, following symlinks."""
     try:
-        return os.path.commonpath(
-            [os.path.abspath(root), os.path.abspath(path)]
-        ) == os.path.abspath(root)
+        real_root = os.path.realpath(root)
+        return os.path.commonpath([real_root, os.path.realpath(path)]) == real_root
     except (ValueError, OSError):
         # Different drives, or a path that cannot be resolved at all.
         return False
@@ -767,13 +766,73 @@ def _prune_missing_upload_refs() -> dict[str, int]:
     return {"queue_removed": removed}
 
 
+# Young directories may belong to an upload that has not written meta.json yet.
+_ORPHAN_GRACE_SEC = 60.0
+
+
+def _now_playing_upload_id() -> str:
+    try:
+        from . import state
+
+        item = state.NOW_PLAYING
+        if not isinstance(item, dict):
+            return ""
+        upload_id = str(item.get("upload_id") or "").strip()
+        if upload_id:
+            return upload_id
+        ref = upload_ref_from_url(str(item.get("url") or ""))
+        return ref[0] if ref else ""
+    except Exception:
+        return ""
+
+
+def _newest_mtime(path: Path) -> float:
+    newest = path.stat().st_mtime
+    for child in path.iterdir():
+        newest = max(newest, child.lstat().st_mtime)
+    return newest
+
+
+def _sweep_orphan_upload_dirs(playing_id: str) -> int:
+    """Remove upload directories a crash left without a usable meta.json.
+
+    Only generated-id names are touched: the uploads root is operator-supplied
+    and may hold other things. A meta.json that exists but cannot be read is
+    left alone, so a permission or I/O blip never deletes media.
+    """
+    removed = 0
+    try:
+        children = list(Path(uploads_root()).iterdir())
+    except OSError:
+        return 0
+    cutoff = time.time() - _ORPHAN_GRACE_SEC
+    for child in children:
+        upload_id = child.name
+        if not is_valid_upload_id(upload_id) or upload_id == playing_id:
+            continue
+        try:
+            if child.is_symlink() or not child.is_dir() or _newest_mtime(child) > cutoff:
+                continue
+        except OSError:
+            continue
+        if isinstance(load_metadata(upload_id), dict) or os.path.exists(metadata_path(upload_id)):
+            continue
+        if _upload_is_active(upload_id):
+            continue
+        delete_upload(upload_id)
+        removed += 1
+    return removed
+
+
 def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
     with _UPLOAD_LOCK:
         os.makedirs(uploads_root(), exist_ok=True)
+        playing_id = _now_playing_upload_id()
+        orphans = _sweep_orphan_upload_dirs(playing_id)
         max_bytes = max_upload_bytes(settings_payload)
         expire_before = time.time() - retention_seconds(settings_payload)
         metas = list_upload_metadata()
-        deleted = 0
+        deleted = orphans
         total_bytes = sum(
             int(meta.get("size_bytes") or 0) for meta in metas if meta.get("available")
         )
@@ -781,7 +840,7 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
         valid_metas = []
         for meta in metas:
             upload_id = str(meta.get("id") or "").strip()
-            if _upload_is_active(upload_id):
+            if _upload_is_active(upload_id) or (upload_id and upload_id == playing_id):
                 valid_metas.append(meta)
                 continue
 
@@ -802,7 +861,7 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
                 if total_bytes <= max_bytes:
                     break
                 upload_id = str(meta.get("id") or "").strip()
-                if not upload_id or _upload_is_active(upload_id):
+                if not upload_id or upload_id == playing_id or _upload_is_active(upload_id):
                     continue
 
                 delete_upload(upload_id)

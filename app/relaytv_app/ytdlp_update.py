@@ -30,6 +30,8 @@ _FORCE_PENDING: bool = False
 # Fallback one-shot runner for kicks while no worker is running.
 _ASYNC_KICK_INFLIGHT: bool = False
 _ASYNC_KICK_RERUN: bool = False
+# Worker generation the in-flight one-shot was started under; stop/start retire it.
+_ASYNC_KICK_GENERATION: int = 0
 # Serializes the pip run itself: two concurrent checks would race on one slot dir.
 _RUN_LOCK = threading.Lock()
 
@@ -55,10 +57,16 @@ def run_update_check(*, force: bool = False) -> bool:
         return bool(container_entrypoint.run_yt_dlp_update(env, force=force))
 
 
-def _run_oneshot() -> None:
+def _run_oneshot(generation: int) -> None:
     global _ASYNC_KICK_INFLIGHT, _ASYNC_KICK_RERUN, _FORCE_PENDING
     while True:
         with _LOCK:
+            # stop_worker()/start_worker() retired us: run nothing further and
+            # leave the flags to whoever owns them now.
+            if generation != _WORKER_GENERATION:
+                if _ASYNC_KICK_GENERATION == generation:
+                    _ASYNC_KICK_INFLIGHT = False
+                return
             force_now = _FORCE_PENDING
             _FORCE_PENDING = False
             _ASYNC_KICK_RERUN = False
@@ -67,6 +75,8 @@ def _run_oneshot() -> None:
         except Exception as exc:
             logger.warning("ytdlp_update_kick_failed error=%s", exc)
         with _LOCK:
+            if generation != _WORKER_GENERATION:
+                continue
             if not _ASYNC_KICK_RERUN:
                 _ASYNC_KICK_INFLIGHT = False
                 return
@@ -80,19 +90,22 @@ def kick_async(*, force: bool = False) -> None:
     one one-shot runner exists; kicks that land while it runs fold into a
     single rerun.
     """
-    global _FORCE_PENDING, _ASYNC_KICK_INFLIGHT, _ASYNC_KICK_RERUN
+    global _FORCE_PENDING, _ASYNC_KICK_INFLIGHT, _ASYNC_KICK_RERUN, _ASYNC_KICK_GENERATION
     with _LOCK:
         _FORCE_PENDING = _FORCE_PENDING or bool(force)
         if _WORKER_STARTED and _WAKE_EVENT is not None:
             if _STOP_EVENT is None or not _STOP_EVENT.is_set():
                 _WAKE_EVENT.set()
             return
-        if _ASYNC_KICK_INFLIGHT:
+        if _ASYNC_KICK_INFLIGHT and _ASYNC_KICK_GENERATION == _WORKER_GENERATION:
             _ASYNC_KICK_RERUN = True
             return
         _ASYNC_KICK_INFLIGHT = True
+        generation = _ASYNC_KICK_GENERATION = _WORKER_GENERATION
     try:
-        threading.Thread(target=_run_oneshot, name="relaytv-ytdlp-kick", daemon=True).start()
+        threading.Thread(
+            target=_run_oneshot, args=(generation,), name="relaytv-ytdlp-kick", daemon=True
+        ).start()
     except Exception:
         with _LOCK:
             _ASYNC_KICK_INFLIGHT = False

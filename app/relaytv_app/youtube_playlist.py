@@ -3,7 +3,9 @@
 
 import json
 import math
+import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -86,7 +88,42 @@ class Playlist:
     skipped: int
 
 
-def extract_playlist(url: str) -> Playlist:
+class _ExtractionCancelled(Exception):
+    pass
+
+
+def _kill_extractor(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        logger.warning("playlist_extractor_unreaped pid=%s", proc.pid)
+
+
+def _run_extractor(args: list[str], output, errors, cancelled: Callable[[], bool]) -> int:
+    """Run yt-dlp in its own process group, killing it on cancel or timeout."""
+    if cancelled():
+        raise _ExtractionCancelled()
+    proc = subprocess.Popen(args, stdout=output, stderr=errors, start_new_session=True)
+    deadline = time.monotonic() + EXTRACT_TIMEOUT
+    try:
+        while True:
+            try:
+                return proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                if cancelled():
+                    raise _ExtractionCancelled() from None
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(args, EXTRACT_TIMEOUT) from None
+    finally:
+        if proc.poll() is None:
+            _kill_extractor(proc)
+
+
+def extract_playlist(url: str, cancelled: Callable[[], bool] = lambda: False) -> Playlist:
     # A separate enumeration command keeps --no-playlist in the playback path.
     # Ignore machine config so filters, archives, and playlist ranges cannot
     # silently turn "entire playlist" into a subset. Keep RelayTV's cookies/JS.
@@ -100,14 +137,12 @@ def extract_playlist(url: str) -> Playlist:
     # Files avoid retaining an unbounded subprocess stdout/stderr in memory.
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         try:
-            result = subprocess.run(
-                args, stdout=output, stderr=errors, timeout=EXTRACT_TIMEOUT, check=False
-            )
+            returncode = _run_extractor(args, output, errors, cancelled)
         except subprocess.TimeoutExpired as exc:
             raise HTTPException(504, "Playlist lookup timed out; please try again") from exc
         except OSError as exc:
             raise HTTPException(503, "YouTube playlist lookup is unavailable") from exc
-        if result.returncode:
+        if returncode:
             # Upstream stderr can contain cookie paths and URLs. Never publish it.
             raise HTTPException(
                 400, "Could not read the playlist. Check the link and YouTube cookies for private lists"
@@ -247,7 +282,17 @@ class PlaylistImports:
                         return existing.public()
             if self._stop.is_set():
                 raise HTTPException(503, "Playlist imports are stopping")
-            if len(self._jobs) >= MAX_JOBS or len(self._workers) >= MAX_WORKERS:
+            if len(self._workers) >= MAX_WORKERS:
+                raise HTTPException(429, "Playlist imports are busy; try again later")
+            # A full history must not lock imports out for the whole TTL:
+            # retire the oldest finished records, never an in-flight one.
+            finished = sorted(
+                (job.created_at, key) for key, job in self._jobs.items()
+                if job.status not in {"loading", "adding"}
+            )
+            while len(self._jobs) >= MAX_JOBS and finished:
+                self._jobs.pop(finished.pop(0)[1], None)
+            if len(self._jobs) >= MAX_JOBS:
                 raise HTTPException(429, "Playlist imports are busy; try again later")
             legacy = request_id is None
             request_id = request_id or uuid4().hex
@@ -268,6 +313,8 @@ class PlaylistImports:
             except Exception:
                 self._workers.discard(worker)
                 self._jobs.pop(request_id, None)
+                # Otherwise the reserved play intent stays pending forever.
+                playback_service.retire_playlist_action(intent)
                 raise
             return job.public()
 
@@ -308,9 +355,23 @@ class PlaylistImports:
                 job.detail = "Import cancelled; nothing was added"
             return job.public()
 
+    @staticmethod
+    def _notify(on_complete: Callable, published: dict, snapshot: list, generation: threading.Event) -> None:
+        if generation.is_set():
+            return
+        try:
+            on_complete(published, snapshot)
+        except Exception:
+            logger.warning("playlist_import_notification_failed")
+
     def _run(self, job: _Job, generation: threading.Event, on_complete: Callable) -> None:
         try:
-            playlist = extract_playlist(job.url)
+            try:
+                playlist = extract_playlist(
+                    job.url, lambda: generation.is_set() or job.status != "loading"
+                )
+            except _ExtractionCancelled:
+                return
             preserved = None
             if (
                 job.intent is not None
@@ -362,22 +423,18 @@ class PlaylistImports:
                     job.detail += f"; skipped {job.skipped} unavailable entries"
                 if generation.is_set():
                     return
-                # Serialize final publication with stop(), so retiring the
-                # generation cannot race the ownership check above.
-                try:
-                    on_complete(job.public(), result["snapshot"])
-                except Exception:
-                    logger.warning("playlist_import_notification_failed")
+                published = job.public()
+            # Outside the lock: the callback reaches UI subscribers and must
+            # not stall submit/status/cancel behind them.
+            self._notify(on_complete, published, result["snapshot"], generation)
         except Exception as exc:
             with self._lock:
                 if job.status == "cancelled" or generation.is_set():
                     return
                 job.status = "failed"
                 job.detail = str(exc.detail) if isinstance(exc, HTTPException) else "Playlist import failed; check the queue before trying again"
-                try:
-                    on_complete(job.public(), [])
-                except Exception:
-                    logger.warning("playlist_import_notification_failed")
+                published = job.public()
+            self._notify(on_complete, published, [], generation)
             logger.info("playlist_import_failed category=%s", type(exc).__name__)
         finally:
             with self._lock:

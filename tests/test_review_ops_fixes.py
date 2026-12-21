@@ -91,12 +91,11 @@ def test_start_headless_remote_uses_0600_passwdfile_without_storepasswd_argv_and
     opened_logs: list[object] = []
     storepasswd_called = False
 
-    orig_open = open
+    orig_open_log = container_entrypoint._open_private_log
 
-    def _tracking_open(file, *args, **kwargs):
-        fh = orig_open(file, *args, **kwargs)
-        if str(file) in ("/tmp/xvfb.log", "/tmp/x11vnc.log"):
-            opened_logs.append(fh)
+    def _tracking_open_log(path):
+        fh = orig_open_log(path)
+        opened_logs.append(fh)
         return fh
 
     def _forbid_run(cmd, *args, **kwargs):
@@ -105,7 +104,7 @@ def test_start_headless_remote_uses_0600_passwdfile_without_storepasswd_argv_and
             storepasswd_called = True
         raise AssertionError(f"subprocess.run should not be called: {cmd}")
 
-    monkeypatch.setattr("builtins.open", _tracking_open)
+    monkeypatch.setattr(container_entrypoint, "_open_private_log", _tracking_open_log)
     monkeypatch.setattr(container_entrypoint.subprocess, "run", _forbid_run)
     monkeypatch.setattr(container_entrypoint, "shutil_which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(container_entrypoint, "_display_alive", lambda display: False)

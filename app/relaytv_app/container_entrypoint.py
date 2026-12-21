@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import select
@@ -210,13 +211,23 @@ def _read_json_file(path: Path) -> dict:
 
 
 def _write_json_file(path: Path, payload: dict) -> None:
+    tmp = ""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, separators=(",", ":"), ensure_ascii=True), encoding="utf-8"
-        )
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        tmp = ""
     except Exception as exc:
         _eprint(f"entrypoint: failed to write {path}: {exc}")
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _yt_dlp_version(env: dict[str, str], *, path: str | None = None, user_site: bool = True) -> str:
@@ -682,6 +693,32 @@ def _yt_dlp_auto_update(env: dict[str, str]) -> None:
     run_yt_dlp_update(env)
 
 
+# pip runs third-party build and install code and talks to the network, so it
+# gets an allowlist rather than the server's environment (API token included).
+_PIP_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH", "HOME", "PYTHONUSERBASE", "TMPDIR", "LANG", "LC_ALL",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+        "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST", "PIP_CERT",
+        "PIP_CONFIG_FILE", "PIP_DEFAULT_TIMEOUT", "PIP_BREAK_SYSTEM_PACKAGES",
+    }
+)
+
+
+def _pip_env(env: dict[str, str]) -> dict[str, str]:
+    return {key: value for key, value in env.items() if key in _PIP_ENV_ALLOWLIST}
+
+
+def _update_state_path(env: dict[str, str]) -> Path:
+    raw = (
+        env.get("RELAYTV_YTDLP_AUTO_UPDATE_STATE_FILE") or "/data/.relaytv-ytdlp-update.json"
+    ).strip()
+    path = Path(raw)
+    return path if path.is_absolute() else Path("/data") / path
+
+
 def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
     """Run one yt-dlp pip-upgrade check; returns True when the check ran ok.
 
@@ -695,17 +732,33 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
     pip installs into a fresh slot directory, never over the live copy; the
     slot is probed and only then promoted with one atomic rename, so callers
     running yt-dlp concurrently see either the old version or the new one.
+
+    A lock file serializes callers across processes; the one that waited then
+    reads the state its predecessor wrote and skips.
     """
+    state_path = _update_state_path(env)
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    lock_fd = -1
+    try:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            # An unwritable state volume must not disable updates altogether.
+            _eprint(f"entrypoint: yt-dlp update lock unavailable ({lock_path}): {exc}")
+        return _run_yt_dlp_update_locked(env, force=force)
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
+
+
+def _run_yt_dlp_update_locked(env: dict[str, str], *, force: bool) -> bool:
     interval_hours = max(
         0.0, _parse_float_env(env, "RELAYTV_YTDLP_AUTO_UPDATE_INTERVAL_HOURS", 6.0)
     )
     timeout_sec = max(10.0, _parse_float_env(env, "RELAYTV_YTDLP_AUTO_UPDATE_TIMEOUT_SEC", 180.0))
-    state_path_raw = (
-        env.get("RELAYTV_YTDLP_AUTO_UPDATE_STATE_FILE") or "/data/.relaytv-ytdlp-update.json"
-    ).strip()
-    state_path = Path(state_path_raw)
-    if not state_path.is_absolute():
-        state_path = Path("/data") / state_path
+    state_path = _update_state_path(env)
 
     _prune_persisted_ytdlp(env)
 
@@ -749,7 +802,7 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
     update_dir = _ytdlp_update_dir(env)
 
     def _stage_env(stage_dir: Path) -> dict[str, str]:
-        stage_env = dict(env)
+        stage_env = _pip_env(env)
         # An empty user base: pip installs a complete copy from scratch and
         # never uninstalls anything from the live directory.
         stage_env["PYTHONUSERBASE"] = str(stage_dir)
@@ -760,6 +813,8 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
 
     def _pip_install(pre: bool, stage_env: dict[str, str]) -> tuple[int, str]:
         cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "--no-cache-dir"]
+        # Wheels only: no sdist build scripts run on the device.
+        cmd += ["--only-binary", ":all:"]
         if pre:
             cmd.append("--pre")
         # Keep the browser impersonation transport alongside yt-dlp across
@@ -865,6 +920,9 @@ def run_yt_dlp_update(env: dict[str, str], *, force: bool = False) -> bool:
     return ok
 
 
+_XDPYINFO_TIMEOUT_SEC = 3.0
+
+
 def _display_alive(display: str) -> bool:
     if not display:
         return False
@@ -876,6 +934,7 @@ def _display_alive(display: str) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            timeout=_XDPYINFO_TIMEOUT_SEC,
         ).returncode
     except Exception:
         return False
@@ -907,6 +966,20 @@ def _usable_vnc_password_file(path_str: str) -> bool:
         return False
 
 
+def _open_private_log(path: str):
+    """Append to a 0600 log, never through a symlink; discard if unsafe."""
+    fd = -1
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "ab")
+    except OSError as exc:
+        if fd >= 0:
+            os.close(fd)
+        _eprint(f"entrypoint: not logging to {path}: {exc}")
+        return open(os.devnull, "ab")
+
+
 def _start_headless_remote(env: dict[str, str]) -> list[subprocess.Popen]:
     if not shutil_which("Xvfb"):
         raise RuntimeError("RELAYTV_HEADLESS_REMOTE_ENABLED=1 but Xvfb is not installed")
@@ -936,103 +1009,109 @@ def _start_headless_remote(env: dict[str, str]) -> list[subprocess.Popen]:
     socket_path = Path(f"/tmp/.X11-unix/X{display_num}")
 
     procs: list[subprocess.Popen] = []
-    if socket_path.exists() and not _display_alive(display):
-        _eprint(f"entrypoint: stale X socket at {socket_path}; restarting Xvfb")
-        try:
-            socket_path.unlink()
-        except Exception:
-            pass
+    try:
+        if socket_path.exists() and not _display_alive(display):
+            _eprint(f"entrypoint: stale X socket at {socket_path}; restarting Xvfb")
+            try:
+                socket_path.unlink()
+            except Exception:
+                pass
 
-    if (not socket_path.exists()) or (not _display_alive(display)):
-        screen = (env.get("RELAYTV_HEADLESS_REMOTE_RESOLUTION") or "1920x1080x24").strip()
-        _eprint(f"entrypoint: starting Xvfb display={display} screen={screen}")
-        with open("/tmp/xvfb.log", "ab") as xvfb_log:
-            xvfb = subprocess.Popen(
-                [
-                    "Xvfb",
-                    display,
-                    "-screen",
-                    "0",
-                    screen,
-                    "-ac",
-                    "+extension",
-                    "GLX",
-                    "+render",
-                    "-noreset",
-                ],
-                stdout=xvfb_log,
-                stderr=subprocess.STDOUT,
-                env=env,
-            )
-        procs.append(xvfb)
-        if not _wait_for_socket(socket_path, timeout_sec=12.0, proc=xvfb):
-            raise RuntimeError(f"Xvfb socket did not appear at {socket_path}")
-    else:
-        _eprint(f"entrypoint: reusing existing X display at {display}")
-
-    if _is_true(env.get("RELAYTV_HEADLESS_VNC_ENABLED"), True):
-        listen = (env.get("RELAYTV_HEADLESS_VNC_LISTEN") or "127.0.0.1").strip()
-        port = (env.get("RELAYTV_HEADLESS_VNC_PORT") or "5900").strip()
-        vnc_pw = (env.get("RELAYTV_HEADLESS_VNC_PASSWORD_FILE") or "").strip()
-        pass_file = vnc_pw
-        plain_pass_file = ""
-
-        if vnc_pw and not _usable_vnc_password_file(vnc_pw):
-            _eprint(
-                f"entrypoint: ERROR: RELAYTV_HEADLESS_VNC_PASSWORD_FILE={vnc_pw} "
-                "does not exist or is empty/unreadable; refusing to start x11vnc"
-            )
-            return procs
-
-        if not pass_file:
-            raw_pass = (env.get("RELAYTV_HEADLESS_VNC_PASSWORD") or "").strip()
-            if raw_pass:
-                fd, plain_pass_file = tempfile.mkstemp(
-                    prefix="relaytv-x11vnc-",
-                    suffix=".pass",
-                    dir="/tmp",
+        if (not socket_path.exists()) or (not _display_alive(display)):
+            screen = (env.get("RELAYTV_HEADLESS_REMOTE_RESOLUTION") or "1920x1080x24").strip()
+            _eprint(f"entrypoint: starting Xvfb display={display} screen={screen}")
+            with _open_private_log("/tmp/xvfb.log") as xvfb_log:
+                xvfb = subprocess.Popen(
+                    [
+                        "Xvfb",
+                        display,
+                        "-screen",
+                        "0",
+                        screen,
+                        "-ac",
+                        "+extension",
+                        "GLX",
+                        "+render",
+                        "-noreset",
+                    ],
+                    stdout=xvfb_log,
+                    stderr=subprocess.STDOUT,
+                    env=env,
                 )
-                try:
-                    os.fchmod(fd, 0o600)
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(f"{raw_pass}\n".encode("utf-8"))
-                except Exception:
-                    try:
-                        os.unlink(plain_pass_file)
-                    except OSError:
-                        pass
-                    raise
-                _TEMP_VNC_PASSWORD_FILES.append(Path(plain_pass_file))
-
-        cmd = [
-            "x11vnc",
-            "-display",
-            display,
-            "-rfbport",
-            port,
-            "-listen",
-            listen,
-            "-forever",
-            "-shared",
-            "-xkb",
-            "-noxrecord",
-            "-noxfixes",
-            "-noxdamage",
-        ]
-        if pass_file and _usable_vnc_password_file(pass_file):
-            cmd.extend(["-rfbauth", pass_file])
-        elif plain_pass_file and _usable_vnc_password_file(plain_pass_file):
-            cmd.extend(["-passwdfile", plain_pass_file])
+            procs.append(xvfb)
+            if not _wait_for_socket(socket_path, timeout_sec=12.0, proc=xvfb):
+                raise RuntimeError(f"Xvfb socket did not appear at {socket_path}")
         else:
-            cmd.append("-nopw")
-        vnc_env = dict(env)
-        vnc_env.pop("WAYLAND_DISPLAY", None)
-        _eprint(f"entrypoint: starting x11vnc listen={listen} port={port}")
-        with open("/tmp/x11vnc.log", "ab") as vnc_log:
-            x11vnc = subprocess.Popen(cmd, stdout=vnc_log, stderr=subprocess.STDOUT, env=vnc_env)
-        procs.append(x11vnc)
+            _eprint(f"entrypoint: reusing existing X display at {display}")
 
-    return procs
+        if _is_true(env.get("RELAYTV_HEADLESS_VNC_ENABLED"), True):
+            listen = (env.get("RELAYTV_HEADLESS_VNC_LISTEN") or "127.0.0.1").strip()
+            port = (env.get("RELAYTV_HEADLESS_VNC_PORT") or "5900").strip()
+            vnc_pw = (env.get("RELAYTV_HEADLESS_VNC_PASSWORD_FILE") or "").strip()
+            pass_file = vnc_pw
+            plain_pass_file = ""
+
+            if vnc_pw and not _usable_vnc_password_file(vnc_pw):
+                _eprint(
+                    f"entrypoint: ERROR: RELAYTV_HEADLESS_VNC_PASSWORD_FILE={vnc_pw} "
+                    "does not exist or is empty/unreadable; refusing to start x11vnc"
+                )
+                return procs
+
+            if not pass_file:
+                raw_pass = (env.get("RELAYTV_HEADLESS_VNC_PASSWORD") or "").strip()
+                if raw_pass:
+                    fd, plain_pass_file = tempfile.mkstemp(
+                        prefix="relaytv-x11vnc-",
+                        suffix=".pass",
+                        dir="/tmp",
+                    )
+                    try:
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(f"{raw_pass}\n".encode("utf-8"))
+                    except Exception:
+                        try:
+                            os.unlink(plain_pass_file)
+                        except OSError:
+                            pass
+                        raise
+                    _TEMP_VNC_PASSWORD_FILES.append(Path(plain_pass_file))
+
+            cmd = [
+                "x11vnc",
+                "-display",
+                display,
+                "-rfbport",
+                port,
+                "-listen",
+                listen,
+                "-forever",
+                "-shared",
+                "-xkb",
+                "-noxrecord",
+                "-noxfixes",
+                "-noxdamage",
+            ]
+            if pass_file and _usable_vnc_password_file(pass_file):
+                cmd.extend(["-rfbauth", pass_file])
+            elif plain_pass_file and _usable_vnc_password_file(plain_pass_file):
+                cmd.extend(["-passwdfile", plain_pass_file])
+            else:
+                cmd.append("-nopw")
+            vnc_env = dict(env)
+            vnc_env.pop("WAYLAND_DISPLAY", None)
+            _eprint(f"entrypoint: starting x11vnc listen={listen} port={port}")
+            with _open_private_log("/tmp/x11vnc.log") as vnc_log:
+                x11vnc = subprocess.Popen(cmd, stdout=vnc_log, stderr=subprocess.STDOUT, env=vnc_env)
+            procs.append(x11vnc)
+
+        return procs
+    except BaseException:
+        # The caller never receives ``procs``, so nothing else can stop them.
+        for proc in reversed(procs):
+            _terminate(proc)
+        raise
 
 
 _MAIN_TERMINATE_TIMEOUT_SEC = 12.0
