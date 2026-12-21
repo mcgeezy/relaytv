@@ -566,6 +566,9 @@ def test_bootstrap_bare_semver_branch_retries_with_v_prefix(tmp_path: Path) -> N
     fake_docker = fake_bin / "docker"
     fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_docker.chmod(0o755)
+    fake_sudo = fake_bin / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
 
     fake_curl = fake_bin / "curl"
     fake_curl.write_text(
@@ -626,6 +629,9 @@ def test_bootstrap_non_semver_branch_does_not_retry_with_v_prefix(
     fake_docker = fake_bin / "docker"
     fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_docker.chmod(0o755)
+    fake_sudo = fake_bin / "sudo"
+    fake_sudo.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_sudo.chmod(0o755)
 
     fake_curl = fake_bin / "curl"
     fake_curl.write_text(

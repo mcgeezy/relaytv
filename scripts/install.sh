@@ -1023,7 +1023,7 @@ detect_render_gid() {
     for render_node in /dev/dri/renderD128 /dev/dri/renderD*; do
       [ -e "$render_node" ] || continue
       gid="$(stat -c '%g' "$render_node" 2>/dev/null || true)"
-      if [[ "$gid" =~ ^[0-9]+$ ]]; then
+      if [[ "$gid" =~ ^[1-9][0-9]*$ ]]; then
         printf "%s" "$gid"
         return 0
       fi
@@ -1034,7 +1034,7 @@ detect_render_gid() {
   if command -v getent >/dev/null 2>&1; then
     local gid=""
     gid="$(getent group render 2>/dev/null | awk -F: '{print $3}' | head -n1 || true)"
-    if [[ "$gid" =~ ^[0-9]+$ ]]; then
+    if [[ "$gid" =~ ^[1-9][0-9]*$ ]]; then
       printf "%s" "$gid"
       return 0
     fi
