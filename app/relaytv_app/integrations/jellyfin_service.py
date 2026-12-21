@@ -2800,11 +2800,7 @@ def _try_set_mpv_track(
     )
     if is_subtitle and off:
         try:
-            player.mpv_set("sid", "no")
-            try:
-                player.mpv_set("sub-visibility", False)
-            except Exception:
-                pass
+            player.disable_live_subtitle_track()
             return True
         except Exception:
             return False
