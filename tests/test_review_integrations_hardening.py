@@ -965,6 +965,9 @@ def test_custom_plex_versions_stream_selection_bounded_starts_with_and_safe_brow
         def request_no_content(self, method: str, path: str, *, query=None):
             put_calls.append((f"{method} {path}", dict(query or {})))
 
+    from relaytv_app.integrations import plex_service
+
+    monkeypatch.setattr(plex_service.video_profile, "get_profile", lambda: {"decode_profile": "direct"})
     monkeypatch.setattr(browse_service, "_collect_configured_servers", lambda **kw: [custom_plex_srv])
     monkeypatch.setattr(browse_service, "_custom_plex_client", lambda _srv: _FakeCustomPlexClient())
 
