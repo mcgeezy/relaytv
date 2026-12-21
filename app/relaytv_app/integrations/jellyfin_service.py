@@ -2767,6 +2767,22 @@ def enrich_now_stream_metadata(
     return out
 
 
+def _mpv_track_matches_stream_index(row: dict, stream_index: int | None) -> bool:
+    """Return whether an mpv track is the given Jellyfin source stream.
+
+    ``ff-index`` is authoritative; ``src-id`` (a one-based demuxer id) only stands
+    in when mpv does not report one.
+    """
+    if stream_index is None:
+        return False
+    for key, offset in (("ff-index", 0), ("src-id", 1)):
+        try:
+            return int(row.get(key)) - offset == stream_index
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _try_set_mpv_track(
     *,
     kind: Literal["audio", "subtitle"],
@@ -2805,7 +2821,7 @@ def _try_set_mpv_track(
     if not isinstance(track_list, list):
         return False
 
-    candidates: list[tuple[int, int]] = []
+    candidates: list[tuple[bool, int, int]] = []
     for idx, row in enumerate(track_list):
         if not isinstance(row, dict) or not matches_type(row.get("type")):
             continue
@@ -2815,24 +2831,10 @@ def _try_set_mpv_track(
             continue
         if tid <= 0:
             continue
-        src_id = None
-        ff_index = None
-        try:
-            src_id = int(row.get("src-id"))
-        except Exception:
-            src_id = None
-        try:
-            ff_index = int(row.get("ff-index"))
-        except Exception:
-            ff_index = None
         lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
         title = str(row.get("title") or row.get("name") or "").strip().lower()
         score = 0
-        if preferred_stream_index is not None:
-            if ff_index is not None and ff_index == preferred_stream_index:
-                score += 20
-            if src_id is not None and (src_id - 1) == preferred_stream_index:
-                score += 18
+        exact_stream = _mpv_track_matches_stream_index(row, preferred_stream_index)
         if target_langs:
             for rank, pref_tag in enumerate(target_langs):
                 match_rank = media_lang_match_rank(pref_tag, lang)
@@ -2845,14 +2847,15 @@ def _try_set_mpv_track(
             elif target_display_tokens:
                 token_hits = sum(1 for tok in target_display_tokens if tok in title)
                 score += min(3, token_hits)
-        if score <= 0:
+        if not exact_stream and score <= 0:
             continue
-        # Stable tie-break by track order.
-        candidates.append((score * 1000 - idx, tid))
+        # The requested stream outranks any language or title score: Jellyfin and
+        # mpv can disagree about a track's tags. Stable tie-break by track order.
+        candidates.append((exact_stream, score * 1000 - idx, tid))
     if not candidates:
         return False
     candidates.sort(reverse=True)
-    selected_tid = int(candidates[0][1])
+    selected_tid = int(candidates[0][2])
 
     try:
         player.mpv_set(prop_name, selected_tid)
@@ -2875,21 +2878,11 @@ def _try_set_mpv_track(
                 continue
             if not bool(row.get("selected")):
                 continue
-            src_id = None
-            ff_index = None
-            try:
-                src_id = int(row.get("src-id"))
-            except Exception:
-                src_id = None
-            try:
-                ff_index = int(row.get("ff-index"))
-            except Exception:
-                ff_index = None
             if preferred_stream_index is not None:
-                if ff_index is not None and ff_index == preferred_stream_index:
+                # A language or title match would report success for the wrong track.
+                if _mpv_track_matches_stream_index(row, preferred_stream_index):
                     return True
-                if src_id is not None and (src_id - 1) == preferred_stream_index:
-                    return True
+                continue
             lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
             title = str(row.get("title") or row.get("name") or "").strip().lower()
             if target_langs and any(_language_matches(pref_tag, lang) for pref_tag in target_langs):

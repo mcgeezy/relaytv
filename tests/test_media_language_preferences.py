@@ -594,6 +594,85 @@ def test_jellyfin_try_set_mpv_track_respects_priority_order(monkeypatch) -> None
     assert selected["sid"] == 4
 
 
+def _install_mpv_tracks(monkeypatch, tracks: list[dict], *, ignore_set: bool = False) -> None:
+    kinds = {"aid": "audio", "sid": "sub"}
+
+    def _mpv_set(prop: str, val: object) -> None:
+        if prop not in kinds or ignore_set:
+            return
+        for row in tracks:
+            if row["type"] == kinds[prop]:
+                row["selected"] = row["id"] == val
+
+    monkeypatch.setattr(
+        player, "mpv_get", lambda prop: [dict(r) for r in tracks] if prop == "track-list" else None
+    )
+    monkeypatch.setattr(player, "mpv_set", _mpv_set)
+
+
+@pytest.mark.parametrize("picked_lang", ["", "und"])
+@pytest.mark.parametrize("identity", ["ff-index", "src-id"])
+@pytest.mark.parametrize("kind", ["audio", "sub"])
+def test_picked_jellyfin_stream_beats_a_language_match_on_another_track(
+    monkeypatch, kind, identity, picked_lang
+) -> None:
+    offset = 1 if identity == "src-id" else 0
+    tracks = [
+        {
+            "id": 1,
+            "type": kind,
+            "lang": "eng",
+            "title": "English",
+            identity: 1 + offset,
+            "selected": True,
+        },
+        {"id": 2, "type": kind, "lang": picked_lang, identity: 2 + offset, "selected": False},
+    ]
+    _install_mpv_tracks(monkeypatch, tracks)
+    pick = (
+        jellyfin_service.try_set_mpv_audio_track
+        if kind == "audio"
+        else jellyfin_service.try_set_mpv_subtitle_track
+    )
+    # Jellyfin labels stream 2 "eng"; mpv has no usable tag for it.
+    assert pick(language="eng", display="English", preferred_stream_index=2) is True
+    assert [row["id"] for row in tracks if row["selected"]] == [2]
+
+
+@pytest.mark.parametrize("kind", ["audio", "sub"])
+def test_picked_jellyfin_stream_is_not_confirmed_by_language_alone(monkeypatch, kind) -> None:
+    pick = (
+        jellyfin_service.try_set_mpv_audio_track
+        if kind == "audio"
+        else jellyfin_service.try_set_mpv_subtitle_track
+    )
+    tracks = [
+        {"id": 1, "type": kind, "lang": "eng", "ff-index": 1, "selected": True},
+        {"id": 2, "type": kind, "lang": "", "ff-index": 2, "selected": False},
+    ]
+    # mpv keeps playing the other English track: the pick did not take effect.
+    _install_mpv_tracks(monkeypatch, tracks, ignore_set=True)
+    assert pick(language="eng", preferred_stream_index=2) is False
+
+    # The stream is not in mpv at all: language is only a best-effort fallback.
+    _install_mpv_tracks(monkeypatch, tracks)
+    assert pick(language="eng", preferred_stream_index=7) is False
+    assert [row["id"] for row in tracks if row["selected"]] == [1]
+
+    # Without a requested stream, a language match is still a success.
+    assert pick(language="eng") is True
+
+
+def test_mpv_src_id_does_not_override_a_reported_ff_index(monkeypatch) -> None:
+    tracks = [
+        {"id": 1, "type": "audio", "lang": "eng", "ff-index": 1, "src-id": 3, "selected": True},
+        {"id": 2, "type": "audio", "lang": "und", "ff-index": 2, "src-id": 2, "selected": False},
+    ]
+    _install_mpv_tracks(monkeypatch, tracks)
+    assert jellyfin_service.try_set_mpv_audio_track(language="eng", preferred_stream_index=2) is True
+    assert [row["id"] for row in tracks if row["selected"]] == [2]
+
+
 def test_unified_browse_custom_jellyfin_inherits_household_priority(monkeypatch) -> None:
     server = {
         "id": "custom_jf",
