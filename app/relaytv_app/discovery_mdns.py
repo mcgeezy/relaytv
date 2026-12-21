@@ -7,7 +7,7 @@ from contextlib import suppress
 import socket
 import threading
 import time
-from . import config, device_identity
+from . import config, device_identity, url_boundary
 from .config import env_bool as _env_bool
 from .config import env_int as _env_int
 from .debug import get_logger
@@ -42,6 +42,14 @@ _BROWSE_LAST_ERROR: str | None = None
 _BROWSE_THREAD: threading.Thread | None = None
 _BROWSE_QUEUE: queue.Queue | None = None
 _DISCOVERED: dict[str, dict[str, object]] = {}
+# Anyone on the LAN can advertise, so the cache, the sweep, and every
+# advertiser-supplied string are bounded.
+_MAX_DISCOVERED = 128
+_REFRESH_BUDGET_SEC = 20.0
+_REFRESH_RESOLVE_TIMEOUT_MS = 1500
+_MAX_DEVICE_ID_CHARS = 128
+_MAX_DEVICE_NAME_CHARS = 80
+_MAX_VERSION_CHARS = 64
 # The browse worker's stop flag used to be a module global. start_browse
 # cleared it, so restarting while the previous worker was still shutting down
 # un-stopped that worker and left two resolvers running against whichever
@@ -365,27 +373,31 @@ def discovered_record_from_service(name: str, info: object) -> dict[str, object]
     addresses = []
     with suppress(Exception):
         addresses = list(info.parsed_addresses())
+    addresses = [
+        a for a in addresses
+        if not url_boundary.is_forbidden_ip_literal(a, allow_loopback=False)
+    ]
     address = _preferred_address(addresses)
 
     port = 0
     with suppress(Exception):
         port = int(info.port or 0)
 
-    if not address or port <= 0:
+    if not address or not 1 <= port <= 65535:
         return None
 
     properties = getattr(info, "properties", None)
-    device_id = _text_property(properties, "id")
+    device_id = _text_property(properties, "id")[:_MAX_DEVICE_ID_CHARS]
     if device_id and device_id == device_identity.device_id():
         return None
     instance = str(name or "").split(".")[0].strip()
-    device_name = _text_property(properties, "name") or instance or "RelayTV"
+    device_name = (_text_property(properties, "name") or instance or "RelayTV")[:_MAX_DEVICE_NAME_CHARS]
     return {
         "service_name": str(name or ""),
         "device_id": device_id,
         "device_name": device_name,
         "base_url": f"http://{address}:{port}",
-        "version": _text_property(properties, "app"),
+        "version": _text_property(properties, "app")[:_MAX_VERSION_CHARS],
         "last_seen_at": time.time(),
     }
 
@@ -395,9 +407,21 @@ def _forget_service(name: str) -> None:
         _DISCOVERED.pop(str(name or ""), None)
 
 
+def _store_record_locked(record: dict[str, object]) -> None:
+    """Insert while holding _BROWSE_LOCK, evicting the least recently seen."""
+    key = str(record.get("service_name") or "")
+    _DISCOVERED[key] = record
+    while len(_DISCOVERED) > _MAX_DISCOVERED:
+        oldest = min(
+            (name for name in _DISCOVERED if name != key),
+            key=lambda name: float(_DISCOVERED[name].get("last_seen_at") or 0.0),
+        )
+        del _DISCOVERED[oldest]
+
+
 def _remember_service(record: dict[str, object]) -> None:
     with _BROWSE_LOCK:
-        _DISCOVERED[str(record.get("service_name") or "")] = record
+        _store_record_locked(record)
 
 
 def discovered() -> list[dict[str, object]]:
@@ -457,7 +481,7 @@ def _resolve_service(
             _DISCOVERED.pop(str(name or ""), None)
             return False
         known = str(name or "") in _DISCOVERED
-        _DISCOVERED[str(record.get("service_name") or "")] = record
+        _store_record_locked(record)
     if not known:
         logger.info(
             "mdns_discovered name=%s device_id=%s base_url=%s",
@@ -474,11 +498,25 @@ def _refresh_known_services(
     session: "_BrowseSession | None" = None,
 ) -> None:
     with _BROWSE_LOCK:
-        names = list(_DISCOVERED.keys())
+        # Stalest first, so whatever the budget cuts off leads the next sweep.
+        names = sorted(
+            _DISCOVERED,
+            key=lambda name: float(_DISCOVERED[name].get("last_seen_at") or 0.0),
+        )
+    deadline = time.monotonic() + _REFRESH_BUDGET_SEC
     for name in names:
         if session is not None and not _browse_session_owned(session):
             return
-        _resolve_service(zc, service_type, name, timeout_ms=1500, session=session)
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return
+        _resolve_service(
+            zc,
+            service_type,
+            name,
+            timeout_ms=min(_REFRESH_RESOLVE_TIMEOUT_MS, remaining_ms),
+            session=session,
+        )
 
 
 def _resolve_worker(session: "_BrowseSession") -> None:

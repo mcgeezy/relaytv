@@ -1599,13 +1599,18 @@ class SubprocessMpvEngine:
         ):
             return self._snapshot_cache_data
 
-        if callable(self._on_rotate_log):
-            self._on_rotate_log(
-                lambda p: (
-                    ensure_private_log_file(p),
-                    self.ipc_request(["set_property", "log-file", p]),
+        # Rotation is housekeeping: a dead or wedged IPC must not escape into
+        # the caller's status path.
+        try:
+            if callable(self._on_rotate_log):
+                self._on_rotate_log(
+                    lambda p: (
+                        ensure_private_log_file(p),
+                        self.ipc_request(["set_property", "log-file", p]),
+                    )
                 )
-            )
+        except Exception:
+            pass
 
         try:
             props = self.get_props(list(SUBPROCESS_SNAPSHOT_PROPS))
@@ -1972,7 +1977,11 @@ class QtRuntimeController:
                 ok = False
                 err = f"{type(exc).__name__}: {exc}"
 
-            self.control_state["last_ts"] = action_ts
+            # A request_id payload without ts must not reset the watermark and
+            # replay older control-file payloads. A real ts is still adopted
+            # even when earlier, so a backward clock step recovers.
+            if action_ts > 0:
+                self.control_state["last_ts"] = action_ts
             self.control_state["last_action"] = action
             self.control_state["last_request_id"] = request_id
             self.control_state["last_handled"] = time.time()

@@ -24,7 +24,12 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
     PYTHON_BIN="python3"
   fi
 fi
-PYTEST_BIN="${PYTEST_BIN:-$PYTHON_BIN -m pytest}"
+# An array, so a PYTHON_BIN path with spaces or metacharacters stays one word.
+if [[ -n "${PYTEST_BIN:-}" ]]; then
+  read -r -a pytest_cmd <<<"$PYTEST_BIN"
+else
+  pytest_cmd=("$PYTHON_BIN" -m pytest)
+fi
 
 parse_dotenv_scalar() {
   local raw="${1#*=}"
@@ -102,12 +107,6 @@ run_cmd() {
   "$@"
 }
 
-run_shell() {
-  say
-  say "+ $*"
-  bash -lc "$*"
-}
-
 say "validate-native-qt-telemetry"
 say " - root=$ROOT_DIR"
 say " - base_url=$BASE_URL"
@@ -124,7 +123,8 @@ compile_files+=(app/relaytv_app/qt_shell_*.py app/relaytv_app/routes/*.py tests/
 shopt -u nullglob
 run_cmd "$PYTHON_BIN" -m py_compile "${compile_files[@]}"
 
-run_shell "env PYTHONPATH='$PYTHONPATH' $PYTEST_BIN -q tests/test_qt_shell_*.py tests/test_qt_window_mapping.py tests/test_player_lifecycle_and_status.py"
+run_cmd env PYTHONPATH="$PYTHONPATH" "${pytest_cmd[@]}" -q \
+  tests/test_qt_shell_*.py tests/test_qt_window_mapping.py tests/test_player_lifecycle_and_status.py
 
 if [[ "$REBUILD_APP" == "1" ]]; then
   run_cmd docker compose up -d --build relaytv

@@ -113,6 +113,9 @@ curl_escape_config_value() {
   local val="$1"
   val="${val//\\/\\\\}"
   val="${val//\"/\\\"}"
+  # A raw newline would start a new curl config directive.
+  val="${val//$'\r'/}"
+  val="${val//$'\n'/}"
   printf '%s' "$val"
 }
 
@@ -437,7 +440,7 @@ emit_soak_state_summary() {
   local status_src="$1"
   local runtime_src="$2"
   local prefix="${3:-soak state}"
-  /usr/bin/python3 - "$status_src" "$runtime_src" "$prefix" <<'PY_STATE'
+  python3 - "$status_src" "$runtime_src" "$prefix" <<'PY_STATE'
 import json
 import sys
 
@@ -897,6 +900,20 @@ do_soak() {
   local report_file="${10}"
   local soak_profile_requested="${11:-auto}"
 
+  local value
+  for value in "$soak_sec" "$soak_poll"; do
+    if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+      echo "soak: --sec and --poll must be positive integers (got '${value}')" >&2
+      exit 2
+    fi
+  done
+
+  # Global, not local: the traps run after do_soak's locals are gone.
+  SOAK_TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${SOAK_TMP_DIR:-}"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
   local started_utc ended_utc stamp output_log summary_file run_rc
   started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -976,8 +993,8 @@ do_soak() {
     soak_iter=0
     while (( SECONDS < soak_deadline )); do
       soak_iter=$((soak_iter + 1))
-      status_tmp="$(mktemp)"
-      runtime_tmp="$(mktemp)"
+      status_tmp="$(mktemp "${SOAK_TMP_DIR}/status.XXXXXX")"
+      runtime_tmp="$(mktemp "${SOAK_TMP_DIR}/runtime.XXXXXX")"
       diag_snapshot_arg=""
 
       set +e
@@ -994,7 +1011,7 @@ do_soak() {
         return 1
       fi
 
-      if ! /usr/bin/python3 - "$status_tmp" "$runtime_tmp" "$soak_iter" <<'PY'
+      if ! python3 - "$status_tmp" "$runtime_tmp" "$soak_iter" <<'PY'
 import json
 import sys
 
@@ -1100,25 +1117,28 @@ PY
       pass_json="false"
     fi
     mkdir -p "$(dirname "$summary_file")"
-    cat >"$summary_file" <<EOF
-{
-  "started_utc": "${started_utc}",
-  "ended_utc": "${ended_utc}",
-  "mode": "${mode}",
-  "native_playback": "${native_playback}",
-  "soak_profile": "${soak_profile}",
-  "soak_sec": ${soak_sec},
-  "soak_poll_sec": ${soak_poll},
-  "full": ${run_full},
-  "jellyfin_queue": ${run_jellyfin_queue},
-  "capture_logs_on_pass": ${capture_logs_on_pass},
-  "skip_up": ${skip_up},
-  "output_log": "${output_log}",
-  "rc": ${run_rc},
-  "pass": ${pass_json},
-  "runtime_state_summary": ${soak_runtime_summary}
-}
-EOF
+    python3 - "$started_utc" "$ended_utc" "$mode" "$native_playback" "$soak_profile" \
+      "$soak_sec" "$soak_poll" "$run_full" "$run_jellyfin_queue" "$capture_logs_on_pass" \
+      "$skip_up" "$output_log" "$run_rc" "$pass_json" "$soak_runtime_summary" \
+      >"$summary_file" <<'PY_SUMMARY'
+import json
+import sys
+
+keys = (
+    "started_utc", "ended_utc", "mode", "native_playback", "soak_profile",
+    "soak_sec", "soak_poll_sec", "full", "jellyfin_queue", "capture_logs_on_pass",
+    "skip_up", "output_log", "rc", "pass", "runtime_state_summary",
+)
+out = dict(zip(keys, sys.argv[1:]))
+for key in ("soak_sec", "soak_poll_sec", "full", "jellyfin_queue", "capture_logs_on_pass", "skip_up", "rc"):
+    out[key] = int(out[key])
+out["pass"] = out["pass"] == "true"
+try:
+    out["runtime_state_summary"] = json.loads(out["runtime_state_summary"])
+except ValueError:
+    out["runtime_state_summary"] = {}
+print(json.dumps(out, indent=2))
+PY_SUMMARY
     echo "soak: summary_file=${summary_file}"
   fi
   return "$run_rc"
@@ -1155,8 +1175,8 @@ do_logs() {
   local cmd_relay=(docker logs "--since=${since}" "$relay_container")
   local cmd_jelly=(docker logs "--since=${since}" "$jellyfin_container")
   if [[ -n "$tail" ]]; then
-    cmd_relay=(docker logs "--tail=${tail}" "$relay_container")
-    cmd_jelly=(docker logs "--tail=${tail}" "$jellyfin_container")
+    cmd_relay=(docker logs "--since=${since}" "--tail=${tail}" "$relay_container")
+    cmd_jelly=(docker logs "--since=${since}" "--tail=${tail}" "$jellyfin_container")
   fi
 
   run_log_cmd() {

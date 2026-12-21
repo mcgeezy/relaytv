@@ -97,20 +97,19 @@ def test_extraction_uses_flat_command_existing_cookies_and_a_finite_limit(monkey
     base = ["yt-dlp", "--cookies", "/data/private-cookies.txt", "--js-runtimes", "node", "--no-playlist"]
     monkeypatch.setattr(resolver, "build_ytdlp_base_args", lambda: base.copy())
 
-    def run(args, **kwargs):
-        commands.append((args, kwargs))
-        kwargs["stdout"].write(json.dumps(metadata()).encode())
-        return subprocess.CompletedProcess(args, 0)
+    def run(args, output, errors, cancelled):
+        commands.append(args)
+        output.write(json.dumps(metadata()).encode())
+        return 0
 
-    monkeypatch.setattr(playlists.subprocess, "run", run)
+    monkeypatch.setattr(playlists, "_run_extractor", run)
     assert len(playlists.extract_playlist(URL).items) == 3
-    args, kwargs = commands[0]
+    args = commands[0]
     assert "--no-playlist" not in args
     assert args[args.index("--cookies") + 1] == "/data/private-cookies.txt"
     assert all(flag in args for flag in ["--ignore-config", "--flat-playlist", "--yes-playlist", "--dump-single-json"])
     assert args[args.index("--playlist-end") + 1] == str(playlists.MAX_VIDEOS + 1)
     assert args[-2:] == ["--", URL]
-    assert kwargs["timeout"] == playlists.EXTRACT_TIMEOUT
     assert base[-1] == "--no-playlist"
 
 
@@ -118,18 +117,18 @@ def test_extraction_uses_flat_command_existing_cookies_and_a_finite_limit(monkey
 def test_extraction_errors_are_bounded_and_do_not_leak_secrets(monkeypatch, failure, code):
     secret = "private-cookie-path-and-token"
 
-    def run(args, **kwargs):
+    def run(args, output, errors, cancelled):
         if failure == "timeout":
             raise subprocess.TimeoutExpired(secret, 120)
         if failure == "missing":
             raise FileNotFoundError(secret)
         if failure == "large":
-            kwargs["stdout"].seek(playlists.MAX_OUTPUT_BYTES)
-        kwargs["stdout"].write(b"invalid")
-        kwargs["stderr"].write(secret.encode())
-        return subprocess.CompletedProcess(args, 1 if failure == "upstream" else 0)
+            output.seek(playlists.MAX_OUTPUT_BYTES)
+        output.write(b"invalid")
+        errors.write(secret.encode())
+        return 1 if failure == "upstream" else 0
 
-    monkeypatch.setattr(playlists.subprocess, "run", run)
+    monkeypatch.setattr(playlists, "_run_extractor", run)
     with pytest.raises(HTTPException) as exc:
         playlists.extract_playlist(URL)
     assert exc.value.status_code == code
@@ -156,7 +155,7 @@ def imports(monkeypatch):
     monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: None)
     monkeypatch.setattr(queue_routes, "_ui_event_push_queue", lambda *a, **kw: events.append(kw))
     monkeypatch.setattr(queue_routes, "_push_overlay_toast", lambda **kw: None)
-    monkeypatch.setattr(playlists, "extract_playlist", lambda url: playlists.playlist_from_metadata(metadata()))
+    monkeypatch.setattr(playlists, "extract_playlist", lambda url, cancelled=None: playlists.playlist_from_metadata(metadata()))
     yield service, TestClient(create_app(testing=True)), persisted, warmed, events
     service.stop()
     for worker in list(service._workers):
@@ -243,17 +242,14 @@ def test_existing_mixed_video_link_still_queues_one_video(imports, monkeypatch):
 
 def blocked_extraction(monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    real_run = subprocess.run
 
-    def run(args, **kwargs):
-        if args[0] != "yt-dlp":
-            return real_run(args, **kwargs)
+    def run(args, output, errors, cancelled):
         entered.set()
         assert release.wait(3), "test never released extraction"
-        kwargs["stdout"].write(json.dumps(metadata()).encode())
-        return subprocess.CompletedProcess(args, 0)
+        output.write(json.dumps(metadata()).encode())
+        return 0
 
-    monkeypatch.setattr(playlists.subprocess, "run", run)
+    monkeypatch.setattr(playlists, "_run_extractor", run)
     monkeypatch.setattr(playlists, "extract_playlist", _REAL_EXTRACT)
     return entered, release
 
@@ -325,7 +321,7 @@ def test_identical_inflight_requests_share_one_worker_and_cancelled_workers_keep
 def test_failed_import_and_expired_status_are_explicit(imports, monkeypatch):
     service, client, *_ = imports
 
-    def fail(url):
+    def fail(url, cancelled=None):
         raise HTTPException(400, "Playlist is private; configure cookies")
 
     monkeypatch.setattr(playlists, "extract_playlist", fail)
@@ -656,7 +652,7 @@ def test_failed_phone_extraction_notifies_the_tv_without_a_false_queue_event(imp
     toasts = []
     monkeypatch.setattr(queue_routes, "_push_overlay_toast", lambda **kw: toasts.append(kw))
 
-    def fail(url):
+    def fail(url, cancelled=None):
         raise HTTPException(400, "Playlist is private; configure YouTube cookies")
 
     monkeypatch.setattr(playlists, "extract_playlist", fail)

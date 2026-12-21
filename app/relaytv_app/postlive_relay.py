@@ -43,6 +43,7 @@ import collections
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -62,6 +63,7 @@ logger = get_logger("postlive_relay")
 _READERLESS_GRACE_SEC = 60.0
 _REAPER_INTERVAL_SEC = 5.0
 _TERMINATE_WAIT_SEC = 3.0
+_KILL_WAIT_SEC = 2.0
 _STDERR_TAIL_LINES = 30
 # A completed spool only matters while its replay could still be watched;
 # YouTube's own processing finishes well inside this window anyway.
@@ -90,6 +92,10 @@ _SESSIONS: dict[str, "RelaySession"] = {}
 # after the session itself has closed.
 _COMPLETED_SPOOLS: dict[str, tuple[str, float]] = {}
 _CLOSING_SESSIONS = 0
+# Bumped under _LOCK whenever a new session is published or everything is
+# retired. A session still closing from an older generation must not publish
+# its spool over the replacement's.
+_SESSION_GENERATION = 0
 _REAPER_THREAD: threading.Thread | None = None
 _REAPER_STOP: threading.Event | None = None
 
@@ -121,6 +127,7 @@ class RelaySession:
     reader_detached: bool = False
     closed: bool = False
     close_reason: str = ""
+    generation: int = 0
     stderr_tails: dict[str, collections.deque] = field(default_factory=dict)
 
 
@@ -320,7 +327,9 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
             # stdout, and the server's own cwd may be read-only. One dir
             # per child — they would collide on the same '--FragN.part'
             # names in a shared one.
-            workdir = tempfile.mkdtemp(prefix=f"postlive-{token}-")
+            # Under the spool root so fragment staging is covered by the
+            # disk headroom check and the startup sweep, not by tmpfs.
+            workdir = tempfile.mkdtemp(prefix=f"postlive-{token}-", dir=_spool_root())
             workdirs.append(workdir)
             ytdlp_procs.append(
                 subprocess.Popen(
@@ -329,6 +338,8 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     cwd=workdir,
+                    # Own process group: teardown must reach yt-dlp's helpers.
+                    start_new_session=True,
                 )
             )
         input_fds = [p.stdout.fileno() for p in ytdlp_procs]
@@ -346,9 +357,13 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
             pass_fds=input_fds,
         )
     except Exception as exc:
+        for proc in ytdlp_procs:
+            _end_process(proc, group=True)
+        _end_process(ffmpeg_proc)
         for proc in ytdlp_procs + ([ffmpeg_proc] if ffmpeg_proc else []):
-            _end_process(proc)
+            _close_pipes(proc)
         _remove_workdirs(workdirs)
+        _remove_file(os.path.join(_spool_root(), f"{token}.mkv"))
         raise RelayError(f"post-live relay pipeline failed to start: {exc}") from exc
 
     # ffmpeg owns inherited copies of the yt-dlp stdout read ends; drop ours
@@ -384,7 +399,10 @@ def _create_session_locked(page_url: str, ytdl_format: str, ytdlp_args=()) -> Re
         _start_stderr_drain(session, f"ytdlp{idx}", proc)
     _start_stderr_drain(session, "ffmpeg", ffmpeg_proc)
 
+    global _SESSION_GENERATION
     with _LOCK:
+        _SESSION_GENERATION += 1
+        session.generation = _SESSION_GENERATION
         _SESSIONS[token] = session
     _ensure_reaper()
     logger.info(
@@ -493,18 +511,42 @@ def aiter_stream(token: str, chunk_size: int = 65536):
     return gen()
 
 
-def _end_process(proc: subprocess.Popen | None) -> None:
-    if proc is None or proc.poll() is not None:
-        return
+def _signal_process(proc: subprocess.Popen, sig: int, *, group: bool) -> None:
+    pid = getattr(proc, "pid", None)
+    if group and isinstance(pid, int) and pid > 1:
+        try:
+            os.killpg(pid, sig)
+            return
+        except OSError:
+            pass
     try:
-        proc.terminate()
+        proc.kill() if sig == signal.SIGKILL else proc.terminate()
     except Exception:
         pass
+
+
+def _end_process(proc: subprocess.Popen | None, *, group: bool = False) -> None:
+    """Terminate, escalate to kill, and always reap. ``group`` signals the
+    whole process group of a child spawned with ``start_new_session``."""
+    if proc is None or proc.poll() is not None:
+        return
+    _signal_process(proc, signal.SIGTERM, group=group)
     try:
         proc.wait(timeout=_TERMINATE_WAIT_SEC)
     except Exception:
+        _signal_process(proc, signal.SIGKILL, group=group)
         try:
-            proc.kill()
+            proc.wait(timeout=_KILL_WAIT_SEC)
+        except Exception:
+            logger.warning("postlive_relay_process_unreaped pid=%s", getattr(proc, "pid", None))
+
+
+def _close_pipes(proc: subprocess.Popen) -> None:
+    for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if stream is None:
+            continue
+        try:
+            stream.close()
         except Exception:
             pass
 
@@ -545,19 +587,23 @@ def _terminate_session_processes(session: RelaySession) -> None:
     # see EPIPE instead of blocking on a full pipe while we wait on them.
     _end_process(session.ffmpeg_proc)
     for proc in session.ytdlp_procs:
-        _end_process(proc)
+        _end_process(proc, group=True)
 
 
 def _finalize_session_spool(session: RelaySession) -> bool:
     spool_kept = False
     if _mux_finished(session) and os.path.exists(session.spool_path):
         # Finalized spool: keep it (newest only) so the player's seek
-        # upgrade can attach even though the session is gone.
+        # upgrade can attach even though the session is gone. A superseded
+        # session discards instead: publishing it would outlive (and, as the
+        # newest entry, evict) the replacement's.
         with _LOCK:
-            _COMPLETED_SPOOLS[session.token] = (session.spool_path, time.time())
-        _prune_completed_spools(keep=1)
-        spool_kept = True
-    else:
+            if session.generation == _SESSION_GENERATION:
+                _COMPLETED_SPOOLS[session.token] = (session.spool_path, time.time())
+                spool_kept = True
+        if spool_kept:
+            _prune_completed_spools(keep=1)
+    if not spool_kept:
         _remove_file(session.spool_path)
     return spool_kept
 
@@ -598,7 +644,7 @@ def close_session(token: str, *, reason: str) -> None:
 
 
 def close_all(*, reason: str = "shutdown") -> None:
-    global _REAPER_THREAD, _REAPER_STOP
+    global _REAPER_THREAD, _REAPER_STOP, _SESSION_GENERATION
     # Share the creation transaction. Without this, shutdown could snapshot an
     # empty map while create_session was still spawning, return, and then have
     # that creator publish a pipeline nothing would ever retire.
@@ -607,6 +653,9 @@ def close_all(*, reason: str = "shutdown") -> None:
             tokens = list(_SESSIONS.keys())
         for token in tokens:
             close_session(token, reason=reason)
+        with _LOCK:
+            # Fences a close still in flight on another thread.
+            _SESSION_GENERATION += 1
         _prune_completed_spools(keep=0)
         with _LOCK:
             stop_event = _REAPER_STOP

@@ -335,6 +335,9 @@ class _NativeToastLayer(QWidget):
         QTimer.singleShot(ttl_ms, lambda w=frame: self._remove_toast(w))
 
 
+_NATIVE_IDLE_REQUEST_TIMEOUT_MS = 8000
+
+
 class _NativeIdleLayer(QWidget):
     def __init__(
         self,
@@ -525,16 +528,25 @@ class _NativeIdleLayer(QWidget):
         self._qr_refresh = QTimer(self)
         self._qr_refresh.setInterval(30000)
         self._qr_refresh.timeout.connect(self._refresh_qr)
-        self._qr_refresh.start()
         self._weather_refresh = QTimer(self)
         self._weather_refresh.setInterval(180000)
         self._weather_refresh.timeout.connect(lambda: self._refresh_weather(force=True))
-        self._weather_refresh.start()
         self._update_clock()
         self._apply_qr_visibility(False)
         self._apply_weather(None, None)
         QTimer.singleShot(0, self._refresh_qr)
         self.hide()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._qr_refresh.start()
+        self._weather_refresh.start()
+
+    def hideEvent(self, event) -> None:
+        # Nothing on this layer is visible, so stop polling the backend.
+        self._qr_refresh.stop()
+        self._weather_refresh.stop()
+        super().hideEvent(event)
 
     def _apply_layout_direction(self) -> None:
         direction = Qt.RightToLeft if native_qt_is_rtl(self._locale) else Qt.LeftToRight
@@ -572,6 +584,12 @@ class _NativeIdleLayer(QWidget):
         reply = self._net.get(QNetworkRequest(QUrl(str(url or ""))))
         self._replies.add(reply)
         reply.finished.connect(lambda r=reply, cb=callback: self._finish_json_request(r, cb))
+        # Parented to the reply, so it dies with it. abort() emits finished.
+        abort_timer = QTimer(reply)
+        abort_timer.setSingleShot(True)
+        abort_timer.timeout.connect(reply.abort)
+        reply.finished.connect(abort_timer.stop)
+        abort_timer.start(_NATIVE_IDLE_REQUEST_TIMEOUT_MS)
 
     def _finish_json_request(self, reply, callback) -> None:
         try:

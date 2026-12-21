@@ -30,6 +30,9 @@ logger = get_logger("qt_control_ipc")
 _MAX_UNIX_PATH_BYTES = 96
 _DEFAULT_MAX_LINE_BYTES = 256 * 1024
 _DEFAULT_IDLE_CLIENT_TIMEOUT_SEC = 10.0
+_MAX_CLIENTS = 64
+_MAX_PENDING_REQUESTS = 64
+_MAX_OUTBOUND_RESPONSES = 128
 
 
 def control_socket_path(control_file: str) -> str:
@@ -218,11 +221,20 @@ class QtControlSocketServer:
             json.dumps(ack, ensure_ascii=True, separators=(",", ":")).encode("utf-8") + b"\n"
         )
         direct_send = False
+        overflow = False
         with self._queue_lock:
             if self._stop_event.is_set() or self._wake_w is None:
                 direct_send = True
+            elif len(self._outbound) >= _MAX_OUTBOUND_RESPONSES:
+                overflow = True
             else:
                 self._outbound.append((conn, encoded))
+        if overflow:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
         if direct_send:
             _send_and_close_conn(conn, encoded)
             return
@@ -236,11 +248,23 @@ class QtControlSocketServer:
         if self._schedule_main_thread is not None:
             try:
                 self._schedule_main_thread(self.drain_pending)
-            except Exception:
+            except Exception as exc:
+                logger.warning("qt_control_schedule_failed error=%s", exc)
+                # Fail what is queued rather than leave it to run at some later,
+                # arbitrary time after its caller has given up.
                 with self._queue_lock:
                     self._drain_scheduled = False
+                    failed = list(self._pending)
+                    self._pending.clear()
+                for req in failed:
+                    self._reject(req.conn, "schedule_failed", req.request_id)
         else:
             self.drain_pending()
+
+    def _reject(self, conn: socket.socket, error: str, request_id: str = "") -> None:
+        self._enqueue_response(
+            conn, {"ok": False, "result": None, "error": error, "request_id": request_id}
+        )
 
     def drain_pending(self) -> int:
         """Execute queued control requests sequentially in strict FIFO order.
@@ -329,7 +353,12 @@ class QtControlSocketServer:
         request_id = str(decoded.get("request_id") or "").strip()
         req = _PendingControlRequest(payload=decoded, request_id=request_id, conn=conn)
         with self._queue_lock:
-            self._pending.append(req)
+            full = len(self._pending) >= _MAX_PENDING_REQUESTS
+            if not full:
+                self._pending.append(req)
+        if full:
+            self._reject(conn, "control_queue_full", request_id)
+            return
         self._schedule_drain()
 
     def _serve_loop(self) -> None:
@@ -372,6 +401,13 @@ class QtControlSocketServer:
                                 break
                             if not _verify_same_uid_peer(conn):
                                 logger.warning("qt_control_socket_rejected_peer_uid")
+                                try:
+                                    conn.close()
+                                except OSError:
+                                    pass
+                                continue
+                            if len(clients) >= _MAX_CLIENTS:
+                                logger.warning("qt_control_socket_client_limit")
                                 try:
                                     conn.close()
                                 except OSError:
