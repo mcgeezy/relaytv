@@ -715,3 +715,58 @@ def test_parse_m3u_memoizes_ssrf_dns_lookups_per_parse(
     lookup_calls.clear()
     iptv_service.parse_m3u(playlist)
     assert sorted(lookup_calls) == ["blocked.example", "cdn.example", "logos.example"]
+
+
+# ---------------------------------------------------------------------------
+# 6. CORE-2: reconcile_status_session skips no-op writes & persists outside MPV_LOCK
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_status_session_skips_unchanged_writes_and_persists_outside_mpv_lock(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Steady-state status polling must not rewrite session.json or hold MPV_LOCK on disk I/O."""
+    from relaytv_app import playback_service
+
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(state, "NOW_PLAYING", {"title": "Clip"}, raising=False)
+    monkeypatch.setattr(player, "playback_any_intent_loading", lambda: False)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "startup_session_restore_pending", lambda: False)
+    monkeypatch.setattr(player, "_qt_runtime_active", lambda **_: False)
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+
+    write_events: list[tuple[str, bool]] = []
+    real_write = state._atomic_write_json
+
+    def _spy_write(path, obj, **kwargs):
+        lock_free = player.MPV_LOCK.acquire(blocking=False)
+        if lock_free:
+            player.MPV_LOCK.release()
+        write_events.append((path, lock_free))
+        return real_write(path, obj, **kwargs)
+
+    monkeypatch.setattr(state, "_atomic_write_json", _spy_write)
+
+    # Unchanged session state -> zero writes.
+    sess, now_playing, playing, paused = playback_service.reconcile_status_session(
+        sess="playing",
+        playing=True,
+        paused=False,
+    )
+    assert (sess, playing, paused) == ("playing", True, False)
+    assert now_playing == {"title": "Clip"}
+    assert write_events == []
+
+    # Actual transition playing -> idle persists once, and MPV_LOCK is free during disk I/O.
+    sess2, _now2, playing2, paused2 = playback_service.reconcile_status_session(
+        sess="playing",
+        playing=False,
+        paused=False,
+    )
+    assert (sess2, playing2, paused2) == ("idle", False, False)
+    assert state.SESSION_STATE == "idle"
+    assert len(write_events) == 1
+    assert write_events[0][1] is True, "MPV_LOCK was held while persisting session.json"

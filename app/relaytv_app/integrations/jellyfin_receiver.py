@@ -4305,7 +4305,8 @@ def _register_backoff_sec(failures: int) -> float:
     base = max(0.5, float(os.getenv("RELAYTV_JELLYFIN_REGISTER_RETRY_BASE_SEC", "3")))
     cap = max(base, float(os.getenv("RELAYTV_JELLYFIN_REGISTER_RETRY_MAX_SEC", "60")))
     f = max(1, int(failures))
-    return min(cap, base * (2 ** (f - 1)))
+    steps = max(0, min(f - 1, 32))
+    return min(cap, base * (2**steps))
 
 
 def _schedule_register_retry(

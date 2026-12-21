@@ -744,3 +744,62 @@ def test_get_now_playing_returns_shallow_copy_under_session_lock(
         holder.join(timeout=2.0)
     reader.join(timeout=2.0)
     assert reader_done.is_set()
+
+
+def test_update_session_skips_persistence_when_values_unchanged(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writes: list[dict] = []
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", None, raising=False)
+    monkeypatch.setattr(state, "SESSION_POSITION", 12.5, raising=False)
+    now = {"title": "Sample"}
+    monkeypatch.setattr(state, "NOW_PLAYING", now, raising=False)
+    monkeypatch.setattr(
+        state,
+        "_persist_session_payload",
+        lambda payload, version=None: writes.append(payload) or True,
+    )
+
+    state.set_session_state("playing")
+    state.update_session(
+        session_state="playing",
+        pause_reason=None,
+        session_position=12.5,
+        now_playing={"title": "Sample"},
+    )
+    assert writes == []
+
+    # In-place mutation of NOW_PLAYING passed back still persists.
+    now["resume_pos"] = 25.0
+    state.set_now_playing(now)
+    assert len(writes) == 1
+
+    # Actual field transition persists once.
+    state.set_session_state("paused")
+    assert len(writes) == 2
+    assert writes[-1]["session_state"] == "paused"
+
+
+def test_update_settings_rolls_back_in_memory_state_on_disk_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    initial = {"volume": 65.0, "device_name": "Living Room"}
+    monkeypatch.setattr(state, "SETTINGS", dict(initial), raising=False)
+
+    # Case 1: _atomic_write_json returns False (e.g. ENOSPC handled inside atomic write).
+    monkeypatch.setattr(state, "_atomic_write_json", lambda *args, **kwargs: False)
+    with pytest.raises(RuntimeError, match="settings persistence failed"):
+        state.update_settings({"volume": 25, "device_name": "Corrupted"})
+    assert state.get_settings() == initial
+
+    # Case 2: underlying disk write raises OSError directly.
+    def _raise_enospc(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(state, "_atomic_write_json", _raise_enospc)
+    with pytest.raises(OSError, match="No space left on device"):
+        state.update_settings({"volume": 10})
+    assert state.get_settings() == initial
