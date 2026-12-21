@@ -1248,8 +1248,8 @@ def test_jellyfin_duration_sec_audio_switch_redaction_transcode_nocache_and_ws_b
 
     monkeypatch.setattr(
         jellyfin_receiver,
-        "_catalog_base_token_user",
-        lambda: (primary_url, "tok", "uid-1"),
+        "_catalog_request_inputs",
+        lambda: (primary_url, "tok", "uid-1", jellyfin_receiver.config_generation()),
     )
     monkeypatch.setattr(jellyfin_receiver._urlrequest, "urlopen", _fake_pb_urlopen)
 

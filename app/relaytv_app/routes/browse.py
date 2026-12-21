@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 from functools import wraps
-import math
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from ..debug import get_logger
@@ -60,17 +59,6 @@ class BrowseItemActionReq(BaseModel):
     version_id: str = ""
     audio_id: str = ""
     subtitle_id: str = ""
-
-    @field_validator("resume_pos", mode="before")
-    @classmethod
-    def _validate_finite_resume_pos(cls, v: object) -> object:
-        if isinstance(v, float) and not math.isfinite(v):
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-        if isinstance(v, str) and v.strip().lower() in {
-            "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
-        }:
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-        return v
 
 
 @router.get("/browse/status")

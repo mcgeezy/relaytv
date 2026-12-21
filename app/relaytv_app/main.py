@@ -5,6 +5,8 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -26,6 +28,7 @@ from .x11_overlay import start_overlay as start_x11_overlay, stop_overlay as sto
 from . import api_auth
 from .config import runtime_config, warn_subtitle_no_means_norwegian
 from .routes import router, start_realtime_runtime, stop_realtime_runtime
+from .routes.playback import cancel_scheduled_play_at_timers
 from .settings_registry import sync_runtime_config_from_settings
 from .state import get_settings, load_state_from_disk
 from .thumb_cache import THUMB_DIR, start_worker as start_thumb_worker
@@ -126,6 +129,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
         try:
             yield
         finally:
+            cancel_scheduled_play_at_timers()
             stop_player_workers = getattr(player, "stop_background_workers", None)
             if callable(stop_player_workers):
                 try:
@@ -156,6 +160,16 @@ def create_app(*, testing: bool = False) -> FastAPI:
 
     app = FastAPI(lifespan=_lifespan)
     app.state.testing = bool(testing)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, exc: RequestValidationError):
+        # JSONResponse cannot echo a rejected NaN or Infinity. Keep the field
+        # locations and error types, omitting the non-JSON inputs.
+        errors = exc.errors()
+        if any(error["type"] == "finite_number" for error in errors):
+            detail = [{k: e[k] for k in ("loc", "msg", "type")} for e in errors]
+            return JSONResponse({"detail": detail}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_handler(_request: Request, exc: StarletteHTTPException):
@@ -190,6 +204,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
             origin=request.headers.get("origin"),
             referer=request.headers.get("referer"),
             host=request.headers.get("host"),
+            scheme=request.url.scheme,
         ):
             return JSONResponse(
                 {"detail": "cross-site write request rejected", "error_code": "not_authorized"},

@@ -928,3 +928,48 @@ def test_plex_and_browse_streams_reject_testclient_outside_testing_mode(
     r_browse = client.get("/browse/stream/srv_1?path=/a&exp=1&sig=x")
     assert r_plex.status_code == 403
     assert r_browse.status_code == 403
+
+
+def test_model_rejects_nonfinite_with_validation_error():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        playback_routes.SeekAbsReq(sec=float("nan"))
+
+
+def test_nonfinite_http_errors_use_field_locations():
+    client = TestClient(create_app(testing=True))
+    for raw in (b'{"set":NaN}', b'{"set":"1e309"}'):
+        response = client.post("/volume", content=raw, headers={"Content-Type": "application/json"})
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", "set"]
+
+
+def test_app_shutdown_cancels_scheduled_play_at_timers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from relaytv_app import main
+
+    monkeypatch.setattr(main, "THUMB_DIR", str(tmp_path / "thumbs"))
+    monkeypatch.setattr(main, "load_state_from_disk", lambda: None)
+    monkeypatch.setattr(main.postlive_relay, "sweep_spool_root", lambda: None)
+    monkeypatch.setattr(main.upload_store, "cleanup_uploads", lambda *_: None)
+    monkeypatch.setattr(main, "stop_mpv", lambda **_: None)
+    monkeypatch.setattr(main, "stop_x11_overlay", lambda: None)
+    monkeypatch.setattr(main, "stop_splash_screen", lambda: None)
+    monkeypatch.setattr(main, "stop_cec_monitor", lambda: None)
+
+    playback_routes.cancel_scheduled_play_at_timers()
+    try:
+        with TestClient(main.create_app(testing=True)) as client:
+            resp = client.post(
+                "/play_at",
+                json={"url": "https://example.com/clip.mp4", "start_at": time.time() + 3600},
+            )
+            assert resp.status_code == 200, resp.text
+            assert len(playback_routes._PLAY_AT_TIMERS) == 1
+            timer = next(iter(playback_routes._PLAY_AT_TIMERS.values()))
+        assert playback_routes._PLAY_AT_TIMERS == {}
+        assert timer.finished.is_set()
+    finally:
+        playback_routes.cancel_scheduled_play_at_timers()

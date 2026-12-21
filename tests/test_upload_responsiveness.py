@@ -664,3 +664,83 @@ async def test_concurrent_uploads_enforce_aggregate_byte_quota(
         upload_store.release_upload_slot("chunked-a")
         upload_store.release_upload_slot("chunked-b")
     assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+def test_low_disk_admission_reclaims_expired_uploads_before_rejecting(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    expired_id = upload_store.new_upload_id()
+    meta = {
+        "id": expired_id,
+        "stored_name": "old.mp4",
+        "filename": "old.mp4",
+        "mime_type": "video/mp4",
+        "created_unix": 1.0,
+        "size_bytes": 8192,
+    }
+    upload_store.write_metadata(expired_id, meta)
+    expired_file = Path(upload_store.stored_file_path(meta))
+    expired_file.write_bytes(b"x" * 8192)
+
+    floor = upload_store.min_free_disk_bytes()
+    monkeypatch.setattr(
+        upload_store,
+        "free_disk_bytes",
+        lambda: floor + (0 if expired_file.exists() else 8192),
+    )
+
+    client = TestClient(create_app(testing=True))
+    resp = client.post(
+        "/ingest/media",
+        files={"file": ("fresh.mp4", b"y" * 200, "video/mp4")},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert not expired_file.exists()
+    assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+def test_chunked_upload_rejected_before_spool_when_quota_is_full(
+    uploads_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    quota = 64 * 1024
+    monkeypatch.setattr(upload_store, "max_upload_bytes", lambda _settings=None: quota)
+    monkeypatch.setattr(upload_store, "free_disk_bytes", lambda: 10 * 1024 * 1024 * 1024)
+
+    form_called = False
+    orig_form = StarletteRequest.form
+
+    async def _spy_form(self, *args, **kwargs):
+        nonlocal form_called
+        form_called = True
+        return await orig_form(self, *args, **kwargs)
+
+    monkeypatch.setattr(StarletteRequest, "form", _spy_form)
+
+    upload_store.reserve_upload_slot("full-slot", expected_bytes=quota, max_bytes=quota)
+    try:
+        boundary = "----RelayTVChunkedFullQuota"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="clip.mp4"\r\n'
+            "Content-Type: video/mp4\r\n\r\n"
+            + ("z" * 128)
+            + f"\r\n--{boundary}--\r\n"
+        ).encode("utf-8")
+
+        client = TestClient(create_app(testing=True))
+        resp = client.post(
+            "/ingest/media",
+            content=iter([body]),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+        assert resp.status_code == 413, resp.text
+        assert form_called is False
+    finally:
+        upload_store.release_upload_slot("full-slot")
+
+    assert upload_store._INFLIGHT_UPLOADS == {}

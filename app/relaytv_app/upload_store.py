@@ -203,7 +203,7 @@ def reserve_upload_slot(
             for other_key, (reserved, written) in _INFLIGHT_UPLOADS.items()
             if other_key != key
         )
-        if need > 0 and (other_total + need) > limit:
+        if other_total + max(1, need) > limit:
             raise HTTPException(
                 status_code=413,
                 detail="Concurrent uploads exceed configured storage size limit",

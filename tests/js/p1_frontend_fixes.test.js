@@ -457,6 +457,7 @@ test('app.js _submitSettingsSave disables buttons before geocode, prevents dupli
   const ctx = vm.createContext({
     Array, Number, String, Object, JSON,
     saveBtn, applyStayBtn, weatherCityInput,
+    __settingsBaseline: {},
     WEATHER_LOCATION_STATE: {location_name: 'New York, NY', latitude: 40.7128, longitude: -74.006},
     SETTINGS_TV_CONTROL_BASELINE: {},
     __weatherGeocodeSeq: 0,

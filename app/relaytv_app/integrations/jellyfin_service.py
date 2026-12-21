@@ -5203,6 +5203,7 @@ def handle_command(
                             duration=ui["notification_display_sec"](),
                             level="info",
                             icon="share",
+                            media_item=lead,
                             image_url=(lead.get("thumbnail") if isinstance(lead, dict) else None),
                         )
                     except Exception:

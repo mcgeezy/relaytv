@@ -8,6 +8,7 @@ import ctypes
 import gc
 import json
 import locale
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import select
@@ -547,6 +548,148 @@ def test_atomic_load_stream_options_on_libmpv_engine(monkeypatch: pytest.MonkeyP
     engine.load_stream("https://cdn.example/clip4.mp4", options={"sub_off": False, "sub_lang": ""})
     set_calls3 = [val for kind, val in events if kind == "set_property"]
     assert set_calls3 == [("slang", ""), ("sub-auto", "exact"), ("sid", "auto")]
+
+
+@pytest.mark.parametrize(
+    ("sub_lang", "sub_auto"),
+    [("", "exact"), ("en", "fuzzy")],
+    ids=["auto", "en"],
+)
+def test_libmpv_engine_retries_sid_auto_after_sub_auto_succeeds_and_sid_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    sub_lang: str,
+    sub_auto: str,
+) -> None:
+    """A successful sub-auto restore must not clear forced-off tracking when sid=auto fails."""
+    engine = LibMpvEngine(debug=False)
+    commands: list[tuple[str, ...]] = []
+    fail_sid_auto = False
+
+    def _fake_command(*parts: str) -> None:
+        if fail_sid_auto and parts == ("set", "sid", "auto"):
+            raise RuntimeError("set_property sid=auto failed: property unavailable")
+        commands.append(parts)
+
+    monkeypatch.setattr(engine, "_command", _fake_command)
+
+    # 1. Live set_property sequence: sub-auto succeeds, sid=auto fails -> next load retries sid=auto.
+    engine.load_stream("https://cdn.example/off1.mp4", options={"sub_off": True})
+    commands.clear()
+    fail_sid_auto = True
+    engine.set_property("sub-auto", sub_auto)
+    with pytest.raises(RuntimeError, match="sid=auto"):
+        engine.set_property("sid", "auto")
+    assert ("set", "sub-auto", sub_auto) in commands
+    assert ("set", "sid", "auto") not in commands
+
+    fail_sid_auto = False
+    commands.clear()
+    engine.load_stream(
+        "https://cdn.example/next1.mp4",
+        options={"sub_off": False, "sub_lang": sub_lang},
+    )
+    assert ("set", "sid", "auto") in commands
+    assert commands.index(("set", "sid", "auto")) < next(
+        idx for idx, cmd in enumerate(commands) if cmd[0] == "loadfile"
+    )
+
+    # 2. load_stream partial failure: sub-auto succeeds, sid=auto fails -> next load retries sid=auto.
+    engine.load_stream("https://cdn.example/off2.mp4", options={"sub_off": True})
+    commands.clear()
+    fail_sid_auto = True
+    with pytest.raises(RuntimeError, match="sid=auto"):
+        engine.load_stream(
+            "https://cdn.example/fail2.mp4",
+            options={"sub_off": False, "sub_lang": sub_lang},
+        )
+    assert ("set", "sub-auto", sub_auto) in commands
+
+    fail_sid_auto = False
+    commands.clear()
+    engine.load_stream(
+        "https://cdn.example/next2.mp4",
+        options={"sub_off": False, "sub_lang": sub_lang},
+    )
+    assert ("set", "sid", "auto") in commands
+    assert commands.index(("set", "sid", "auto")) < next(
+        idx for idx, cmd in enumerate(commands) if cmd[0] == "loadfile"
+    )
+
+
+@pytest.mark.parametrize(
+    ("sub_lang", "sub_auto"),
+    [("", "exact"), ("fr", "fuzzy")],
+    ids=["auto", "fr"],
+)
+def test_subprocess_engine_retries_sid_auto_after_sub_auto_succeeds_and_sid_fails(
+    tmp_path: Path,
+    sub_lang: str,
+    sub_auto: str,
+) -> None:
+    """SubprocessMpvEngine must keep retrying sid=auto after sub-auto succeeds and sid=auto fails."""
+    engine = SubprocessMpvEngine(
+        wid=89,
+        ipc_path=str(tmp_path / "mpv-sid-retry.sock"),
+        proc=_FakeRunningProc(6162),
+        spawn_settle_sec=0.0,
+    )
+    fail_sid_auto = False
+    batches: list[list[list[object]]] = []
+
+    def _fake_ipc_request(cmd: list[object], **_kw) -> dict[str, object]:
+        if fail_sid_auto and cmd == ["set_property", "sid", "auto"]:
+            return {"error": "property unavailable"}
+        return {"error": "success"}
+
+    def _fake_ipc_batch(cmds: list[list[object]], **_kw) -> list[dict[str, object]]:
+        batches.append([list(c) for c in cmds])
+        out: list[dict[str, object]] = []
+        for idx, cmd in enumerate(cmds):
+            err = (
+                "property unavailable"
+                if (fail_sid_auto and cmd == ["set_property", "sid", "auto"])
+                else "success"
+            )
+            out.append({"error": err, "request_id": idx})
+        return out
+
+    engine.ipc_request = _fake_ipc_request  # type: ignore[method-assign]
+    engine.ipc_batch_commands = _fake_ipc_batch  # type: ignore[method-assign]
+
+    # 1. Live set_property sequence: sub-auto succeeds, sid=auto fails -> next load retries sid=auto.
+    engine.load_stream("https://vod.example/off1.mp4", options={"sub_off": True})
+    fail_sid_auto = True
+    engine.set_property("sub-auto", sub_auto)
+    with pytest.raises(RuntimeError, match="property unavailable"):
+        engine.set_property("sid", "auto")
+
+    fail_sid_auto = False
+    batches.clear()
+    engine.load_stream(
+        "https://vod.example/next1.mp4",
+        options={"sub_off": False, "sub_lang": sub_lang},
+    )
+    assert ["set_property", "sid", "auto"] in batches[-1]
+    assert batches[-1].index(["set_property", "sid", "auto"]) < len(batches[-1]) - 1
+
+    # 2. load_stream batched failure: sub-auto succeeds, sid=auto fails -> next load retries sid=auto.
+    engine.load_stream("https://vod.example/off2.mp4", options={"sub_off": True})
+    fail_sid_auto = True
+    with pytest.raises(RuntimeError, match="property unavailable"):
+        engine.load_stream(
+            "https://vod.example/fail2.mp4",
+            options={"sub_off": False, "sub_lang": sub_lang},
+        )
+
+    fail_sid_auto = False
+    batches.clear()
+    engine.set_property("sub-auto", sub_auto)
+    engine.load_stream(
+        "https://vod.example/next2.mp4",
+        options={"sub_off": False, "sub_lang": sub_lang},
+    )
+    assert ["set_property", "sid", "auto"] in batches[-1]
+    assert batches[-1].index(["set_property", "sid", "auto"]) < len(batches[-1]) - 1
 
 
 def test_runtime_controller_request_id_dedupe_survives_backward_ntp_clock_step(
@@ -1522,16 +1665,21 @@ def test_sigterm_only_wakes_the_event_loop_which_then_runs_shutdown(restore_sign
             self.activated = _Slot()
             notifiers.append(self)
 
-    keepalive = qt_shell_app._install_shutdown_signals(
-        lambda: calls.append("shutdown"), notifier_cls=_Notifier, timer_cls=None
-    )
-    os.kill(os.getpid(), signal.SIGTERM)
+        def setEnabled(self, enabled):
+            assert not enabled
 
-    assert calls == [], "shutdown must not run inside the signal handler"
-    assert select.select([notifiers[0].fd], [], [], 1.0)[0], "wakeup fd was not written"
-    notifiers[0].activated.emit()
-    assert calls == ["shutdown"]
-    assert keepalive is not None
+    with qt_shell_app._install_shutdown_signals(
+        lambda: calls.append("shutdown"), notifier_cls=_Notifier, timer_cls=None
+    ):
+        os.kill(os.getpid(), signal.SIGTERM)
+
+        assert calls == [], "shutdown must not run inside the signal handler"
+        assert select.select([notifiers[0].fd], [], [], 1.0)[0], "wakeup fd was not written"
+        notifiers[0].activated.emit()
+        assert calls == ["shutdown"]
+    assert signal.set_wakeup_fd(-1) == -1
+    with pytest.raises(OSError):
+        os.fstat(notifiers[0].fd)
 
 
 def test_shutdown_signals_fall_back_to_a_timer_without_wakeup_fd(
@@ -1546,19 +1694,21 @@ def test_shutdown_signals_fall_back_to_a_timer_without_wakeup_fd(
         def start(self, _ms) -> None:
             pass
 
+        def stop(self):
+            pass
+
     def _unavailable(*_a, **_k):
         raise ValueError("no wakeup fd")
 
     with monkeypatch.context() as patched:
         patched.setattr(signal, "set_wakeup_fd", _unavailable)
-        timer = qt_shell_app._install_shutdown_signals(
+        with qt_shell_app._install_shutdown_signals(
             lambda: calls.append("shutdown"), notifier_cls=None, timer_cls=_Timer
-        )
-    os.kill(os.getpid(), signal.SIGINT)
-
-    assert calls == []
-    timer.timeout.emit()
-    timer.timeout.emit()
+        ) as timer:
+            os.kill(os.getpid(), signal.SIGINT)
+            assert calls == []
+            timer.timeout.emit()
+            timer.timeout.emit()
     assert calls == ["shutdown"]
 
 
@@ -1609,7 +1759,7 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     monkeypatch.setattr(qt_shell_app, "_qt_runtime_control_file", lambda: "")
     monkeypatch.setattr(qt_shell_app, "_cleanup_stale_runtime_files", lambda *_a: None)
     monkeypatch.setattr(qt_shell_app, "_setup_cursor_management", lambda **_k: {"enabled": False})
-    monkeypatch.setattr(qt_shell_app, "_install_shutdown_signals", lambda *_a, **_k: None)
+    monkeypatch.setattr(qt_shell_app, "_install_shutdown_signals", lambda *_a, **_k: nullcontext())
     monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
     monkeypatch.setenv("RELAYTV_QT_OVERLAY_ENABLED", "0")
     previous = locale.setlocale(locale.LC_NUMERIC)

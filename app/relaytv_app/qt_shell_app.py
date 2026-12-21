@@ -9,6 +9,7 @@ Runs a single Qt process that owns both:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import json  # noqa: F401
 import locale
 import os
@@ -1703,12 +1704,13 @@ def _setup_cursor_management(
     }
 
 
-def _install_shutdown_signals(on_shutdown, *, notifier_cls, timer_cls) -> object:
+@contextmanager
+def _install_shutdown_signals(on_shutdown, *, notifier_cls, timer_cls):
     """Run ``on_shutdown`` from the Qt event loop on SIGTERM/SIGINT.
 
     Shutdown takes the control socket queue lock and frees GL resources, so it
     must never run inside a signal handler that may have interrupted either.
-    The returned object must be kept alive for as long as the loop runs.
+    Restore the previous handlers and wakeup fd before closing the sockets.
     """
     signals = (signal.SIGTERM, signal.SIGINT)
     received: list[int] = []
@@ -1716,44 +1718,49 @@ def _install_shutdown_signals(on_shutdown, *, notifier_cls, timer_cls) -> object
     def _record(signum, _frame=None) -> None:
         received.append(int(signum))
 
-    previous_fd = None
-    try:
-        rsock, wsock = socket.socketpair()
-        rsock.setblocking(False)
-        wsock.setblocking(False)
-        previous_fd = signal.set_wakeup_fd(wsock.fileno(), warn_on_full_buffer=False)
-        notifier = notifier_cls(rsock.fileno(), notifier_cls.Type.Read)
+    with ExitStack() as stack:
+        try:
+            rsock, wsock = socket.socketpair()
+            stack.callback(rsock.close)
+            stack.callback(wsock.close)
+            rsock.setblocking(False)
+            wsock.setblocking(False)
+            previous_fd = signal.set_wakeup_fd(wsock.fileno(), warn_on_full_buffer=False)
+            stack.callback(signal.set_wakeup_fd, previous_fd)
+            notifier = notifier_cls(rsock.fileno(), notifier_cls.Type.Read)
 
-        def _on_wakeup(*_a) -> None:
-            # Entering Python here also runs any pending _record handler.
-            try:
-                data = rsock.recv(4096)
-            except OSError:
-                data = b""
-            if received or any(int(sig) in data for sig in signals):
-                received.clear()
-                on_shutdown()
+            def _on_wakeup(*_a) -> None:
+                # Entering Python here also runs any pending _record handler.
+                try:
+                    data = rsock.recv(4096)
+                except OSError:
+                    data = b""
+                if received or any(int(sig) in data for sig in signals):
+                    received.clear()
+                    on_shutdown()
 
-        notifier.activated.connect(_on_wakeup)
-        keepalive: object = (rsock, wsock, notifier)
-    except Exception as exc:
-        logger.warning("qt_shell_signal_wakeup_unavailable error=%s", exc)
-        if previous_fd is not None:
-            signal.set_wakeup_fd(previous_fd)
-        # Fallback: the handler only records; a timer acts on it in the loop.
-        timer = timer_cls()
+            notifier.activated.connect(_on_wakeup)
+            stack.callback(notifier.setEnabled, False)
+            source = notifier
+        except Exception as exc:
+            logger.warning("qt_shell_signal_wakeup_unavailable error=%s", exc)
+            stack.close()
+            # Fallback: the handler only records; a timer acts on it in the loop.
+            timer = timer_cls()
 
-        def _poll() -> None:
-            if received:
-                received.clear()
-                on_shutdown()
+            def _poll() -> None:
+                if received:
+                    received.clear()
+                    on_shutdown()
 
-        timer.timeout.connect(_poll)
-        timer.start(200)
-        keepalive = timer
-    for sig in signals:
-        signal.signal(sig, _record)
-    return keepalive
+            timer.timeout.connect(_poll)
+            timer.start(200)
+            stack.callback(timer.stop)
+            source = timer
+        for sig in signals:
+            previous = signal.signal(sig, _record)
+            stack.callback(signal.signal, sig, previous)
+        yield source
 
 
 def _make_socket_control_dispatcher(
@@ -2372,10 +2379,6 @@ def main(argv: list[str] | None = None) -> int:
             pass
         app.quit()
 
-    signal_wakeup = _install_shutdown_signals(
-        _shutdown, notifier_cls=QSocketNotifier, timer_cls=QTimer
-    )
-
     active_engine = libmpv_player if libmpv_player is not None else subprocess_engine
     assert active_engine is not None
 
@@ -2507,16 +2510,18 @@ def main(argv: list[str] | None = None) -> int:
     timer.timeout.connect(_heartbeat)
     timer.start(300)
 
-    rc = app.exec()
-    _cleanup_stale_runtime_files(runtime_status_file)
-    _shutdown()
+    with _install_shutdown_signals(_shutdown, notifier_cls=QSocketNotifier, timer_cls=QTimer):
+        try:
+            rc = app.exec()
+        finally:
+            _cleanup_stale_runtime_files(runtime_status_file)
+            _shutdown()
     _ = (
         overlay_raise_timer,
         overlay_watchdog_timer,
         cursor_state,
         control_socket_server,
         control_socket_bridge,
-        signal_wakeup,
     )
     return rc
 

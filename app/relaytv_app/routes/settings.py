@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import math
 import os
 import re
 import tempfile
 import threading
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from .. import (
     devices,
@@ -111,17 +110,6 @@ class SettingsReq(BaseModel):
     seerr_request_mode: str | None = None
     seerr_request_user_id: int | None = None
     apply_now: bool = False
-
-    @field_validator("volume", mode="before")
-    @classmethod
-    def _validate_finite_volume(cls, v: object) -> object:
-        if isinstance(v, float) and not math.isfinite(v):
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-        if isinstance(v, str) and v.strip().lower() in {
-            "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
-        }:
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-        return v
 
 
 class YouTubeCookiesUploadReq(BaseModel):
@@ -818,6 +806,12 @@ def _update_settings_locked(req: SettingsReq):
             else (existing or {}).get("jellyfin_sub_lang"),
             allow_off=True,
         )
+        # A full form includes both preferences. Only an actual change to
+        # the provider override should replace a per-item track selection.
+        jf_sub_changed = is_jf_now and "jellyfin_sub_lang" in requested_keys and (
+            effective_jf_sub_override
+            != normalize_media_lang_list((existing or {}).get("jellyfin_sub_lang"), allow_off=True)
+        )
         try:
             if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
                 if not (is_jf_now and effective_jf_audio_override):
@@ -829,7 +823,12 @@ def _update_settings_locked(req: SettingsReq):
             live_apply_failed.append("audio_lang")
         try:
             if "sub_lang" in requested_keys and updated.get("sub_lang") is not None:
-                if not (is_jf_now and effective_jf_sub_override):
+                if (
+                    not jf_sub_changed
+                    and not (is_jf_now and effective_jf_sub_override)
+                    and normalize_media_lang_list(updated["sub_lang"], allow_off=True)
+                    != normalize_media_lang_list((existing or {}).get("sub_lang"), allow_off=True)
+                ):
                     _apply_live_subtitle_language(
                         existing, updated, cur_now, keep_explicit_track=True
                     )
@@ -853,7 +852,7 @@ def _update_settings_locked(req: SettingsReq):
                 "jellyfin_sub_lang" in requested_keys
                 and updated.get("jellyfin_sub_lang") is not None
             ):
-                if is_jf_now:
+                if jf_sub_changed:
                     _apply_live_subtitle_language(
                         existing, updated, cur_now, keep_explicit_track=False
                     )

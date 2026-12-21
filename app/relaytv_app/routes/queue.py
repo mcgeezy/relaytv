@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import math
 import time
 from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from .. import player, playback_service, public_media, resolver, state, youtube_playlist
 from ..debug import get_logger
@@ -51,16 +50,6 @@ class PlaylistEnqueueReq(BaseModel):
     request_id: UUID
 
 
-def _reject_non_finite_float(value: object) -> object:
-    if isinstance(value, float) and not math.isfinite(value):
-        raise HTTPException(status_code=422, detail="Input must be a finite number")
-    if isinstance(value, str) and value.strip().lower() in {
-        "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
-    }:
-        raise HTTPException(status_code=422, detail="Input must be a finite number")
-    return value
-
-
 class QueueImportItem(BaseModel):
     url: str
     title: str = ""
@@ -68,11 +57,6 @@ class QueueImportItem(BaseModel):
     channel: str = ""
     duration: float | None = Field(default=None, allow_inf_nan=False)
     provider: str = ""
-
-    @field_validator("duration", mode="before")
-    @classmethod
-    def _validate_finite_duration(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
 
 
 class QueueImportSender(BaseModel):
@@ -97,11 +81,6 @@ class QueueHandoffReq(BaseModel):
     from_device: QueueImportSender | None = Field(default=None, alias="from")
 
     model_config = {"populate_by_name": True}
-
-    @field_validator("resume_pos", mode="before")
-    @classmethod
-    def _validate_finite_resume_pos(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
 
 
 class QueueRemoveReq(BaseModel):

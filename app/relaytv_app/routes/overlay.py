@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import ipaddress
-import math
 import os
 import re
 import socket
@@ -13,7 +12,7 @@ import time
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from .. import api_auth, config, i18n, playback_service, player, public_media, state, url_boundary, video_profile, x11_overlay
 from ..debug import debug_log
@@ -57,17 +56,6 @@ class OverlayReq(BaseModel):
     icon: str | None = None
     link_url: str | None = None
     link_text: str | None = None
-
-    @field_validator("duration", mode="before")
-    @classmethod
-    def _validate_finite_duration(cls, v: object) -> object:
-        if isinstance(v, float) and not math.isfinite(v):
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-        if isinstance(v, str) and v.strip().lower() in {
-            "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
-        }:
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-        return v
 
 
 class OverlayClientStateReq(BaseModel):
@@ -172,7 +160,9 @@ def _toast_image_host_blocked(parsed: "url_boundary.ParsedUrl") -> bool:
     return False
 
 
-def _native_qt_toast_image_url(image_url: str | None) -> str | None:
+def _native_qt_toast_image_url(
+    image_url: str | None, *, media_item: object = None
+) -> str | None:
     text = str(image_url or "").strip()
     if not text or any(ch in text for ch in ("\r", "\n", "\x00")):
         return None
@@ -198,7 +188,12 @@ def _native_qt_toast_image_url(image_url: str | None) -> str | None:
         # Web overlay: the TV browser fetches it; scheme/host filter already applied.
         return text
     try:
+        # Retain provider context only for the media item's own artwork.
+        # Arbitrary overlay URLs keep the public-only cache policy.
         item = {"thumbnail": text}
+        if isinstance(media_item, dict) and media_item.get("thumbnail") == text:
+            item = dict(media_item)
+            item.pop("thumbnail_local", None)
         attach_local_thumbnail(item)
         local_thumb = str(item.get("thumbnail_local") or "").strip()
         if local_thumb:
@@ -236,9 +231,12 @@ def _push_overlay_toast(
     position: str = "top-left",
     style: dict | None = None,
     allow_native_qt: bool = True,
+    media_item: object = None,
 ) -> str:
     """Deliver a toast through the active notification runtime."""
-    image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(image_url)
+    image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(
+        image_url, media_item=media_item
+    )
     clean_title = str(title or "").strip() or None
     tv_locale = i18n.resolve_device_locale(_tv_locale_settings())
     tv_dir = "rtl" if i18n.is_rtl(tv_locale) else "ltr"
@@ -390,6 +388,7 @@ def _push_queue_added_toast(item: object, fallback_label: str) -> None:
         level="info",
         icon="share",
         image_url=thumb,
+        media_item=item,
     )
 
 

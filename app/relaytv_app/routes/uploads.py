@@ -63,14 +63,23 @@ async def _admit_upload_request(request: object, settings_snapshot: dict | None 
             detail="Uploaded media exceeds configured storage size limit",
         )
     expected_bytes = min(content_length, max_bytes) if content_length is not None else 0
-    free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
     slot_id = f"slot_{uuid.uuid4().hex[:16]}"
-    upload_store.reserve_upload_slot(
-        slot_id,
-        expected_bytes=expected_bytes,
-        max_bytes=max_bytes,
-        free_bytes=free_bytes,
-    )
+    for attempt in range(2):
+        free_bytes = await run_in_threadpool(upload_store.free_disk_bytes)
+        try:
+            upload_store.reserve_upload_slot(
+                slot_id,
+                expected_bytes=expected_bytes,
+                max_bytes=max_bytes,
+                free_bytes=free_bytes,
+            )
+            break
+        except HTTPException as exc:
+            if exc.status_code != 507 or attempt:
+                raise
+            # Expired files can keep us below the disk floor indefinitely if
+            # admission never reaches the handler's routine cleanup.
+            await run_in_threadpool(upload_store.cleanup_uploads, snapshot)
     return slot_id
 
 

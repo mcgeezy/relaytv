@@ -478,7 +478,9 @@ def _resolve_service(
             )
             return False
         if record is None:
-            _DISCOVERED.pop(str(name or ""), None)
+            # A truncated refresh probe cannot establish that a peer vanished.
+            if timeout_ms >= _REFRESH_RESOLVE_TIMEOUT_MS:
+                _DISCOVERED.pop(str(name or ""), None)
             return False
         known = str(name or "") in _DISCOVERED
         _store_record_locked(record)

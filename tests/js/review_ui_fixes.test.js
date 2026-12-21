@@ -635,6 +635,10 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
   const deviceName = makeEl('setDeviceName');
   deviceName.value = 'User Typing';
   const elements = new Map([['setDeviceName', deviceName]]);
+  const save = makeEl('settingsSaveBtn');
+  const apply = makeEl('settingsApplyStayBtn');
+  elements.set('settingsSaveBtn', save);
+  elements.set('settingsApplyStayBtn', apply);
   let resolveSettings;
   const ctx = vm.createContext({
     Promise,
@@ -659,10 +663,14 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
   vm.runInContext('var __settingsLoadSeq = 0;\n' + extractFunction(APP_JS, 'loadSettingsUi'), ctx);
 
   const loadPromise = ctx.loadSettingsUi();
+  assert.equal(save.disabled, true);
+  assert.equal(apply.disabled, true);
   // User starts editing before /settings resolves
   ctx.__settingsDirty = true;
   resolveSettings();
   await loadPromise;
+  assert.equal(save.disabled, true, 'cannot save without the first settings snapshot');
+  assert.equal(apply.disabled, true);
   assert.equal(deviceName.value, 'User Typing', 'in-flight loadSettingsUi must not clobber dirty form');
 });
 

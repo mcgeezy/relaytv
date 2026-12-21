@@ -4752,13 +4752,14 @@ async function loadSettingsUi(){
   const runtimeCaps = (capsRes && capsRes.ok) ? await capsRes.json().catch(() => null) : null;
   const iptvSourcesBody = (iptvSourcesRes && iptvSourcesRes.ok) ? await iptvSourcesRes.json().catch(() => null) : null;
   if (seq !== __settingsLoadSeq) return;
-  if (loadSaveBtn) loadSaveBtn.disabled = false;
-  if (loadApplyBtn) loadApplyBtn.disabled = false;
-  if (errorBanner && errorBanner.__loadError) {
-    errorBanner.__loadError = false;
-    if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
+  if (!preserveDirty && __settingsDirty) {
+    if (!hasSnapshot && typeof _showSettingsError === 'function') {
+      const reason = _tt('common.unavailable', null, 'Unavailable');
+      _showSettingsError(_tt('settings.load_failed', {error: reason}, 'Close and reopen Settings to retry.'));
+      if (errorBanner) errorBanner.__loadError = true;
+    }
+    return;
   }
-  if (!preserveDirty && __settingsDirty) return;
 
   const deviceName = document.getElementById('setDeviceName');
   const audioDev = document.getElementById('setAudioDev');
@@ -5177,6 +5178,12 @@ async function loadSettingsUi(){
   }
   if (typeof _syncSettingsProgressiveDisclosure === 'function') {
     _syncSettingsProgressiveDisclosure();
+  }
+  if (loadSaveBtn) loadSaveBtn.disabled = false;
+  if (loadApplyBtn) loadApplyBtn.disabled = false;
+  if (errorBanner && errorBanner.__loadError) {
+    errorBanner.__loadError = false;
+    if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
   }
   if (preserveDirty && typeof _recomputeSettingsDirty === 'function' && __settingsBaseline) {
     _recomputeSettingsDirty();
@@ -6044,7 +6051,7 @@ function bindSettingsUi(){
 
   let __settingsSaveInFlight = false;
   async function _submitSettingsSave(saveOpts){
-    if (__settingsSaveInFlight) return false;
+    if (__settingsSaveInFlight || !__settingsBaseline) return false;
     __settingsSaveInFlight = true;
     if (saveBtn) saveBtn.disabled = true;
     if (applyStayBtn) applyStayBtn.disabled = true;

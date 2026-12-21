@@ -862,3 +862,42 @@ def test_host_ops_missing_option_values_fail_cleanly_instead_of_shift_crash(
     assert expected in res.stderr
 
 
+def test_mdns_refresh_does_not_evict_starved_final_peer(
+    monkeypatch: pytest.MonkeyPatch, browse
+) -> None:
+    budget = discovery_mdns._REFRESH_BUDGET_SEC
+    now_mono = [0.0]
+    monkeypatch.setattr(
+        discovery_mdns,
+        "time",
+        SimpleNamespace(monotonic=lambda: now_mono[0], time=time.time),
+    )
+    discovery_mdns._remember_service({"service_name": "gone._relaytv._tcp.local.", "last_seen_at": 1.0})
+    discovery_mdns._remember_service({"service_name": "starved._relaytv._tcp.local.", "last_seen_at": 2.0})
+
+    probes: list[tuple[str, int]] = []
+
+    def get_service_info(_service_type: str, name: str, timeout: int):
+        probes.append((name, timeout))
+        if name.startswith("gone."):
+            now_mono[0] = budget - 0.01
+            return None
+        if timeout < 100:
+            return None
+        raise AssertionError(f"starved peer probe exceeded remaining budget: timeout={timeout}")
+
+    discovery_mdns._refresh_known_services(
+        SimpleNamespace(get_service_info=get_service_info),
+        "_relaytv._tcp.local.",
+    )
+
+    assert "gone._relaytv._tcp.local." not in discovery_mdns._DISCOVERED
+    assert "starved._relaytv._tcp.local." in discovery_mdns._DISCOVERED, probes
+
+
+@pytest.mark.parametrize(("flags", "expected"), [("--tail 260", "--tail=260"), ("", "--since=5m")])
+def test_logs_default_window_only_without_explicit_tail(host_ops, flags, expected):
+    res = host_ops.run(f"main logs relaytv {flags}", RELAYTV_CONTAINER="relaytv")
+    assert res.returncode == 0, res.stderr
+    calls = (host_ops.root / "docker.log").read_text().splitlines()
+    assert [line for line in calls if line.startswith("logs ")] == [f"logs {expected} relaytv"]

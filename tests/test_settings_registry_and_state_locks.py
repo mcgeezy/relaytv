@@ -805,6 +805,94 @@ def test_update_settings_rolls_back_in_memory_state_on_disk_failure(
     assert state.get_settings() == initial
 
 
+def test_update_settings_failed_write_does_not_roll_back_already_published_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed concurrent write must not roll back an older write that already published."""
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json", raising=False)
+    state.reset_persistence_health_for_tests()
+    state.load_settings()
+
+    baseline = state.update_settings({"volume": 50, "device_name": "Initial"})
+    assert baseline["volume"] == 50.0
+
+    pub = state._SETTINGS_PUBLISHER
+    real_publish = state._Publisher.publish
+    first_published = threading.Event()
+    release_first = threading.Event()
+
+    def wrapped_publish(self, version: int, envelope: dict) -> bool:
+        if self is not pub:
+            return real_publish(self, version, envelope)
+        tname = threading.current_thread().name
+        if tname == "second":
+            return False
+        result = real_publish(self, version, envelope)
+        if tname == "first":
+            first_published.set()
+            assert release_first.wait(timeout=5.0), "timed out waiting to release first writer"
+        return result
+
+    monkeypatch.setattr(state._Publisher, "publish", wrapped_publish)
+
+    results: dict[str, dict] = {}
+    errors: dict[str, BaseException] = {}
+
+    def run_update(name: str, patch: dict[str, object]) -> None:
+        try:
+            results[name] = state.update_settings(patch)
+        except BaseException as exc:  # pragma: no cover - verified explicitly below
+            errors[name] = exc
+
+    t1 = threading.Thread(target=run_update, args=("first", {"volume": 60}), name="first", daemon=True)
+    t2 = threading.Thread(
+        target=run_update, args=("second", {"device_name": "B"}), name="second", daemon=True
+    )
+    t3 = threading.Thread(
+        target=run_update, args=("third", {"device_name": "C"}), name="third", daemon=True
+    )
+
+    try:
+        t1.start()
+        assert first_published.wait(timeout=5.0), "first update never completed disk publish"
+
+        t2.start()
+        t2.join(timeout=5.0)
+        assert not t2.is_alive()
+
+        t3.start()
+        t3.join(timeout=5.0)
+        assert not t3.is_alive()
+    finally:
+        release_first.set()
+        t1.join(timeout=5.0)
+        if t2.ident is not None:
+            t2.join(timeout=2.0)
+        if t3.ident is not None:
+            t3.join(timeout=2.0)
+
+    assert not t1.is_alive()
+    assert "first" not in errors
+    assert isinstance(errors.get("second"), RuntimeError)
+    assert "settings persistence failed" in str(errors["second"])
+    assert "third" not in errors
+
+    assert results["first"]["volume"] == 60.0
+    assert results["third"]["volume"] == 60.0
+    assert results["third"]["device_name"] == "C"
+
+    final_mem = state.get_settings()
+    assert final_mem["volume"] == 60.0
+    assert final_mem["device_name"] == "C"
+
+    raw_disk = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
+    disk_settings = raw_disk.get("settings", raw_disk)
+    assert disk_settings["volume"] == 60.0
+    assert disk_settings["device_name"] == "C"
+
+
 def test_persist_session_deep_copies_now_playing_and_upgraded_spool_replaces_dict_immutably(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

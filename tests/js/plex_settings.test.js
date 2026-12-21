@@ -76,6 +76,7 @@ function fixture(){
   );
   const bindStart = source.indexOf('function bindSettingsUi()');
   vm.runInContext(source.slice(bindStart, source.indexOf('// Consume the', bindStart)), context);
+  context.__settingsBaseline = {};
   vm.runInContext('bindSettingsUi()', context);
   return {element, requests, context, responses, responseMeta, alerts};
 }

@@ -828,7 +828,7 @@ def probe_single_server(server: dict[str, Any]) -> dict[str, Any]:
             base_url = str(st.get("server_url") or base).strip().rstrip("/")
             if not base_url:
                 raise RuntimeError("server_url not configured")
-            _base, token, _uid = jellyfin_receiver._catalog_base_token_user()
+            _base, token, _uid, _generation = jellyfin_receiver._catalog_request_inputs()
             info = _custom_jf_get_json(
                 f"{base_url}/System/Info/Public", token=token, timeout=3.5
             )
@@ -2479,7 +2479,8 @@ def _series_member_seasons(
                 if not base:
                     return out
                 seasons_raw = jellyfin_receiver._fetch_series_seasons(
-                    base=base, series_id=raw_sid, user_id=uid, timeout=4.5, token=token
+                    base=base, series_id=raw_sid, user_id=uid, timeout=4.5, token=token,
+                    generation=jellyfin_receiver.config_generation(),
                 )
                 for row in seasons_raw:
                     num = _safe_int(row.get("season_number"))
@@ -2610,6 +2611,7 @@ def list_unified_series_episodes(
                             fields=fields,
                             timeout=5.0,
                             token=token,
+                            generation=jellyfin_receiver.config_generation(),
                         )
                     q_f = _urlparse.quote(fields)
                     u = (
@@ -4069,7 +4071,7 @@ def fetch_server_artwork(server_id: str, path: str) -> PlexBinaryResponse:
             return body, media_type
 
         if server_id == "jf_primary":
-            base, token, uid = jellyfin_receiver._catalog_base_token_user()
+            base, token, uid, _generation = jellyfin_receiver._catalog_request_inputs()
             body, media_type = _download(base, token, uid)
         else:
             fetched, _base, _token, _uid = _call_custom_jf_with_reauth(server, _download)

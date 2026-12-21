@@ -1190,12 +1190,15 @@ do_logs() {
   relay_container="$(resolve_service_container relaytv "$RELAY_CONTAINER_DEFAULT")"
   jellyfin_container="$(resolve_service_container jellyfin "$JELLYFIN_CONTAINER_DEFAULT")"
 
-  local cmd_relay=(docker logs "--since=${since}" "$relay_container")
-  local cmd_jelly=(docker logs "--since=${since}" "$jellyfin_container")
-  if [[ -n "$tail" ]]; then
-    cmd_relay=(docker logs "--since=${since}" "--tail=${tail}" "$relay_container")
-    cmd_jelly=(docker logs "--since=${since}" "--tail=${tail}" "$jellyfin_container")
+  local log_args=()
+  if [[ -n "$since" || -z "$tail" ]]; then
+    log_args+=("--since=${since:-5m}")
   fi
+  if [[ -n "$tail" ]]; then
+    log_args+=("--tail=${tail}")
+  fi
+  local cmd_relay=(docker logs "${log_args[@]}" "$relay_container")
+  local cmd_jelly=(docker logs "${log_args[@]}" "$jellyfin_container")
 
   run_log_cmd() {
     local label="$1"
@@ -1280,7 +1283,7 @@ main() {
         target="$1"
         shift
       fi
-      local since="5m" tail="" grep_re=""
+      local since="" tail="" grep_re=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --since) require_opt_arg "logs" "$1" "$#"; since="$2"; shift 2 ;;

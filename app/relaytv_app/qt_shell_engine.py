@@ -542,8 +542,7 @@ class StagedMpvOptions:
             text = str(value or "").strip().lower()
             if text == "no":
                 self.sub_off = True
-            elif text in ("fuzzy", "exact", "all"):
-                self.sub_off = False
+            # Only a successful sid change can undo an explicit sid=no.
         elif key == "user-agent":
             self.user_agent = str(value or "").strip() or None
         elif key == "referrer":
@@ -889,15 +888,6 @@ class LibMpvEngine:
         if not key:
             raise RuntimeError("property name required")
         key_lower = key.lower()
-        if key_lower == "sid":
-            text = str(value or "").strip().lower()
-            self._sub_forced_off = (value is False) or (text in ("no", "0", "false"))
-        elif key_lower == "sub-auto":
-            text = str(value or "").strip().lower()
-            if text == "no":
-                self._sub_forced_off = True
-            elif text in ("fuzzy", "exact", "all"):
-                self._sub_forced_off = False
         if key_lower in ("aid", "sid", "sub-auto"):
             self._track_list_cache_ts = 0.0
 
@@ -909,8 +899,15 @@ class LibMpvEngine:
             rc = int(setter(self._handle, _as_c_str(key), _as_c_str(arg)))
             if rc < 0:
                 raise RuntimeError(f"set_property {key}={arg} failed: {self._err(rc)}")
-            return
-        self._command("set", key, arg)
+        else:
+            self._command("set", key, arg)
+        # Track the applied selection, not an attempted write. Restoring
+        # sub-auto alone leaves sid=no until the following sid write succeeds.
+        if key_lower == "sid":
+            text = str(value or "").strip().lower()
+            self._sub_forced_off = (value is False) or (text in ("no", "0", "false"))
+        elif key_lower == "sub-auto" and str(value).strip().lower() == "no":
+            self._sub_forced_off = True
 
     def _get_property_string(self, name: str) -> str | None:
         if self._lib is None or not self._handle:
@@ -1676,20 +1673,19 @@ class SubprocessMpvEngine:
             raise RuntimeError("property name required")
         self.invalidate_snapshot_cache()
         key_lower = key.lower()
-        staged_ok = self.staged.apply_property(key_lower, value)
-        if key_lower in ("sid", "sub-auto"):
-            self._sub_forced_off = bool(self.staged.sub_off)
         if key_lower in ("aid", "sid", "sub-auto"):
             self._track_list_cache.invalidate()
 
-        if not self.is_running():
-            if staged_ok:
-                return
+        running = self.is_running()
+        if running:
+            result = self.ipc_request(["set_property", key, value])
+            if result.get("error") != "success":
+                raise RuntimeError(str(result.get("error") or "mpv_set_property_failed"))
+        staged_ok = self.staged.apply_property(key_lower, value)
+        if not running and not staged_ok:
             raise RuntimeError("mpv_not_running")
-
-        result = self.ipc_request(["set_property", key, value])
-        if result.get("error") != "success":
-            raise RuntimeError(str(result.get("error") or "mpv_set_property_failed"))
+        if key_lower in ("sid", "sub-auto"):
+            self._sub_forced_off = bool(self.staged.sub_off)
 
     def command_list(self, parts: list[object]) -> None:
         if not isinstance(parts, list) or not parts:
@@ -1779,9 +1775,9 @@ class SubprocessMpvEngine:
 
         self.invalidate_snapshot_cache()
         self._track_list_cache.clear()
-        self.staged.merge_load_options(options)
 
         if not self.is_running():
+            self.staged.merge_load_options(options)
             self.spawn(stream_url, audio_url, pos)
             self._sub_forced_off = bool(self.staged.sub_off)
             if not self.wait_for_ipc():
@@ -1792,7 +1788,6 @@ class SubprocessMpvEngine:
             options,
             sub_forced_off=self._sub_forced_off,
         )
-        self._sub_forced_off = next_sub_off
 
         command: list[object] = ["loadfile", stream_url, "replace"]
         load_opts: list[str] = []
@@ -1813,6 +1808,8 @@ class SubprocessMpvEngine:
         for res in responses[:-1]:
             if res.get("error") != "success":
                 raise RuntimeError(str(res.get("error") or "mpv_set_property_failed"))
+        self.staged.merge_load_options(options)
+        self._sub_forced_off = next_sub_off
         load_res = responses[-1] if responses else {}
         if load_res.get("error") != "success":
             raise RuntimeError(str(load_res.get("error") or "mpv_loadfile_failed"))

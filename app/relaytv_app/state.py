@@ -399,9 +399,11 @@ class _Publisher:
         "_write_lock",
         "_version",
         "_written",
+        "_on_commit",
     )
 
-    def __init__(self, name: str, path_getter, *, fsync: bool = False) -> None:
+    def __init__(self, name: str, path_getter, *, fsync: bool = False, on_commit=None) -> None:
+        self._on_commit = on_commit
         self._name = name
         self._path_getter = path_getter
         self._fsync = bool(fsync)
@@ -438,6 +440,10 @@ class _Publisher:
                 with self._counter_lock:
                     if version > self._written:
                         self._written = version
+                # Update rollback state before another write can succeed or fail.
+                # Do not take a store lock while holding the counter lock.
+                if self._on_commit is not None:
+                    self._on_commit(version, payload)
             return ok
 
     def superseded(self, version: int) -> bool:
@@ -449,7 +455,6 @@ class _Publisher:
 _QUEUE_PUBLISHER = _Publisher("queue", lambda: _state_path(QUEUE_STATE_FILE))
 _HISTORY_PUBLISHER = _Publisher("history", lambda: _state_path(HISTORY_STATE_FILE))
 _SESSION_PUBLISHER = _Publisher("session", lambda: _state_path(SESSION_STATE_FILE))
-_SETTINGS_PUBLISHER = _Publisher("settings", lambda: _state_path(SETTINGS_STATE_FILE), fsync=True)
 
 
 def _is_safe_thumb_filename(fn: str) -> bool:
@@ -1664,6 +1669,23 @@ _SETTINGS_COMMITTED_VERSION = 0
 _SETTINGS_BASE_SNAPSHOT: dict | None = None
 
 
+def _settings_committed(version: int, envelope: dict) -> None:
+    global _SETTINGS_COMMITTED_VERSION, _SETTINGS_BASE_SNAPSHOT, _SETTINGS_MUTATION_VERSION
+    with SETTINGS_LOCK:
+        _SETTINGS_COMMITTED_VERSION = version
+        if _SETTINGS_INFLIGHT:
+            _SETTINGS_BASE_SNAPSHOT = {k: v for k, v in envelope.items() if k != "schema_version"}
+            if version > _SETTINGS_MUTATION_VERSION:
+                SETTINGS.clear()
+                SETTINGS.update(_SETTINGS_BASE_SNAPSHOT)
+                _SETTINGS_MUTATION_VERSION = version
+
+
+_SETTINGS_PUBLISHER = _Publisher(
+    "settings", lambda: _state_path(SETTINGS_STATE_FILE), fsync=True, on_commit=_settings_committed
+)
+
+
 def load_settings() -> None:
     global SETTINGS, _SETTINGS_BASE_SNAPSHOT
     path = _state_path(SETTINGS_STATE_FILE)
@@ -1706,7 +1728,7 @@ def get_settings() -> dict:
 def update_settings(patch: dict) -> dict:
     """Update settings with patch dict, persist, return updated."""
     global _SETTINGS_INFLIGHT, _SETTINGS_MUTATION_VERSION
-    global _SETTINGS_COMMITTED_VERSION, _SETTINGS_BASE_SNAPSHOT
+    global _SETTINGS_BASE_SNAPSHOT
     filtered_patch = {
         k: v for k, v in (patch or {}).items() if k in _ALLOWED_SETTING_KEYS
     }
@@ -1745,13 +1767,6 @@ def update_settings(patch: dict) -> dict:
 
     if published:
         with SETTINGS_LOCK:
-            if version > _SETTINGS_COMMITTED_VERSION:
-                _SETTINGS_COMMITTED_VERSION = version
-                _SETTINGS_BASE_SNAPSHOT = dict(payload)
-                if version > _SETTINGS_MUTATION_VERSION:
-                    SETTINGS.clear()
-                    SETTINGS.update(payload)
-                    _SETTINGS_MUTATION_VERSION = version
             _SETTINGS_INFLIGHT = max(0, _SETTINGS_INFLIGHT - 1)
             if _SETTINGS_INFLIGHT == 0:
                 _SETTINGS_BASE_SNAPSHOT = None

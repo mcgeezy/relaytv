@@ -1086,8 +1086,150 @@ def test_clear_session_waits_for_inflight_start_mpv_and_stops_uncommitted_playba
     assert not play_errors and not clear_errors
     assert runtime_active["playing"] is False, "in-flight start_mpv left orphaned active playback"
     assert stop_calls == ["stopped"]
+    assert player.has_uncommitted_playback_load() is False
     assert state.NOW_PLAYING is None
     assert state.SESSION_STATE == "idle"
+
+
+@pytest.mark.parametrize("mode", ["classic", "qt_keep_shell", "qt_fallback_stop_mpv"])
+def test_clear_session_resets_active_session_with_real_stop_wrappers(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """clear_session must reset and persist an active session through the real stop wrappers."""
+    import json
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+            self._returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self._returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._returncode = 0
+
+        def kill(self) -> None:
+            self.killed = True
+            self._returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.waited = True
+            if self._returncode is None:
+                self._returncode = 0
+            return self._returncode
+
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE_FILE", "session.json", raising=False)
+    monkeypatch.setattr(state, "QUEUE_STATE_FILE", "queue.json", raising=False)
+    state.reset_persistence_health_for_tests()
+
+    ipc_file = tmp_path / "mpv.sock"
+    monkeypatch.setattr(player, "IPC_PATH", str(ipc_file), raising=False)
+    monkeypatch.delenv("MPV_IPC_PATH", raising=False)
+
+    real_listdir = player.os.listdir
+    monkeypatch.setattr(
+        player.os,
+        "listdir",
+        lambda path: [] if path == "/proc" else real_listdir(path),
+    )
+
+    ipc_commands: list[list[object]] = []
+    monkeypatch.setattr(player, "mpv_get", lambda _prop: None)
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda _props: {
+            "core-idle": False,
+            "eof-reached": False,
+            "path": "https://example.com/active.mp4",
+        },
+    )
+
+    fake_mpv: _FakeProc | None = None
+    fake_qt: _FakeProc | None = None
+
+    if mode == "classic":
+        monkeypatch.setenv("RELAYTV_PLAYER_BACKEND", "mpv")
+        fake_mpv = _FakeProc(94001)
+        monkeypatch.setattr(player, "MPV_PROC", fake_mpv, raising=False)
+        monkeypatch.setattr(player, "QT_SHELL_PROC", None, raising=False)
+    else:
+        monkeypatch.setenv("RELAYTV_PLAYER_BACKEND", "qt")
+        monkeypatch.setenv("RELAYTV_QT_RUNTIME_MODE", "embed")
+        monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda **_: True)
+        ipc_file.write_text("", encoding="utf-8")
+        fake_qt = _FakeProc(94002)
+        monkeypatch.setattr(player, "MPV_PROC", None, raising=False)
+        monkeypatch.setattr(player, "QT_SHELL_PROC", fake_qt, raising=False)
+
+        def fake_mpv_command(cmd: list[object]) -> dict[str, object]:
+            ipc_commands.append(list(cmd))
+            if mode == "qt_keep_shell":
+                return {"error": "success"}
+            return {"error": "ipc_unavailable"}
+
+        monkeypatch.setattr(player, "mpv_command", fake_mpv_command)
+
+    player.clear_uncommitted_playback_load()
+    active_item = {
+        "url": "https://example.com/active.mp4",
+        "title": "Active Demo",
+        "resume_pos": 42.0,
+    }
+    state.update_session(
+        now_playing=dict(active_item),
+        session_state="playing",
+        session_position=42.0,
+        pause_reason=None,
+        persist=True,
+    )
+    assert player.is_playing() is True
+
+    persist_calls = 0
+    real_persist_session = state.persist_session
+
+    def spy_persist_session() -> bool:
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist_session()
+
+    monkeypatch.setattr(state, "persist_session", spy_persist_session)
+
+    # Exercise real playback_service.clear_session(), stop_all/stop_keep_shell,
+    # player.stop_mpv(), and player.stop_playback_keep_qt_shell() — only process/IPC is stubbed.
+    playback_service.clear_session()
+
+    if mode == "classic":
+        assert fake_mpv is not None and fake_mpv.terminated is True
+        assert player.MPV_PROC is None
+    elif mode == "qt_keep_shell":
+        assert ["stop"] in ipc_commands
+        assert fake_qt is not None and fake_qt.terminated is False
+        assert player.QT_SHELL_PROC is fake_qt
+    else:
+        assert ["stop"] in ipc_commands
+        assert fake_qt is not None and fake_qt.terminated is True
+        assert player.QT_SHELL_PROC is None
+
+    assert player.has_uncommitted_playback_load() is False
+    assert state.SESSION_STATE == "idle"
+    assert state.NOW_PLAYING is None
+    assert state.SESSION_POSITION is None
+    assert persist_calls == 1
+
+    persisted = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))
+    assert persisted["session_state"] == "idle"
+    assert persisted["now_playing"] is None
+    assert persisted["session_position"] is None
 
 
 def test_seek_plex_conversion_does_not_pause_superseding_item(

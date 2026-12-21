@@ -1972,10 +1972,13 @@ def get_items_metadata_batch(
     return results
 
 
-def _get_json(url: str, *, timeout: float = 5.0, token: str = "") -> object:
+def _get_json(
+    url: str, *, timeout: float = 5.0, token: str = "", generation: int | None = None
+) -> object:
     # Pinned before the request leaves: a 401 that arrives after a configuration
     # change describes the old session and must not sign out the new one.
-    generation = config_generation()
+    if generation is None:
+        generation = config_generation()
     req = _urlrequest.Request(url, method="GET")
     for k, v in _build_emby_headers(token=token).items():
         req.add_header(k, v)
@@ -2412,9 +2415,10 @@ def _extract_total_count(payload: object, default_count: int = 0) -> int:
     return max(0, int(default_count))
 
 
-def _catalog_base_token_user() -> tuple[str, str, str]:
+def _catalog_request_inputs() -> tuple[str, str, str, int]:
+    """Keep every fallback attempt tied to the same server configuration."""
     context = _request_context()
-    return context.server_url, context.catalog_token, context.catalog_user_id
+    return context.server_url, context.catalog_token, context.catalog_user_id, context.generation
 
 
 def _project_item_media_source(
@@ -2460,7 +2464,7 @@ def get_item_detail(
     media_source_id: str = "",
 ) -> dict[str, object]:
     iid = str(item_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     user_id = str(user_id_override or user_id or "").strip()
     if not iid or not base:
         return {}
@@ -2491,7 +2495,7 @@ def get_item_detail(
     timeout = float(os.getenv("RELAYTV_JELLYFIN_ITEM_TIMEOUT_SEC", "5"))
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             if isinstance(payload, dict) and payload:
                 item = _normalize_catalog_item(payload, base=base, token=token)
                 if str(item.get("item_id") or "").strip():
@@ -2573,7 +2577,7 @@ def resolve_playback_url(
     Returns: {"url": str, "method": str, "media_source_id": str}
     """
     iid = str(item_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     user_id = str(user_id_override or user_id or "").strip()
     if not iid or not base:
         return {"url": "", "method": "none", "media_source_id": ""}
@@ -2622,7 +2626,6 @@ def resolve_playback_url(
         payload["MaxStreamingBitrate"] = bps
 
     def _request(method: str) -> object:
-        generation = config_generation()
         req_url = endpoint
         if user_id:
             sep = "&" if "?" in req_url else "?"
@@ -2822,6 +2825,7 @@ def _fetch_series_seasons(
     user_id: str,
     timeout: float,
     token: str,
+    generation: int,
 ) -> list[dict[str, object]]:
     sid = _urlparse.quote(series_id)
     uid = _urlparse.quote(user_id) if user_id else ""
@@ -2847,7 +2851,7 @@ def _fetch_series_seasons(
     by_num: dict[int, dict[str, object]] = {}
     for url in candidates:
         try:
-            rows = _extract_items(_get_json(url, timeout=timeout, token=token))
+            rows = _extract_items(_get_json(url, timeout=timeout, token=token, generation=generation))
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
@@ -2873,6 +2877,7 @@ def _fetch_series_episodes_for_season(
     fields: str,
     timeout: float,
     token: str,
+    generation: int,
 ) -> list[dict[str, object]]:
     sid = _urlparse.quote(series_id)
     seas = _urlparse.quote(season_id)
@@ -2902,7 +2907,7 @@ def _fetch_series_episodes_for_season(
     rows_by_id: dict[str, dict[str, object]] = {}
     for url in candidates:
         try:
-            rows = _extract_items(_get_json(url, timeout=timeout, token=token))
+            rows = _extract_items(_get_json(url, timeout=timeout, token=token, generation=generation))
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
@@ -2924,6 +2929,7 @@ def _fetch_series_episodes_for_season_number(
     fields: str,
     timeout: float,
     token: str,
+    generation: int,
 ) -> list[dict[str, object]]:
     uid = _urlparse.quote(user_id) if user_id else ""
     q = _urlparse.urlencode(
@@ -2946,7 +2952,7 @@ def _fetch_series_episodes_for_season_number(
     rows_by_id: dict[str, dict[str, object]] = {}
     for url in candidates:
         try:
-            rows = _extract_items(_get_json(url, timeout=timeout, token=token))
+            rows = _extract_items(_get_json(url, timeout=timeout, token=token, generation=generation))
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
@@ -2961,7 +2967,7 @@ def _fetch_series_episodes_for_season_number(
 
 def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, object]:
     iid = str(item_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not iid or not base:
         return {"prev": None, "next": None}
     cache_key = f"adjacent:{base}:{user_id}:{iid}"
@@ -3047,7 +3053,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
     rows_by_id: dict[str, dict[str, object]] = {}
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
             for row in rows:
                 rid = str(row.get("Id") or row.get("id") or "").strip()
@@ -3119,6 +3125,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
             user_id=user_id,
             timeout=timeout,
             token=token,
+            generation=generation,
         )
         if not seasons:
             probe = max(
@@ -3165,6 +3172,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
                         fields=fields,
                         timeout=timeout,
                         token=token,
+                        generation=generation,
                     )
                 else:
                     extra_rows = _fetch_series_episodes_for_season_number(
@@ -3175,6 +3183,7 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
                         fields=fields,
                         timeout=timeout,
                         token=token,
+                        generation=generation,
                     )
                 changed = False
                 for row in extra_rows:
@@ -3212,7 +3221,7 @@ def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dic
     if not q:
         return {"query": "", "items": [], "count": 0}
     lim = max(1, min(100, int(limit)))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {"query": q, "items": [], "count": 0}
     cache_key = f"search:{base}:{user_id}:{lim}:{q.lower()}"
@@ -3244,7 +3253,7 @@ def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dic
     items: list[dict[str, object]] = []
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             items = _extract_items(payload)
             if items:
                 break
@@ -3261,7 +3270,7 @@ def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dic
 
 def get_home_rows(*, limit: int = 24, refresh: bool = False) -> dict[str, object]:
     lim = max(1, min(60, int(limit)))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {"rows": [], "generated_ts": int(time.time())}
     server_type = str(status().get("server_type") or "jellyfin").strip().lower()
@@ -3290,7 +3299,7 @@ def get_home_rows(*, limit: int = 24, refresh: bool = False) -> dict[str, object
         timeout = float(os.getenv("RELAYTV_JELLYFIN_ITEM_TIMEOUT_SEC", "5"))
         for u in urls:
             try:
-                payload = _get_json(u, timeout=timeout, token=token)
+                payload = _get_json(u, timeout=timeout, token=token, generation=generation)
                 items = _extract_items(payload)
                 if items:
                     return items
@@ -3372,7 +3381,7 @@ def list_movies(
 ) -> dict[str, object]:
     lim = max(1, min(5000, int(limit)))
     start = max(0, int(start_index))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {
             "items": [],
@@ -3438,7 +3447,7 @@ def list_movies(
     total = 0
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
             total = _extract_total_count(payload, len(rows))
             if rows or total:
@@ -3477,7 +3486,7 @@ def list_series(
 ) -> dict[str, object]:
     lim = max(1, min(5000, int(limit)))
     start = max(0, int(start_index))
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {
             "items": [],
@@ -3543,7 +3552,7 @@ def list_series(
     total = 0
     for url in candidates:
         try:
-            payload = _get_json(url, timeout=timeout, token=token)
+            payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
             total = _extract_total_count(payload, len(rows))
             if rows or total:
@@ -3574,7 +3583,7 @@ def list_series(
 
 def list_series_seasons(series_id: str, *, refresh: bool = False) -> dict[str, object]:
     sid = str(series_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     if not sid or not base:
         return {"series_id": sid, "seasons": [], "count": 0}
 
@@ -3597,6 +3606,7 @@ def list_series_seasons(series_id: str, *, refresh: bool = False) -> dict[str, o
         user_id=user_id,
         timeout=timeout,
         token=token,
+        generation=generation,
     )
     seasons: list[dict[str, object]] = []
     for row in seasons_raw:
@@ -3642,7 +3652,7 @@ def list_series_episodes(
     user_id_override: str = "",
 ) -> dict[str, object]:
     sid = str(series_id or "").strip()
-    base, token, user_id = _catalog_base_token_user()
+    base, token, user_id, generation = _catalog_request_inputs()
     user_id = str(user_id_override or user_id or "").strip()
     if not sid or not base:
         return {
@@ -3685,6 +3695,7 @@ def list_series_episodes(
             fields=fields,
             timeout=timeout,
             token=token,
+            generation=generation,
         )
     elif seas_num is not None:
         rows = _fetch_series_episodes_for_season_number(
@@ -3695,6 +3706,7 @@ def list_series_episodes(
             fields=fields,
             timeout=timeout,
             token=token,
+            generation=generation,
         )
     else:
         uid = _urlparse.quote(user_id) if user_id else ""
@@ -3709,7 +3721,7 @@ def list_series_episodes(
         )
         for u in candidates:
             try:
-                rows = _extract_items(_get_json(u, timeout=timeout, token=token))
+                rows = _extract_items(_get_json(u, timeout=timeout, token=token, generation=generation))
                 if rows:
                     break
             except Exception as e:

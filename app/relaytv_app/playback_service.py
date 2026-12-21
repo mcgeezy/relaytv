@@ -1307,9 +1307,10 @@ def clear_session() -> None:
         )
         if still_current:
             if player.has_uncommitted_playback_load() or player.is_playing():
-                stopped_in_place = bool(keep_qt_shell and stop_keep_shell())
-                if not stopped_in_place:
-                    stop_all(restart_splash=False)
+                # The public stop wrappers retire intents again, which would
+                # invalidate our own clear before the session commit below.
+                if not (keep_qt_shell and player.stop_playback_keep_qt_shell()):
+                    player.stop_mpv(restart_splash=False)
                 player.clear_uncommitted_playback_load(
                     retired_intent if isinstance(retired_intent, int) else None
                 )

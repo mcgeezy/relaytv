@@ -707,8 +707,8 @@ def test_browse_artwork_preserves_upstream_404_across_jf_and_custom_servers(
         monkeypatch.setattr(browse_service, "_CUSTOM_JF_SESSIONS", {})
         monkeypatch.setattr(
             browse_service.jellyfin_receiver,
-            "_catalog_base_token_user",
-            lambda: (base, "jf-primary-secret", "u-primary"),
+            "_catalog_request_inputs",
+            lambda: (base, "jf-primary-secret", "u-primary", browse_service.jellyfin_receiver.config_generation()),
         )
 
         client = TestClient(create_app(testing=True))
@@ -1046,8 +1046,8 @@ def test_jellyfin_playback_info_sends_device_profile_and_authenticates_hls_apike
         base = f"http://127.0.0.1:{srv.server_port}"
         monkeypatch.setattr(
             jellyfin_receiver,
-            "_catalog_base_token_user",
-            lambda: (base, "user-session-tok", "21fe4ebb571840af92e9862a8c432a34"),
+            "_catalog_request_inputs",
+            lambda: (base, "user-session-tok", "21fe4ebb571840af92e9862a8c432a34", jellyfin_receiver.config_generation()),
         )
         monkeypatch.setattr(
             jellyfin_receiver,

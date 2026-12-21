@@ -51,6 +51,7 @@ function fixture(){
   vm.runInContext(source.slice(helpersStart, source.indexOf('async function loadSettingsUi()', helpersStart)), context);
   const bindStart = source.indexOf('function bindSettingsUi()');
   vm.runInContext(source.slice(bindStart, source.indexOf('// Consume the', bindStart)), context);
+  context.__settingsBaseline = {};
   vm.runInContext('bindSettingsUi()', context);
   element('setJfEnabled').checked = true;
   element('setJfServerUrl').value = 'http://jf.example';

@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-only
-import math
 import threading
 import time
 import uuid
@@ -10,7 +9,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
 from .. import player, playback_service, public_media, resolver, state
 from ..integrations import iptv_service
@@ -70,24 +69,9 @@ def cancel_scheduled_play_at_timers() -> int:
     return len(timers)
 
 
-def _reject_non_finite_float(value: object) -> object:
-    if isinstance(value, float) and not math.isfinite(value):
-        raise HTTPException(status_code=422, detail="Input must be a finite number")
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low in {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
-            raise HTTPException(status_code=422, detail="Input must be a finite number")
-    return value
-
-
 class VolumeReq(BaseModel):
     delta: float | None = Field(default=None, allow_inf_nan=False)
     set: float | None = Field(default=None, allow_inf_nan=False)
-
-    @field_validator("delta", "set", mode="before")
-    @classmethod
-    def _validate_finite(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
 
 
 class MuteReq(BaseModel):
@@ -97,20 +81,10 @@ class MuteReq(BaseModel):
 class SeekReq(BaseModel):
     sec: float = Field(allow_inf_nan=False)
 
-    @field_validator("sec", mode="before")
-    @classmethod
-    def _validate_finite(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
-
 
 class SeekAbsReq(BaseModel):
     sec: float | None = Field(default=None, allow_inf_nan=False)
     live: bool = False
-
-    @field_validator("sec", mode="before")
-    @classmethod
-    def _validate_finite(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
 
 
 class PlayReq(BaseModel):
@@ -146,11 +120,6 @@ class PlayNowReq(BaseModel):
     playlist_mode: Literal["auto", "video", "playlist"] = "auto"
     request_id: UUID | None = None
 
-    @field_validator("resume_pos", "resolved_at", mode="before")
-    @classmethod
-    def _validate_finite(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
-
 
 class ShareReq(BaseModel):
     """Payload for the share target's authenticated POST."""
@@ -167,20 +136,10 @@ class PlayTemporaryReq(BaseModel):
     timeout_sec: float | None = Field(default=15.0, allow_inf_nan=False)
     volume_override: float | None = Field(default=None, allow_inf_nan=False)
 
-    @field_validator("timeout_sec", "volume_override", mode="before")
-    @classmethod
-    def _validate_finite(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
-
 
 class PlayAtReq(BaseModel):
     url: str
     start_at: float = Field(allow_inf_nan=False)
-
-    @field_validator("start_at", mode="before")
-    @classmethod
-    def _validate_finite(cls, v: object) -> object:
-        return _reject_non_finite_float(v)
 
 
 def _control_ack_payload(result: dict | None) -> dict[str, object]:
@@ -554,6 +513,7 @@ def _play_now_item(
             duration=_playback_notification_display_sec(),
             level="success",
             icon="play",
+            media_item=now,
             image_url=(now.get("thumbnail_local") or now.get("thumbnail"))
             if isinstance(now, dict)
             else None,
@@ -673,6 +633,7 @@ def play_temporary(req: PlayTemporaryReq):
             duration=_playback_notification_display_sec(),
             level="warn",
             icon="play",
+            media_item=now,
             image_url=(now.get("thumbnail_local") or now.get("thumbnail"))
             if isinstance(now, dict)
             else None,
@@ -718,7 +679,8 @@ def play_at(req: PlayAtReq):
 
     def _delayed_play() -> None:
         with _PLAY_AT_TIMERS_LOCK:
-            _PLAY_AT_TIMERS.pop(timer_id, None)
+            if _PLAY_AT_TIMERS.pop(timer_id, None) is None:
+                return
         try:
             playback_service.play_now(
                 validated_url, use_resolver=True, cec=False, clear_queue=False, mode="play_at"

@@ -139,6 +139,10 @@ def _remember_src(tid: str, src: str, *, allow_private: bool = False) -> None:
     with _SRC_LOCK:
         _SRC_BY_ID[tid] = src
         if allow_private:
+            if not _ALLOW_PRIVATE_BY_ID.get(tid):
+                # A prior public-only lookup may have failed on this LAN host.
+                with _INFLIGHT_LOCK:
+                    _FAILED_AT.pop(tid, None)
             _ALLOW_PRIVATE_BY_ID[tid] = True
         else:
             _ALLOW_PRIVATE_BY_ID.setdefault(tid, False)

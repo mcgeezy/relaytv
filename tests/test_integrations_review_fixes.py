@@ -1330,8 +1330,8 @@ def test_jellyfin_get_item_detail_exposes_media_sources_and_projects_requested_s
         base_url = f"http://127.0.0.1:{httpd.server_port}"
         monkeypatch.setattr(
             jellyfin_receiver,
-            "_catalog_base_token_user",
-            lambda: (base_url, "jf-tok", "user-1"),
+            "_catalog_request_inputs",
+            lambda: (base_url, "jf-tok", "user-1", jellyfin_receiver.config_generation()),
         )
         monkeypatch.setattr(jellyfin_receiver, "_attach_thumb", lambda item: item)
         jellyfin_receiver._CATALOG_CACHE.clear()
