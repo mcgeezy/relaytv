@@ -376,6 +376,35 @@ def clear_youtube_cookies():
     }
 
 
+def _apply_live_audio_language(
+    existing: dict | None,
+    updated: dict,
+    now: dict | None,
+    *,
+    keep_explicit_track: bool,
+) -> None:
+    """Apply a changed audio preference to the item that is playing now.
+
+    ``keep_explicit_track`` leaves a Jellyfin audio stream chosen for this play alone;
+    the source-specific override replaces it instead.
+    """
+    now = now if isinstance(now, dict) else {}
+    provider = str(now.get("provider") or "").strip().lower()
+    effective = player.apply_live_audio_preference(
+        {**(existing or {}), **updated}, provider=provider
+    )
+    if provider not in {"jellyfin", "emby"} or not effective:
+        return
+    if keep_explicit_track and str(now.get("jellyfin_audio_stream_index") or "").strip():
+        return
+    try:
+        from ..integrations import jellyfin_service
+
+        jellyfin_service.try_set_mpv_audio_track(language=effective)
+    except Exception:
+        pass
+
+
 def _apply_live_subtitle_language(
     existing: dict | None,
     updated: dict,
@@ -789,25 +818,12 @@ def _update_settings_locked(req: SettingsReq):
             else (existing or {}).get("jellyfin_sub_lang"),
             allow_off=True,
         )
-        has_explicit_jf_audio = bool(
-            is_jf_now
-            and str((cur_now or {}).get("jellyfin_audio_stream_index") or "").strip() != ""
-        )
         try:
             if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
-                cur_audio = normalize_media_lang_list(updated.get("audio_lang"), allow_off=False)
                 if not (is_jf_now and effective_jf_audio_override):
-                    formatted_audio = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                        cur_audio
+                    _apply_live_audio_language(
+                        existing, updated, cur_now, keep_explicit_track=True
                     )
-                    player.mpv_set("alang", formatted_audio)
-                    if is_jf_now and cur_audio and not has_explicit_jf_audio:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_audio_track(language=cur_audio)
-                        except Exception:
-                            pass
                 live_applied.append("audio_lang")
         except Exception:
             live_apply_failed.append("audio_lang")
@@ -825,27 +841,10 @@ def _update_settings_locked(req: SettingsReq):
                 "jellyfin_audio_lang" in requested_keys
                 and updated.get("jellyfin_audio_lang") is not None
             ):
-                cur_audio = normalize_media_lang_list(
-                    updated.get("jellyfin_audio_lang"), allow_off=False
-                )
                 if is_jf_now:
-                    effective_audio = cur_audio or normalize_media_lang_list(
-                        updated.get("audio_lang")
-                        if "audio_lang" in updated
-                        else (existing or {}).get("audio_lang"),
-                        allow_off=False,
+                    _apply_live_audio_language(
+                        existing, updated, cur_now, keep_explicit_track=False
                     )
-                    formatted_audio = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                        effective_audio
-                    )
-                    player.mpv_set("alang", formatted_audio)
-                    if effective_audio:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_audio_track(language=effective_audio)
-                        except Exception:
-                            pass
                 live_applied.append("jellyfin_audio_lang")
         except Exception:
             live_apply_failed.append("jellyfin_audio_lang")

@@ -1928,6 +1928,8 @@ _LAST_SYNCED_AUDIO_SETTINGS_KEY: tuple[str, str] | None = None
 _ACTIVE_RUNTIME_OWNER: tuple[object, ...] | None = None
 _PENDING_LOAD_PROVIDER: str | None = None
 _LAST_MPV_SUB_FORCED_OFF: bool = False
+# Jellyfin's subtitle-off path also hides subtitles, which ``sid=auto`` does not undo.
+_LAST_MPV_SUB_HIDDEN: bool = False
 
 
 def _current_runtime_owner() -> tuple[object, ...]:
@@ -3671,7 +3673,7 @@ def _sync_mpv_language_preferences(
     reset_when_unset: bool = False,
 ) -> None:
     """Apply effective provider-scoped audio/subtitle language preferences to live mpv."""
-    global _LAST_MPV_SUB_FORCED_OFF
+    global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
     from . import mpv_options
 
     if settings is None:
@@ -3685,6 +3687,7 @@ def _sync_mpv_language_preferences(
             and not sub_lang
             and not _ACTIVE_LANG_OVERRIDES
             and not _LAST_MPV_SUB_FORCED_OFF
+            and not _LAST_MPV_SUB_HIDDEN
         ):
             return
         if (
@@ -3700,6 +3703,7 @@ def _sync_mpv_language_preferences(
             ):
                 _ACTIVE_LANG_OVERRIDES.clear()
                 _LAST_MPV_SUB_FORCED_OFF = False
+                _LAST_MPV_SUB_HIDDEN = False
                 return
 
     prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
@@ -3741,6 +3745,9 @@ def _sync_mpv_language_preferences(
         _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
         _LAST_MPV_SUB_FORCED_OFF = False
 
+    if _LAST_MPV_SUB_HIDDEN and sub_lang != "off":
+        lang_opts["sub_visibility"] = True
+
     if lang_opts:
         updates, _ = mpv_options.compute_load_stream_property_updates(
             lang_opts,
@@ -3749,8 +3756,51 @@ def _sync_mpv_language_preferences(
         for prop, value in updates:
             try:
                 mpv_set(prop, value)
+                if prop == "sub-visibility":
+                    _LAST_MPV_SUB_HIDDEN = False
             except Exception:
                 pass
+
+
+def disable_live_subtitle_track() -> None:
+    """Turn subtitles off for the current item only, and record it for the next load.
+
+    ``sid=no`` and hidden subtitles outlive the item on a reused mpv, so without the
+    bookkeeping the next item would silently start with subtitles off. Raises if mpv
+    rejects ``sid``; hiding subtitles on top of that is best effort.
+    """
+    global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
+
+    mpv_set("sid", "no")
+    _LAST_MPV_SUB_FORCED_OFF = True
+    # A timed-out set may still have landed, so record it before trying.
+    _LAST_MPV_SUB_HIDDEN = True
+    try:
+        mpv_set("sub-visibility", False)
+    except Exception:
+        pass
+
+
+def apply_live_audio_preference(
+    settings: dict[str, Any] | None = None,
+    *,
+    provider: str | None = None,
+) -> str:
+    """Apply a changed audio preference to live mpv and record it for the next load.
+
+    The loader only sends ``alang`` when it differs from the recorded value, so every
+    live change has to go through here rather than setting the property directly.
+
+    Returns the effective audio preference. Raises if mpv rejects it; the recorded
+    value then still describes what mpv has, so the next load retries.
+    """
+    audio_lang = _effective_audio_lang(settings, provider=provider)
+    mpv_set("alang", _format_mpv_lang_list(audio_lang))
+    if audio_lang:
+        _ACTIVE_LANG_OVERRIDES["audio_lang"] = audio_lang
+    else:
+        _ACTIVE_LANG_OVERRIDES.pop("audio_lang", None)
+    return audio_lang
 
 
 def apply_live_subtitle_preference(
@@ -3764,13 +3814,13 @@ def apply_live_subtitle_preference(
     The loader only re-enables subtitles when ``_LAST_MPV_SUB_FORCED_OFF`` says mpv
     was left at ``sid=no``, so every live change has to go through here rather than
     setting the properties directly. ``previous_settings`` covers an "off" that
-    reached mpv without that bookkeeping (the Jellyfin track picker).
+    reached mpv without that bookkeeping.
 
     Returns ``(effective_sub_lang, restored)``, where ``restored`` means this change
     left "off" and track selection was handed back to mpv. Raises if mpv rejects a
     property; the forced-off flag then stays set so the next load retries the reset.
     """
-    global _LAST_MPV_SUB_FORCED_OFF
+    global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
     from . import mpv_options
 
     sub_lang = _effective_sub_lang(settings, provider=provider)
@@ -3787,8 +3837,7 @@ def apply_live_subtitle_preference(
         sub_forced_off=was_off,
     )
     restored = was_off and not sub_off
-    if restored:
-        # Turning a Jellyfin subtitle track off also hides subtitles.
+    if restored or (_LAST_MPV_SUB_HIDDEN and not sub_off):
         updates.append(("sub-visibility", True))
 
     _LAST_MPV_SUB_FORCED_OFF = was_off or sub_off
@@ -3799,6 +3848,8 @@ def apply_live_subtitle_preference(
     else:
         _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
     _LAST_MPV_SUB_FORCED_OFF = next_sub_off
+    if not sub_off:
+        _LAST_MPV_SUB_HIDDEN = False
     return sub_lang, restored
 
 
@@ -3827,7 +3878,8 @@ def _load_stream_in_existing_mpv(
     ytdl_raw_options_override: str | None = None,
 ) -> bool:
     """Try seamless in-process stream replacement on an already-running mpv."""
-    global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES, _LAST_MPV_SUB_FORCED_OFF
+    global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES
+    global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
     if not _env_bool("RELAYTV_MPV_SEAMLESS_REPLACE", True):
@@ -3964,8 +4016,20 @@ def _load_stream_in_existing_mpv(
 
     stream_url = youtube_stream.proxy_url(stream_url)
     audio_url = youtube_stream.proxy_url(audio_url)
-    load_provider = _PENDING_LOAD_PROVIDER or _provider_hint_for_stream(
-        stream_url, fallback_now_playing=False
+    now = getattr(state, "NOW_PLAYING", None)
+    # Resume reloads the current item without a pending provider, and a Jellyfin
+    # stream URL does not identify its provider.
+    resumed_item = (
+        now
+        if not _PENDING_LOAD_PROVIDER
+        and isinstance(now, dict)
+        and str(now.get("stream") or "").strip() == str(raw_stream_url or "").strip()
+        else {}
+    )
+    load_provider = (
+        _PENDING_LOAD_PROVIDER
+        or str(resumed_item.get("provider") or "").strip().lower()
+        or _provider_hint_for_stream(stream_url, fallback_now_playing=False)
     )
     lang_settings = getattr(state, "get_settings", lambda: {})()
     audio_lang = _effective_audio_lang(lang_settings, provider=load_provider)
@@ -3990,17 +4054,29 @@ def _load_stream_in_existing_mpv(
         )
         or (not sub_lang and (prev_sub or _LAST_MPV_SUB_FORCED_OFF))
     )
+    # Subtitles turned off for this one item stay off when that same item resumes,
+    # unless the preference it was loaded with has changed since.
+    keep_item_sub_off = bool(
+        _LAST_MPV_SUB_FORCED_OFF
+        and sub_lang == prev_sub
+        and str(resumed_item.get("jellyfin_subtitle_stream_index") or "").strip() == "-1"
+    )
+    if keep_item_sub_off:
+        sub_needs_sync = False
     if audio_needs_sync or sub_needs_sync:
         if use_qt_control:
             load_options["audio_lang"] = formatted_audio
-            load_options["sub_lang"] = formatted_sub
-            load_options["sub_off"] = sub_off
+            if not keep_item_sub_off:
+                load_options["sub_lang"] = formatted_sub
+                load_options["sub_off"] = sub_off
         else:
             if audio_needs_sync:
                 load_options["audio_lang"] = formatted_audio
             if sub_needs_sync:
                 load_options["sub_lang"] = formatted_sub
                 load_options["sub_off"] = sub_off
+    if _LAST_MPV_SUB_HIDDEN and not sub_off and not keep_item_sub_off:
+        load_options["sub_visibility"] = True
 
     current_audio_key = _audio_settings_key(lang_settings)
     explicit_audio = current_audio_key[0]
@@ -4063,7 +4139,9 @@ def _load_stream_in_existing_mpv(
                 _ACTIVE_LANG_OVERRIDES["audio_lang"] = audio_lang
             else:
                 _ACTIVE_LANG_OVERRIDES.pop("audio_lang", None)
-            if sub_off:
+            if keep_item_sub_off:
+                pass
+            elif sub_off:
                 _ACTIVE_LANG_OVERRIDES["sub_lang"] = "off"
                 _LAST_MPV_SUB_FORCED_OFF = True
             elif sub_lang:
@@ -4072,6 +4150,8 @@ def _load_stream_in_existing_mpv(
             else:
                 _ACTIVE_LANG_OVERRIDES.pop("sub_lang", None)
                 _LAST_MPV_SUB_FORCED_OFF = False
+        if "sub_visibility" in load_options:
+            _LAST_MPV_SUB_HIDDEN = False
         if need_audio_device_sync:
             _ACTIVE_AUDIO_DEVICE = desired_audio
             _LAST_SYNCED_AUDIO_SETTINGS_KEY = current_audio_key
@@ -4088,6 +4168,8 @@ def _load_stream_in_existing_mpv(
             if prop in lang_props:
                 try:
                     mpv_set(prop, value)
+                    if prop == "sub-visibility":
+                        _LAST_MPV_SUB_HIDDEN = False
                 except Exception:
                     pass
                 continue

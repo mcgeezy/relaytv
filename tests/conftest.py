@@ -31,6 +31,7 @@ def _runtime_config_env_lockstep():
     player._ACTIVE_LANG_OVERRIDES.clear()
     player._PENDING_LOAD_PROVIDER = None
     player._LAST_MPV_SUB_FORCED_OFF = False
+    player._LAST_MPV_SUB_HIDDEN = False
 
 
 _YTDLP_PROVIDER_KEYS = (
