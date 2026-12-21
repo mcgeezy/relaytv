@@ -226,7 +226,10 @@ def idle_page():
     now = datetime.datetime.now().astimezone()
     offset_minutes = int((now.utcoffset() or datetime.timedelta(0)).total_seconds() // 60)
     html = html.replace("__CLOCK_OFFSET_MINUTES__", str(offset_minutes))
+    from .ui import _ui_asset_version
+
     html = html.replace("__SERVER_NOW_MS__", str(int(time.time() * 1000)))
+    html = html.replace("__UI_ASSET_V__", _routes_seam("_ui_asset_version", _ui_asset_version)())
     return HTMLResponse(
         html,
         headers={

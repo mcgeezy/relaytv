@@ -649,11 +649,11 @@ async function _seerrAccountAction(){
 }
 
 async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
-  if (__seerrDetailController) __seerrDetailController.abort();
-  const controller = new AbortController(); __seerrDetailController = controller;
   const detail = document.getElementById('seerrDetail');
   const backdrop = document.getElementById('seerrDetailBackdrop');
   if (!detail || !backdrop) return;
+  if (__seerrDetailController) __seerrDetailController.abort();
+  const controller = new AbortController(); __seerrDetailController = controller;
   __seerrDetailItem = null;
   __seerrDetailRef = {media_type: String(mediaType || ''), media_id: Number(mediaId || 0)};
   const wasDetailOpen = !!(window.relaytvSeerr && window.relaytvSeerr.isDetailOpen());
@@ -670,8 +670,10 @@ async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
     _seerrRenderDetail(item);
     detail.querySelector('.seerrDetailClose')?.focus();
   } catch (error) {
-    if (error && error.name === 'AbortError') return;
+    if (__seerrDetailController !== controller || (error && error.name === 'AbortError')) return;
     detail.textContent = error && error.message ? error.message : _t('browse.seerr.details_unavailable', null, 'Details unavailable.');
+  } finally {
+    if (__seerrDetailController === controller) __seerrDetailController = null;
   }
 }
 
@@ -685,6 +687,7 @@ async function openSeerrShell(){
   document.body.classList.add('seerrNoScroll');
   _uiPushLayer();
   await refreshSeerrStatus();
+  if (!__seerrVisible) return;
   if (__seerrRequestMode === 'caller_session' && !__seerrCallerConnected) {
     startSeerrQuickConnect();
   } else {
