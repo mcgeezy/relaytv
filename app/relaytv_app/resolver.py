@@ -20,7 +20,7 @@ from typing import Any, Callable
 from .config import env_int, has_usable_cookies_file, runtime_config
 import platform
 import threading
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import HTTPException
 
@@ -1712,7 +1712,7 @@ def resolve_streams_invidious(youtube_url: str, base: str | None = None):
     if not vid:
         raise HTTPException(status_code=400, detail="Could not extract YouTube video id")
 
-    api_url = f"{resolved_base}/api/v1/videos/{vid}?{urlencode({'local': 'true'})}"
+    api_url = f"{resolved_base}/api/v1/videos/{quote(vid, safe='')}?{urlencode({'local': 'true'})}"
     _check_cancelled()
     try:
         with url_boundary.safe_urlopen(api_url, timeout=15) as r:
@@ -1995,7 +1995,7 @@ def title_from_invidious(youtube_url: str, base: str | None = None) -> str | Non
     vid = youtube_id_from_url(youtube_url)
     if not vid:
         return None
-    api_url = f"{base}/api/v1/videos/{vid}"
+    api_url = f"{base}/api/v1/videos/{quote(vid, safe='')}"
     try:
         with url_boundary.safe_urlopen(api_url, timeout=10) as r:
             data = _read_bounded_json(r, max_bytes=_MAX_INVIDIOUS_JSON_BYTES)
@@ -2096,7 +2096,7 @@ def _canonical_info_cache_key(url: str) -> str:
     if is_youtube_url(u):
         vid = youtube_id_from_url(u)
         if vid:
-            return f"https://www.youtube.com/watch?v={vid}"
+            return f"https://www.youtube.com/watch?v={quote(vid, safe='')}"
     return u
 
 
@@ -2511,7 +2511,7 @@ def make_item(input_text: str, *, lightweight: bool = False) -> dict:
             title = title_from_invidious(u, base=invid_base)
         vid = youtube_id_from_url(u)
         if vid:
-            thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            thumb = f"https://i.ytimg.com/vi/{quote(vid, safe='')}/hqdefault.jpg"
 
         oembed = youtube_oembed_info(u)
         if isinstance(oembed, dict):

@@ -83,6 +83,19 @@ _ALLOWED_UPLOAD_EXTENSIONS = tuple(
     sorted({ext for exts in _ALLOWED_MIME_TYPES.values() for ext in exts})
 )
 
+_CANONICAL_MIME_BY_EXTENSION: dict[str, str] = {
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".m4v": "video/mp4",
+    ".mp3": "audio/mpeg",
+    ".mp4": "video/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
+    ".webm": "video/webm",
+}
+
 
 def default_upload_settings() -> dict[str, float | int]:
     return {
@@ -220,8 +233,11 @@ def sanitize_upload_filename(filename: object, *, content_type: str = "") -> str
         if ext not in allowed_exts:
             ext = allowed_exts[0]
     elif not ext:
-        guessed = mimetypes.guess_extension(str(content_type or "").strip().lower()) or ""
-        ext = guessed.lower()
+        guessed = (
+            mimetypes.guess_extension(str(content_type or "").strip().lower()) or ""
+        ).lower()
+        if guessed in _ALLOWED_UPLOAD_EXTENSIONS:
+            ext = guessed
     if ext and not ext.startswith("."):
         ext = f".{ext}"
     return f"{safe_stem}{ext}" if ext else safe_stem
@@ -252,6 +268,18 @@ def is_allowed_upload(content_type: object, filename: object) -> bool:
     if name:
         return any(name.endswith(ext) for ext in _ALLOWED_UPLOAD_EXTENSIONS)
     return False
+
+
+def canonical_upload_mime_type(content_type: object, filename: object = "") -> str:
+    """Return an allowlisted audio/video/octet-stream MIME type for an upload."""
+    mime = str(content_type or "").split(";", 1)[0].strip().lower()
+    ext = os.path.splitext(os.path.basename(str(filename or "").strip()))[1].lower()
+    allowed_exts = _ALLOWED_MIME_TYPES.get(mime)
+    if allowed_exts is not None and (not ext or ext in allowed_exts):
+        return mime
+    if ext in _CANONICAL_MIME_BY_EXTENSION:
+        return _CANONICAL_MIME_BY_EXTENSION[ext]
+    return "application/octet-stream"
 
 
 def new_upload_id() -> str:

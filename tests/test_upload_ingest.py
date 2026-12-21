@@ -436,3 +436,90 @@ def test_ingest_media_play_falls_back_to_full_upload_with_toast(
     assert captured["mode"] == "ingest_media_play"
     assert len(toasts) == 1
     assert "Waiting for full file" in str(toasts[0].get("text") or "")
+
+
+def test_ingest_canonicalizes_spoofed_mime_and_serves_nosniff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    uploads_dir = tmp_path / "uploads"
+    monkeypatch.setenv("RELAYTV_UPLOADS_DIR", str(uploads_dir))
+    monkeypatch.setattr(upload_store, "_UPLOADS_ROOT", str(uploads_dir), raising=False)
+    monkeypatch.setattr(
+        upload_store,
+        "progressive_start_ready",
+        lambda meta, session: (False, "waiting_for_upload"),
+    )
+    monkeypatch.setattr(
+        routes.player,
+        "play_item",
+        lambda item, *_a, **_kw: {"url": item["url"], "provider": "upload", "title": item["title"]},
+    )
+
+    client = TestClient(create_app(testing=True))
+
+    for endpoint in ("/ingest/media", "/ingest/media/play"):
+        for filename, spoofed_mime, expected_mime in (
+            ("exploit.mp4", "text/html; charset=utf-8", "video/mp4"),
+            ("vector.webm", "image/svg+xml", "video/webm"),
+            ("script.mp3", "application/javascript", "audio/mpeg"),
+        ):
+            resp = client.post(
+                endpoint,
+                data={"title": "Spoof Test"},
+                files={"file": (filename, b"<script>alert(1)</script>", spoofed_mime)},
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert body["item"]["mime_type"] == expected_mime
+            saved_meta = upload_store.load_metadata(body["media_id"])
+            assert saved_meta is not None
+            assert saved_meta["mime_type"] == expected_mime
+
+            served = client.get(body["media_path"])
+            assert served.status_code == 200
+            assert served.headers["content-type"].split(";", 1)[0].strip() == expected_mime
+            assert served.headers.get("x-content-type-options") == "nosniff"
+
+    # Re-validate on serve even if persisted meta.json on disk contains a poisoned MIME type.
+    poisoned_id = upload_store.new_upload_id()
+    poisoned_dir = uploads_dir / poisoned_id
+    poisoned_dir.mkdir(parents=True, exist_ok=True)
+    (poisoned_dir / "legacy.mp4").write_bytes(b"<html>legacy</html>")
+    upload_store.write_metadata(
+        poisoned_id,
+        {
+            "id": poisoned_id,
+            "filename": "legacy.mp4",
+            "public_name": "legacy.mp4",
+            "stored_name": "legacy.mp4",
+            "title": "Legacy",
+            "mime_type": "text/html",
+            "size_bytes": 19,
+        },
+    )
+    served_poisoned = client.get(f"/media/uploads/{poisoned_id}/legacy.mp4")
+    assert served_poisoned.status_code == 200
+    assert served_poisoned.headers["content-type"].split(";", 1)[0].strip() == "video/mp4"
+    assert served_poisoned.headers.get("x-content-type-options") == "nosniff"
+
+    # Extensionless poisoned metadata falls back to application/octet-stream with nosniff.
+    raw_id = upload_store.new_upload_id()
+    raw_dir = uploads_dir / raw_id
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "blob").write_bytes(b"<html>blob</html>")
+    upload_store.write_metadata(
+        raw_id,
+        {
+            "id": raw_id,
+            "filename": "blob",
+            "public_name": "blob",
+            "stored_name": "blob",
+            "title": "Blob",
+            "mime_type": "text/html",
+            "size_bytes": 17,
+        },
+    )
+    served_raw = client.get(f"/media/uploads/{raw_id}/blob")
+    assert served_raw.status_code == 200
+    assert served_raw.headers["content-type"].split(";", 1)[0].strip() == "application/octet-stream"
+    assert served_raw.headers.get("x-content-type-options") == "nosniff"

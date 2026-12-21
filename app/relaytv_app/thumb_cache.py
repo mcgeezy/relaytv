@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urljoin, urlparse
 
-from . import url_boundary
+from . import media_identity, url_boundary
 
 
 def _read_max_total_bytes() -> int:
@@ -65,7 +65,9 @@ _WORKER_POLL_SEC = 0.25
 _PRUNE_LOCK = threading.Lock()
 _SRC_LOCK = threading.Lock()
 _SRC_BY_ID: dict[str, str] = {}
+_ALLOW_PRIVATE_BY_ID: dict[str, bool] = {}
 _LAST_PRUNE_TS = 0.0
+_LOCAL_MEDIA_THUMB_PROVIDERS = frozenset({"jellyfin", "emby", "plex", "iptv"})
 # Ids queued or being fetched right now, and ids whose last fetch failed.
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT: set[str] = set()
@@ -109,6 +111,7 @@ def reset_thumb_tracking_for_tests() -> None:
         _FAILED_AT.clear()
     with _SRC_LOCK:
         _SRC_BY_ID.clear()
+        _ALLOW_PRIVATE_BY_ID.clear()
 
 
 def _ensure_dir() -> None:
@@ -132,14 +135,49 @@ def _touch(path: str) -> None:
         pass
 
 
-def _remember_src(tid: str, src: str) -> None:
+def _remember_src(tid: str, src: str, *, allow_private: bool = False) -> None:
     with _SRC_LOCK:
         _SRC_BY_ID[tid] = src
+        if allow_private:
+            _ALLOW_PRIVATE_BY_ID[tid] = True
+        else:
+            _ALLOW_PRIVATE_BY_ID.setdefault(tid, False)
         overflow = len(_SRC_BY_ID) - THUMB_SRC_MAP_MAX
         if overflow > 0:
             # dict preserves insertion order; trim oldest ids first.
             for k in list(_SRC_BY_ID.keys())[:overflow]:
                 _SRC_BY_ID.pop(k, None)
+                _ALLOW_PRIVATE_BY_ID.pop(k, None)
+
+
+def _thumb_allows_private(tid: str) -> bool:
+    with _SRC_LOCK:
+        return bool(_ALLOW_PRIVATE_BY_ID.get(tid, False))
+
+
+def _item_allows_private_thumb(item: object, thumb_url: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    provider = str(item.get("provider") or "").strip().lower()
+    if provider:
+        return provider in _LOCAL_MEDIA_THUMB_PROVIDERS
+    browse_stype = str(item.get("browse_server_type") or "").strip().lower()
+    if browse_stype in _LOCAL_MEDIA_THUMB_PROVIDERS:
+        return True
+    if (
+        item.get("jellyfin_item_id")
+        or item.get("plex_item_id")
+        or item.get("iptv_source_id")
+        or item.get("iptv_channel_id")
+    ):
+        return True
+    if media_identity.is_sentinel_media_url(item.get("url")) in _LOCAL_MEDIA_THUMB_PROVIDERS:
+        return True
+    if (
+        item.get("item_id") or item.get("series_id") or item.get("season_id")
+    ) and media_identity.has_jellyfin_media_path(thumb_url):
+        return True
+    return False
 
 
 def _commit_file(src: str, dst: str) -> bool:
@@ -260,16 +298,41 @@ def _headers_for(url: str) -> dict[str, str]:
     return headers
 
 
-def _is_allowed_thumb_url(url: object) -> bool:
-    return url_boundary.is_allowed_outbound_http_url(url)
+def _is_syntactically_allowed_thumb_url(
+    url: object, *, allow_private: bool = False
+) -> bool:
+    return url_boundary.is_syntactically_allowed_outbound_http_url(
+        url, allow_private=allow_private, allow_loopback=False
+    )
 
 
-class _SafeThumbRedirectHandler(urllib.request.HTTPRedirectHandler):
+def _is_allowed_thumb_url(url: object, *, allow_private: bool = False) -> bool:
+    return url_boundary.is_allowed_outbound_http_url(
+        url, allow_private=allow_private, allow_loopback=False
+    )
+
+
+class _SafeThumbRedirectHandler(url_boundary.SafeHttpRedirectHandler):
+    def __init__(self, *, allow_private: bool = False) -> None:
+        super().__init__(allow_private=allow_private, allow_loopback=False)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urljoin(req.full_url, str(newurl or ""))
-        if not _is_allowed_thumb_url(resolved):
+        if not _is_allowed_thumb_url(resolved, allow_private=self._allow_private):
             raise urllib.error.URLError("blocked thumbnail redirect target")
         return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_PUBLIC_THUMB_OPENER = url_boundary.safe_http_opener(
+    _SafeThumbRedirectHandler(allow_private=False),
+    allow_private=False,
+    allow_loopback=False,
+)
+_PRIVATE_LAN_THUMB_OPENER = url_boundary.safe_http_opener(
+    _SafeThumbRedirectHandler(allow_private=True),
+    allow_private=True,
+    allow_loopback=False,
+)
 
 
 def _is_raster_image_file(path: str) -> bool:
@@ -290,11 +353,11 @@ def _is_raster_image_file(path: str) -> bool:
     return False
 
 
-def _download_to(url: str, fp: str) -> bool:
-    if not _is_allowed_thumb_url(url):
+def _download_to(url: str, fp: str, *, allow_private: bool = False) -> bool:
+    if not _is_allowed_thumb_url(url, allow_private=allow_private):
         return False
     req = urllib.request.Request(url, headers=_headers_for(url))
-    opener = url_boundary.safe_http_opener(_SafeThumbRedirectHandler)
+    opener = _PRIVATE_LAN_THUMB_OPENER if allow_private else _PUBLIC_THUMB_OPENER
     with opener.open(req, timeout=15) as r:
         total = 0
         with open(fp, "wb") as f:
@@ -307,6 +370,15 @@ def _download_to(url: str, fp: str) -> bool:
                     return False
                 f.write(chunk)
     return True
+
+
+def _invoke_download_to(url: str, fp: str, *, allow_private: bool) -> bool:
+    if allow_private:
+        try:
+            return _download_to(url, fp, allow_private=True)
+        except TypeError:
+            return _download_to(url, fp)
+    return _download_to(url, fp)
 
 
 def _normalize_to_jpg(src_fp: str, dst_fp: str) -> bool:
@@ -323,6 +395,8 @@ def _normalize_to_jpg(src_fp: str, dst_fp: str) -> bool:
         "-loglevel",
         "error",
         "-y",
+        "-protocol_whitelist",
+        "file",
         "-i",
         src_fp,
         "-frames:v",
@@ -392,7 +466,9 @@ def _worker(
                 continue
             with tempfile.TemporaryDirectory() as td:
                 raw_fp = os.path.join(td, "in")
-                ok = _download_to(url, raw_fp)
+                ok = _invoke_download_to(
+                    url, raw_fp, allow_private=_thumb_allows_private(tid)
+                )
                 if not ok:
                     # Stays failed: the backoff is what stops a dead provider
                     # from being re-requested on every status poll.
@@ -482,18 +558,26 @@ def attach_local_thumbnail(item: dict) -> dict:
         if not isinstance(thumb, str) or not thumb.strip():
             return item
 
+        clean_thumb = thumb.strip()
+        allow_private = _item_allows_private_thumb(item, clean_thumb)
+        if not _is_syntactically_allowed_thumb_url(
+            clean_thumb, allow_private=allow_private
+        ):
+            item.pop("thumbnail_local", None)
+            return item
+
         start_worker()
-        tid = thumb_id(thumb.strip())
+        tid = thumb_id(clean_thumb)
         dst = local_abs_path(tid)
         # Remember source URL for best-effort synchronous materialization fallback.
-        _remember_src(tid, thumb.strip())
+        _remember_src(tid, clean_thumb, allow_private=allow_private)
 
         # Enqueue generation if missing, once.
         if not (os.path.exists(dst) and os.path.getsize(dst) > 0):
             item.pop("thumbnail_local", None)
             if _claim_thumb(tid):
                 try:
-                    _Q.put_nowait((thumb.strip(), tid))
+                    _Q.put_nowait((clean_thumb, tid))
                 except queue.Full:
                     # Saturated: drop this request rather than grow. The next
                     # poll re-offers it, so nothing is permanently lost.
@@ -522,8 +606,14 @@ def sync_local_thumbnail(item: dict) -> dict:
         thumb = item.get("thumbnail")
         if isinstance(thumb, str) and thumb.strip():
             clean_thumb = thumb.strip()
+            allow_private = _item_allows_private_thumb(item, clean_thumb)
+            if not _is_syntactically_allowed_thumb_url(
+                clean_thumb, allow_private=allow_private
+            ):
+                item.pop("thumbnail_local", None)
+                return item
             tid = thumb_id(clean_thumb)
-            _remember_src(tid, clean_thumb)
+            _remember_src(tid, clean_thumb, allow_private=allow_private)
             expected_rel = local_rel_path(tid)
             dst = local_abs_path(tid)
             if os.path.exists(dst) and os.path.getsize(dst) > 0:
@@ -581,7 +671,9 @@ def ensure_cached_sync(thumb_id: str, timeout_s: float = 3.0) -> bool:
         _ensure_dir()
         with tempfile.TemporaryDirectory() as td:
             raw_fp = os.path.join(td, "in")
-            if not _download_to(src, raw_fp):
+            if not _invoke_download_to(
+                src, raw_fp, allow_private=_thumb_allows_private(thumb_id)
+            ):
                 return False
             out_fp = os.path.join(td, "out.jpg")
             if _normalize_to_jpg(raw_fp, out_fp):

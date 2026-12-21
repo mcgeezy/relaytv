@@ -455,6 +455,96 @@ def test_live_semantics_preserve_continuous_feed_and_archived_broadcast_rules() 
     )
 
 
+def test_youtube_id_strict_format_and_resolver_interpolation_quoting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+
+    for valid_url, expected in (
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+        ("https://youtu.be/_-09AZaz_11", "_-09AZaz_11"),
+        ("https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ", "aqz-KE-bpKQ"),
+        ("https://m.youtube.com/shorts/jNQXAC9IVRw", "jNQXAC9IVRw"),
+        ("https://www.youtube.com/live/feiF4mTzfsU", "feiF4mTzfsU"),
+    ):
+        assert media_identity.youtube_id_from_url(valid_url) == expected
+
+    for hostile_url in (
+        "https://www.youtube.com/watch?v=short",
+        "https://www.youtube.com/watch?v=toolong12345",
+        "https://www.youtube.com/watch?v=../../admin",
+        "https://www.youtube.com/watch?v=abc/def/ghi",
+        "https://www.youtube.com/watch?v=abc\\def\\ghi",
+        "https://www.youtube.com/watch?v=abc.def.ghi",
+        "https://www.youtube.com/watch?v=abc%20defgh",
+        "https://www.youtube.com/watch?v=abc def_ghi",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ%0A",
+        "https://www.youtube.com/embed/..%2f..%2fx",
+        "https://www.youtube.com/live/abc?def=ghi",
+        "https://youtu.be/abc#defghij",
+    ):
+        assert media_identity.youtube_id_from_url(hostile_url) is None, hostile_url
+
+    # Defense-in-depth: even if youtube_id_from_url is monkeypatched with unsafe chars,
+    # resolver interpolation sites percent-encode with safe="".
+    requested_urls: list[str] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+    def _capture_urlopen(url, *, timeout=15, allow_private=True):
+        requested_urls.append(str(url))
+        return _FakeResp(
+            json.dumps(
+                {
+                    "title": "Safe Title",
+                    "formatStreams": [{"url": "https://cdn.example.org/v.mp4", "mimeType": "video/mp4"}],
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(resolver, "youtube_id_from_url", lambda _u: "../admin?k=1#frag")
+    monkeypatch.setattr(resolver.url_boundary, "safe_urlopen", _capture_urlopen)
+    monkeypatch.setattr(resolver, "attach_local_thumbnail", lambda item: item)
+    monkeypatch.setattr(resolver, "_runtime_settings", lambda: {})
+
+    resolver.resolve_streams_invidious(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        base="https://invid.example.org",
+    )
+    assert (
+        requested_urls[-1]
+        == "https://invid.example.org/api/v1/videos/..%2Fadmin%3Fk%3D1%23frag?local=true"
+    )
+
+    assert (
+        resolver.title_from_invidious(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            base="https://invid.example.org",
+        )
+        == "Safe Title"
+    )
+    assert (
+        requested_urls[-1]
+        == "https://invid.example.org/api/v1/videos/..%2Fadmin%3Fk%3D1%23frag"
+    )
+
+    assert (
+        resolver._canonical_info_cache_key("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        == "https://www.youtube.com/watch?v=..%2Fadmin%3Fk%3D1%23frag"
+    )
+    built = resolver.make_item("https://www.youtube.com/watch?v=dQw4w9WgXcQ", lightweight=True)
+    assert (
+        built["thumbnail"]
+        == "https://i.ytimg.com/vi/..%2Fadmin%3Fk%3D1%23frag/hqdefault.jpg"
+    )
+
+
 def test_media_identity_is_strict_leaf_module() -> None:
     path = APP_DIR / "media_identity.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
