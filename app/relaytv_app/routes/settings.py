@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import math
 import os
 import re
 import tempfile
 import threading
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from .. import (
     devices,
@@ -77,7 +78,7 @@ class SettingsReq(BaseModel):
     tv_takeover_enabled: str | None = None
     tv_pause_on_input_change: str | None = None
     tv_auto_resume_on_return: str | None = None
-    volume: float | None = None
+    volume: float | None = Field(default=None, allow_inf_nan=False)
     idle_dashboard_enabled: bool | None = None
     idle_notifications_enabled: bool | None = None
     idle_qr_enabled: bool | None = None
@@ -110,6 +111,17 @@ class SettingsReq(BaseModel):
     seerr_request_mode: str | None = None
     seerr_request_user_id: int | None = None
     apply_now: bool = False
+
+    @field_validator("volume", mode="before")
+    @classmethod
+    def _validate_finite_volume(cls, v: object) -> object:
+        if isinstance(v, float) and not math.isfinite(v):
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+        if isinstance(v, str) and v.strip().lower() in {
+            "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
+        }:
+            raise HTTPException(status_code=422, detail="Input must be a finite number")
+        return v
 
 
 class YouTubeCookiesUploadReq(BaseModel):
@@ -502,16 +514,15 @@ def _update_settings_locked(req: SettingsReq):
         if old_jf_url and _server_origin(old_jf_url) != _server_origin(
             patch["jellyfin_server_url"]
         ):
-            if "jellyfin_api_key" not in requested_keys and (existing or {}).get(
-                "jellyfin_api_key"
+            for cred_key in (
+                "jellyfin_api_key",
+                "jellyfin_password",
+                "jellyfin_username",
+                "jellyfin_user_id",
             ):
-                patch["jellyfin_api_key"] = ""
-                requested_keys.add("jellyfin_api_key")
-            if "jellyfin_password" not in requested_keys and (existing or {}).get(
-                "jellyfin_password"
-            ):
-                patch["jellyfin_password"] = ""
-                requested_keys.add("jellyfin_password")
+                if cred_key not in requested_keys and (existing or {}).get(cred_key):
+                    patch[cred_key] = ""
+                    requested_keys.add(cred_key)
     if "seerr_server_url" in requested_keys:
         try:
             normalized_seerr_url = normalize_server_url(patch.get("seerr_server_url"))

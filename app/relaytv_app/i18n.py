@@ -372,33 +372,42 @@ def is_rtl(locale: object, *, locales_dir: Path | str | None = None) -> bool:
     return _is_rtl_tag(normalized)
 
 
-def _match_supported_locale(
-    tag: object,
+_ACCEPT_LANGUAGE_MAX_CHARS = 2048
+_ACCEPT_LANGUAGE_MAX_TAGS = 32
+
+
+def _build_supported_locale_index(
     supported: Iterable[str],
     *,
     allow_pseudo: bool | None = None,
-) -> str | None:
-    """Match a single locale tag against ``supported`` using BCP-47 fallback."""
-    chain = _locale_chain_without_default(tag, allow_pseudo=allow_pseudo)
-    if not chain:
-        return None
-
-    supported_list: list[str] = []
+) -> tuple[dict[str, str], dict[str, str]]:
     by_lower: dict[str, str] = {}
     by_base: dict[str, str] = {}
+    pseudo_ok = pseudo_locale_enabled() if allow_pseudo is None else bool(allow_pseudo)
     for item in supported:
         code = normalize_locale(item, allow_auto=False)
         if not code:
             continue
-        if code == PSEUDO_LOCALE:
-            pseudo_ok = pseudo_locale_enabled() if allow_pseudo is None else bool(allow_pseudo)
-            if not pseudo_ok:
-                continue
-        if code.lower() not in by_lower:
-            supported_list.append(code)
-            by_lower[code.lower()] = code
+        if code == PSEUDO_LOCALE and not pseudo_ok:
+            continue
+        low = code.lower()
+        if low not in by_lower:
+            by_lower[low] = code
             base = code.split("-")[0].lower()
             by_base.setdefault(base, code)
+    return by_lower, by_base
+
+
+def _match_supported_locale_indexed(
+    tag: object,
+    by_lower: Mapping[str, str],
+    by_base: Mapping[str, str],
+    *,
+    allow_pseudo: bool | None = None,
+) -> str | None:
+    chain = _locale_chain_without_default(tag, allow_pseudo=allow_pseudo)
+    if not chain:
+        return None
 
     for candidate in chain:
         hit = by_lower.get(candidate.lower())
@@ -411,6 +420,17 @@ def _match_supported_locale(
         return by_base[base_lang]
 
     return None
+
+
+def _match_supported_locale(
+    tag: object,
+    supported: Iterable[str],
+    *,
+    allow_pseudo: bool | None = None,
+) -> str | None:
+    """Match a single locale tag against ``supported`` using BCP-47 fallback."""
+    by_lower, by_base = _build_supported_locale_index(supported, allow_pseudo=allow_pseudo)
+    return _match_supported_locale_indexed(tag, by_lower, by_base, allow_pseudo=allow_pseudo)
 
 
 def negotiate_accept_language(
@@ -430,8 +450,10 @@ def negotiate_accept_language(
     if not header or not isinstance(header, str):
         return default
 
+    bounded_header = header[:_ACCEPT_LANGUAGE_MAX_CHARS]
+    raw_entries = bounded_header.split(",", _ACCEPT_LANGUAGE_MAX_TAGS)[:_ACCEPT_LANGUAGE_MAX_TAGS]
     parsed: list[tuple[float, int, str]] = []
-    for index, raw_entry in enumerate(header.split(",")):
+    for index, raw_entry in enumerate(raw_entries):
         entry = raw_entry.strip()
         if not entry:
             continue
@@ -451,7 +473,7 @@ def negotiate_accept_language(
                 except ValueError:
                     valid_q = False
                     break
-                if math.isnan(q_val) or q_val < 0.0 or q_val > 1.0:
+                if not math.isfinite(q_val) or q_val < 0.0 or q_val > 1.0:
                     valid_q = False
                     break
                 q = q_val
@@ -461,11 +483,14 @@ def negotiate_accept_language(
 
     # Stable sort: highest quality first, preserving header order on ties.
     parsed.sort(key=lambda item: (-item[0], item[1]))
+    by_lower, by_base = _build_supported_locale_index(supported_codes, allow_pseudo=allow_pseudo)
 
     for _q, _index, tag in parsed:
         if tag == "*":
             return default
-        matched = _match_supported_locale(tag, supported_codes, allow_pseudo=allow_pseudo)
+        matched = _match_supported_locale_indexed(
+            tag, by_lower, by_base, allow_pseudo=allow_pseudo
+        )
         if matched:
             return matched
 

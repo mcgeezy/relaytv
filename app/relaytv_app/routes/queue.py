@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import math
 import time
 from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .. import player, playback_service, public_media, resolver, state, youtube_playlist
 from ..debug import get_logger
@@ -50,13 +51,28 @@ class PlaylistEnqueueReq(BaseModel):
     request_id: UUID
 
 
+def _reject_non_finite_float(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise HTTPException(status_code=422, detail="Input must be a finite number")
+    if isinstance(value, str) and value.strip().lower() in {
+        "nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"
+    }:
+        raise HTTPException(status_code=422, detail="Input must be a finite number")
+    return value
+
+
 class QueueImportItem(BaseModel):
     url: str
     title: str = ""
     thumbnail: str = ""
     channel: str = ""
-    duration: float | None = None
+    duration: float | None = Field(default=None, allow_inf_nan=False)
     provider: str = ""
+
+    @field_validator("duration", mode="before")
+    @classmethod
+    def _validate_finite_duration(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class QueueImportSender(BaseModel):
@@ -76,11 +92,16 @@ class QueueImportReq(BaseModel):
 
 class QueueHandoffReq(BaseModel):
     now_playing: QueueImportItem
-    resume_pos: float | None = None
+    resume_pos: float | None = Field(default=None, allow_inf_nan=False)
     items: list[QueueImportItem] = []
     from_device: QueueImportSender | None = Field(default=None, alias="from")
 
     model_config = {"populate_by_name": True}
+
+    @field_validator("resume_pos", mode="before")
+    @classmethod
+    def _validate_finite_resume_pos(cls, v: object) -> object:
+        return _reject_non_finite_float(v)
 
 
 class QueueRemoveReq(BaseModel):
@@ -841,6 +862,7 @@ def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
 @router.post("/queue/dedupe")
 def queue_dedupe():
     with state.QUEUE_LOCK:
+        state.ensure_queue_item_ids(state.QUEUE)
         original = list(state.QUEUE)
         seen: set[tuple[str, str]] = set()
         deduped: list[object] = []
@@ -855,7 +877,10 @@ def queue_dedupe():
         changed = len(deduped) != len(original)
         if changed:
             state.QUEUE[:] = deduped
-            snapshot = {"queue": list(state.QUEUE), "saved_at": int(time.time())}
+            state.ensure_queue_item_ids(state.QUEUE)
+        queue_snapshot = list(state.QUEUE)
+        if changed:
+            snapshot = {"queue": list(queue_snapshot), "saved_at": int(time.time())}
     if changed:
         try:
             state.persist_queue_payload(snapshot)
@@ -867,14 +892,14 @@ def queue_dedupe():
         pass
     if changed:
         _ui_event_push_queue(
-            "dedupe", queue=list(state.QUEUE), queue_length=len(state.QUEUE), source="queue_dedupe"
+            "dedupe", queue=queue_snapshot, queue_length=len(queue_snapshot), source="queue_dedupe"
         )
     return {
         "status": "deduped",
         "changed": changed,
         "removed_count": removed,
-        "queue_length": len(state.QUEUE),
-        "queue": _annotate_queue_items(state.QUEUE),
+        "queue_length": len(queue_snapshot),
+        "queue": _annotate_queue_items(queue_snapshot),
     }
 
 

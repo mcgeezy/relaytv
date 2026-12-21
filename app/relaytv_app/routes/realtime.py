@@ -33,6 +33,12 @@ router = APIRouter()
 _ACTIVE_REALTIME_SUBSCRIPTIONS: set[object] = set()
 _UI_SAMPLER_TASK: asyncio.Task | None = None
 _UI_SAMPLER_STOP: asyncio.Event | None = None
+_WS_SEND_TIMEOUT_SEC = 10.0
+_MAX_CHANNEL_SUBSCRIBERS = 128
+
+
+async def _ws_send_json(websocket: WebSocket, payload: dict) -> None:
+    await asyncio.wait_for(websocket.send_json(payload), timeout=_WS_SEND_TIMEOUT_SEC)
 
 
 def _websocket_requested_subprotocols(websocket: WebSocket) -> set[str]:
@@ -69,6 +75,8 @@ def _x11_overlay_push(event: dict) -> None:
 
 async def _x11_overlay_sse(request: Request | None = None) -> object:
     """Server-Sent Events stream for X11 overlay."""
+    if realtime_hub.subscriber_count(OVERLAY_CHANNEL) >= _MAX_CHANNEL_SUBSCRIBERS:
+        return JSONResponse({"detail": "too many realtime subscribers"}, status_code=503)
 
     async def gen():
         subscription = realtime_hub.subscribe(OVERLAY_CHANNEL, transport="sse", maxsize=50)
@@ -136,6 +144,9 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
     ):
         await websocket.close(code=1008, reason="origin not allowed")
         return
+    if realtime_hub.subscriber_count(OVERLAY_CHANNEL) >= _MAX_CHANNEL_SUBSCRIBERS:
+        await websocket.close(code=1013, reason="too many realtime subscribers")
+        return
 
     await websocket.accept(subprotocol=SUBPROTOCOL)
     subscription = realtime_hub.subscribe(
@@ -184,7 +195,7 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
                 "replay": False,
             },
         )
-        await websocket.send_json(hello.envelope())
+        await _ws_send_json(websocket, hello.envelope())
         receive_task = asyncio.create_task(websocket.receive())
         event_task = asyncio.create_task(subscription.get())
         initial_snapshot_task = asyncio.create_task(_send_initial_overlay_playback_state())
@@ -202,13 +213,13 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
                 break
             if event_task in done:
                 event = event_task.result()
-                await websocket.send_json(event.envelope())
+                await _ws_send_json(websocket, event.envelope())
                 while True:
                     try:
                         event = subscription.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    await websocket.send_json(event.envelope())
+                    await _ws_send_json(websocket, event.envelope())
                 event_task = asyncio.create_task(subscription.get())
                 continue
             ping = RealtimeEvent.create(
@@ -216,8 +227,8 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
                 realtime_hub.current_sequence(OVERLAY_CHANNEL),
                 {"type": "ping", "ts": time.time()},
             )
-            await websocket.send_json(ping.envelope())
-    except (WebSocketDisconnect, RealtimeSubscriptionClosed):
+            await _ws_send_json(websocket, ping.envelope())
+    except (WebSocketDisconnect, RealtimeSubscriptionClosed, TimeoutError, RuntimeError, OSError):
         pass
     finally:
         _ACTIVE_REALTIME_SUBSCRIPTIONS.discard(subscription)
@@ -297,6 +308,9 @@ def _ui_event_push_queue(
 
 
 async def _ui_events_sse(request: Request) -> object:
+    if realtime_hub.subscriber_count(UI_CHANNEL) >= _MAX_CHANNEL_SUBSCRIBERS:
+        return JSONResponse({"detail": "too many realtime subscribers"}, status_code=503)
+
     async def gen():
         subscription = realtime_hub.subscribe(
             UI_CHANNEL,
@@ -525,6 +539,9 @@ async def _ui_websocket_session(websocket: WebSocket) -> None:
     ):
         await websocket.close(code=1008, reason="origin not allowed")
         return
+    if realtime_hub.subscriber_count(UI_CHANNEL) >= _MAX_CHANNEL_SUBSCRIBERS:
+        await websocket.close(code=1013, reason="too many realtime subscribers")
+        return
 
     await websocket.accept(subprotocol=SUBPROTOCOL)
     subscription = realtime_hub.subscribe(
@@ -547,7 +564,7 @@ async def _ui_websocket_session(websocket: WebSocket) -> None:
                 "replay": False,
             },
         )
-        await websocket.send_json(hello.envelope())
+        await _ws_send_json(websocket, hello.envelope())
         receive_task = asyncio.create_task(websocket.receive())
         event_task = asyncio.create_task(subscription.get())
 
@@ -565,13 +582,13 @@ async def _ui_websocket_session(websocket: WebSocket) -> None:
                 break
             if event_task in done:
                 event = event_task.result()
-                await websocket.send_json(event.envelope())
+                await _ws_send_json(websocket, event.envelope())
                 while True:
                     try:
                         event = subscription.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    await websocket.send_json(event.envelope())
+                    await _ws_send_json(websocket, event.envelope())
                 event_task = asyncio.create_task(subscription.get())
                 continue
 
@@ -580,8 +597,8 @@ async def _ui_websocket_session(websocket: WebSocket) -> None:
                 realtime_hub.current_sequence(UI_CHANNEL),
                 {"type": "ping", "ts": time.time()},
             )
-            await websocket.send_json(ping.envelope())
-    except (WebSocketDisconnect, RealtimeSubscriptionClosed):
+            await _ws_send_json(websocket, ping.envelope())
+    except (WebSocketDisconnect, RealtimeSubscriptionClosed, TimeoutError, RuntimeError, OSError):
         pass
     finally:
         _ACTIVE_REALTIME_SUBSCRIPTIONS.discard(subscription)

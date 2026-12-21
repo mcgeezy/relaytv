@@ -37,9 +37,11 @@ _SENSITIVE_QUERY_KEYS = {
     "auth_token",
     "cookie",
     "exp",
+    "expire",
     "expires",
     "hdnea",
     "hdnts",
+    "id_token",
     "jwt",
     "key-pair-id",
     "pass",
@@ -47,6 +49,8 @@ _SENSITIVE_QUERY_KEYS = {
     "password",
     "policy",
     "pwd",
+    "refresh_token",
+    "session_id",
     "sig",
     "signature",
     "token",
@@ -54,8 +58,11 @@ _SENSITIVE_QUERY_KEYS = {
     "username",
     "usr",
     "x-emby-token",
+    "x-expires",
     "x-jellyfin-token",
+    "x-mediabrowser-token",
     "x-plex-token",
+    "x-signature",
 }
 
 _URL_FIELDS = {"art", "image", "input", "poster", "thumbnail", "thumbnail_local", "url"}
@@ -67,12 +74,17 @@ _PUBLIC_URL_PREFIXES = (
     "/plex/stream",
     "/browse/stream",
     "/postlive",
+    "/youtube-stream",
 )
 
 
 def _is_sensitive_query_key(key: str) -> bool:
     normalized = str(key or "").strip().lower()
-    return normalized in _SENSITIVE_QUERY_KEYS or normalized.startswith("x-amz-")
+    return (
+        normalized in _SENSITIVE_QUERY_KEYS
+        or normalized.startswith("x-amz-")
+        or normalized.startswith("x-goog-")
+    )
 
 
 def _redacted_capability_stream_url(path: str) -> str | None:
@@ -85,6 +97,8 @@ def _redacted_capability_stream_url(path: str) -> str | None:
     if lowered == "/browse/stream" or lowered.startswith("/browse/stream/"):
         return _PLEX_PLACEHOLDER_URL
     if lowered == "/postlive" or lowered.startswith("/postlive/"):
+        return ""
+    if lowered == "/youtube-stream" or lowered.startswith("/youtube-stream/"):
         return ""
     return None
 
@@ -186,6 +200,62 @@ def rtsp_item_has_credentials(item: object) -> bool:
     return url_has_credentials(raw_url)
 
 
+_MAX_PUBLIC_SANITIZE_DEPTH = 16
+
+
+def _sanitize_nested_value(value: object, *, _depth: int = 0) -> object:
+    if _depth > _MAX_PUBLIC_SANITIZE_DEPTH:
+        return None
+    if isinstance(value, dict):
+        nested: dict[str, object] = {}
+        for key, item_val in value.items():
+            key_str = str(key)
+            normalized = key_str.strip().lower()
+            if key_str.startswith("_") or normalized in _PRIVATE_ITEM_KEYS:
+                continue
+            if normalized in _URL_FIELDS and isinstance(item_val, str):
+                safe_url = sanitize_public_url(item_val)
+                if safe_url:
+                    nested[key] = safe_url
+                continue
+            if isinstance(item_val, str):
+                stripped_lower = item_val.strip().lower()
+                if stripped_lower.startswith(_PUBLIC_URL_PREFIXES):
+                    safe_value = sanitize_public_url(item_val)
+                    if safe_value:
+                        nested[key] = safe_value
+                    continue
+                if not stripped_lower.startswith("data:") and _EMBEDDED_MEDIA_URL_RE.search(item_val):
+                    safe_value = sanitize_embedded_urls(item_val).strip()
+                    if safe_value:
+                        nested[key] = safe_value
+                    continue
+                nested[key] = item_val
+                continue
+            nested[key] = _sanitize_nested_value(item_val, _depth=_depth + 1)
+        return nested
+    if isinstance(value, list):
+        cleaned: list[object] = []
+        for elem in value:
+            if isinstance(elem, str):
+                stripped_lower = elem.strip().lower()
+                if stripped_lower.startswith(_PUBLIC_URL_PREFIXES):
+                    safe_elem = sanitize_public_url(elem)
+                    if safe_elem:
+                        cleaned.append(safe_elem)
+                    continue
+                if not stripped_lower.startswith("data:") and _EMBEDDED_MEDIA_URL_RE.search(elem):
+                    safe_elem = sanitize_embedded_urls(elem).strip()
+                    if safe_elem:
+                        cleaned.append(safe_elem)
+                    continue
+                cleaned.append(elem)
+                continue
+            cleaned.append(_sanitize_nested_value(elem, _depth=_depth + 1))
+        return cleaned
+    return value
+
+
 def public_media_item(item: object) -> object:
     """Return a display-safe copy of a queue/history/now-playing item."""
     if not isinstance(item, dict):
@@ -223,6 +293,9 @@ def public_media_item(item: object) -> object:
             safe_value = sanitize_embedded_urls(value).strip()
             if safe_value:
                 result[key] = safe_value
+            continue
+        if isinstance(value, (dict, list)):
+            result[key] = _sanitize_nested_value(value, _depth=1)
             continue
         result[key] = value
 

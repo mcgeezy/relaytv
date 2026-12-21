@@ -132,6 +132,7 @@ def _is_cross_site(
     referer: str | None = None,
     host: str | None = None,
     origin: str | None = None,
+    scheme: str | None = None,
 ) -> bool:
     """Return True if the request headers indicate a cross-site browser context."""
     fetch_site = str(sec_fetch_site or "").strip().lower()
@@ -145,12 +146,20 @@ def _is_cross_site(
     target = _request_authority(str(host or ""), absolute=False)
     if (raw_origin or raw_referer) and target is None:
         return True
+    req_scheme = str(scheme or "").strip().lower()
+    req_default_port = _default_port(req_scheme)
     if raw_origin:
         origin_auth = _request_authority(raw_origin, absolute=True)
         if origin_auth is None:
             return True
-        origin_default_port = _default_port(urlsplit(raw_origin).scheme)
-        cmp_target = (target[0], origin_default_port) if target[1] is None else target
+        origin_scheme = urlsplit(raw_origin).scheme.strip().lower()
+        if req_default_port is not None:
+            if origin_scheme != req_scheme:
+                return True
+            cmp_target = (target[0], req_default_port) if target[1] is None else target
+        else:
+            origin_default_port = _default_port(origin_scheme)
+            cmp_target = (target[0], origin_default_port) if target[1] is None else target
         if origin_auth != cmp_target:
             return True
 
@@ -164,10 +173,16 @@ def _is_cross_site(
     source = _request_authority(raw_referer, absolute=True)
     if source is None:
         return True
-    # Host has no scheme, so normalize an omitted port to the Referer's scheme
-    # default (80 for http, 443 for https) rather than copying source's port.
-    referer_default_port = _default_port(urlsplit(raw_referer).scheme)
-    cmp_target = (target[0], referer_default_port) if target[1] is None else target
+    referer_scheme = urlsplit(raw_referer).scheme.strip().lower()
+    if req_default_port is not None:
+        if referer_scheme != req_scheme:
+            return True
+        cmp_target = (target[0], req_default_port) if target[1] is None else target
+    else:
+        # Host has no scheme, so when request scheme is omitted normalize an
+        # omitted port to the Referer's scheme default (80 for http, 443 for https).
+        referer_default_port = _default_port(referer_scheme)
+        cmp_target = (target[0], referer_default_port) if target[1] is None else target
     return source != cmp_target
 
 
@@ -179,6 +194,7 @@ def cross_site_write_request(
     origin: str | None = None,
     referer: str | None = None,
     host: str | None = None,
+    scheme: str | None = None,
 ) -> bool:
     """Reject cross-site browser write requests without changing headerless LAN clients."""
     if not is_write_request(method, path):
@@ -188,6 +204,7 @@ def cross_site_write_request(
         referer=referer,
         host=host,
         origin=origin,
+        scheme=scheme,
     )
 
 
@@ -199,6 +216,7 @@ def cross_site_mutating_get(
     referer: str | None = None,
     host: str | None = None,
     origin: str | None = None,
+    scheme: str | None = None,
 ) -> bool:
     """Reject browser-forgeable write aliases without changing local API use."""
     if str(method or "").strip().upper() != "GET":
@@ -211,6 +229,7 @@ def cross_site_mutating_get(
         referer=referer,
         host=host,
         origin=origin,
+        scheme=scheme,
     )
 
 
