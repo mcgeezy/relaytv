@@ -63,6 +63,8 @@
     tab: 'channels',
     sources: [],
     directoryItems: null,
+    directoryController: null,
+    directorySerial: 0,
     groups: [],
     lastFocus: null,
     lastPlayed: null,
@@ -907,14 +909,25 @@
   async function loadDirectory(){
     const q = $('iptvDirectorySearch')?.value.trim() || '';
     const host = $('iptvDirectoryGrid');
+    if (state.directoryController) {
+      try { state.directoryController.abort(); } catch (_e) {}
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const serial = ++state.directorySerial;
+    state.directoryController = controller;
     if (host) setChildren(host, [buildEmptyNode('', _t('browse.iptv.loading_providers', null, 'Loading providers…'))]);
     try {
-      const result = await api(`/iptv/directory?q=${encodeURIComponent(q)}`);
+      const opts = controller ? {signal: controller.signal} : undefined;
+      const result = await api(`/iptv/directory?q=${encodeURIComponent(q)}`, opts);
+      if (serial !== state.directorySerial) return;
       const items = Array.isArray(result.items) ? result.items : [];
       state.directoryItems = items;
       renderDirectoryItems(items);
     } catch (error) {
+      if (serial !== state.directorySerial || (error && error.name === 'AbortError')) return;
       if (host) setChildren(host, [buildEmptyNode('', error.message)]);
+    } finally {
+      if (state.directoryController === controller) state.directoryController = null;
     }
   }
 

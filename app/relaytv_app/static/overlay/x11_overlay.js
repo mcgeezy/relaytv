@@ -395,7 +395,7 @@
         }
 
         const rawLinkUrl = String(msg.link_url || '').trim();
-        const safeLinkUrl = /^(https?:\/\/|\/)/i.test(rawLinkUrl) && !/^\/\//.test(rawLinkUrl) ? rawLinkUrl : '';
+        const safeLinkUrl = /^(https?:\/\/|\/)/i.test(rawLinkUrl) && !/^[\/\\]{2}/.test(rawLinkUrl) ? rawLinkUrl : '';
         const linkText = msg.link_text || rawLinkUrl;
         if(safeLinkUrl){
           const a = document.createElement('a');
@@ -411,7 +411,7 @@
 
         const rawImageUrl = String(msg.image_url || '').trim();
         if(overlayAllowToastImages && rawImageUrl){
-          const safeImageUrl = /^(https?:\/\/|\/|data:image\/)/i.test(rawImageUrl) && !/^\/\//.test(rawImageUrl) ? rawImageUrl : '';
+          const safeImageUrl = /^(https?:\/\/|\/|data:image\/)/i.test(rawImageUrl) && !/^[\/\\]{2}/.test(rawImageUrl) ? rawImageUrl : '';
           if(safeImageUrl){
             const mediaWrap = document.createElement('div');
             mediaWrap.className = 'toastMedia';

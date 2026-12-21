@@ -452,7 +452,7 @@ def test_undoing_always_off_puts_an_explicit_jellyfin_subtitle_back(monkeypatch,
 
 @pytest.mark.parametrize(
     ("sub_lang", "expected"),
-    [("no", ["--sub-lang=no,nor,nb,nob"]), ("off", []), ("en", ["--sub-lang=en,eng"])],
+    [("no", ["--sub-lang=no,nor,nb,nob,nn,nno"]), ("off", []), ("en", ["--sub-lang=en,eng"])],
 )
 def test_qt_shell_launch_treats_no_as_norwegian(monkeypatch, sub_lang, expected) -> None:
     spawned: list[list[str]] = []
@@ -1005,3 +1005,52 @@ def test_custom_plex_does_not_mutate_server_parts_on_auto_preferences_and_ranks_
     assert explicit_resolved["plex_container"] == "mkv"
     assert explicit_resolved["audio_language"] == "por"
     assert explicit_resolved["subtitle_language"] == "off"
+
+
+def test_media_lang_iso_map_covers_all_iso639_1_and_legacy_aliases() -> None:
+    """CR-6: complete bidirectional ISO 639-1 <-> ISO 639-2/B/T language map."""
+    from relaytv_app.config import MEDIA_LANG_ISO_MAP, media_lang_match_rank, media_lang_matches
+
+    two_letter_codes = [code for code in MEDIA_LANG_ISO_MAP if len(code) == 2]
+    assert len(two_letter_codes) == 184
+
+    # Strictly symmetric and irreflexive.
+    for code, equivalents in MEDIA_LANG_ISO_MAP.items():
+        assert code not in equivalents, f"{code} maps to itself"
+        assert len(equivalents) == len(set(equivalents)), f"duplicate alias for {code}"
+        for other in equivalents:
+            assert other in MEDIA_LANG_ISO_MAP, f"missing reverse entry for {other}"
+            assert code in MEDIA_LANG_ISO_MAP[other], f"{code} <-> {other} not bidirectional"
+
+    # All previously missing codes listed in CR-6 must match their 3-letter tags cleanly.
+    groups = [
+        ("vi", "vie"),
+        ("hi", "hin"),
+        ("th", "tha"),
+        ("id", "ind"),
+        ("ms", "msa", "may"),
+        ("fa", "fas", "per"),
+        ("bg", "bul"),
+        ("hr", "hrv"),
+        ("sr", "srp"),
+        ("sk", "slk", "slo"),
+        ("sl", "slv"),
+        ("ca", "cat"),
+        ("ta", "tam"),
+        ("te", "tel"),
+        ("bn", "ben"),
+        ("et", "est"),
+        ("lv", "lav"),
+        ("lt", "lit"),
+        ("is", "isl", "ice"),
+        # Legacy aliases preserved.
+        ("iw", "he", "heb"),
+        ("no", "nb", "nn", "nor", "nob", "nno"),
+    ]
+    for group in groups:
+        for left in group:
+            for right in group:
+                assert media_lang_matches(left, right), f"{left} failed to match {right}"
+                assert media_lang_match_rank(left, right) == 3, (
+                    f"{left} vs {right} expected exact rank 3"
+                )

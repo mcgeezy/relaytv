@@ -39,6 +39,10 @@ let __plexDetailItem = null;
 let __plexNextStart = null;
 let __plexRequestController = null;
 let __plexRequestSerial = 0;
+let __plexDetailController = null;
+let __plexDetailSerial = 0;
+let __plexChildrenController = null;
+let __plexChildrenSerial = 0;
 let __plexSearchTimer = 0;
 let __plexLastFocus = null;
 let __plexDetailFocus = null;
@@ -478,6 +482,16 @@ async function searchPlex(query){
 
 function _plexCloseDetailNow(options){
   const restoreFocus = !(options && options.restoreFocus === false);
+  __plexDetailSerial += 1;
+  if (__plexDetailController) {
+    try { __plexDetailController.abort(); } catch (_error) {}
+    __plexDetailController = null;
+  }
+  __plexChildrenSerial += 1;
+  if (__plexChildrenController) {
+    try { __plexChildrenController.abort(); } catch (_error) {}
+    __plexChildrenController = null;
+  }
   __plexDetailItem = null;
   const detail = document.getElementById('plexDetail');
   const backdrop = document.getElementById('plexDetailBackdrop');
@@ -731,17 +745,24 @@ async function _plexRunAction(item, command, source, versionId, audioId, subtitl
 }
 
 async function _plexLoadChildren(itemId, host){
+  if (__plexChildrenController) {
+    try { __plexChildrenController.abort(); } catch (_error) {}
+  }
+  const controller = new AbortController();
+  const serial = ++__plexChildrenSerial;
+  __plexChildrenController = controller;
   try {
-    const controller = new AbortController();
     const payload = await _plexFetchJson(`/plex/items/${encodeURIComponent(itemId)}/children?limit=100`, controller);
-    if (!window.relaytvPlex.isDetailOpen()) return;
+    if (__plexChildrenController !== controller || serial !== __plexChildrenSerial || !__plexVisible || !window.relaytvPlex.isDetailOpen()) return;
     host.replaceChildren();
     const items = Array.isArray(payload.items) ? payload.items : [];
     if (!items.length) host.appendChild(_plexEmpty(_t('browse.plex.nothing_listed_here', null, 'Nothing is listed here.')));
     else items.forEach(item => host.appendChild(_plexCard(item)));
   } catch (error) {
-    if (error && error.name === 'AbortError') return;
+    if (__plexChildrenController !== controller || serial !== __plexChildrenSerial || (error && error.name === 'AbortError')) return;
     host.replaceChildren(_plexEmpty(error && error.message ? error.message : _t('browse.plex.could_not_load_list', null, 'Could not load this list.')));
+  } finally {
+    if (__plexChildrenController === controller) __plexChildrenController = null;
   }
 }
 
@@ -749,6 +770,17 @@ async function openPlexDetail(itemId, fallbackTitle, source){
   const detail = document.getElementById('plexDetail');
   const backdrop = document.getElementById('plexDetailBackdrop');
   if (!detail || !backdrop || !itemId) return;
+  if (__plexDetailController) {
+    try { __plexDetailController.abort(); } catch (_error) {}
+  }
+  __plexChildrenSerial += 1;
+  if (__plexChildrenController) {
+    try { __plexChildrenController.abort(); } catch (_error) {}
+    __plexChildrenController = null;
+  }
+  const controller = new AbortController();
+  const serial = ++__plexDetailSerial;
+  __plexDetailController = controller;
   const wasOpen = !detail.classList.contains('hidden');
   __plexDetailFocus = source && typeof source.focus === 'function' ? source : document.activeElement;
   detail.classList.remove('hidden');
@@ -760,15 +792,16 @@ async function openPlexDetail(itemId, fallbackTitle, source){
   backdrop.setAttribute('aria-hidden', 'false');
   if (!wasOpen) _uiPushLayer();
   try {
-    const controller = new AbortController();
     const payload = await _plexFetchJson(`/plex/items/${encodeURIComponent(itemId)}`, controller);
-    if (!__plexVisible || !window.relaytvPlex.isDetailOpen()) return;
+    if (__plexDetailController !== controller || serial !== __plexDetailSerial || !__plexVisible || !window.relaytvPlex.isDetailOpen()) return;
     __plexDetailItem = payload.item || {};
     _plexRenderDetail(__plexDetailItem);
     detail.querySelector('.plexDetailClose')?.focus();
   } catch (error) {
-    if (error && error.name === 'AbortError') return;
+    if (__plexDetailController !== controller || serial !== __plexDetailSerial || (error && error.name === 'AbortError')) return;
     detail.textContent = error && error.message ? error.message : _t('browse.plex.details_unavailable', null, 'Details are unavailable.');
+  } finally {
+    if (__plexDetailController === controller) __plexDetailController = null;
   }
 }
 
@@ -787,8 +820,9 @@ async function openPlexShell(){
   document.body.classList.add('plexNoScroll');
   _uiPushLayer();
   await refreshPlexStatus();
-  if (!__plexReady) return;
+  if (!__plexVisible || !__plexReady) return;
   await loadPlexHome();
+  if (!__plexVisible) return;
   document.getElementById('plexBackBtn')?.focus();
 }
 
