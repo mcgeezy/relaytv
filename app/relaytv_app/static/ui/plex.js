@@ -815,14 +815,15 @@ function closePlexShell(options){
   if (typeof syncAndroidStatusBarTheme === 'function') syncAndroidStatusBarTheme();
   if (!fromNav && force && wasVisible && __uiNavDepth > 0) {
     const layersToPop = Math.min(__uiNavDepth, wasDetailOpen ? 2 : 1);
+    __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
+    const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
+    if (hasForcePopCounter) __uiNavPendingForcePops += 1;
     try {
-      if (layersToPop > 1 && typeof history.go === 'function') {
-        __uiNavDepth = Math.max(0, __uiNavDepth - (layersToPop - 1));
-        history.go(-layersToPop);
-      } else if (layersToPop >= 1) {
-        history.back();
-      }
-    } catch (_error) {}
+      if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
+      else history.back();
+    } catch (_error) {
+      if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
+    }
   }
   const focus = __plexLastFocus && typeof __plexLastFocus.focus === 'function'
     ? __plexLastFocus

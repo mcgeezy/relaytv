@@ -950,6 +950,7 @@
   "settings.link_an_account_to_load": "Link an account to load servers",
   "settings.link_on_plex_s_site": "Link on Plex’s site. RelayTV never asks for or stores your Plex password.",
   "settings.link_plex_account": "Link Plex account",
+  "settings.load_failed": "Could not load settings ({error}). Close and reopen Settings to retry.",
   "settings.local_connections_are_preferred_relay": "Local connections are preferred. Relay connections are excluded.",
   "settings.looking_up_city": "Looking up city…",
   "settings.manage_iptv_playlists": "Manage IPTV playlists →",

@@ -950,6 +950,7 @@
   "settings.link_an_account_to_load": "Associez un compte pour charger les serveurs",
   "settings.link_on_plex_s_site": "Associez votre compte sur le site de Plex. RelayTV ne demande ni n’enregistre jamais votre mot de passe Plex.",
   "settings.link_plex_account": "Associer un compte Plex",
+  "settings.load_failed": "Impossible de charger les paramètres ({error}). Fermez puis rouvrez les paramètres pour réessayer.",
   "settings.local_connections_are_preferred_relay": "Les connexions locales sont privilégiées. Les connexions via relais sont exclues.",
   "settings.looking_up_city": "Recherche de la ville…",
   "settings.manage_iptv_playlists": "Gérer les listes IPTV →",

@@ -950,6 +950,7 @@
   "settings.link_an_account_to_load": "アカウントを連携してサーバーを読み込む",
   "settings.link_on_plex_s_site": "Plex の公式サイトで連携します。RelayTV が Plex のパスワードを尋ねたり保存したりすることはありません。",
   "settings.link_plex_account": "Plex アカウントを連携",
+  "settings.load_failed": "設定を読み込めませんでした（{error}）。設定を閉じて開き直してください。",
   "settings.local_connections_are_preferred_relay": "ローカル接続が優先されます。リレー接続は除外されます。",
   "settings.looking_up_city": "都市を検索しています…",
   "settings.manage_iptv_playlists": "IPTV プレイリストを管理 →",

@@ -950,6 +950,7 @@
   "settings.link_an_account_to_load": "Vincule uma conta para carregar os servidores",
   "settings.link_on_plex_s_site": "Vincule no site do Plex. O RelayTV nunca pede nem armazena sua senha do Plex.",
   "settings.link_plex_account": "Vincular conta Plex",
+  "settings.load_failed": "Não foi possível carregar as configurações ({error}). Feche e abra as Configurações para tentar novamente.",
   "settings.local_connections_are_preferred_relay": "Conexões locais têm preferência. Conexões via relay são excluídas.",
   "settings.looking_up_city": "Procurando cidade…",
   "settings.manage_iptv_playlists": "Gerenciar listas IPTV →",

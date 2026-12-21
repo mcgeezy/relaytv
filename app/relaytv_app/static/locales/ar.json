@@ -1058,6 +1058,7 @@
   "settings.link_an_account_to_load": "اربط حسابًا لتحميل الخوادم",
   "settings.link_on_plex_s_site": "اربط الحساب عبر موقع Plex. لا يطلب RelayTV كلمة مرور Plex الخاصة بك ولا يخزّنها أبدًا.",
   "settings.link_plex_account": "ربط حساب Plex",
+  "settings.load_failed": "تعذر تحميل الإعدادات ({error}). أغلق الإعدادات وافتحها مجددًا للمحاولة مرة أخرى.",
   "settings.local_connections_are_preferred_relay": "تُفضَّل الاتصالات المحلية. ويتم استبعاد اتصالات الترحيل الوسطية.",
   "settings.looking_up_city": "جارٍ البحث عن المدينة…",
   "settings.manage_iptv_playlists": "إدارة قوائم IPTV ←",

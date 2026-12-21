@@ -10,7 +10,7 @@ import socket
 import threading
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -715,8 +715,8 @@ def x11_overlay_page():
 
 
 @router.get("/x11/overlay/events")
-async def x11_overlay_events():
-    return await _routes_seam("_x11_overlay_sse", _x11_overlay_sse)()
+async def x11_overlay_events(request: Request):
+    return await _routes_seam("_x11_overlay_sse", _x11_overlay_sse)(request)
 
 
 @router.post("/x11/overlay/client_state")

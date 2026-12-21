@@ -220,3 +220,60 @@ def test_ui_snapshot_sampler_pushes_overlay_playback_state_changes_and_deduplica
     asyncio.run(scenario())
     assert [entry[2]["state"]["playing"] for entry in publish_log] == [False, True]
     assert all(entry[0] == OVERLAY_CHANNEL and entry[1] == "playback_state" for entry in publish_log)
+
+
+class _OverlaySseRequest:
+    def __init__(self) -> None:
+        self.disconnected = False
+
+    async def is_disconnected(self) -> bool:
+        return self.disconnected
+
+
+def test_x11_overlay_sse_pings_at_heartbeat_and_stops_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app.routes import realtime as realtime_routes
+
+    assert realtime_routes.HEARTBEAT_SEC == 5
+    waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def _timing_out_wait_for(awaitable, timeout):
+        waits.append(timeout)
+        return await real_wait_for(awaitable, 0.01)
+
+    async def scenario() -> None:
+        request = _OverlaySseRequest()
+        response = await routes._x11_overlay_sse(request)
+        assert response.headers["cache-control"] == "no-cache"
+        assert response.headers["x-accel-buffering"] == "no"
+        stream = response.body_iterator
+        await anext(stream)
+        monkeypatch.setattr(realtime_routes.asyncio, "wait_for", _timing_out_wait_for)
+        try:
+            assert '"type":"ping"' in await anext(stream)
+            assert waits == [5.0]
+            request.disconnected = True
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
+        finally:
+            monkeypatch.undo()
+            await stream.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_x11_overlay_events_route_hands_the_request_to_the_stream(
+    overlay_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[object] = []
+
+    async def _fake_sse(request=None):
+        seen.append(request)
+        return {"ok": True}
+
+    monkeypatch.setattr(routes, "_x11_overlay_sse", _fake_sse)
+
+    assert overlay_client.get("/x11/overlay/events").status_code == 200
+    assert seen and seen[0].url.path == "/x11/overlay/events"
