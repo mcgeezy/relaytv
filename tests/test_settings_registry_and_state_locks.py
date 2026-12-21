@@ -803,3 +803,132 @@ def test_update_settings_rolls_back_in_memory_state_on_disk_failure(
     with pytest.raises(OSError, match="No space left on device"):
         state.update_settings({"volume": 10})
     assert state.get_settings() == initial
+
+
+def test_persist_session_deep_copies_now_playing_and_upgraded_spool_replaces_dict_immutably(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORE-7: _session_payload deep-copies NOW_PLAYING; _record_upgraded_postlive_spool replaces dict."""
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    live_now = {
+        "provider": "youtube",
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "stream": "http://127.0.0.1:8787/postlive/tok_core7.mkv",
+        "http_headers": {"User-Agent": "RelayTV/1.0"},
+        "audio_streams": [{"index": 1, "lang": "eng"}],
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", live_now, raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+
+    captured_payloads: list[dict] = []
+
+    def spy_persist_payload(payload: dict, version: int | None = None) -> bool:
+        del version
+        # Mutate live_now and its nested structures outside SESSION_LOCK during serialization.
+        live_now["concurrent_extra"] = "boom"
+        live_now["http_headers"]["X-Mutated"] = "1"
+        live_now["audio_streams"].append({"index": 2, "lang": "jpn"})
+        serialized = json.dumps(payload)
+        captured_payloads.append(json.loads(serialized))
+        return True
+
+    monkeypatch.setattr(state, "_persist_session_payload", spy_persist_payload)
+    assert state.persist_session() is True
+    snap_now = captured_payloads[0]["now_playing"]
+    assert "concurrent_extra" not in snap_now
+    assert "X-Mutated" not in snap_now["http_headers"]
+    assert len(snap_now["audio_streams"]) == 1
+
+    # _record_upgraded_postlive_spool must replace state.NOW_PLAYING with a new dict rather than
+    # mutating an unlocked snapshot reference in place.
+    clean_now = {
+        "provider": "youtube",
+        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "stream": "http://127.0.0.1:8787/postlive/tok_core7.mkv",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", clean_now, raising=False)
+    monkeypatch.setattr(state, "_persist_session_payload", lambda *_a, **_k: True)
+    prior_ref = state.NOW_PLAYING
+
+    player._record_upgraded_postlive_spool("tok_core7", "/tmp/upgraded_spool.mkv")
+
+    assert "_postlive_spool_path" not in prior_ref, "NOW_PLAYING dict was mutated in place"
+    assert state.NOW_PLAYING is not prior_ref
+    assert state.NOW_PLAYING["_postlive_spool_path"] == "/tmp/upgraded_spool.mkv"
+
+
+def test_update_settings_partial_patch_preserves_companion_context_and_canonicalizes_cec_tv_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORE-13: Partial update_settings preserves companion context and normalizes CEC/TV flags."""
+    from relaytv_app.settings_registry import redact_settings_for_client
+
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
+    state.reset_persistence_health_for_tests()
+    state.load_settings()
+
+    state.update_settings(
+        {
+            "jellyfin_api_key": "persisted-jf-key",
+            "jellyfin_auth_mode": "shared_api_key",
+            "seerr_shared_requests_enabled": True,
+            "seerr_request_mode": "shared_admin",
+        }
+    )
+
+    # Partial patches omitting jellyfin_api_key / seerr_shared_requests_enabled must see
+    # existing SETTINGS rather than losing companion context.
+    after_jf = state.update_settings({"jellyfin_auth_mode": ""})
+    assert after_jf["jellyfin_auth_mode"] == "shared_api_key"
+    assert after_jf["jellyfin_api_key"] == "persisted-jf-key"
+
+    after_seerr = state.update_settings({"seerr_request_mode": ""})
+    assert after_seerr["seerr_request_mode"] == "shared_admin"
+    assert after_seerr["seerr_shared_requests_enabled"] is True
+
+    # Explicit override to user_login still works when api_key is configured.
+    after_explicit = state.update_settings({"jellyfin_auth_mode": "user_login"})
+    assert after_explicit["jellyfin_auth_mode"] == "user_login"
+
+    # Canonical '1'/'0' normalization for CEC/TV flags across bool, int, and string spellings.
+    flags = state.update_settings(
+        {
+            "cec_enabled": True,
+            "tv_takeover_enabled": "false",
+            "tv_pause_on_input_change": 0,
+            "tv_auto_resume_on_return": " YES ",
+        }
+    )
+    assert flags["cec_enabled"] == "1"
+    assert flags["tv_takeover_enabled"] == "0"
+    assert flags["tv_pause_on_input_change"] == "0"
+    assert flags["tv_auto_resume_on_return"] == "1"
+
+    # Empty/None values fall back to each flag's canonical default ('0', '1', '1', '0').
+    defaults = state.update_settings(
+        {
+            "cec_enabled": "",
+            "tv_takeover_enabled": "",
+            "tv_pause_on_input_change": None,
+            "tv_auto_resume_on_return": None,
+        }
+    )
+    assert defaults["cec_enabled"] == "0"
+    assert defaults["tv_takeover_enabled"] == "1"
+    assert defaults["tv_pause_on_input_change"] == "1"
+    assert defaults["tv_auto_resume_on_return"] == "0"
+
+    redacted = redact_settings_for_client(
+        {
+            "cec_enabled": "on",
+            "tv_takeover_enabled": False,
+            "tv_pause_on_input_change": "yes",
+            "tv_auto_resume_on_return": "off",
+        }
+    )
+    assert redacted["cec_enabled"] == "1"
+    assert redacted["tv_takeover_enabled"] == "0"
+    assert redacted["tv_pause_on_input_change"] == "1"
+    assert redacted["tv_auto_resume_on_return"] == "0"

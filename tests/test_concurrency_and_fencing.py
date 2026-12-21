@@ -770,3 +770,780 @@ def test_reconcile_status_session_skips_unchanged_writes_and_persists_outside_mp
     assert state.SESSION_STATE == "idle"
     assert len(write_events) == 1
     assert write_events[0][1] is True, "MPV_LOCK was held while persisting session.json"
+
+
+# ---------------------------------------------------------------------------
+# 7. CORE-4: Qt shell locking, ensure_qt_shell_idle MPV_LOCK coordination & MPV_PROC reap
+# ---------------------------------------------------------------------------
+
+
+def test_start_qt_shell_holds_qt_shell_lock_across_stop_and_spawn_and_reaps_mpv_proc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent _start_qt_shell calls must serialize stop+spawn and reap killed MPV_PROC."""
+    import subprocess as _subprocess
+
+    monkeypatch.setattr(state, "get_settings", lambda: {})
+    monkeypatch.setattr(player, "_effective_audio_device", lambda _settings=None: "auto")
+    monkeypatch.setattr(player, "_effective_ytdl_format", lambda *_a, **_k: "best")
+    monkeypatch.setattr(player, "refresh_display_credentials", lambda env: dict(env))
+
+    class _FakeProc:
+        def __init__(self, pid: int, *, exited: bool = False) -> None:
+            self.pid = pid
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+            self._returncode: int | None = 0 if exited else None
+
+        def poll(self) -> int | None:
+            return self._returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._returncode = 0
+
+        def kill(self) -> None:
+            self.killed = True
+            self._returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.waited = True
+            if self._returncode is None:
+                self._returncode = 0
+            return self._returncode
+
+    # Avoid real /proc scan touching host processes by restricting os.listdir("/proc").
+    real_listdir = player.os.listdir
+    monkeypatch.setattr(
+        player.os,
+        "listdir",
+        lambda path: [] if path == "/proc" else real_listdir(path),
+    )
+
+    dead_mpv = _FakeProc(91001, exited=True)
+    monkeypatch.setattr(player, "MPV_PROC", dead_mpv, raising=False)
+    monkeypatch.setattr(player, "QT_SHELL_PROC", None, raising=False)
+
+    first_spawn_entered = threading.Event()
+    release_first_spawn = threading.Event()
+    second_started = threading.Event()
+    spawned: list[_FakeProc] = []
+    spawn_lock = threading.Lock()
+
+    def controlled_popen(args, **_kwargs):
+        del args
+        with spawn_lock:
+            idx = len(spawned) + 1
+            proc = _FakeProc(92000 + idx)
+            spawned.append(proc)
+        if idx == 1:
+            first_spawn_entered.set()
+            assert release_first_spawn.wait(timeout=3.0)
+        return proc
+
+    monkeypatch.setattr(player.subprocess, "Popen", controlled_popen)
+
+    errors: list[BaseException] = []
+
+    def run_start(url: str) -> None:
+        try:
+            player._start_qt_shell(url)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_start, args=("https://example.com/1.mp4",), daemon=True)
+    t2 = threading.Thread(target=lambda: (second_started.set(), run_start("https://example.com/2.mp4")), daemon=True)
+    try:
+        t1.start()
+        assert first_spawn_entered.wait(timeout=2.0), "first _start_qt_shell never reached Popen"
+
+        # Exited MPV_PROC was reaped and cleared during _stop_qt_shell().
+        assert dead_mpv.waited is True
+        assert player.MPV_PROC is None
+
+        # Second caller must block on QT_SHELL_LOCK rather than racing past _stop_qt_shell
+        # while the first spawn has not yet assigned QT_SHELL_PROC.
+        t2.start()
+        assert second_started.wait(timeout=2.0)
+        assert len(spawned) == 1
+        release_first_spawn.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not errors
+        assert len(spawned) == 2
+        assert spawned[0].terminated is True, "first Qt shell escaped teardown due to lock gap"
+        assert player.QT_SHELL_PROC is spawned[1]
+        assert isinstance(player.QT_SHELL_LOCK, type(threading.RLock()))
+    finally:
+        release_first_spawn.set()
+        if t1.ident is not None:
+            t1.join(timeout=2.0)
+        if t2.ident is not None:
+            t2.join(timeout=2.0)
+        monkeypatch.setattr(player, "QT_SHELL_PROC", None, raising=False)
+    del _subprocess
+
+
+def test_ensure_qt_shell_idle_skips_when_mpv_lock_held_and_allows_same_thread_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ensure_qt_shell_idle must not race an in-flight start_mpv holding MPV_LOCK."""
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda **_: True)
+    monkeypatch.setattr(player, "_has_x11_display", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_display_stable", lambda: True)
+
+    starts: list[tuple[object, object]] = []
+    monkeypatch.setattr(
+        player,
+        "_start_qt_shell",
+        lambda stream_url=None, audio_url=None, **_kw: starts.append((stream_url, audio_url))
+        or False,
+    )
+
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_mpv_lock() -> None:
+        with player.MPV_LOCK:
+            lock_held.set()
+            release_lock.wait(timeout=3.0)
+
+    holder = threading.Thread(target=hold_mpv_lock, daemon=True)
+    try:
+        holder.start()
+        assert lock_held.wait(timeout=2.0)
+
+        # Competing thread calling ensure_qt_shell_idle(force=True) must skip immediately
+        # without blocking or killing/spawning a shell while MPV_LOCK is held by another thread.
+        worker = threading.Thread(
+            target=lambda: player.ensure_qt_shell_idle(force=True),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(timeout=1.0)
+        assert not worker.is_alive()
+        assert starts == [], "ensure_qt_shell_idle spawned while another thread held MPV_LOCK"
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+    # Same-thread owner (e.g. stop_mpv(restart_splash=True) under MPV_LOCK) still succeeds.
+    with player.MPV_LOCK:
+        player.ensure_qt_shell_idle(force=True)
+    assert starts == [(None, None)]
+
+
+# ---------------------------------------------------------------------------
+# 8. CORE-6: Playback generation-fencing & resource-cleanup gaps
+# ---------------------------------------------------------------------------
+
+
+def test_resume_session_direct_stream_fences_publish_and_unpause_on_superseding_intent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct-stream resume_session must not publish or unpause after retirement."""
+    closed_now = {
+        "url": "https://example.com/clip.mp4",
+        "stream": "https://cdn.example.com/clip.mp4",
+        "title": "Closed Clip",
+        "provider": "direct",
+        "resume_pos": 33.0,
+        "closed": True,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(closed_now), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "closed", raising=False)
+    monkeypatch.setattr(state, "SESSION_POSITION", 33.0, raising=False)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *_a, **_k: None)
+
+    in_load = threading.Event()
+    release_load = threading.Event()
+    unpause_calls: list[tuple[str, object]] = []
+
+    def slow_load(stream_url, **_kwargs) -> bool:
+        del stream_url
+        in_load.set()
+        assert release_load.wait(timeout=3.0)
+        return True
+
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", slow_load)
+    monkeypatch.setattr(
+        player,
+        "mpv_set_result",
+        lambda prop, val: unpause_calls.append((prop, val)) or {"error": "success"},
+    )
+
+    outcomes: list[tuple[dict, object]] = []
+    errors: list[BaseException] = []
+
+    def run_resume() -> None:
+        try:
+            outcomes.append(playback_service.resume_session())
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=run_resume, daemon=True)
+    try:
+        t.start()
+        assert in_load.wait(timeout=2.0)
+        # Concurrent Stop retires the resume intent while load holds MPV_LOCK.
+        player.retire_playback_intents("concurrent_stop")
+        state.update_session(
+            now_playing=dict(closed_now),
+            session_state="closed",
+            persist=False,
+        )
+        release_load.set()
+        t.join(timeout=2.0)
+    finally:
+        release_load.set()
+        t.join(timeout=2.0)
+
+    assert not errors
+    assert unpause_calls == [], "superseded resume_session unpaused player"
+    assert state.SESSION_STATE == "closed", "superseded resume_session overwrote SESSION_STATE"
+    assert state.NOW_PLAYING["closed"] is True
+
+
+def test_clear_session_waits_for_inflight_start_mpv_and_stops_uncommitted_playback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """clear_session must synchronize with MPV_LOCK and stop uncommitted in-flight media."""
+    monkeypatch.setattr(state, "NOW_PLAYING", None, raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "idle", raising=False)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
+    monkeypatch.setattr(state, "persist_queue", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *_a, **_k: False)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **_k: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *_a, **_k: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda *_a, **_k: None)
+
+    runtime_active = {"playing": False}
+    in_start_mpv = threading.Event()
+    release_start_mpv = threading.Event()
+    clear_done = threading.Event()
+    stop_calls: list[str] = []
+
+    def blocking_start_mpv(stream_url, **_kwargs) -> None:
+        del stream_url
+        in_start_mpv.set()
+        assert release_start_mpv.wait(timeout=3.0)
+        runtime_active["playing"] = True
+
+    def fake_stop_mpv(**_kwargs) -> None:
+        runtime_active["playing"] = False
+        stop_calls.append("stopped")
+
+    monkeypatch.setattr(player, "start_mpv", blocking_start_mpv)
+    monkeypatch.setattr(player, "stop_mpv", fake_stop_mpv)
+    monkeypatch.setattr(player, "is_playing", lambda: runtime_active["playing"])
+
+    play_errors: list[BaseException] = []
+    clear_errors: list[BaseException] = []
+
+    def run_play() -> None:
+        try:
+            player.play_item(
+                {"url": "https://example.com/orphan.mp4", "title": "Orphan"},
+                use_resolver=False,
+                cec=False,
+                clear_queue=False,
+                mode="play_now",
+            )
+        except BaseException as exc:
+            play_errors.append(exc)
+
+    def run_clear() -> None:
+        try:
+            playback_service.clear_session()
+        except BaseException as exc:
+            clear_errors.append(exc)
+        finally:
+            clear_done.set()
+
+    t_play = threading.Thread(target=run_play, daemon=True)
+    t_clear = threading.Thread(target=run_clear, daemon=True)
+    try:
+        t_play.start()
+        assert in_start_mpv.wait(timeout=2.0), "play_item never entered start_mpv"
+        t_clear.start()
+        # clear_session must wait on MPV_LOCK rather than finishing while start_mpv runs.
+        assert not clear_done.wait(timeout=0.08), "clear_session bypassed in-flight MPV_LOCK load"
+        release_start_mpv.set()
+        t_play.join(timeout=2.0)
+        t_clear.join(timeout=2.0)
+    finally:
+        release_start_mpv.set()
+        t_play.join(timeout=2.0)
+        t_clear.join(timeout=2.0)
+
+    assert not play_errors and not clear_errors
+    assert runtime_active["playing"] is False, "in-flight start_mpv left orphaned active playback"
+    assert stop_calls == ["stopped"]
+    assert state.NOW_PLAYING is None
+    assert state.SESSION_STATE == "idle"
+
+
+def test_seek_plex_conversion_does_not_pause_superseding_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Superseded seek_plex_conversion must never pause the superseding playback."""
+    plex_now = {
+        "provider": "plex",
+        "plex_item_id": "plex-1",
+        "plex_stream_mode": "transcode",
+        "duration_sec": 600.0,
+        "url": "https://plex.invalid/item",
+    }
+    replacement_now = {
+        "provider": "youtube",
+        "url": "https://youtu.be/new",
+        "title": "New Video",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(plex_now), raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "paused", raising=False)
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda _props: {"time-pos": 50.0, "duration": 600.0, "pause": True},
+    )
+
+    pause_calls: list[tuple[str, object]] = []
+    mark_paused_calls: list[bool] = []
+    monkeypatch.setattr(
+        player,
+        "mpv_set_result",
+        lambda prop, val: pause_calls.append((prop, val)) or {"error": "success"},
+    )
+    monkeypatch.setattr(
+        playback_service,
+        "mark_paused",
+        lambda paused, **_kw: mark_paused_calls.append(bool(paused)),
+    )
+
+    def superseded_play_now(_item, *, raise_on_superseded=False, **_kwargs):
+        # Competing Play supersedes during Plex seek restart.
+        player.claim_playback_intent()
+        monkeypatch.setattr(state, "NOW_PLAYING", dict(replacement_now), raising=False)
+        monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+        if raise_on_superseded:
+            raise player.PlaybackSupersededError("post_resolve")
+        return dict(replacement_now)
+
+    monkeypatch.setattr(playback_service, "play_now", superseded_play_now)
+
+    res = playback_service.seek_plex_conversion(target_sec=180.0)
+    assert isinstance(res, dict)
+    assert pause_calls == [], "superseded Plex seek paused the superseding item"
+    assert mark_paused_calls == []
+    assert res.get("superseded") is True
+    assert state.SESSION_STATE == "playing"
+    assert state.NOW_PLAYING == replacement_now
+
+
+def test_play_item_run_owned_cleans_streams_and_captures_latest_outgoing_now(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_owned supersession cleans Plex/relay streams; _outgoing_now is captured pre-replace."""
+    from relaytv_app.integrations import plex_service
+
+    monkeypatch.setattr(state, "persist_session", lambda: True)
+    monkeypatch.setattr(state, "persist_queue", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **_k: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *_a, **_k: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *_a, **_k: None)
+
+    stopped_plex: list[str] = []
+    monkeypatch.setattr(
+        plex_service,
+        "stop_transcode_stream",
+        lambda url: stopped_plex.append(str(url)),
+    )
+    monkeypatch.setattr(
+        plex_service.catalog_service,
+        "resolve_playback_item",
+        lambda item, start_pos=None: {
+            **dict(item),
+            "url": "http://127.0.0.1:8787/plex/stream/transcode-leak-test",
+            "plex_stream_mode": "transcode",
+        },
+    )
+
+    # Supersede right after post_item_prepare / validate_user_url, immediately before
+    # _run_owned("pre_queue_clear", ...).
+    orig_validate = player.validate_user_url
+
+    def supersede_before_queue_clear(url: str) -> str:
+        validated = orig_validate(url)
+        player.claim_playback_intent()
+        return validated
+
+    monkeypatch.setattr(player, "validate_user_url", supersede_before_queue_clear)
+    monkeypatch.setattr(state, "QUEUE", [{"url": "https://example.com/q1.mp4"}], raising=False)
+
+    with pytest.raises(player.PlaybackSupersededError):
+        player.play_item(
+            {
+                "provider": "plex",
+                "plex_item_id": "plex-item-1",
+                "url": "https://plex.invalid/item",
+                "title": "Plex Item",
+            },
+            use_resolver=False,
+            cec=False,
+            clear_queue=True,
+            mode="play_now",
+            raise_on_superseded=True,
+        )
+    assert stopped_plex == ["http://127.0.0.1:8787/plex/stream/transcode-leak-test"]
+    assert len(state.QUEUE) == 1
+
+    # Restore validate_user_url and verify _outgoing_now is captured right before replacement,
+    # reflecting state changes during slow resolve_streams.
+    monkeypatch.setattr(player, "validate_user_url", orig_validate)
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {
+            "url": "https://youtube.com/watch?v=old",
+            "history_id": "hist-old",
+            "resume_pos": 5.0,
+            "stream": "http://127.0.0.1:8787/postlive/tok_initial.mkv",
+        },
+        raising=False,
+    )
+    history_snapshots: list[dict] = []
+    closed_relays: list[str] = []
+    monkeypatch.setattr(
+        player,
+        "update_history_progress",
+        lambda now, **_kw: history_snapshots.append(dict(now) if isinstance(now, dict) else {}),
+    )
+    monkeypatch.setattr(
+        postlive_relay,
+        "close_session",
+        lambda tok, *, reason: closed_relays.append(f"{tok}:{reason}"),
+    )
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *_a, **_k: True)
+
+    def resolve_while_outgoing_advances(_url: str):
+        # Simulate session tracker advancing NOW_PLAYING while resolution is in flight.
+        monkeypatch.setattr(
+            state,
+            "NOW_PLAYING",
+            {
+                "url": "https://youtube.com/watch?v=old",
+                "history_id": "hist-old",
+                "resume_pos": 88.5,
+                "stream": "http://127.0.0.1:8787/postlive/tok_latest.mkv",
+            },
+            raising=False,
+        )
+        return ("https://cdn.example.com/new.mp4", None)
+
+    monkeypatch.setattr(player, "resolve_streams", resolve_while_outgoing_advances)
+
+    player.play_item(
+        {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "New"},
+        use_resolver=True,
+        cec=False,
+        clear_queue=False,
+        mode="play_now",
+    )
+    assert history_snapshots and history_snapshots[-1]["resume_pos"] == 88.5
+    assert "tok_latest:playback replaced" in closed_relays
+
+
+# ---------------------------------------------------------------------------
+# 9. CORE-8: Skip redundant volume writes & persist session outside global locks
+# ---------------------------------------------------------------------------
+
+
+def test_persist_runtime_volume_skips_unchanged_and_session_persists_outside_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Volume writes skip unchanged values; session disk writes run outside MPV/INTENT/SESSION locks."""
+    settings_updates: list[dict] = []
+    monkeypatch.setattr(state, "get_settings", lambda: {"volume": 85.0})
+    monkeypatch.setattr(
+        state,
+        "update_settings",
+        lambda patch: settings_updates.append(dict(patch)) or {"volume": patch["volume"]},
+    )
+    monkeypatch.setattr(player, "mpv_get", lambda prop: 85.0 if prop == "volume" else None)
+
+    player._persist_runtime_volume_before_stop()
+    assert settings_updates == [], "unchanged volume triggered redundant settings write"
+
+    monkeypatch.setattr(player, "mpv_get", lambda prop: 60.0 if prop == "volume" else None)
+    player._persist_runtime_volume_before_stop()
+    assert settings_updates == [{"volume": 60.0}]
+
+    # Verify MPV_LOCK, _INTENT_LOCK, and SESSION_LOCK are all free during persist_session()
+    # across _apply_enriched_metadata_to_active_playback, _restart_active_qt_shell_playback,
+    # and complete_peer_handoff.
+    lock_observations: list[tuple[bool, bool, bool]] = []
+
+    def _probe_locks_from_other_thread() -> tuple[bool, bool, bool]:
+        res: list[tuple[bool, bool, bool]] = []
+
+        def probe() -> None:
+            mpv_free = player.MPV_LOCK.acquire(blocking=False)
+            if mpv_free:
+                player.MPV_LOCK.release()
+            intent_free = player._INTENT_LOCK.acquire(blocking=False)
+            if intent_free:
+                player._INTENT_LOCK.release()
+            sess_free = state.SESSION_LOCK.acquire(blocking=False)
+            if sess_free:
+                state.SESSION_LOCK.release()
+            res.append((mpv_free, intent_free, sess_free))
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        t.join(timeout=1.0)
+        return res[0]
+
+    monkeypatch.setattr(
+        state,
+        "_persist_session_payload",
+        lambda payload, version=None: lock_observations.append(_probe_locks_from_other_thread())
+        or True,
+    )
+
+    # 1) _apply_enriched_metadata_to_active_playback
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {
+            "url": "https://example.com/v.mp4",
+            "title": "https://example.com/v.mp4",
+            "_metadata_lightweight": True,
+        },
+        raising=False,
+    )
+    player._apply_enriched_metadata_to_active_playback(
+        {"url": "https://example.com/v.mp4", "title": "Enriched Title"},
+        "https://example.com/v.mp4",
+    )
+    assert lock_observations[-1] == (True, True, True)
+
+    # 2) _restart_active_qt_shell_playback
+    intent = player.claim_playback_intent()
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {
+            "url": "https://example.com/v.mp4",
+            "stream": "https://example.com/v.mp4",
+            "title": "Enriched Title",
+            "started": 100,
+            "history_id": "h-core8",
+        },
+        raising=False,
+    )
+    monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(player, "_current_runtime_position", lambda: 12.0)
+    monkeypatch.setattr(player, "_current_runtime_paused", lambda: False)
+    monkeypatch.setattr(player, "start_mpv", lambda *_a, **_k: None)
+    assert player._restart_active_qt_shell_playback("test_recover", playback_intent=intent) is True
+    assert lock_observations[-1] == (True, True, True)
+
+    # 3) complete_peer_handoff
+    intent2 = player.claim_playback_intent()
+    monkeypatch.setattr(player, "stop_mpv", lambda **_k: None)
+    assert (
+        playback_service.complete_peer_handoff(
+            {"playback_intent": intent2, "item": {"url": "https://example.com/v.mp4"}},
+            idle_surface_enabled=False,
+        )
+        is True
+    )
+    assert lock_observations[-1] == (True, True, True)
+
+
+# ---------------------------------------------------------------------------
+# 10. CORE-10: Lifespan shutdown order, timer cancellation & CEC start/stop races
+# ---------------------------------------------------------------------------
+
+
+def test_lifespan_shutdown_stops_workers_and_cancels_timer_before_unconditional_stop_mpv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lifespan teardown must cancel natural-idle timer & stop_mpv even when workers_enabled=False."""
+    from fastapi.testclient import TestClient
+    from relaytv_app import main as app_main
+
+    monkeypatch.setattr(app_main, "load_state_from_disk", lambda: None)
+    monkeypatch.setattr(app_main.upload_store, "cleanup_uploads", lambda _s: None)
+    monkeypatch.setattr(app_main.postlive_relay, "sweep_spool_root", lambda: 0)
+
+    events: list[str] = []
+    real_stop_workers = player.stop_background_workers
+
+    def tracked_stop_workers(*args, **kwargs) -> None:
+        events.append("stop_background_workers")
+        real_stop_workers(*args, **kwargs)
+
+    monkeypatch.setattr(player, "stop_background_workers", tracked_stop_workers)
+    monkeypatch.setattr(
+        app_main,
+        "stop_mpv",
+        lambda *, restart_splash=True: events.append(f"stop_mpv:{restart_splash}"),
+    )
+    monkeypatch.setattr(
+        app_main, "stop_x11_overlay", lambda: events.append("stop_x11_overlay")
+    )
+    monkeypatch.setattr(
+        app_main, "stop_splash_screen", lambda: events.append("stop_splash_screen")
+    )
+    monkeypatch.setattr(
+        app_main, "stop_cec_monitor", lambda: events.append("stop_cec_monitor")
+    )
+
+    ensure_idle_calls: list[str] = []
+    monkeypatch.setattr(
+        player, "ensure_qt_shell_idle", lambda **_kw: ensure_idle_calls.append("called")
+    )
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda **_: True)
+    monkeypatch.setattr(state, "NOW_PLAYING", None, raising=False)
+    monkeypatch.setattr(state, "SESSION_STATE", "closed", raising=False)
+
+    # Arm _NATURAL_IDLE_ENSURE_TIMER during testing=True (workers_enabled=False) lifespan.
+    with TestClient(app_main.create_app(testing=True)):
+        player._handle_playback_idle_no_queue()
+        assert player._NATURAL_IDLE_ENSURE_TIMER is not None
+        armed_timer = player._NATURAL_IDLE_ENSURE_TIMER
+
+    assert player._NATURAL_IDLE_ENSURE_TIMER is None
+    # Even if a timer callback had already woken up right as shutdown ran, it must no-op.
+    armed_timer.function(*armed_timer.args, **armed_timer.kwargs)
+    assert ensure_idle_calls == []
+
+    assert "stop_background_workers" in events
+    assert "stop_mpv:False" in events
+    assert "stop_cec_monitor" in events
+    assert events.index("stop_background_workers") < events.index("stop_mpv:False")
+    assert events.index("stop_mpv:False") < events.index("stop_x11_overlay")
+    assert events.index("stop_mpv:False") < events.index("stop_splash_screen")
+
+
+def test_cec_monitor_start_serializes_under_lock_and_stop_escalates_to_kill() -> None:
+    """start_cec_monitor prevents duplicate monitor threads; stop_cec_monitor escalates to kill()."""
+    import subprocess as _subprocess
+    from relaytv_app import cec_controller
+
+    proc_box: list[object] = [None]
+    thread_box: list[threading.Thread | None] = [None]
+    stop_ev = threading.Event()
+    ctrl_lock = threading.RLock()
+
+    avail_entered = threading.Barrier(2)
+    loop_release = threading.Event()
+    loop_starts = 0
+    loop_starts_lock = threading.Lock()
+
+    def loop_fn() -> None:
+        nonlocal loop_starts
+        with loop_starts_lock:
+            loop_starts += 1
+        loop_release.wait(timeout=3.0)
+
+    bindings = cec_controller.CecRuntimeBindings(
+        controller_lock=ctrl_lock,
+        write_lock=threading.Lock(),
+        monitor_stop=stop_ev,
+        controller_status=cec_controller.default_controller_status(),
+        availability_status=cec_controller.default_availability_status(),
+        get_proc=lambda: proc_box[0],
+        set_proc=lambda p: proc_box.__setitem__(0, p),
+        get_monitor_thread=lambda: thread_box[0],
+        set_monitor_thread=lambda t: thread_box.__setitem__(0, t),
+        get_last_standby=lambda: 0.0,
+        set_last_standby=lambda _ts: None,
+        get_settings=lambda: {"cec_enabled": "1"},
+        get_tv_addr=lambda: "0",
+        get_monitor_log_level=lambda: "13",
+        run_subprocess=lambda *a, **kw: None,  # type: ignore[return-value]
+        popen_subprocess=lambda *a, **kw: None,  # type: ignore[return-value]
+        probe_status=lambda force=False: {"available": True},
+        start_monitor=lambda: None,
+        send_cmds=lambda _c: None,
+        is_playing=lambda: False,
+        mpv_lock=threading.Lock(),
+        mpv_get=lambda _n: None,
+        mpv_set=lambda _n, _v: True,
+        get_pause_reason=lambda: None,
+        on_tv_state=lambda **_kw: None,
+        on_standby_paused=lambda _p, _c: None,
+        on_input_away_paused=lambda _p: None,
+        on_input_return_resumed=lambda: None,
+        on_timeline_notify=lambda _n, _s, _p: None,
+        on_standby_event=lambda: None,
+        on_source_switch_event=lambda _ph, _ev: None,
+    )
+
+    def synchronized_avail() -> bool:
+        avail_entered.wait(timeout=2.0)
+        return True
+
+    t1 = threading.Thread(
+        target=lambda: cec_controller.start_cec_monitor(
+            bindings, loop_target=loop_fn, available_fn=synchronized_avail
+        ),
+        daemon=True,
+    )
+    t2 = threading.Thread(
+        target=lambda: cec_controller.start_cec_monitor(
+            bindings, loop_target=loop_fn, available_fn=synchronized_avail
+        ),
+        daemon=True,
+    )
+    try:
+        t1.start()
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert loop_starts == 1, f"expected 1 cec-monitor thread, got {loop_starts}"
+
+        class _WedgedCecProc:
+            def __init__(self) -> None:
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = 0
+
+            def poll(self) -> int | None:
+                return -9 if self.killed else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+                loop_release.set()
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_calls += 1
+                if not self.killed:
+                    raise _subprocess.TimeoutExpired(cmd="cec-client", timeout=timeout or 1.5)
+                return -9
+
+        wedged = _WedgedCecProc()
+        proc_box[0] = wedged
+        cec_controller.stop_cec_monitor(bindings)
+        assert wedged.terminated is True
+        assert wedged.killed is True
+        assert wedged.wait_calls >= 2
+        assert proc_box[0] is None
+    finally:
+        loop_release.set()
+        if thread_box[0] is not None:
+            thread_box[0].join(timeout=2.0)

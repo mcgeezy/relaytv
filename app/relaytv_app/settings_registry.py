@@ -45,6 +45,26 @@ def settings_flag(value: object, default: bool = False) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+def normalize_flag_str_01(value: object, *, default: bool = False) -> str:
+    """Canonicalize boolean-like setting flags to '1' or '0'."""
+    if value is None:
+        return "1" if default else "0"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and value != value:
+            return "1" if default else "0"
+        return "1" if value != 0 else "0"
+    raw = str(value).strip().lower()
+    if not raw:
+        return "1" if default else "0"
+    if raw in ("1", "true", "yes", "on"):
+        return "1"
+    if raw in ("0", "false", "no", "off"):
+        return "0"
+    return "1" if default else "0"
+
+
 def normalize_device_name(value: object) -> str:
     name = str(value or "").strip() or "RelayTV"
     if len(name) > 80:
@@ -502,12 +522,21 @@ _SPECS_LIST: tuple[SettingSpec, ...] = (
     ),
     SettingSpec(
         "cec_enabled",
-        normalizer=None,
+        normalizer=lambda v: normalize_flag_str_01(v, default=False),
         bus_projector=_project_cec_enabled,
     ),
-    SettingSpec("tv_takeover_enabled"),
-    SettingSpec("tv_pause_on_input_change"),
-    SettingSpec("tv_auto_resume_on_return"),
+    SettingSpec(
+        "tv_takeover_enabled",
+        normalizer=lambda v: normalize_flag_str_01(v, default=True),
+    ),
+    SettingSpec(
+        "tv_pause_on_input_change",
+        normalizer=lambda v: normalize_flag_str_01(v, default=True),
+    ),
+    SettingSpec(
+        "tv_auto_resume_on_return",
+        normalizer=lambda v: normalize_flag_str_01(v, default=False),
+    ),
     SettingSpec(
         "volume",
         normalizer=lambda v: normalize_volume(v, 100.0),
@@ -716,10 +745,12 @@ JELLYFIN_CORE_AUTH_KEYS: frozenset[str] = frozenset(
 def normalize_settings_values(
     values: Mapping[str, object],
     *,
+    existing: Mapping[str, object] | None = None,
     ytdlp_format_normalizer: Callable[[str | None], str] | None = None,
     volume_default: float = 100.0,
 ) -> dict[str, object]:
     """Normalize a settings dict or partial patch using the declarative registry."""
+    base: Mapping[str, object] = existing if isinstance(existing, Mapping) else {}
     clean: dict[str, object] = {k: v for k, v in (values or {}).items() if k in ALLOWED_SETTING_KEYS}
     for key in list(clean.keys()):
         spec = SETTING_SPECS[key]
@@ -730,23 +761,29 @@ def normalize_settings_values(
         elif spec.normalizer is not None:
             clean[key] = spec.normalizer(clean.get(key))
 
+    merged_view: dict[str, object] = {**base, **clean}
+
     if "seerr_shared_requests_enabled" in clean:
         clean["seerr_shared_requests_enabled"] = bool(clean.get("seerr_shared_requests_enabled"))
+        merged_view["seerr_shared_requests_enabled"] = clean["seerr_shared_requests_enabled"]
         if "seerr_request_mode" not in clean:
             clean["seerr_request_mode"] = (
                 "shared_admin" if clean["seerr_shared_requests_enabled"] else "disabled"
             )
+            merged_view["seerr_request_mode"] = clean["seerr_request_mode"]
     if "seerr_request_mode" in clean:
         clean["seerr_request_mode"] = normalize_seerr_request_mode(
             clean.get("seerr_request_mode"),
-            shared_requests_enabled=bool(clean.get("seerr_shared_requests_enabled")),
+            shared_requests_enabled=bool(merged_view.get("seerr_shared_requests_enabled")),
         )
         clean["seerr_shared_requests_enabled"] = clean["seerr_request_mode"] == "shared_admin"
+        merged_view["seerr_request_mode"] = clean["seerr_request_mode"]
+        merged_view["seerr_shared_requests_enabled"] = clean["seerr_shared_requests_enabled"]
 
     if "jellyfin_auth_mode" in clean:
         clean["jellyfin_auth_mode"] = normalize_jellyfin_auth_mode(
             clean.get("jellyfin_auth_mode"),
-            api_key_configured=bool(str(clean.get("jellyfin_api_key") or "").strip()),
+            api_key_configured=bool(str(merged_view.get("jellyfin_api_key") or "").strip()),
         )
     return clean
 
@@ -799,6 +836,14 @@ def redact_settings_for_client(raw: Mapping[str, object] | None) -> dict[str, ob
     out["jellyfin_cast_watch_attribution"] = normalize_jellyfin_cast_watch_attribution(
         out.get("jellyfin_cast_watch_attribution")
     )
+    for flag_key, flag_default in (
+        ("cec_enabled", False),
+        ("tv_takeover_enabled", True),
+        ("tv_pause_on_input_change", True),
+        ("tv_auto_resume_on_return", False),
+    ):
+        if flag_key in out:
+            out[flag_key] = normalize_flag_str_01(out.get(flag_key), default=flag_default)
     return out
 
 

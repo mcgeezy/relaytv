@@ -126,6 +126,12 @@ def create_app(*, testing: bool = False) -> FastAPI:
         try:
             yield
         finally:
+            stop_player_workers = getattr(player, "stop_background_workers", None)
+            if callable(stop_player_workers):
+                try:
+                    stop_player_workers()
+                except Exception:
+                    pass
             youtube_playlist.imports.stop()
             seerr_sessions.retire_all()
             await stop_realtime_runtime()
@@ -135,23 +141,16 @@ def create_app(*, testing: bool = False) -> FastAPI:
             thumb_cache.stop_worker()
             upload_store.stop_cleanup_worker()
             discovery_mdns.stop()
+            try:
+                stop_mpv(restart_splash=False)
+            except Exception:
+                pass
             stop_x11_overlay()
             stop_splash_screen()
-            if workers_enabled:
-                stop_player_workers = getattr(player, "stop_background_workers", None)
-                if callable(stop_player_workers):
-                    try:
-                        stop_player_workers()
-                    except Exception:
-                        pass
-                try:
-                    stop_mpv(restart_splash=False)
-                except Exception:
-                    pass
-                try:
-                    stop_cec_monitor()
-                except Exception:
-                    pass
+            try:
+                stop_cec_monitor()
+            except Exception:
+                pass
             postlive_relay.close_all(reason="server shutdown")
             plex_service.stop_all_transcodes()
 

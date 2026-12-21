@@ -164,19 +164,59 @@ def seek_plex_conversion(
         pass
 
     was_paused = bool(props.get("pause")) or str(state.SESSION_STATE) == "paused"
-    restarted = play_now(
-        dict(now),
-        use_resolver=False,
-        cec=False,
-        clear_queue=False,
-        mode="plex_seek",
-        start_pos=target,
-    )
+    pause_reason = state.get_pause_reason() if was_paused else None
+    intent = player.claim_playback_intent()
+    try:
+        restarted = play_now(
+            dict(now),
+            use_resolver=False,
+            cec=False,
+            clear_queue=False,
+            mode="plex_seek",
+            start_pos=target,
+            raise_on_superseded=True,
+            playback_intent=intent,
+        )
+    except player.PlaybackSupersededError:
+        return {
+            "error": "success",
+            "request_id": "plex-conversion-seek",
+            "ack_observed": False,
+            "ack_reason": "playback_superseded",
+            "superseded": True,
+            "position": target,
+            "now_playing": state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else {},
+        }
     if was_paused:
-        pause_result = player.mpv_set_result("pause", True)
-        if not isinstance(pause_result, dict) or pause_result.get("error") != "success":
-            raise RuntimeError("Plex seek could not restore the paused state")
-        mark_paused(True)
+        should_persist_pause = False
+
+        def _restore_pause() -> None:
+            nonlocal should_persist_pause
+            pause_result = player.mpv_set_result("pause", True)
+            if not isinstance(pause_result, dict) or pause_result.get("error") != "success":
+                raise RuntimeError("Plex seek could not restore the paused state")
+            if mark_paused is _MARK_PAUSED_DEFAULT:
+                _record_paused(True, reason=pause_reason, persist=False)
+                should_persist_pause = True
+            else:
+                mark_paused(True)
+
+        if not player.apply_playback_intent(intent, _restore_pause):
+            return {
+                "error": "success",
+                "request_id": "plex-conversion-seek",
+                "ack_observed": False,
+                "ack_reason": "playback_superseded",
+                "superseded": True,
+                "position": target,
+                "now_playing": state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else {},
+            }
+        if should_persist_pause:
+            state.persist_session()
+            player._emit_plex_timeline_from_now(
+                restarted if isinstance(restarted, dict) else state.NOW_PLAYING,
+                "paused",
+            )
     return {
         "error": "success",
         "request_id": "plex-conversion-seek",
@@ -886,13 +926,20 @@ def complete_peer_handoff(snapshot: dict, *, idle_surface_enabled: bool) -> bool
         if not kept_shell:
             player.stop_mpv(restart_splash=idle_surface_enabled)
         player.close_postlive_relay_for_item(snapshot.get("item"), reason="peer handoff")
-        state.update_session(now_playing=None, session_position=None, session_state="idle")
+        state.update_session(
+            now_playing=None,
+            session_position=None,
+            session_state="idle",
+            persist=False,
+        )
         # The autoplay worker advances remaining local entries. Do not start
         # a resolver inside this critical section or claim a newer Play here.
         clear_auto_next_suppression()
 
     with player.MPV_LOCK:
         completed = player.finish_playback_intent(intent, finish)
+    if completed:
+        state.persist_session()
     if not completed:
         logger.info("peer_handoff_teardown_skipped reason=playback_changed")
     return completed
@@ -1124,6 +1171,7 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
         and stream.strip()
         and bool(getattr(player, "_relay_token_from_url", lambda _u: "")(stream))
     )
+    resume_result: dict[str, Any] | None = None
     if plex_item or postlive_stream or not isinstance(stream, str) or not stream.strip():
         resume_source = dict(now) if isinstance(now, dict) else now
         if isinstance(resume_source, dict):
@@ -1132,6 +1180,7 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
             if postlive_stream:
                 resume_source.pop("stream", None)
                 resume_source.pop("_resolved_stream", None)
+        intent = player.claim_playback_intent()
         resumed = play_now(
             resume_source,
             use_resolver=not plex_item,
@@ -1139,32 +1188,36 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
             clear_queue=False,
             mode="resume",
             start_pos=start_pos,
+            playback_intent=intent,
         )
-        if isinstance(resumed, dict) and resumed.get("closed"):
-            resumed = dict(resumed)
-            resumed["closed"] = False
-            state.update_session(now_playing=resumed, session_state="playing", pause_reason=None)
+        should_persist_resumed = False
+
+        def _finalize_resolved_resume() -> None:
+            nonlocal resumed, resume_result, should_persist_resumed
+            if isinstance(resumed, dict) and resumed.get("closed"):
+                resumed = dict(resumed)
+                resumed["closed"] = False
+                state.update_session(
+                    now_playing=resumed,
+                    session_state="playing",
+                    pause_reason=None,
+                    persist=False,
+                )
+                should_persist_resumed = True
+            if start_pos is not None:
+                try:
+                    result = player.mpv_set_result("pause", False)
+                    if isinstance(result, dict) and result.get("error") == "success":
+                        resume_result = dict(result)
+                except Exception:
+                    resume_result = None
+
+        player.apply_playback_intent(intent, _finalize_resolved_resume)
+        if should_persist_resumed:
+            state.persist_session()
     else:
         player.retire_playback_intents("resume_session")
-        with player.MPV_LOCK:
-            player._mark_playback_transition()
-            player.note_playback_started(start_pos)
-            stream_url = stream.strip()
-            audio_url = audio.strip() if isinstance(audio, str) and audio.strip() else None
-            http_headers = player._item_http_headers(now)
-            header_kwargs = {"http_headers": http_headers} if http_headers else {}
-            if not player._load_stream_in_existing_mpv(
-                stream_url,
-                audio_url=audio_url,
-                start_pos=start_pos,
-                **header_kwargs,
-            ):
-                player.start_mpv(
-                    stream_url,
-                    audio_url=audio_url,
-                    start_pos=start_pos,
-                    **header_kwargs,
-                )
+        intent = player.claim_playback_intent()
         resumed = dict(now)
         resumed["started"] = int(time.time())
         resumed["mode"] = "resume"
@@ -1180,20 +1233,59 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
                 pass
         else:
             resumed["_playback_started_pos"] = 0.0
-        state.update_session(now_playing=resumed, session_state="playing", pause_reason=None)
-        try:
-            player._arm_playback_start_watchdog(resumed)
-        except Exception:
-            pass
 
-    resume_result: dict[str, Any] | None = None
-    if start_pos is not None:
-        try:
-            result = player.mpv_set_result("pause", False)
-            if isinstance(result, dict) and result.get("error") == "success":
-                resume_result = dict(result)
-        except Exception:
-            resume_result = None
+        published = False
+        with player.MPV_LOCK:
+            if player._begin_playback_load(intent):
+                try:
+                    player._mark_playback_transition()
+                    player.note_playback_started(start_pos)
+                    stream_url = stream.strip()
+                    audio_url = audio.strip() if isinstance(audio, str) and audio.strip() else None
+                    http_headers = player._item_http_headers(now)
+                    header_kwargs = {"http_headers": http_headers} if http_headers else {}
+                    if not player._load_stream_in_existing_mpv(
+                        stream_url,
+                        audio_url=audio_url,
+                        start_pos=start_pos,
+                        **header_kwargs,
+                    ):
+                        player.start_mpv(
+                            stream_url,
+                            audio_url=audio_url,
+                            start_pos=start_pos,
+                            **header_kwargs,
+                        )
+                    if start_pos is not None and player.playback_intent_current(intent):
+                        try:
+                            result = player.mpv_set_result("pause", False)
+                            if isinstance(result, dict) and result.get("error") == "success":
+                                resume_result = dict(result)
+                        except Exception:
+                            resume_result = None
+                    published = player.run_if_playback_intent_current(
+                        intent,
+                        lambda: state.update_session(
+                            now_playing=resumed,
+                            session_state="playing",
+                            pause_reason=None,
+                            persist=False,
+                        ),
+                        mark_published=True,
+                    )
+                finally:
+                    player._end_playback_load(intent)
+        if published:
+            state.persist_session()
+            if player.playback_intent_current(intent):
+                try:
+                    player._arm_playback_start_watchdog(resumed)
+                except Exception:
+                    pass
+        else:
+            current = state.NOW_PLAYING
+            if isinstance(current, dict):
+                resumed = current
 
     return resumed, resume_result
 
@@ -1203,9 +1295,48 @@ def clear_session() -> None:
     # Terminal transition: a play still resolving must not republish over the
     # idle session this is establishing.
     prev_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    player.retire_playback_intents("clear_session")
+    retired_intent = player.retire_playback_intents("clear_session")
+    keep_qt_shell = bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)()) and bool(
+        getattr(player, "_idle_qt_shell_enabled", lambda: False)()
+    )
+    extra_now: dict[str, Any] | None = None
+    should_persist_session = False
+    with player.MPV_LOCK:
+        still_current = not isinstance(retired_intent, int) or player.playback_intent_current(
+            retired_intent
+        )
+        if still_current:
+            if player.has_uncommitted_playback_load() or player.is_playing():
+                stopped_in_place = bool(keep_qt_shell and stop_keep_shell())
+                if not stopped_in_place:
+                    stop_all(restart_splash=False)
+                player.clear_uncommitted_playback_load(
+                    retired_intent if isinstance(retired_intent, int) else None
+                )
+            latest_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+            if latest_now is not None and latest_now is not prev_now:
+                extra_now = latest_now
+            def _commit_cleared_session() -> None:
+                state.update_session(
+                    now_playing=None,
+                    session_position=None,
+                    session_state="idle",
+                    persist=False,
+                )
+
+            if isinstance(retired_intent, int):
+                should_persist_session = player.run_if_playback_intent_current(
+                    retired_intent,
+                    _commit_cleared_session,
+                )
+            else:
+                _commit_cleared_session()
+                should_persist_session = True
     player.close_postlive_relay_for_item(prev_now, reason="session cleared")
-    state.update_session(now_playing=None, session_position=None, session_state="idle")
+    if extra_now is not None:
+        player.close_postlive_relay_for_item(extra_now, reason="session cleared")
+    if should_persist_session:
+        state.persist_session()
     try:
         state.persist_queue()
     except Exception:
@@ -1227,10 +1358,16 @@ def set_paused(paused: bool | None = None) -> tuple[dict[str, Any], bool]:
     return result, target
 
 
-def _record_paused(paused: bool, *, reason: str | None = None) -> None:
+def _record_paused(
+    paused: bool,
+    *,
+    reason: str | None = None,
+    persist: bool = True,
+) -> None:
     state.update_session(
         session_state="paused" if paused else "playing",
         pause_reason=(reason if reason is not None else "user") if paused else None,
+        persist=persist,
     )
 
 
@@ -1247,13 +1384,17 @@ def mark_paused(paused: bool, *, reason: str | None = None) -> None:
     )
 
 
-def update_now_playing(now: dict) -> None:
+_MARK_PAUSED_DEFAULT = mark_paused
+
+
+def update_now_playing(now: dict, *, persist: bool = True) -> None:
     """Refresh the current item's metadata in place — not a transition.
 
     Used after in-place stream/track changes so NOW_PLAYING writes stay
     behind service commands.
     """
-    state.set_now_playing(now)
+    kwargs = {} if persist else {"persist": False}
+    state.set_now_playing(now, **kwargs)
 
 
 def mark_resumed_now_playing(resumed: dict) -> None:

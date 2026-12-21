@@ -73,8 +73,21 @@ logger = get_logger("player")
 
 _NATURAL_IDLE_RESET_UNTIL = 0.0
 _NATURAL_IDLE_ENSURE_TIMER: threading.Timer | None = None
+_NATURAL_IDLE_TIMER_LOCK = threading.RLock()
 _HISTORY_PROGRESS_LAST_PERSIST: dict[str, float] = {}
 _QT_SHELL_RUNTIME_CONTROL_LOCK = threading.Lock()
+
+
+def _cancel_natural_idle_ensure_timer() -> None:
+    global _NATURAL_IDLE_ENSURE_TIMER
+    with _NATURAL_IDLE_TIMER_LOCK:
+        timer = _NATURAL_IDLE_ENSURE_TIMER
+        _NATURAL_IDLE_ENSURE_TIMER = None
+    if timer is not None:
+        try:
+            timer.cancel()
+        except Exception:
+            pass
 
 
 def _idle_dashboard_enabled() -> bool:
@@ -163,7 +176,7 @@ _CEC_MONITOR_THREAD: threading.Thread | None = None
 _CEC_MONITOR_STOP = threading.Event()
 _CEC_LAST_STANDBY = 0.0
 _CEC_CONTROLLER_PROC: subprocess.Popen | None = None
-_CEC_CONTROLLER_LOCK = threading.Lock()
+_CEC_CONTROLLER_LOCK = threading.RLock()
 _CEC_CONTROLLER_WRITE_LOCK = threading.Lock()
 _CEC_CONTROLLER_STATUS: dict[str, Any] = cec_controller.default_controller_status()
 _CEC_AVAILABILITY_STATUS: dict[str, Any] = cec_controller.default_availability_status()
@@ -432,10 +445,44 @@ def start_cec_monitor() -> None:
     )
 
 
+class _OwnerTrackingLock:
+    """Non-reentrant Lock wrapper that records its current owner thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner: int | None = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = (
+            self._lock.acquire(blocking)
+            if timeout == -1
+            else self._lock.acquire(blocking, timeout)
+        )
+        if acquired:
+            self._owner = threading.get_ident()
+        return acquired
+
+    def release(self) -> None:
+        self._owner = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def owned_by_current_thread(self) -> bool:
+        return self._owner == threading.get_ident() and self._lock.locked()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.release()
+
+
 # ==================# MPV + IPC
 # ==================
 MPV_PROC: subprocess.Popen | None = None
-MPV_LOCK = threading.Lock()
+MPV_LOCK = _OwnerTrackingLock()
 
 # --- playback intent ---------------------------------------------------------
 #
@@ -598,6 +645,40 @@ def _end_playback_load(intent: int) -> None:
             _PLAYBACK_INFLIGHT_LOAD_INTENT = 0
 
 
+def has_uncommitted_playback_load() -> bool:
+    with _INTENT_LOCK:
+        return (
+            _PLAYBACK_LOAD_STARTED_INTENT is not None
+            and _PLAYBACK_LOAD_STARTED_INTENT != _PLAYBACK_PUBLISHED_INTENT
+        )
+
+
+def clear_uncommitted_playback_load(expected_intent: int | None = None) -> None:
+    global _PLAYBACK_LOAD_STARTED_INTENT, _PLAYBACK_INFLIGHT_LOAD_INTENT, _PLAYBACK_PUBLISHED_INTENT
+    with _INTENT_LOCK:
+        if expected_intent is not None and expected_intent != _PLAYBACK_INTENT:
+            return
+        _PLAYBACK_LOAD_STARTED_INTENT = None
+        _PLAYBACK_INFLIGHT_LOAD_INTENT = 0
+        _PLAYBACK_PUBLISHED_INTENT = None
+
+
+def run_if_playback_intent_current(
+    intent: int,
+    effect: Callable[[], None],
+    *,
+    mark_published: bool = False,
+) -> bool:
+    global _PLAYBACK_PUBLISHED_INTENT
+    with _INTENT_LOCK:
+        if intent != _PLAYBACK_INTENT:
+            return False
+        if mark_published:
+            _PLAYBACK_PUBLISHED_INTENT = intent
+        effect()
+        return True
+
+
 def current_playback_intent() -> int:
     with _INTENT_LOCK:
         return _PLAYBACK_INTENT
@@ -656,7 +737,7 @@ SPLASH_PROC: subprocess.Popen | None = None
 SPLASH_LOCK = threading.Lock()
 IDLE_BROWSER_PROC: subprocess.Popen | None = None
 QT_SHELL_PROC: subprocess.Popen | None = None
-QT_SHELL_LOCK = threading.Lock()
+QT_SHELL_LOCK = threading.RLock()
 _AUTO_AUDIO_DEVICE_CACHE: str | None = None
 _MPV_UPNEXT_LOCK = threading.Lock()
 _MPV_UPNEXT_ARMED_ID = ""
@@ -883,7 +964,8 @@ def _qt_runtime_uses_external_mpv() -> bool:
 
 def _qt_shell_running() -> bool:
     global QT_SHELL_PROC
-    return QT_SHELL_PROC is not None and QT_SHELL_PROC.poll() is None
+    with QT_SHELL_LOCK:
+        return QT_SHELL_PROC is not None and QT_SHELL_PROC.poll() is None
 
 
 def _qt_shell_supervisor_enabled() -> bool:
@@ -923,12 +1005,16 @@ def _cleanup_ipc_socket() -> None:
 
 
 def _stop_qt_shell() -> None:
-    global QT_SHELL_PROC
+    global QT_SHELL_PROC, MPV_PROC
 
     def _iter_qt_runtime_pids() -> list[int]:
         out: list[int] = []
         ipc_path = (os.getenv("MPV_IPC_PATH") or IPC_PATH or "").strip()
         ipc_token = f"--input-ipc-server={ipc_path}".lower() if ipc_path else "--input-ipc-server="
+        try:
+            self_pid_ns = os.readlink("/proc/self/ns/pid")
+        except Exception:
+            self_pid_ns = ""
         try:
             for name in os.listdir("/proc"):
                 if not name.isdigit():
@@ -948,6 +1034,13 @@ def _stop_qt_shell() -> None:
                 is_qt_shell = "relaytv_app.qt_shell_app" in text
                 is_mpv_ipc = (" mpv " in f" {text} ") and (ipc_token in text)
                 if is_qt_shell or is_mpv_ipc:
+                    if self_pid_ns:
+                        try:
+                            target_ns = os.readlink(f"/proc/{pid}/ns/pid")
+                        except OSError:
+                            target_ns = ""
+                        if target_ns and target_ns != self_pid_ns:
+                            continue
                     out.append(pid)
         except Exception:
             return []
@@ -983,23 +1076,49 @@ def _stop_qt_shell() -> None:
                     pass
             except Exception:
                 pass
+        mpv_proc = MPV_PROC
+        mpv_pid = getattr(mpv_proc, "pid", None) if mpv_proc is not None else None
         orphan_pids = _iter_qt_runtime_pids()
         if orphan_pids:
             _signal_pids(orphan_pids, signal.SIGTERM)
             deadline = time.monotonic() + 1.2
             while time.monotonic() < deadline:
+                if mpv_proc is not None:
+                    try:
+                        mpv_proc.poll()
+                    except Exception:
+                        pass
                 live = _alive_pids(orphan_pids)
                 if not live:
                     break
                 time.sleep(0.05)
+            if mpv_proc is not None:
+                try:
+                    mpv_proc.poll()
+                except Exception:
+                    pass
             live = _alive_pids(orphan_pids)
             if live:
                 _signal_pids(live, signal.SIGKILL)
+        if mpv_proc is not None:
+            try:
+                mpv_killed = (isinstance(mpv_pid, int) and mpv_pid in orphan_pids) or (
+                    mpv_proc.poll() is not None
+                )
+                if mpv_killed:
+                    try:
+                        mpv_proc.wait(timeout=0.2)
+                    except Exception:
+                        pass
+                    if mpv_proc.poll() is not None and MPV_PROC is mpv_proc:
+                        MPV_PROC = None
+            except Exception:
+                pass
         QT_SHELL_PROC = None
-    _ACTIVE_HTTP_HEADERS.clear()
-    _ACTIVE_YTDL_OVERRIDES.clear()
-    _ACTIVE_LANG_OVERRIDES.clear()
-    _clear_active_audio_volume_state()
+        _ACTIVE_HTTP_HEADERS.clear()
+        _ACTIVE_YTDL_OVERRIDES.clear()
+        _ACTIVE_LANG_OVERRIDES.clear()
+        _clear_active_audio_volume_state()
 
 
 def _start_qt_shell(
@@ -1100,10 +1219,10 @@ def _start_qt_shell(
             f"overlay={overlay_url}",
         )
 
-    _stop_qt_shell()
     with QT_SHELL_LOCK:
+        _stop_qt_shell()
         QT_SHELL_PROC = subprocess.Popen(args, env=refresh_display_credentials(os.environ))
-    _record_startup_audio_volume_state(audio_dev, startup_volume)
+        _record_startup_audio_volume_state(audio_dev, startup_volume)
     return False
 
 
@@ -1383,16 +1502,31 @@ def ensure_qt_shell_idle(*, force: bool = False, allow_notification_fallback: bo
     # tear down an in-flight stream launch before mpv IPC is ready.
     if (not force) and playback_transitioning():
         return
-    # In external-mpv runtime mode, never start an idle Qt shell while media is
-    # actively playing or while a play transition is in progress.
-    if _qt_runtime_uses_external_mpv():
-        if _qt_external_mpv_running():
+
+    already_owns_mpv_lock = bool(
+        getattr(MPV_LOCK, "owned_by_current_thread", lambda: False)()
+    )
+    acquired_mpv_lock = False
+    if not already_owns_mpv_lock:
+        if not MPV_LOCK.acquire(blocking=False):
             return
-    if _qt_shell_running():
-        return
-    if not _qt_shell_display_stable():
-        return
-    _start_qt_shell(None, audio_url=None)
+        acquired_mpv_lock = True
+    try:
+        with QT_SHELL_LOCK:
+            if (not force) and (playback_transitioning() or playback_any_intent_loading()):
+                return
+            # In external-mpv runtime mode, never start an idle Qt shell while media is
+            # actively playing or while a play transition is in progress.
+            if _qt_runtime_uses_external_mpv() and _qt_external_mpv_running():
+                return
+            if _qt_shell_running():
+                return
+            if not _qt_shell_display_stable():
+                return
+            _start_qt_shell(None, audio_url=None)
+    finally:
+        if acquired_mpv_lock:
+            MPV_LOCK.release()
 
 
 def reconcile_idle_surfaces(*, allow_stop_idle_shell: bool = True) -> str:
@@ -2858,9 +2992,23 @@ def _persist_runtime_volume_before_stop() -> None:
     try:
         if volume is None:
             return
-        value = max(0.0, min(200.0, float(volume)))
+        raw_val = float(volume)
+        if not math.isfinite(raw_val):
+            return
+        value = max(0.0, min(200.0, raw_val))
     except Exception:
         return
+    try:
+        current_settings = state.get_settings() if hasattr(state, "get_settings") else {}
+        persisted_raw = (
+            current_settings.get("volume") if isinstance(current_settings, dict) else None
+        )
+        if persisted_raw is not None:
+            persisted_val = max(0.0, min(200.0, float(persisted_raw)))
+            if math.isfinite(persisted_val) and abs(value - persisted_val) < 1e-6:
+                return
+    except Exception:
+        pass
     try:
         state.update_settings({"volume": value})
     except Exception:
@@ -4011,6 +4159,7 @@ def start_mpv(
     http_headers: dict[str, str] | None = None,
     ytdl_format_override: str | None = None,
     ytdl_raw_options_override: str | None = None,
+    video_mode: str | None = None,
 ):
     """Start mpv fullscreen with an IPC socket so we can control it.
 
@@ -4057,7 +4206,12 @@ def start_mpv(
     _cleanup_ipc_socket()
 
     settings = getattr(state, "get_settings", lambda: {})()
-    mode = normalize_video_mode(
+    explicit_mode = (
+        normalize_video_mode(video_mode, strict=False)
+        if video_mode is not None and str(video_mode).strip()
+        else None
+    )
+    mode = explicit_mode or normalize_video_mode(
         settings.get("video_mode")
         or runtime_config.snapshot().raw("RELAYTV_VIDEO_MODE", "auto")
         or "auto",
@@ -4827,6 +4981,7 @@ def _apply_enriched_metadata_to_active_playback(item: dict[str, Any], url: str) 
     from . import playback_service
 
     updated_now: dict[str, Any] | None = None
+    should_persist_session = False
     with state.SESSION_LOCK:
         current_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
         matched_now = bool(
@@ -4883,7 +5038,13 @@ def _apply_enriched_metadata_to_active_playback(item: dict[str, Any], url: str) 
             ):
                 updated_now = candidate_now
                 if now_changed:
-                    playback_service.update_now_playing(updated_now)
+                    try:
+                        playback_service.update_now_playing(updated_now, persist=False)
+                        should_persist_session = True
+                    except TypeError:
+                        playback_service.update_now_playing(updated_now)
+    if should_persist_session:
+        state.persist_session()
 
     history_targets: list[tuple[str, dict[str, Any]]] = []
     item_history_id = str(item.get("history_id") or "").strip()
@@ -5542,13 +5703,25 @@ def _record_upgraded_postlive_spool(token: str, spool_path: str) -> None:
             oldest = next(iter(_POST_LIVE_UPGRADED_SPOOLS))
             _POST_LIVE_UPGRADED_SPOOLS.pop(oldest, None)
     try:
+        from . import playback_service
+
+        should_persist = False
         with state.SESSION_LOCK:
             current = state.NOW_PLAYING
             if (
                 isinstance(current, dict)
                 and _relay_token_from_url(str(current.get("stream") or "")) == tok
+                and current.get("_postlive_spool_path") != spool
             ):
-                current["_postlive_spool_path"] = spool
+                updated = dict(current)
+                updated["_postlive_spool_path"] = spool
+                try:
+                    playback_service.update_now_playing(updated, persist=False)
+                    should_persist = True
+                except TypeError:
+                    playback_service.update_now_playing(updated)
+        if should_persist:
+            state.persist_session()
     except Exception:
         pass
 
@@ -6917,6 +7090,7 @@ def play_item(
     *,
     raise_on_superseded: bool = False,
     playback_intent: int | None = None,
+    video_mode: str | None = None,
 ):
     """Play a queue item dict or a raw shared URL/text."""
     # Claim before any resolving, IPTV lookup, relay preparation, or
@@ -6946,6 +7120,7 @@ def play_item(
                     clear_queue=clear_queue,
                     mode=mode,
                     start_pos=start_pos,
+                    video_mode=video_mode,
                 )
         return _play_item_owned(
             item_or_text,
@@ -6955,6 +7130,7 @@ def play_item(
             clear_queue=clear_queue,
             mode=mode,
             start_pos=start_pos,
+            video_mode=video_mode,
         )
     except _PlaybackSuperseded as exc:
         # A newer Play, or a Stop/Close, took over while this one was still
@@ -7013,17 +7189,15 @@ def _play_item_owned(
     clear_queue: bool,
     mode: str,
     start_pos: float | None = None,
+    video_mode: str | None = None,
 ):
     """play_item's body, guarded by ``intent`` at every irreversible effect."""
 
-    def _require_owned(
-        stage: str,
+    def _cleanup_superseded_streams(
         *,
         relay_stream: str = "",
         plex_stream: str = "",
     ) -> None:
-        if playback_intent_current(intent):
-            return
         if relay_stream:
             # Retired work releases what it prepared: a relay left running
             # would keep a yt-dlp and an ffmpeg alive against a play nobody
@@ -7041,9 +7215,28 @@ def _play_item_owned(
                 plex_service.stop_transcode_stream(plex_stream)
             except Exception:
                 pass
+
+    def _require_owned(
+        stage: str,
+        *,
+        relay_stream: str = "",
+        plex_stream: str = "",
+    ) -> None:
+        if playback_intent_current(intent):
+            return
+        _cleanup_superseded_streams(
+            relay_stream=relay_stream,
+            plex_stream=plex_stream,
+        )
         raise _PlaybackSuperseded(stage)
 
-    def _run_owned(stage: str, effect):
+    def _run_owned(
+        stage: str,
+        effect,
+        *,
+        relay_stream: str = "",
+        plex_stream: str = "",
+    ):
         """Run a short irreversible effect atomically with intent ownership.
 
         A plain check immediately before clearing the queue still leaves a
@@ -7052,13 +7245,17 @@ def _play_item_owned(
         availability waits remain fully concurrent.
         """
         with _INTENT_LOCK:
-            if intent != _PLAYBACK_INTENT:
-                raise _PlaybackSuperseded(stage)
-            return effect()
+            owned = intent == _PLAYBACK_INTENT
+            if owned:
+                return effect()
+        _cleanup_superseded_streams(
+            relay_stream=relay_stream,
+            plex_stream=plex_stream,
+        )
+        raise _PlaybackSuperseded(stage)
 
     _require_owned("pre_history_update")
-    _outgoing_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    update_history_progress(_outgoing_now, force=True)
+    _outgoing_now: dict[str, Any] | None = None
     _mark_playback_transition()
     if isinstance(item_or_text, dict):
         item = dict(item_or_text)
@@ -7070,6 +7267,11 @@ def _play_item_owned(
             _require_owned("item_prepare")
             with resolve_cancel_scope(lambda: not playback_intent_current(intent)):
                 item = make_item(str(item_or_text), lightweight=False)
+
+    prepared_relay = item.pop("_prepared_post_live_relay", None)
+    prepared_relay_stream = ""
+    if isinstance(prepared_relay, dict):
+        prepared_relay_stream = str(prepared_relay.get("stream") or "").strip()
 
     if str(item.get("provider") or "").strip().lower() == "iptv" and item.get("iptv_source_id"):
         from .integrations import iptv_service
@@ -7114,7 +7316,11 @@ def _play_item_owned(
         if str(item.get("provider") or "").strip().lower() == "plex"
         else ""
     )
-    _require_owned("post_item_prepare", plex_stream=prepared_plex_stream)
+    _require_owned(
+        "post_item_prepare",
+        relay_stream=prepared_relay_stream,
+        plex_stream=prepared_plex_stream,
+    )
     raw = validate_user_url(item["url"])
     item["url"] = raw
     provider = str(item.get("provider") or provider_from_url(raw) or "").strip().lower()
@@ -7144,9 +7350,17 @@ def _play_item_owned(
         not ours or active_src != ours
     )
     if cec_auto_on_switch(cec) and should_take_over:
-        _require_owned("pre_cec_takeover", plex_stream=prepared_plex_stream)
+        _require_owned(
+            "pre_cec_takeover",
+            relay_stream=prepared_relay_stream,
+            plex_stream=prepared_plex_stream,
+        )
         tv_on_and_switch()
-        _require_owned("post_cec_takeover", plex_stream=prepared_plex_stream)
+        _require_owned(
+            "post_cec_takeover",
+            relay_stream=prepared_relay_stream,
+            plex_stream=prepared_plex_stream,
+        )
 
     if clear_queue:
 
@@ -7156,7 +7370,12 @@ def _play_item_owned(
             with playback_service.queue_commit():
                 state.QUEUE.clear()
 
-        _run_owned("pre_queue_clear", _clear_queue)
+        _run_owned(
+            "pre_queue_clear",
+            _clear_queue,
+            relay_stream=prepared_relay_stream,
+            plex_stream=prepared_plex_stream,
+        )
         state.persist_queue()
 
     stream, audio = (raw, None)
@@ -7187,10 +7406,6 @@ def _play_item_owned(
     ytdl_format_override = None
     ytdl_raw_options_override = None
     relay_playback = False
-    prepared_relay = item.pop("_prepared_post_live_relay", None)
-    prepared_relay_stream = ""
-    if isinstance(prepared_relay, dict):
-        prepared_relay_stream = str(prepared_relay.get("stream") or "").strip()
     transient_handoff = item.pop("_transient_mpv_ytdl_handoff", None)
     if isinstance(transient_handoff, dict):
         ytdl_format_override = str(transient_handoff.get("format") or "").strip()
@@ -7355,6 +7570,9 @@ def _play_item_owned(
                     relay_stream=stream if relay_playback else "",
                     plex_stream=stream if plex_playback else "",
                 )
+            _outgoing_now = (
+                dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+            )
             note_playback_started(start_pos)
             t_mpv = time.monotonic()
             # Resolver work can outlast the initial transition window. Refresh it
@@ -7369,15 +7587,20 @@ def _play_item_owned(
                 except Exception:
                     pass
             _PENDING_LOAD_PROVIDER = provider
+            video_mode_kwargs = {"video_mode": video_mode} if video_mode else {}
             try:
-                reused_runtime = _load_stream_in_existing_mpv(
-                    stream,
-                    audio_url=audio,
-                    start_pos=player_start_pos,
-                    **http_header_kwargs,
-                    **ytdl_handoff_kwargs,
+                reused_runtime = (
+                    False
+                    if video_mode
+                    else _load_stream_in_existing_mpv(
+                        stream,
+                        audio_url=audio,
+                        start_pos=player_start_pos,
+                        **http_header_kwargs,
+                        **ytdl_handoff_kwargs,
+                    )
                 )
-                if (not reused_runtime) and _qt_shell_backend_enabled():
+                if (not reused_runtime) and (not video_mode) and _qt_shell_backend_enabled():
                     # ARM hosts can expose a brief control-gap at EOF; retry a couple
                     # of times before escalating to full player restart.
                     try:
@@ -7414,6 +7637,7 @@ def _play_item_owned(
                         start_pos=player_start_pos,
                         **http_header_kwargs,
                         **ytdl_handoff_kwargs,
+                        **video_mode_kwargs,
                     )
             finally:
                 _PENDING_LOAD_PROVIDER = None
@@ -7428,6 +7652,7 @@ def _play_item_owned(
             relay_stream=stream if relay_playback else "",
             plex_stream=stream if plex_playback else "",
         )
+        update_history_progress(_outgoing_now, force=True)
 
         if relay_playback:
             # Once the relay's mux finalizes the spool file, swap mpv onto the
@@ -7661,7 +7886,12 @@ def _play_item_owned(
                 exclude_token=_relay_token_from_url(stream) if relay_playback else "",
             )
             _emit_plex_timeline_from_now(_outgoing_now, "stopped")
-        _run_owned("publish", _publish_playback)
+        _run_owned(
+            "publish",
+            _publish_playback,
+            relay_stream=stream if relay_playback else "",
+            plex_stream=stream if plex_playback else "",
+        )
     finally:
         _end_playback_load(intent)
     _emit_plex_timeline_from_now(now, "playing")
@@ -7900,18 +8130,21 @@ def _handle_playback_idle_no_queue() -> None:
             except Exception:
                 pass
             return
-        if _NATURAL_IDLE_ENSURE_TIMER is not None:
-            try:
-                _NATURAL_IDLE_ENSURE_TIMER.cancel()
-            except Exception:
-                pass
+        _cancel_natural_idle_ensure_timer()
         try:
             delay_sec = float(os.getenv("RELAYTV_NATURAL_IDLE_ENSURE_DELAY_SEC", "1.0"))
         except Exception:
             delay_sec = 1.0
         delay_sec = max(0.2, min(5.0, delay_sec))
 
+        timer_ref: list[threading.Timer] = []
+
         def _ensure_idle_after_natural_end() -> None:
+            global _NATURAL_IDLE_ENSURE_TIMER
+            with _NATURAL_IDLE_TIMER_LOCK:
+                if not timer_ref or _NATURAL_IDLE_ENSURE_TIMER is not timer_ref[0]:
+                    return
+                _NATURAL_IDLE_ENSURE_TIMER = None
             try:
                 ensure_qt_shell_idle()
             except Exception:
@@ -7919,9 +8152,12 @@ def _handle_playback_idle_no_queue() -> None:
 
         # Do not tear down the Qt shell on natural EOF. Leaving the idle player
         # surface alive avoids exposing the desktop before the overlay paints.
-        _NATURAL_IDLE_ENSURE_TIMER = threading.Timer(delay_sec, _ensure_idle_after_natural_end)
-        _NATURAL_IDLE_ENSURE_TIMER.daemon = True
-        _NATURAL_IDLE_ENSURE_TIMER.start()
+        with _NATURAL_IDLE_TIMER_LOCK:
+            timer = threading.Timer(delay_sec, _ensure_idle_after_natural_end)
+            timer.daemon = True
+            timer_ref.append(timer)
+            _NATURAL_IDLE_ENSURE_TIMER = timer
+            timer.start()
     else:
         start_splash_screen()
 
@@ -9510,14 +9746,16 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                 )
                 # Stop retires intents before waiting for MPV_LOCK. Never
                 # publish the captured item over that terminal transition.
+                if not playback_intent_current(intent):
+                    return False
+                if paused:
+                    try:
+                        mpv_set("pause", True)
+                    except Exception:
+                        pass
                 with _INTENT_LOCK:
                     if intent != _PLAYBACK_INTENT:
                         return False
-                    if paused:
-                        try:
-                            mpv_set("pause", True)
-                        except Exception:
-                            pass
                     updated["stream"] = stream
                     updated["audio"] = audio
                     updated["mode"] = "supervisor_recover"
@@ -9525,11 +9763,17 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                     if pos is not None:
                         updated["resume_pos"] = float(pos)
                         updated["_playback_started_pos"] = float(pos)
-                    state.set_now_playing(updated)
-                    state.set_session_state("paused" if paused else "playing")
+                    session_kwargs: dict[str, Any] = {
+                        "now_playing": updated,
+                        "session_state": "paused" if paused else "playing",
+                        "persist": False,
+                    }
                     if pos is not None:
-                        state.set_session_position(float(pos))
+                        session_kwargs["session_position"] = float(pos)
+                    state.update_session(**session_kwargs)
                     recovered = True
+        if recovered:
+            state.persist_session()
         if prepared_relay_stream and recovered:
             _arm_post_live_relay_upgrade(prepared_relay_stream)
         logger.warning("qt_shell_supervisor_restarted_active_playback reason=%s", reason)
@@ -9768,6 +10012,7 @@ def stop_background_workers(timeout: float = 2.0) -> None:
     global _QT_SHELL_SUPERVISOR_THREAD_STARTED, _QT_SHELL_SUPERVISOR_THREAD, _QT_SHELL_SUPERVISOR_STOP_EVENT
 
     threads: list[threading.Thread] = []
+    _cancel_natural_idle_ensure_timer()
 
     with _AUTOPLAY_THREAD_LOCK:
         if _AUTOPLAY_STOP_EVENT is not None:
@@ -9813,6 +10058,7 @@ def stop_background_workers(timeout: float = 2.0) -> None:
             continue
         remaining = max(0.0, deadline - time.monotonic())
         thread.join(timeout=remaining)
+    _cancel_natural_idle_ensure_timer()
 
 
 def restart_current(apply_mode: str | None = None) -> dict | None:
@@ -9960,6 +10206,15 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
         # Fence teardown, video-mode mutation, and handoff claim against any
         # concurrent Stop/Close or newer Play that arrived during resolution.
         pos = None
+        was_paused = False
+        saved_pause_reason: str | None = None
+        normalized_apply_mode = (
+            normalize_video_mode(apply_mode, strict=False)
+            if apply_mode is not None and str(apply_mode).strip()
+            else None
+        )
+        from . import playback_service
+
         with MPV_LOCK:
             with _INTENT_LOCK:
                 cur_now = state.NOW_PLAYING
@@ -9974,40 +10229,77 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                     return None
                 _PLAYBACK_INTENT += 1
                 handoff_intent = _PLAYBACK_INTENT
+            runtime_playing = is_playing()
+            runtime_paused = False
+            if runtime_playing:
+                try:
+                    runtime_paused = mpv_get("pause") is True
+                except Exception:
+                    runtime_paused = False
+            was_paused = (cur_sess == "paused") or runtime_paused
+            if was_paused:
+                saved_pause_reason = state.get_pause_reason()
             # capture position if possible (skip live RTSP feeds so restart joins live edge)
             if media_identity.provider_allows_start_pos(
                 provider
             ) and media_identity.provider_allows_start_pos(provider_from_url(inp)):
                 try:
-                    if is_playing():
+                    if runtime_playing:
                         pos = mpv_get("time-pos")
                 except Exception:
                     pos = None
+            _mark_playback_transition(window_sec=15.0)
+            playback_service.suppress_auto_next(15.0, extend_only=True)
             if not plex_restart:
                 stop_mpv(restart_splash=False)
             # Use settings-driven video mode by default; apply_mode can force x11/drm.
-            if apply_mode:
+            if normalized_apply_mode:
                 if not playback_intent_current(handoff_intent):
                     return None
-                runtime_config.set_value("RELAYTV_VIDEO_MODE", apply_mode)
+                runtime_config.set_value("RELAYTV_VIDEO_MODE", normalized_apply_mode)
 
         if not playback_intent_current(handoff_intent):
             return None
+        play_kwargs: dict[str, Any] = {
+            "use_resolver": not iptv_restart,
+            "cec": False,
+            "clear_queue": False,
+            "mode": "resume",
+            "start_pos": (float(pos) if pos is not None else None),
+            "playback_intent": handoff_intent,
+            "raise_on_superseded": True,
+        }
+        if normalized_apply_mode:
+            play_kwargs["video_mode"] = normalized_apply_mode
         try:
-            now = play_item(
-                target,
-                use_resolver=not iptv_restart,
-                cec=False,
-                clear_queue=False,
-                mode="resume",
-                start_pos=(float(pos) if pos is not None else None),
-                playback_intent=handoff_intent,
-                raise_on_superseded=True,
-            )
+            now = play_item(target, **play_kwargs)
         except _PlaybackSuperseded:
             logger.info("restart_current_superseded_on_handoff intent=%d", handoff_intent)
             return None
         relay_handed_off = True
+        if was_paused and handoff_intent is not None:
+            paused_restored = False
+
+            def _restore_restart_pause() -> None:
+                nonlocal paused_restored
+                try:
+                    mpv_set("pause", True)
+                except Exception:
+                    return
+                playback_service._record_paused(
+                    True,
+                    reason=saved_pause_reason,
+                    persist=False,
+                )
+                paused_restored = True
+
+            apply_playback_intent(handoff_intent, _restore_restart_pause)
+            if paused_restored:
+                state.persist_session()
+                _emit_plex_timeline_from_now(
+                    now if isinstance(now, dict) else state.NOW_PLAYING,
+                    "paused",
+                )
         return now
     except Exception as e:
         logger.warning("restart_current_failed error=%s", e)

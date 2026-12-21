@@ -640,10 +640,7 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
                         )
                         bindings.on_standby_event()
 
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                _terminate_cec_proc(proc)
         except FileNotFoundError:
             logger.info("cec_controller_unavailable cec-client_not_installed")
             update_controller_status(
@@ -673,21 +670,71 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
     logger.info("cec_controller_stopped")
 
 
-def stop_cec_monitor(bindings: CecRuntimeBindings) -> None:
-    bindings.monitor_stop.set()
-    with bindings.controller_lock:
-        proc = bindings.get_proc()
-    if proc is not None:
+def _terminate_cec_proc(
+    proc: Any,
+    *,
+    term_timeout: float = 1.5,
+    kill_timeout: float = 1.0,
+) -> None:
+    if proc is None:
+        return
+    poll_fn = getattr(proc, "poll", None)
+    wait_fn = getattr(proc, "wait", None)
+    kill_fn = getattr(proc, "kill", None)
+    try:
+        if callable(poll_fn) and poll_fn() is not None:
+            return
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    timed_out = False
+    if callable(wait_fn):
         try:
-            proc.terminate()
+            wait_fn(timeout=term_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
         except Exception:
             pass
-    thread = bindings.get_monitor_thread()
+    still_alive = timed_out
+    if not still_alive and callable(poll_fn) and callable(wait_fn):
+        try:
+            still_alive = poll_fn() is None
+        except Exception:
+            still_alive = False
+    if still_alive and callable(kill_fn):
+        try:
+            kill_fn()
+        except Exception:
+            pass
+        if callable(wait_fn):
+            try:
+                wait_fn(timeout=kill_timeout)
+            except Exception:
+                pass
+
+
+def stop_cec_monitor(bindings: CecRuntimeBindings) -> None:
+    with bindings.controller_lock:
+        bindings.monitor_stop.set()
+        proc = bindings.get_proc()
+        thread = bindings.get_monitor_thread()
+    if proc is not None:
+        _terminate_cec_proc(proc)
+        with bindings.controller_lock:
+            poll_fn = getattr(proc, "poll", None)
+            exited = callable(poll_fn) and poll_fn() is not None
+            if bindings.get_proc() is proc and exited:
+                bindings.set_proc(None)
+                bindings.controller_status.update({"running": False, "pid": None})
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=2.0)
-    cur_thread = bindings.get_monitor_thread()
-    if cur_thread is not None and not cur_thread.is_alive():
-        bindings.set_monitor_thread(None)
+    with bindings.controller_lock:
+        cur_thread = bindings.get_monitor_thread()
+        if cur_thread is not None and not cur_thread.is_alive():
+            bindings.set_monitor_thread(None)
 
 
 def start_cec_monitor(
@@ -697,9 +744,10 @@ def start_cec_monitor(
     available_fn: Callable[[], bool] | None = None,
 ) -> None:
     """Start background CEC monitor thread if enabled and available."""
-    thread = bindings.get_monitor_thread()
-    if thread and thread.is_alive():
-        return
+    with bindings.controller_lock:
+        thread = bindings.get_monitor_thread()
+        if thread and thread.is_alive():
+            return
     if not cec_monitor_enabled(bindings):
         return
     is_avail = (
@@ -711,8 +759,14 @@ def start_cec_monitor(
         logger.info("cec_monitor_enabled_but_client_unavailable")
         return
 
-    bindings.monitor_stop.clear()
-    target = loop_target if callable(loop_target) else (lambda: monitor_loop(bindings))
-    t = threading.Thread(target=target, name="cec-monitor", daemon=True)
-    bindings.set_monitor_thread(t)
-    t.start()
+    with bindings.controller_lock:
+        thread = bindings.get_monitor_thread()
+        if thread and thread.is_alive():
+            return
+        if not cec_monitor_enabled(bindings):
+            return
+        bindings.monitor_stop.clear()
+        target = loop_target if callable(loop_target) else (lambda: monitor_loop(bindings))
+        t = threading.Thread(target=target, name="cec-monitor", daemon=True)
+        bindings.set_monitor_thread(t)
+        t.start()
