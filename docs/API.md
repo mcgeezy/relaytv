@@ -863,7 +863,13 @@ native Qt control surface.
       across all sources, or a comma-separated priority list of up to 8
       language tags such as `en,es`; drives direct `mpv` `--slang` / `--sid=no`
       and is inherited by Unified Browse, Jellyfin/Emby, and Plex unless
-      overridden; `RELAYTV_SUB_LANG`)
+      overridden; `RELAYTV_SUB_LANG`).
+      **Behavior change in v0.14.0:** `no` is the ISO-639-1 tag for Norwegian
+      and selects Norwegian subtitles; up to v0.13 it turned subtitles off. Use
+      `off` to disable subtitles. Stored `no` values are not migrated, because
+      they may mean either; RelayTV logs a startup warning while `sub_lang` or
+      `jellyfin_sub_lang` is exactly `no`. Use `nor` to keep Norwegian without
+      the warning
     - `cec_enabled`
     - `tv_takeover_enabled`
     - `tv_pause_on_input_change`
@@ -888,7 +894,7 @@ native Qt control surface.
       comma-separated language priority list; leave empty to inherit `audio_lang`)
     - `jellyfin_sub_lang` (optional Jellyfin/Emby subtitle override; accepts
       `off` or a comma-separated language priority list; leave empty to inherit
-      `sub_lang`)
+      `sub_lang`; `no` means Norwegian, not off, as described for `sub_lang`)
     - `jellyfin_playback_mode`
     - `jellyfin_cast_watch_attribution` (`initiating_user | off`; defaults to
       `initiating_user`; controls whether shared API-key casts mirror watch

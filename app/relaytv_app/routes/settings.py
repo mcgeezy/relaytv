@@ -364,6 +364,49 @@ def clear_youtube_cookies():
     }
 
 
+def _apply_live_subtitle_language(
+    existing: dict | None,
+    updated: dict,
+    now: dict | None,
+    *,
+    keep_explicit_track: bool,
+) -> None:
+    """Apply a changed subtitle preference to the item that is playing now.
+
+    ``keep_explicit_track`` leaves a Jellyfin subtitle stream chosen for this play
+    alone; the source-specific override replaces it instead.
+    """
+    now = now if isinstance(now, dict) else {}
+    provider = str(now.get("provider") or "").strip().lower()
+    effective, restored = player.apply_live_subtitle_preference(
+        {**(existing or {}), **updated},
+        provider=provider,
+        previous_settings=existing,
+    )
+    if provider not in {"jellyfin", "emby"}:
+        return
+    stream_index = str(now.get("jellyfin_subtitle_stream_index") or "").strip()
+    track: dict[str, object] | None = None
+    if stream_index and (keep_explicit_track or not effective):
+        # Leaving "off" hands selection back to mpv, so put the chosen stream back.
+        # Conversions renumber streams, and "-1" may only record the old "off".
+        converted = str(now.get("jellyfin_stream_mode") or "").lower() in {"transcode", "remux"}
+        if restored and stream_index.isdecimal() and not converted:
+            track = {"preferred_stream_index": int(stream_index)}
+    elif effective == "off":
+        track = {"language": "", "off": True}
+    elif effective:
+        track = {"language": effective, "off": False}
+    if track is None:
+        return
+    try:
+        from ..integrations import jellyfin_service
+
+        jellyfin_service.try_set_mpv_subtitle_track(**track)
+    except Exception:
+        pass
+
+
 def _should_restart_active_playback(
     requested_keys: set[str],
     *,
@@ -739,10 +782,6 @@ def _update_settings_locked(req: SettingsReq):
             is_jf_now
             and str((cur_now or {}).get("jellyfin_audio_stream_index") or "").strip() != ""
         )
-        has_explicit_jf_sub = bool(
-            is_jf_now
-            and str((cur_now or {}).get("jellyfin_subtitle_stream_index") or "").strip() != ""
-        )
         try:
             if "audio_lang" in requested_keys and updated.get("audio_lang") is not None:
                 cur_audio = normalize_media_lang_list(updated.get("audio_lang"), allow_off=False)
@@ -763,31 +802,10 @@ def _update_settings_locked(req: SettingsReq):
             live_apply_failed.append("audio_lang")
         try:
             if "sub_lang" in requested_keys and updated.get("sub_lang") is not None:
-                cur_sub = normalize_media_lang_list(updated.get("sub_lang"), allow_off=True)
                 if not (is_jf_now and effective_jf_sub_override):
-                    sub_off = cur_sub == "off"
-                    if sub_off:
-                        player.mpv_set("sub-auto", "no")
-                        player.mpv_set("slang", "")
-                        player.mpv_set("sid", "no")
-                    elif not cur_sub:
-                        player.mpv_set("slang", "")
-                    else:
-                        formatted_sub = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                            cur_sub
-                        )
-                        player.mpv_set("sub-auto", "fuzzy")
-                        player.mpv_set("slang", formatted_sub)
-                    if is_jf_now and (sub_off or cur_sub) and not has_explicit_jf_sub:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_subtitle_track(
-                                language="" if sub_off else cur_sub,
-                                off=sub_off,
-                            )
-                        except Exception:
-                            pass
+                    _apply_live_subtitle_language(
+                        existing, updated, cur_now, keep_explicit_track=True
+                    )
                 live_applied.append("sub_lang")
         except Exception:
             live_apply_failed.append("sub_lang")
@@ -825,38 +843,10 @@ def _update_settings_locked(req: SettingsReq):
                 "jellyfin_sub_lang" in requested_keys
                 and updated.get("jellyfin_sub_lang") is not None
             ):
-                cur_sub = normalize_media_lang_list(
-                    updated.get("jellyfin_sub_lang"), allow_off=True
-                )
                 if is_jf_now:
-                    effective_sub = cur_sub or normalize_media_lang_list(
-                        updated.get("sub_lang")
-                        if "sub_lang" in updated
-                        else (existing or {}).get("sub_lang"),
-                        allow_off=True,
+                    _apply_live_subtitle_language(
+                        existing, updated, cur_now, keep_explicit_track=False
                     )
-                    sub_off = effective_sub == "off"
-                    if sub_off:
-                        player.mpv_set("sub-auto", "no")
-                        player.mpv_set("slang", "")
-                        player.mpv_set("sid", "no")
-                    elif effective_sub:
-                        formatted_sub = getattr(player, "_format_mpv_lang_list", lambda x: x)(
-                            effective_sub
-                        )
-                        if formatted_sub:
-                            player.mpv_set("sub-auto", "fuzzy")
-                            player.mpv_set("slang", formatted_sub)
-                    if sub_off or effective_sub:
-                        try:
-                            from ..integrations import jellyfin_service
-
-                            jellyfin_service.try_set_mpv_subtitle_track(
-                                language="" if sub_off else effective_sub,
-                                off=sub_off,
-                            )
-                        except Exception:
-                            pass
                 live_applied.append("jellyfin_sub_lang")
         except Exception:
             live_apply_failed.append("jellyfin_sub_lang")

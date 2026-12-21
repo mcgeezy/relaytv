@@ -24,7 +24,7 @@ from .player import (
 )
 from .x11_overlay import start_overlay as start_x11_overlay, stop_overlay as stop_x11_overlay
 from . import api_auth
-from .config import runtime_config
+from .config import runtime_config, warn_subtitle_no_means_norwegian
 from .routes import router, start_realtime_runtime, stop_realtime_runtime
 from .settings_registry import sync_runtime_config_from_settings
 from .state import get_settings, load_state_from_disk
@@ -92,6 +92,7 @@ def create_app(*, testing: bool = False) -> FastAPI:
         # persisted settings sync overwrite its subset in the snapshot.
         runtime_config.refresh_from_env()
         _sync_jellyfin_env_from_settings()
+        warn_subtitle_no_means_norwegian(get_settings() if callable(get_settings) else {})
         upload_store.cleanup_uploads(get_settings() if callable(get_settings) else {})
         # Spool files from a previous process are unreachable (sessions and
         # the completed-spool registry are process-local) — reclaim the disk.

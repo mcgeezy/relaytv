@@ -34,6 +34,13 @@ combine watch progress across servers.
   or `en,es`, and `off` for subtitles) and match tracks in declared priority
   order across ISO-639-1/2 aliases (including primary Jellyfin/Emby and custom
   Unified Browse Jellyfin/Emby servers).
+- **Behavior change in v0.14.0:** a subtitle preference of `no` selects
+  Norwegian subtitles. Up to v0.13 it turned subtitles off. If you set
+  `jellyfin_sub_lang` or `sub_lang` (or `RELAYTV_JELLYFIN_SUB_LANG` /
+  `RELAYTV_SUB_LANG`) to `no` to disable subtitles, change it to `off`. RelayTV
+  does not migrate stored values, since `no` may mean either; it logs
+  `subtitle_language_no_means_norwegian` at startup while either preference is
+  exactly `no`. Use `nor` to keep Norwegian without the warning.
 
 The modern browse shell is the sole supported presentation. The former
 `jfui=modern|classic` comparison switch and its local-storage preference were
