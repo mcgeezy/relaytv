@@ -531,3 +531,45 @@ def test_partial_reply_on_new_playlist_item_drops_previous_output_state(
     assert snapshot["mpv_runtime_sample_detail"] == "subprocess_runtime_ipc_partial"
     assert snapshot["mpv_runtime_current_vo"] == ""
     assert snapshot["mpv_runtime_hwdec_current"] == ""
+
+
+@pytest.mark.parametrize("phase", ["unresponsive", "hung"])
+def test_api_leaves_stalled_socket_to_qt_watchdog(
+    fake_mpv: _FakeMpvHarness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+) -> None:
+    engine = fake_mpv.engine()
+    _start(fake_mpv, engine)
+    engine.runtime_snapshot(max_age_sec=0)
+    fake_mpv.set_mode("hang")
+    snap = engine.runtime_snapshot(max_age_sec=0)
+    assert snap["mpv_runtime_sample_detail"] == "subprocess_runtime_ipc_unresponsive"
+    # Even if the old socket is still reachable, only the Qt probe may use it.
+    runtime = tmp_path / "qt.json"
+    snap.update(ts=time.time(), alive=True, mpv_runtime_sample_detail=f"subprocess_runtime_ipc_{phase}")
+    runtime.write_text(json.dumps(snap))
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_STATUS_FILE", str(runtime))
+    monkeypatch.setattr(player, "IPC_PATH", str(fake_mpv.sock))
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", {"url": _PLAYING_PROPS["path"]})
+    monkeypatch.setattr(player.state, "SESSION_STATE", "playing")
+    before = fake_mpv.accepts()
+    assert player._is_playing()
+    assert not player._playback_runtime_idle_or_ended()
+    assert player._audio_output_ready()
+    assert player.mpv_get("current-ao") in (None, "")
+    assert player.mpv_get("audio-params") is None
+    assert player.mpv_get_many(["path"])["path"] == _PLAYING_PROPS["path"]
+    assert player.mpv_get_many(["core-idle", "path"], fresh=True) == {}
+    assert not player._qt_shell_runtime_requires_live_mpv_ipc(["core-idle"])
+    assert fake_mpv.accepts() == before
+
+    # An expired publication cannot keep suppressing IPC after recovery.
+    fake_mpv.set_mode("normal")
+    snap["ts"] = time.time() - 4
+    runtime.write_text(json.dumps(snap))
+    assert player.mpv_get_many(["core-idle"], fresh=True) == {"core-idle": False}
+    assert fake_mpv.accepts() > before

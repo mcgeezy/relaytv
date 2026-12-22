@@ -2370,11 +2370,20 @@ def _qt_shell_runtime_preferred() -> bool:
     return _qt_snapshot_fresh(data, age, 3.0)
 
 
+# During a confirmed IPC outage Qt owns the only health probe. A second
+# connection can strand another mpv client thread until the child is reaped.
+_QT_IPC_RECOVERY = {"subprocess_runtime_ipc_unresponsive", "subprocess_runtime_ipc_hung"}
+
+
+def _qt_ipc_recovering(snap: dict | None) -> bool:
+    return snap is not None and snap.get("mpv_runtime_sample_detail") in _QT_IPC_RECOVERY
+
+
 def _qt_requires_live_ipc(snap: dict | None, props: list[str] | None) -> bool:
     if not snap:
         return False
     detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
-    if not detail.startswith("subprocess_runtime"):
+    if detail in _QT_IPC_RECOVERY or not detail.startswith("subprocess_runtime"):
         return False
     if not props:
         return snap.get("mpv_runtime_initialized") is True
@@ -3619,6 +3628,9 @@ def _audio_output_ready() -> bool:
         if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
             return True
         sample_detail = str(native_state.get("sample_detail") or "").strip().lower()
+        if sample_detail in _QT_IPC_RECOVERY:
+            # Avoid switching audio devices while the watchdog owns recovery.
+            return True
         if sample_detail == "property_read_degraded" and native_state.get("playback_active"):
             return True
         if not (sample_detail.startswith("subprocess_runtime") and not ao and aid is None):
@@ -4602,6 +4614,8 @@ def _project_plex_conversion_properties(values: dict[str, Any]) -> dict[str, Any
 def mpv_get(prop: str):
     key = str(prop or "").strip()
     snap, live_ipc = _qt_mpv_sample([key])
+    if _qt_ipc_recovering(snap):
+        return _project_plex_conversion_property(key, _qt_mpv_property(snap, key))
     return mpv_ipc.get_property(
         prop,
         prefer_host=snap is not None,
@@ -4632,6 +4646,12 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
             return _MPV_PROP_CACHE.get("path")
 
     snap, live_ipc = _qt_mpv_sample(normalized)
+    if _qt_ipc_recovering(snap):
+        if fresh:
+            return {}
+        return _project_plex_conversion_properties(
+            {name: _qt_mpv_property(snap, name) for name in normalized}
+        )
     return mpv_ipc.get_properties_many(
         normalized,
         fresh=fresh,
