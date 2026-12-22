@@ -26,6 +26,9 @@ from relaytv_app.routes import realtime as realtime_routes
 
 @pytest.fixture
 def realtime_client(monkeypatch):
+    # Transport tests publish a specific sequence. The live sampler can inject
+    # an extra playback event mid-sequence and has its own tests below.
+    monkeypatch.setattr(routes, "_ui_snapshot_sampler", lambda stop: stop.wait())
     monkeypatch.setattr(upload_store, "cleanup_uploads", lambda _settings: None)
     with TestClient(create_app(testing=True)) as client:
         yield client
