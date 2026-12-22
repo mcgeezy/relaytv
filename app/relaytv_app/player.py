@@ -5378,7 +5378,11 @@ def _prime_mpv_up_next_from_queue(*, force: bool = False) -> bool:
     with state.QUEUE_LOCK:
         head = state.QUEUE[0] if state.QUEUE else None
 
-    if head is None:
+    # An appended file starts inside mpv before our EOF handler can
+    # restore an interrupted item. Disarm only the native playlist here.
+    from . import playback_service
+
+    if head is None or playback_service.temporary_restore_pending():
         with _MPV_UPNEXT_LOCK:
             had_armed = bool(_MPV_UPNEXT_ARMED_ID)
         if had_armed:

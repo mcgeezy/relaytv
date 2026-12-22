@@ -511,3 +511,26 @@ def test_natural_end_restores_interrupted_media_instead_of_advancing(rt, monkeyp
     assert not playback_service._TEMP_PLAYBACK_STACK
     assert player.MPV_LOCK.acquire(timeout=1)
     player.MPV_LOCK.release()
+
+
+def test_temporary_restore_prevents_native_mpv_queue_handoff(rt, monkeypatch, tmp_path):
+    """mpv can begin its next file before RelayTV gets to handle EOF."""
+    client = TestClient(create_app(testing=True))
+    _start_playing_a(client, rt)
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "IPC_PATH", str(tmp_path))
+    monkeypatch.setattr(player, "_MPV_PROCESS_START_OPTION_ACTIVE", False)
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", "")
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_URL", "")
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_AT", 0)
+    monkeypatch.setattr(player, "_mpv_up_next_eligible_item", lambda item: True)
+    commands = []
+    monkeypatch.setattr(player, "mpv_command", lambda cmd: commands.append(cmd) or {"error": "success"})
+    assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 25}).is_success
+    _queue(B_URL)
+    assert not player.prime_mpv_up_next_from_queue(force=True)
+    assert not any(cmd[0] == "loadfile" for cmd in commands)
+    assert client.post("/play_temporary/cancel").json()["ok"]
+    assert _queue_urls() == [B_URL]
+    assert player.prime_mpv_up_next_from_queue(force=True)
+    assert ["loadfile", B_URL, "append-play"] in commands

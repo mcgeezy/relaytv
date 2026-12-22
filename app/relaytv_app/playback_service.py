@@ -1790,6 +1790,12 @@ def _frame_has_restore_target(frame: dict) -> bool:
     )
 
 
+def temporary_restore_pending() -> bool:
+    """A temporary clip with a predecessor owns the next media transition."""
+    with _TEMP_PLAYBACK_LOCK:
+        return bool(_TEMP_PLAYBACK_STACK and _frame_has_restore_target(_TEMP_PLAYBACK_STACK[-1]))
+
+
 def complete_temporary_playback(frame_id: str, reason: str) -> bool:
     with _TEMP_PLAYBACK_LOCK:
         if not _TEMP_PLAYBACK_STACK:
