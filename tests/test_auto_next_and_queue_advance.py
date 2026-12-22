@@ -130,24 +130,11 @@ def test_natural_queue_end_keeps_qt_shell_alive_before_idle_overlay(
     assert player._NATURAL_IDLE_RESET_UNTIL == 1002.0
 
 
-def test_natural_queue_end_keeps_qt_shell_for_idle_notifications_without_x11(
+def test_natural_queue_end_releases_desktop_for_idle_notifications_without_x11(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stop_calls: list[bool] = []
     ensure_calls: list[bool] = []
-
-    class ImmediateTimer:
-        daemon = False
-
-        def __init__(self, delay, callback):
-            self.delay = delay
-            self.callback = callback
-
-        def cancel(self):
-            pass
-
-        def start(self):
-            self.callback()
 
     monkeypatch.setenv("RELAYTV_NATURAL_IDLE_SETTLE_SEC", "2")
     monkeypatch.setattr(player.time, "time", lambda: 1500.0)
@@ -168,12 +155,14 @@ def test_natural_queue_end_keeps_qt_shell_for_idle_notifications_without_x11(
     monkeypatch.setattr(
         player, "ensure_qt_shell_idle", lambda force=False: ensure_calls.append(bool(force))
     )
-    monkeypatch.setattr(player.threading, "Timer", ImmediateTimer)
+    monkeypatch.setattr(player, "_is_playing", lambda: False)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "playback_any_intent_loading", lambda: False)
 
     player._handle_playback_idle_no_queue()
 
-    assert stop_calls == []
-    assert ensure_calls == [False]
+    assert stop_calls == [False]
+    assert ensure_calls == []
     assert player._NATURAL_IDLE_RESET_UNTIL == 1502.0
 
 

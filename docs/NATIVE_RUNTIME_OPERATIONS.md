@@ -91,16 +91,17 @@ Expected:
 - weather location/units config is populated when weather is intended to display
 - `/idle/weather` returns current conditions plus daily forecast data
 
-When validating on the actual display after startup, close, or natural end-of-playback, confirm the idle surface is visible again rather than dropping back to the desktop.
+After startup, close, or natural end of playback, check that the display matches the idle settings.
 
 Settings apply checks:
 
 - when `idle_dashboard_enabled` is changed from disabled to enabled while
   playback is idle, clicking Apply should bring the idle dashboard up
   immediately
-- when the dashboard is disabled but `idle_notifications_enabled` remains
-  enabled, the app should leave the desktop visible while still allowing toast
-  delivery
+- with the dashboard off and `idle_notifications_enabled` on, send a toast
+  while typing in another app. The app should retain focus and receive clicks
+  and scroll events even under the toast. Check that the cursor stays visible
+  and the desktop remains usable after the toast disappears
 - when both dashboard and idle notifications are disabled, RelayTV should stop
   idle visual surfaces and return to the desktop/session background
 - when `locale` (`RELAYTV_LOCALE`) or `clock_format` (`RELAYTV_CLOCK_FORMAT`:
@@ -262,6 +263,16 @@ ps -eo pid,args | rg 'relaytv_app\.overlay_app|relaytv_app\.qt_shell_app'
 The X11 overlay should only run for desktop-visible notifications when the idle
 dashboard is disabled. During native Qt idle or playback, notifications are
 delivered through the Qt shell surface instead.
+
+Desktop notifications require an X11 display (Xwayland works) and a composited
+desktop. Leave `RELAYTV_OVERLAY_CLICKTHROUGH` at its default of `1`. If the
+overlay cannot start, RelayTV leaves the desktop accessible. The next
+notification requests another launch. On a Wayland-only host without
+Xwayland, desktop toasts are unavailable.
+
+To check input handling on an isolated X server, install the project's
+`dev` and `qt` extras, Tk for Python, Xvfb, xauth, xwininfo and libXtst.
+Run `PYTHONPATH=app pytest -q tests/test_desktop_overlay.py` as a desktop user.
 
 If the app is idle and the TV is black after boot, check the embedded Qt overlay
 health:

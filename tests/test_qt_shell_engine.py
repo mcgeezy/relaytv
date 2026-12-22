@@ -1869,8 +1869,9 @@ def test_toplevel_overlay_is_input_transparent_on_x11(wayland: bool) -> None:
     assert flags & 1
 
 
+@pytest.mark.parametrize("shape_fails", [False, True])
 def test_gtk_overlay_click_through_uses_an_empty_cairo_region(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shape_fails: bool
 ) -> None:
     gtk = MagicMock()
     repository = MagicMock()
@@ -1885,11 +1886,18 @@ def test_gtk_overlay_click_through_uses_an_empty_cairo_region(
     monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
     monkeypatch.setenv("DISPLAY", ":0")
 
-    assert overlay_app._run_gtk_overlay("http://x", click_through=True) == 0
     win = gtk.Window.return_value
-    for call in win.connect.call_args_list:
-        if call.args[0] == "realize":
-            call.args[1]()
+    fallback = MagicMock(return_value=0)
+    monkeypatch.setattr(overlay_app, "_run_qt_overlay", fallback)
+    if shape_fails:
+        win.get_window.return_value.input_shape_combine_region.side_effect = TypeError
+    assert overlay_app._run_gtk_overlay("http://x", click_through=True) == 0
+    if shape_fails:
+        win.show_all.assert_not_called()
+        fallback.assert_called_once_with("http://x", click_through=True)
+    else:
+        win.show_all.assert_called_once()
+        fallback.assert_not_called()
 
     win.get_window.return_value.input_shape_combine_region.assert_called_once_with(
         empty_region, 0, 0
@@ -1904,6 +1912,7 @@ def test_qt_overlay_window_flags_follow_click_through(
     qt = qt_core.Qt
     qt.FramelessWindowHint, qt.WindowStaysOnTopHint, qt.Tool = 1, 2, 4
     qt.X11BypassWindowManagerHint, qt.WindowTransparentForInput = 8, 16
+    qt.WindowDoesNotAcceptFocus = 32
     qt_widgets = MagicMock()
     qt_widgets.QApplication.return_value.exec.return_value = 0
     for name, module in {
@@ -1921,3 +1930,9 @@ def test_qt_overlay_window_flags_follow_click_through(
 
     flags = qt_widgets.QMainWindow.return_value.setWindowFlags.call_args.args[0]
     assert bool(flags & 16) is click_through
+    assert bool(flags & 32) is click_through
+    if click_through:
+        qt_widgets.QApplication.return_value.setOverrideCursor.assert_not_called()
+        qt_widgets.QMainWindow.return_value.setCursor.assert_not_called()
+    else:
+        qt_widgets.QApplication.return_value.setOverrideCursor.assert_called_once()

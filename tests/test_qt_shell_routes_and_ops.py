@@ -133,9 +133,20 @@ def test_push_toast_never_forwards_ssrf_url(monkeypatch, native):
     assert sent[0]["image_url"] is None
 
 
-def test_idle_settings_sync_stops_qt_idle_and_starts_x11_overlay(monkeypatch):
+@pytest.mark.parametrize("x11_available", [True, False])
+def test_idle_settings_sync_releases_desktop_even_if_overlay_unavailable(
+    monkeypatch, tmp_path, x11_available
+):
     stops: list[dict] = []
     starts: list[bool] = []
+
+    def failed_launch(*args, **kwargs):
+        starts.append(True)
+        raise OSError("overlay unavailable")
+
+    monkeypatch.setenv("RELAYTV_OVERLAY_LOG", str(tmp_path / "overlay.log"))
+    monkeypatch.setattr(routes.x11_overlay, "_OVERLAY_PROC", None)
+    monkeypatch.setattr(subprocess, "Popen", failed_launch)
     monkeypatch.setattr(routes.player, "is_playing", lambda: False)
     monkeypatch.setattr(routes, "_idle_dashboard_enabled_for_player", lambda: False)
     monkeypatch.setattr(routes, "_idle_notifications_enabled_for_player", lambda: True)
@@ -143,16 +154,17 @@ def test_idle_settings_sync_stops_qt_idle_and_starts_x11_overlay(monkeypatch):
     monkeypatch.setattr(routes.player, "_qt_shell_running", lambda: bool(not stops), raising=False)
     monkeypatch.setattr(routes.player, "_qt_shell_backend_enabled", lambda: True, raising=False)
     monkeypatch.setattr(routes.x11_overlay, "overlay_enabled", lambda: True)
-    monkeypatch.setattr(routes.x11_overlay, "x11_session", lambda: True)
-    monkeypatch.setattr(routes.x11_overlay, "overlay_running", lambda: bool(starts))
+    monkeypatch.setattr(routes.x11_overlay, "x11_session", lambda: x11_available)
+    monkeypatch.setattr(
+        routes.player, "ensure_qt_shell_idle", lambda **kw: pytest.fail("fullscreen fallback")
+    )
     monkeypatch.setattr(routes.x11_overlay, "stop_overlay", lambda: None)
-    monkeypatch.setattr(routes.x11_overlay, "start_overlay", lambda: starts.append(True))
     monkeypatch.setattr(
         routes.playback_service, "stop_all", lambda **kw: stops.append(dict(kw))
     )
     routes._sync_idle_visual_surfaces_after_settings()
     assert stops == [{"restart_splash": False}]
-    assert starts == [True]
+    assert starts == ([True] if x11_available else [])
 
 
 def test_scripts_pass_bash_syntax_check():

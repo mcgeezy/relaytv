@@ -133,14 +133,10 @@ def _x11_idle_notifications_available() -> bool:
         return False
 
 
-def _idle_qt_shell_enabled(*, allow_notification_fallback: bool = False) -> bool:
-    if _idle_dashboard_enabled():
-        return True
-    if not _idle_notifications_enabled():
-        return False
-    if allow_notification_fallback:
-        return True
-    return not _x11_idle_notifications_available()
+def _idle_qt_shell_enabled() -> bool:
+    # The playback shell owns a fullscreen, focusable window. A missing or
+    # failed desktop overlay must never cause it to take over the desktop.
+    return _idle_dashboard_enabled()
 
 
 def _idle_visual_surface_enabled() -> bool:
@@ -1488,11 +1484,11 @@ def _start_qt_external_mpv(
     return subprocess.Popen(args, env=launch_env)
 
 
-def ensure_qt_shell_idle(*, force: bool = False, allow_notification_fallback: bool = False) -> None:
+def ensure_qt_shell_idle(*, force: bool = False) -> None:
     """Ensure Qt shell is running in idle-overlay mode for qt backend."""
     if not _qt_shell_backend_enabled():
         return
-    if not _idle_qt_shell_enabled(allow_notification_fallback=allow_notification_fallback):
+    if not _idle_qt_shell_enabled():
         return
     qpa_platform = (os.getenv("QT_QPA_PLATFORM") or "").strip().lower()
     headless_qpa = qpa_platform in ("offscreen", "vnc", "minimal")
@@ -1552,32 +1548,6 @@ def reconcile_idle_surfaces(*, allow_stop_idle_shell: bool = True) -> str:
             start_splash_screen()
         return "idle_dashboard"
 
-    if _idle_notifications_enabled():
-        if _x11_idle_notifications_available():
-            if (
-                allow_stop_idle_shell
-                and _qt_shell_running()
-                and not (_is_playing() or playback_transitioning() or playback_any_intent_loading())
-            ):
-                _stop_qt_shell()
-            try:
-                x11_overlay.start_overlay()
-            except Exception:
-                pass
-            try:
-                overlay_up = bool(x11_overlay.overlay_running())
-            except Exception:
-                overlay_up = False
-            if not overlay_up and _qt_shell_backend_enabled():
-                ensure_qt_shell_idle(force=True, allow_notification_fallback=True)
-        elif _qt_shell_backend_enabled():
-            ensure_qt_shell_idle(force=True, allow_notification_fallback=True)
-        return "idle_notifications"
-
-    try:
-        x11_overlay.stop_overlay()
-    except Exception:
-        pass
     if (
         allow_stop_idle_shell
         and _qt_shell_running()
@@ -1585,6 +1555,11 @@ def reconcile_idle_surfaces(*, allow_stop_idle_shell: bool = True) -> str:
     ):
         _stop_qt_shell()
     stop_splash_screen()
+    if _x11_idle_notifications_available():
+        x11_overlay.start_overlay()
+        return "idle_notifications"
+
+    x11_overlay.stop_overlay()
     return "desktop"
 
 
