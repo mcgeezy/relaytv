@@ -4622,6 +4622,7 @@ def mpv_get(prop: str):
         return _project_plex_conversion_property(key, _qt_mpv_property(snap, key))
     return mpv_ipc.get_property(
         prop,
+        ipc_path=IPC_PATH,
         prefer_host=snap is not None,
         live_ipc_required=live_ipc,
         cache_ttl_sec=_mpv_poll_cache_ttl_sec,
