@@ -335,14 +335,8 @@ def test_untagged_third_party_video_or_jellyfin_substring_urls_do_not_trigger_je
     configured_server_url: str,
     untagged_url: str,
 ) -> None:
-    monkeypatch.setattr(
-        jellyfin_receiver,
-        "status",
-        lambda: {
-            "enabled": bool(configured_server_url),
-            "server_url": configured_server_url,
-        },
-    )
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", bool(configured_server_url))
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", configured_server_url)
     metadata_calls: list[str] = []
     monkeypatch.setattr(
         jellyfin_receiver,
@@ -363,11 +357,8 @@ def test_untagged_third_party_video_or_jellyfin_substring_urls_do_not_trigger_je
 def test_configured_primary_server_and_explicit_jellyfin_items_still_hydrate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        jellyfin_receiver,
-        "status",
-        lambda: {"enabled": True, "server_url": "http://192.168.1.50:8096"},
-    )
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://192.168.1.50:8096")
     monkeypatch.setattr(jellyfin_receiver, "session_token", lambda: "jf-tok")
     monkeypatch.setattr(jellyfin_receiver, "api_key", lambda: "")
 

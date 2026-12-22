@@ -416,11 +416,9 @@ def test_jellyfin_emit_progress_hint_blocked_before_send_is_dropped_by_emit_stop
     monkeypatch.setattr(state, "NOW_PLAYING", dict(now_item), raising=False)
     monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
     monkeypatch.setattr(player, "is_playing", lambda: True)
-    monkeypatch.setattr(
-        jellyfin_receiver,
-        "status",
-        lambda: {"enabled": True, "running": True, "server_url": "http://jf.local"},
-    )
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.local")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
     monkeypatch.setattr(
         jellyfin_receiver,
         "_request_context",
@@ -518,11 +516,9 @@ def test_jellyfin_outbound_report_serializes_start_progress_and_stopped_order(
         "mpv_get_many",
         lambda _props: {"pause": False, "time-pos": 25.0, "duration": 300.0},
     )
-    monkeypatch.setattr(
-        jellyfin_receiver,
-        "status",
-        lambda: {"enabled": True, "running": True, "server_url": "http://jf.local"},
-    )
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.local")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
     monkeypatch.setattr(
         jellyfin_receiver,
         "_request_context",
@@ -801,11 +797,9 @@ def test_jellyfin_resume_or_replay_same_item_restores_progress_and_fifo_stop_sta
         "mpv_get_many",
         lambda _props: {"pause": False, "time-pos": 42.0, "duration": 300.0},
     )
-    monkeypatch.setattr(
-        jellyfin_receiver,
-        "status",
-        lambda: {"enabled": True, "running": True, "server_url": "http://jf.local"},
-    )
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.local")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
     monkeypatch.setattr(
         jellyfin_receiver,
         "_request_context",
