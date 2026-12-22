@@ -39,7 +39,13 @@ from .capabilities import (
     _visual_runtime_mode,
     _x11_mode_notifications,
 )
-from .realtime import _x11_overlay_push, _x11_overlay_sse
+from .realtime import (
+    _x11_overlay_push,
+    _x11_overlay_sse,
+    clear_pending_overlay_events,
+    last_overlay_push_outcome,
+    reset_overlay_push_outcome,
+)
 from .ui import _ui_asset_version
 
 router = APIRouter()
@@ -500,6 +506,7 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
         "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
     )
     if not notifications_enabled_fn():
+        clear_pending_overlay_events()
         try:
             x11_overlay.stop_overlay()
         except Exception:
@@ -580,6 +587,7 @@ def overlay(req: OverlayReq):
         "_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast
     )(image_url)
     push_toast_fn = _routes_seam("_push_overlay_toast", _push_overlay_toast)
+    reset_overlay_push_outcome()
     try:
         if native_qt_toast:
             result = player.qt_shell_runtime_overlay_toast(
@@ -652,6 +660,9 @@ def overlay(req: OverlayReq):
             delivery_mode = "overlay_fallback"
         except Exception:
             pass
+    toast_outcome = (
+        "delivered" if delivery_mode == "native_qt" else (last_overlay_push_outcome() or "delivered")
+    )
     return {
         "ok": True,
         "duration_ms": duration_ms,
@@ -670,6 +681,7 @@ def overlay(req: OverlayReq):
         "native_qt_toasts_status": str(caps.get("native_qt_toasts_status") or ""),
         "native_qt_toasts_override_enabled": bool(caps.get("native_qt_toasts_override_enabled")),
         "delivery_mode": delivery_mode,
+        "delivery_outcome": toast_outcome,
     }
 
 

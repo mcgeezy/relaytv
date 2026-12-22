@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json as _json
+import threading
 import time
 
 import anyio
@@ -26,6 +27,7 @@ from ..realtime import (
     websocket_origin_allowed,
 )
 from ._shared import _annotate_queue_items, _routes_seam, logger
+from .capabilities import _idle_notifications_enabled_for_player
 from .status import _playback_state_fast_snapshot, _status_payload
 
 router = APIRouter()
@@ -46,20 +48,105 @@ def _websocket_requested_subprotocols(websocket: WebSocket) -> set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
-def _x11_overlay_push(event: dict) -> None:
-    """Push a toast/overlay event to any connected X11 overlay clients."""
+_PENDING_OVERLAY_MAX = 8
+_PENDING_OVERLAY_MAX_TTL_SEC = 15.0
+_PENDING_OVERLAY: list[tuple[float, dict]] = []
+_PENDING_OVERLAY_LOCK = threading.Lock()
+_PUSH_OUTCOME = threading.local()
+
+
+def reset_overlay_push_outcome() -> None:
+    _PUSH_OUTCOME.value = ""
+
+
+def last_overlay_push_outcome() -> str:
+    """Outcome of this thread's latest overlay push: delivered, accepted, or unavailable."""
+    return str(getattr(_PUSH_OUTCOME, "value", "") or "")
+
+
+def clear_pending_overlay_events() -> None:
+    """Discard toasts waiting for a surface (e.g. notifications were disabled)."""
+    with _PENDING_OVERLAY_LOCK:
+        _PENDING_OVERLAY.clear()
+
+
+def _overlay_notifications_enabled() -> bool:
+    try:
+        return bool(
+            _routes_seam(
+                "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
+            )()
+        )
+    except Exception:
+        return True
+
+
+def _queue_pending_overlay_event(event: dict) -> bool:
+    now = time.monotonic()
+    try:
+        ttl = float(event.get("duration_ms") or 0) / 1000.0
+    except Exception:
+        ttl = 0.0
+    ttl = min(max(ttl, 1.0), _PENDING_OVERLAY_MAX_TTL_SEC)
+    with _PENDING_OVERLAY_LOCK:
+        _PENDING_OVERLAY[:] = [(exp, ev) for exp, ev in _PENDING_OVERLAY if exp > now]
+        _PENDING_OVERLAY.append((now + ttl, event))
+        del _PENDING_OVERLAY[:-_PENDING_OVERLAY_MAX]
+    return True
+
+
+def _take_pending_overlay_events() -> list[dict]:
+    now = time.monotonic()
+    with _PENDING_OVERLAY_LOCK:
+        items = [ev for exp, ev in _PENDING_OVERLAY if exp > now]
+        _PENDING_OVERLAY.clear()
+    if not items or not _overlay_notifications_enabled():
+        return []
+    return items
+
+
+def _replay_pending_overlay_events(subscription: object) -> int:
+    """Hand toasts accepted before any subscriber existed to the new subscriber, once."""
+    count = 0
+    for ev in _take_pending_overlay_events():
+        try:
+            subscription.schedule(
+                RealtimeEvent.create(
+                    str(ev.get("type") or "toast"), realtime_hub.current_sequence(OVERLAY_CHANNEL), ev
+                )
+            )
+            count += 1
+        except Exception:
+            pass
+    return count
+
+
+def _x11_overlay_push(event: dict) -> str:
+    """Push a toast/overlay event to connected X11 overlay clients.
+
+    Returns ``delivered`` (published to a subscriber), ``accepted`` (held briefly
+    until the surface connects) or ``unavailable`` (notifications disabled).
+    """
     if realtime_hub.subscriber_count(OVERLAY_CHANNEL) <= 0:
+        if _overlay_notifications_enabled():
+            _queue_pending_overlay_event(event)
+            outcome = "accepted"
+            reason = "toast_pending_no_subscribers"
+        else:
+            outcome = "unavailable"
+            reason = "toast_dropped_no_subscribers"
+        _PUSH_OUTCOME.value = outcome
         try:
             if hasattr(state, "update_overlay_delivery_state"):
                 state.update_overlay_delivery_state(
                     "disconnected",
-                    "toast_dropped_no_subscribers",
+                    reason,
                     client_event=str(event.get("type") or "toast"),
-                    client_reason="toast_dropped_no_subscribers",
+                    client_reason=reason,
                 )
         except Exception:
             pass
-        return
+        return outcome
     try:
         if hasattr(state, "update_overlay_delivery_state"):
             state.update_overlay_delivery_state(
@@ -71,6 +158,8 @@ def _x11_overlay_push(event: dict) -> None:
     except Exception:
         pass
     realtime_hub.publish(OVERLAY_CHANNEL, str(event.get("type") or "toast"), event)
+    _PUSH_OUTCOME.value = "delivered"
+    return "delivered"
 
 
 async def _x11_overlay_sse(request: Request | None = None) -> object:
@@ -94,6 +183,7 @@ async def _x11_overlay_sse(request: Request | None = None) -> object:
         try:
             hello = _json.dumps({"type": "hello", "ts": time.time()})
             yield f"data: {hello}\n\n"
+            _replay_pending_overlay_events(subscription)
             while True:
                 if request is not None and await request.is_disconnected():
                     break
@@ -196,6 +286,7 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
             },
         )
         await _ws_send_json(websocket, hello.envelope())
+        _replay_pending_overlay_events(subscription)
         receive_task = asyncio.create_task(websocket.receive())
         event_task = asyncio.create_task(subscription.get())
         initial_snapshot_task = asyncio.create_task(_send_initial_overlay_playback_state())

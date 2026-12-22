@@ -277,3 +277,62 @@ def test_x11_overlay_events_route_hands_the_request_to_the_stream(
 
     assert overlay_client.get("/x11/overlay/events").status_code == 200
     assert seen and seen[0].url.path == "/x11/overlay/events"
+
+
+def _ws_toast_events(websocket, n: int = 3) -> list[dict]:
+    out = []
+    for _ in range(n):
+        msg = websocket.receive_json()
+        if msg["event"] == "toast":
+            out.append(msg["data"])
+    return out
+
+
+def _connect_ws(client: TestClient):
+    return client.websocket_connect(
+        "/x11/overlay/ws",
+        subprotocols=["relaytv.realtime.v1"],
+        headers={"origin": "http://testserver"},
+    )
+
+
+def test_toast_accepted_before_subscriber_is_delivered_once(
+    overlay_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from relaytv_app.routes import realtime as rt
+
+    monkeypatch.setattr(rt, "_overlay_notifications_enabled", lambda: True)
+    assert rt._x11_overlay_push({"type": "toast", "text": "early", "duration_ms": 5000}) == "accepted"
+    with _connect_ws(overlay_client) as ws:
+        assert ws.receive_json()["event"] == "hello"
+        got = _ws_toast_events(ws, 2)
+        assert [e["text"] for e in got] == ["early"]
+    with _connect_ws(overlay_client) as ws:
+        assert ws.receive_json()["event"] == "hello"
+        assert ws.receive_json()["event"] == "playback_state"  # no replayed toast
+
+
+def test_pending_toasts_are_bounded_expire_and_drop_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app.routes import realtime as rt
+
+    enabled = {"v": True}
+    monkeypatch.setattr(rt, "_overlay_notifications_enabled", lambda: enabled["v"])
+    for i in range(20):
+        rt._x11_overlay_push({"type": "toast", "text": str(i), "duration_ms": 5000})
+    assert len(rt._PENDING_OVERLAY) == rt._PENDING_OVERLAY_MAX
+    assert rt._PENDING_OVERLAY[-1][1]["text"] == "19"
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(rt.time, "monotonic", lambda: clock["t"])
+    rt.clear_pending_overlay_events()
+    rt._x11_overlay_push({"type": "toast", "text": "old", "duration_ms": 2000})
+    clock["t"] += 30
+    assert rt._take_pending_overlay_events() == []
+
+    rt._x11_overlay_push({"type": "toast", "text": "x", "duration_ms": 2000})
+    enabled["v"] = False
+    assert rt._take_pending_overlay_events() == []
+    assert rt._x11_overlay_push({"type": "toast", "text": "y"}) == "unavailable"
+    assert rt._PENDING_OVERLAY == []

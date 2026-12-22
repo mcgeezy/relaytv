@@ -972,7 +972,8 @@ def clear_resumable_session():
     playback_service.suppress_auto_next(3600 * 24)
     _discard_interrupted_playback_state("resume_clear")
     with player.MPV_LOCK:
-        playback_service.stop_all()
+        # Keep an already-idle dashboard shell alive; no queue advancement here.
+        _stop_current_for_idle_or_desktop()
     playback_service.clear_session()
     return {"status": "cleared", "resume_available": False}
 

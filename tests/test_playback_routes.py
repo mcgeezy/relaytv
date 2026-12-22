@@ -708,6 +708,34 @@ def test_clear_resumable_session_route_stops_and_clears_state(monkeypatch) -> No
     assert persist_calls == [True]
 
 
+def test_clear_resumable_session_keeps_idle_dashboard_shell(monkeypatch) -> None:
+    """Review #13: discarding a closed session must not tear down the Qt shell."""
+    stop_all_calls: list[object] = []
+    keep_calls: list[bool] = []
+
+    monkeypatch.setattr(routes.state, "NOW_PLAYING", {"url": "https://example.com/a.mp4"}, raising=False)
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "closed", raising=False)
+    monkeypatch.setattr(routes.state, "persist_queue", lambda: None)
+    monkeypatch.setattr(
+        routes.state, "_persist_session_payload", lambda payload, version=None: True
+    )
+    monkeypatch.setattr(routes, "_idle_visual_surface_enabled_for_player", lambda: True)
+    monkeypatch.setattr(routes.player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(
+        routes.playback_service, "stop_keep_shell", lambda: keep_calls.append(True) or True
+    )
+    monkeypatch.setattr(
+        routes.playback_service, "stop_all", lambda *a, **k: stop_all_calls.append((a, k))
+    )
+    monkeypatch.setattr(routes.player, "stop_mpv", lambda *a, **k: stop_all_calls.append("stop_mpv"))
+
+    response = TestClient(create_app(testing=True)).post("/resume/clear")
+
+    assert response.status_code == 200
+    assert keep_calls == [True]
+    assert stop_all_calls == []
+
+
 def test_stop_route_preserves_resumable_current_item(monkeypatch) -> None:
     session_updates: list[dict[str, object]] = []
     stop_calls: list[bool] = []
