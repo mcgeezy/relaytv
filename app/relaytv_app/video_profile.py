@@ -859,6 +859,51 @@ def _pi_hevc_direct_ok(
     )
 
 
+# ``hardware_decode.status`` values that come from a completed decode probe, so
+# an explicit ``False`` codec entry means "this codec decodes in software here".
+_HWDEC_PROBED_STATUSES = frozenset({"verified", "partial", "failed"})
+
+
+def hwdec_codec_key(codec: object, bit_depth: object = 0, stream_profile: object = "") -> str:
+    """Map a stream codec to its ``hardware_decode.codecs`` key ("" when not tracked)."""
+    c = str(codec or "").strip().lower()
+    if c in {"h264", "avc", "avc1"}:
+        return "h264"
+    if c in {"hevc", "h265"}:
+        sp = str(stream_profile or "").strip().lower().replace(" ", "")
+        return "hevc10" if _safe_int(bit_depth) > 8 or "main10" in sp else "hevc"
+    if c in {"vp9", "vp09"}:
+        return "vp9"
+    if c in {"av1", "av01"}:
+        return "av1"
+    return ""
+
+
+def verified_hwdec_support(profile: dict[str, Any] | None, codec_key: str) -> bool | None:
+    """Return the probed desktop hardware-decode result for ``codec_key``.
+
+    ``None`` means unknown: no probe result, the codec was not probed, or the
+    profile is a Pi / ARM / software one whose policy stays heuristic.
+    """
+    vp = profile if isinstance(profile, dict) else {}
+    hw = vp.get("hardware_decode")
+    if not codec_key or not isinstance(hw, dict):
+        return None
+    if str(hw.get("status") or "").strip().lower() not in _HWDEC_PROBED_STATUSES:
+        return None
+    decode_profile = str(vp.get("decode_profile") or "").strip().lower()
+    arch = str(vp.get("arch") or "").strip().lower()
+    if (
+        decode_profile in {"software", "arm_safe", "rpi_v4l2m2m", ""}
+        or vp.get("pi_generation") is not None
+        or arch.startswith(("arm", "aarch64"))
+    ):
+        return None
+    codecs = hw.get("codecs")
+    value = codecs.get(codec_key) if isinstance(codecs, dict) else None
+    return value if isinstance(value, bool) else None
+
+
 def codec_requires_transcode(
     *,
     video_codec: object = "",
@@ -954,6 +999,16 @@ def codec_requires_transcode(
                 return True, "software_decode_10bit"
         if bitrate > 25_000_000:
             return True, "software_decode_high_bitrate"
+
+    # Desktop GPU profiles: a completed decode probe overrides the codec
+    # heuristics. Software decode stays fine up to 1080p; above that a codec the
+    # GPU verifiably cannot decode is transcoded instead of burning the CPU.
+    hw_key = hwdec_codec_key(codec, bit_depth, stream_profile)
+    hw_ok = verified_hwdec_support(vp, hw_key)
+    if hw_ok is False and height > 1080:
+        return True, "hwdec_unsupported_high_res"
+    if hw_ok is True and hw_key == "hevc10":
+        return False, "direct_ok"
 
     if codec in {"hevc", "h265"} and bit_depth > 8:
         hevc_10bit_ok = (

@@ -2,6 +2,7 @@
 import os
 import platform
 import re
+from . import video_profile
 from .config import env_bool as _env_bool
 from .config import runtime_config
 from typing import Any
@@ -111,6 +112,10 @@ def _av1_hwdec(profile: dict[str, Any] | None) -> bool | None:
     return None
 
 
+def _verified_sw_only(profile: dict[str, Any] | None, codec_key: str) -> bool:
+    return video_profile.verified_hwdec_support(profile, codec_key) is False
+
+
 def _arm_default_quality_cap() -> int:
     return _parse_cap(os.getenv("RELAYTV_ARM_DEFAULT_QUALITY")) or 1080
 
@@ -121,6 +126,7 @@ def _auto_provider_format(
     *,
     av1_allowed: bool,
     av1_hwdec: bool | None = None,
+    vp9_hwdec: bool | None = None,
 ) -> str:
     p = str(provider or "other").strip().lower() or "other"
     if p == "rumble":
@@ -132,16 +138,26 @@ def _auto_provider_format(
         )
     if p in ("twitch", "tiktok", "bitchute"):
         return f"best[height<={cap}][fps<=60]/best"
+    # Above 1080p, keep codecs that would decode in software out of the
+    # high-res pick; the 1080p fallback still accepts them.
+    no_vp9 = "[vcodec!*=vp9][vcodec!*=vp09]" if vp9_hwdec is False and cap > 1080 else ""
     if not av1_allowed:
+        if no_vp9:
+            return (
+                f"bestvideo[vcodec!*=av01]{no_vp9}[height<={cap}][fps<=60]+bestaudio"
+                f"/bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio"
+                f"/best[vcodec!*=av01]{no_vp9}[height<={cap}]/best"
+            )
         return (
             f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio"
             f"/best[vcodec!*=av01][height<={cap}]/best"
         )
-    if av1_hwdec is False and cap > 1080:
+    no_av1 = "[vcodec!*=av01]" if av1_hwdec is False and cap > 1080 else ""
+    if no_av1 or no_vp9:
         return (
-            f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio"
+            f"bestvideo{no_av1}{no_vp9}[height<={cap}][fps<=60]+bestaudio"
             f"/bestvideo[height<=1080][fps<=60]+bestaudio"
-            f"/best[vcodec!*=av01][height<={cap}]/best"
+            f"/best{no_av1}{no_vp9}[height<={cap}]/best"
         )
     return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 
@@ -250,6 +266,7 @@ def effective_ytdlp_format(
         provider,
         cap,
         av1_allowed=_av1_allowed(profile),
-        av1_hwdec=_av1_hwdec(profile),
+        av1_hwdec=False if _verified_sw_only(profile, "av1") else _av1_hwdec(profile),
+        vp9_hwdec=False if _verified_sw_only(profile, "vp9") else None,
     )
     return _arm_safe_if_needed(out, mode=mode, cap=cap)
