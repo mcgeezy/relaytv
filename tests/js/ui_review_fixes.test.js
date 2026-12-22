@@ -374,7 +374,7 @@ test('_applyUiJellyfinEvent skips loadSettingsUi when Settings has unsaved edits
   assert.equal(loadCalls, 2, 'must not reload settings while __settingsDirty is true');
 
   // 5. Closing and reopening Settings resets __settingsDirty so clean refresh works again
-  context.closeSettings({fromNav: true});
+  context.closeSettings({fromNav: true, force: true});
   assert.equal(context.__settingsDirty, false);
   context.openSettings();
   assert.equal(loadCalls, 3);

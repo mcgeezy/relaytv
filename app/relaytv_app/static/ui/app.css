@@ -2628,7 +2628,7 @@ html[dir="rtl"] .settingsBody select.input{
   .settingsBody .input[type="password"],
   .settingsBody .input[type="url"],
   .settingsBody .input[type="number"]{
-    background: linear-gradient(180deg, rgba(255,255,255,.98), rgba(239, 246, 255, .94));
+    background-image: linear-gradient(180deg, rgba(255,255,255,.98), rgba(239, 246, 255, .94));
     color: #0c1324;
     border-color: rgba(15,23,42,.16);
     box-shadow: inset 0 1px 0 rgba(255,255,255,.82), 0 8px 22px rgba(15,23,42,.08);
@@ -2961,27 +2961,92 @@ html[dir="rtl"] .settingsBody select.input{
 
 /* --- Settings category navigation & hierarchy --- */
 .modal.settingsModal{
-  width: min(860px, 100%);
-  max-height: min(86vh, 820px);
-  background: linear-gradient(165deg, rgba(13, 22, 44, .97), rgba(5, 9, 20, .985));
+  display: grid;
+  grid-template-columns: 254px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: min(1030px, 100%);
+  height: min(86dvh, 780px);
+  max-height: 100%;
+  overflow: hidden;
+  padding: 0;
+  background: linear-gradient(165deg, #0d162c, #050914);
   border: 1px solid rgba(148, 180, 255, .28);
   border-radius: 22px;
-  box-shadow:
-    0 0 42px rgba(56, 130, 246, .14),
-    0 24px 60px rgba(0, 0, 0, .62),
-    inset 0 1px 0 rgba(190, 220, 255, .12);
 }
 .settingsStickyHead{
-  position: sticky;
-  top: -14px;
-  z-index: 4;
-  margin: -14px -14px 4px;
-  padding: 14px 14px 10px;
-  background: linear-gradient(180deg, rgba(11, 19, 38, .98), rgba(9, 16, 33, .94));
-  border-bottom: 1px solid rgba(148, 180, 255, .14);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1fr minmax(200px, 38%);
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--stroke);
 }
+.settingsStickyHead .modalTop{ display: contents; }
+.settingsHeading{ display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+#settingsRoom{ color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settingsStickyHead .modalBtns{ grid-column: 3; grid-row: 1; }
+.settingsStickyHead .settingsSearchWrap{ margin: 0; }
+.settingsSearchIcon{ display: flex; }
+.settingsModal .settingsSearchIcon svg{ width: 16px; height: 16px; }
+#settingsBackdrop #setJfApplyBtn{ display: block; }
+
+.settingsErrorBanner{ grid-column: 1 / -1; }
+.settingsModal svg{
+  width: 21px; height: 21px; flex-shrink: 0;
+  fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; stroke-linecap: round;
+}
+#settingsBackBtn, #settingsFindBtn{ display: none; }
+#settingsBackBtn{ font-size: 26px; }
+[dir="rtl"] #settingsBackBtn{ transform: scaleX(-1); }
+.settingsTabPanel, #settingsResults, .settingsTabs{
+  grid-row: 2;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 14px;
+  min-width: 0;
+}
+.settingsTabPanel, #settingsResults{ grid-column: 2; scroll-padding: 14px; }
+.settingsTabPanel:focus{ outline: none; }
+.hasSettingsResults .settingsTabPanel{ display: none; }
+.settingsTabPanel > .settingsGroup{ margin: 0 0 10px; }
+.settingsGroup > summary{ flex-wrap: wrap; min-height: 52px; }
+.settingsServiceState{ display:flex; flex-wrap:wrap; gap:5px; }
+.settingsGroup > summary .settingsServiceState .sectionStatus{ margin:0; }
+.settingsGroup > summary .summaryTitle{ flex: 1 1 135px; overflow-wrap: anywhere; }
+.settingsGroup > summary .sectionStatus{ max-width: 100%; white-space: normal; }
+.settingsGroup > summary:has(#setJfLoginWarning:not(.hidden)) .settingsServiceState{ order: 1; width:100%; }
+#setJfCastPending{ color:var(--accent); font-weight:700; }
+.settingsJump, .settingsResult{
+  margin: 10px 0 0;
+  padding: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  text-align: start;
+  background: rgba(88,149,227,.10);
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  box-shadow: none;
+}
+.settingsJump::after, .settingsResult::after, .settingsTabBtn::after{ content: '›'; font-size: 19px; opacity: .7; }
+[dir="rtl"] :is(.settingsJump,.settingsResult,.settingsTabBtn)::after{ content: '‹'; }
+.settingsEditor > summary{ font-size: 14px; font-weight: 700; cursor: pointer; padding: 5px 0; }
+.settingsEditor > summary .hint{ display: block; font-weight: 400; margin-top: 5px; }
+.settingsEditor > summary .err{ color: #ff968e; }
+.settingsEditor .settingsEditor{ margin-top: 10px; }
+.settingsModal .iconBtn{ min-height: 40px; width: 40px; }
+.settingsFooter:not(.confirmDiscard) #settingsKeepBtn,
+.settingsFooter.confirmDiscard #settingsSaveBtn,
+.iptvShell:not(.fromSettings) #iptvBackBtn span:last-child,
+.iptvShell.fromSettings #iptvBackBtn span:first-child,
+.managePeers :is(#peersSubtitle,#peersModes,#peersListHead,#peersPickWrap),
+.iptvShell.fromSettings #iptvSourcesPanel [data-iptv-back]{ display: none; }
 .settingsModal .modalTitle{
   font-size: 14px;
   font-weight: 800;
@@ -2996,43 +3061,33 @@ html[dir="rtl"] .settingsBody select.input{
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .10);
 }
 .settingsTabs{
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  max-width: 100%;
-  margin-top: 10px;
-  padding: 4px;
-  border-radius: 13px;
-  border: 1px solid var(--stroke);
-  background: rgba(8, 14, 28, .62);
+  grid-column: 1;
+  padding: 12px 9px;
+  border-inline-end: 1px solid var(--stroke);
+  background: rgba(8, 14, 28, .4);
 }
 .settingsTabBtn{
-  display: block;
-  min-width: 0;
-  max-width: 100%;
-  min-height: 36px;
-  padding: 6px 8px;
-  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin-bottom: 5px;
+  padding: 14px 12px;
+  border-radius: 12px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--muted);
+  color: var(--text);
   font: inherit;
-  font-size: 12.5px;
-  font-weight: 700;
-  line-height: 22px;
-  text-align: center;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: 14px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
   box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  transform: none;
-  transition: background .15s ease, color .15s ease, border-color .15s ease, box-shadow .15s ease;
 }
+.settingsTabBtn > span{ flex: 1; min-width: 0; }
+.settingsTabBtn small{ display: block; margin-top: 4px; font-size: 12px; opacity: .78; }
+.settingsTabBtn svg{ color: #72bcff; }
+.settingsTabBtn.active svg{ color: inherit; }
 .settingsTabBtn:hover{
   color: var(--text);
   background: rgba(255, 255, 255, .06);
@@ -3215,16 +3270,12 @@ html[dir="rtl"] .settingsBody select.input{
   cursor: pointer;
 }
 .settingsModal .modalBottom{
-  position: sticky;
-  bottom: -14px;
-  margin: 14px -14px -14px;
-  padding: 12px 14px;
-  gap: 10px;
-  border-top: 1px solid rgba(148, 180, 255, .14);
-  background: linear-gradient(180deg, rgba(9, 16, 33, .92), rgba(5, 9, 20, .98));
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  z-index: 4;
+  grid-column: 1 / -1;
+  grid-row: 3;
+  margin: 0;
+  padding: 10px 16px;
+  gap: 8px;
+  border-top: 1px solid var(--stroke);
 }
 .settingsFooter{
   display: flex;
@@ -3479,23 +3530,7 @@ html[dir="rtl"] .settingsBody select.input{
   .modal.settingsModal{
     max-height: calc(100dvh - max(8px, env(safe-area-inset-top)) - max(8px, env(safe-area-inset-bottom)));
     max-height: calc(100dvh - max(8px, var(--safe-top)) - max(8px, env(safe-area-inset-bottom)));
-    padding: 12px;
     border-radius: 20px;
-  }
-  .settingsStickyHead{
-    top: -12px;
-    margin: -12px -12px 4px;
-    padding: 12px 12px 8px;
-  }
-  .settingsTabs{
-    gap: 4px;
-    padding: 3px;
-  }
-  .settingsTabBtn{
-    min-height: 34px;
-    padding: 5px 6px;
-    font-size: 11.5px;
-    line-height: 22px;
   }
   .settingsBody{
     padding: 4px 11px 12px;
@@ -3514,26 +3549,29 @@ html[dir="rtl"] .settingsBody select.input{
     width: 100%;
     justify-content: flex-start;
   }
-  .settingsModal .modalBottom{
-    bottom: -12px;
-    margin: 12px -12px -12px;
-    padding: 10px 12px max(10px, env(safe-area-inset-bottom));
-  }
-  .settingsFooterBtns{
-    width: 100%;
-  }
-  .settingsFooterBtns .btn{
-    flex: 1 1 0;
-  }
+  .settingsModal .modalBottom{ padding: 9px 12px; }
   .settingsDiagRow{
     grid-template-columns: 1fr;
     gap: 2px;
   }
 }
-@media (max-width: 480px){
-  .settingsTabs{
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+@media (max-width: 760px){
+  .modal.settingsModal{ grid-template-columns: minmax(0, 1fr); height: 100%; }
+  .settingsStickyHead{ display: flex; flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+  .settingsHeading{ flex: 1; flex-direction: column; gap: 2px; }
+  #settingsRoom{ max-width: 100%; font-size: 13px; }
+  .settingsStickyHead .settingsSearchWrap, .settingsErrorBanner{ flex-basis: 100%; }
+  .settingsTabs, .settingsTabPanel, #settingsResults{ grid-column: 1; padding: 10px; border: none; }
+  #settingsBackdrop:not(.editingSettings) .settingsTabPanel,
+  .editingSettings .settingsTabs, .hasSettingsResults .settingsTabs,
+  .editingSettings:not(.findingSettings) .settingsSearchWrap { display: none; }
+  .editingSettings #settingsBackBtn, .editingSettings:not(.findingSettings) #settingsFindBtn{ display: inline-flex; }
+  .settingsTabs .settingsTabBtn.active{ color: var(--text); background: none; box-shadow: none; border-color: transparent; }
+  .settingsTabs .settingsTabBtn{ border-bottom-color: var(--stroke); border-radius: 0; font-size: 16px; }
+  .settingsTabs .settingsTabBtn svg{ color: #3997e7; }
+  .settingsModal .settingsFooterBtns{ flex: 1 1 auto; justify-content: flex-end; }
+  .settingsModal .settingsFooterBtns .btn{ padding: 9px 12px; min-width: 0; }
+  .settingsModal .input, .settingsSearchWrap .settingsSearchInput{ font-size: 16px; }
 }
 
 /* --- BiDi / RTL adjustments & media time-axis LTR preservation --- */
@@ -3579,8 +3617,9 @@ html[dir="rtl"] .hdrMenuPanel{
     background: rgba(255, 255, 255, .74);
     border-color: rgba(37, 99, 235, .18);
   }
+  .settingsEditor > summary .err{ color: #ab2020; }
   .settingsTabBtn{
-    color: rgba(12, 19, 36, .62);
+    color: #1a335a;
   }
   .settingsTabBtn:hover{
     color: #0c1324;

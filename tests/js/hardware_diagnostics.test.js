@@ -11,7 +11,7 @@ const LOCALES_DIR = path.join(__dirname, '../../app/relaytv_app/static/locales')
 const APP_JS = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
 const I18N_MODULE = require(path.join(UI_DIR, 'i18n.js'));
 const IIFE_SLICE = APP_JS.slice(0, APP_JS.indexOf('})();') + 5);
-const SETTINGS_START = APP_JS.indexOf('function openSettings()');
+const SETTINGS_START = APP_JS.indexOf('function openSettings(');
 const SETTINGS_SLICE = APP_JS.slice(SETTINGS_START, APP_JS.indexOf('// Consume the', SETTINGS_START));
 
 async function renderDiag(runtimeCaps, {capsOk = true, locale = null} = {}) {
@@ -58,7 +58,7 @@ async function renderDiag(runtimeCaps, {capsOk = true, locale = null} = {}) {
     return el;
   };
 
-  const els = new Map(['setHardwareDiag', 'settingsSaveBtn', 'settingsApplyStayBtn', 'settingsErrorBanner', 'settingsErrorText', 'settingsDirtyStatus', 'settingsCancelBtn', 'settingsBackdrop'].map((id) => [id, makeNode('div', id)]));
+  const els = new Map(['setHardwareDiag', 'settingsSaveBtn', 'settingsTabPanel', 'settingsErrorBanner', 'settingsErrorText', 'settingsDirtyStatus', 'settingsCancelBtn', 'settingsBackdrop'].map((id) => [id, makeNode('div', id)]));
   let translator = null;
   if (locale) {
     const messages = JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, `${locale}.json`), 'utf8'));

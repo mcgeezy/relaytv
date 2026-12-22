@@ -496,7 +496,7 @@ test('app.js geocodeWeatherCity and geocodeWeatherCandidates survive offline fet
 
 test('app.js _submitSettingsSave disables buttons before geocode, prevents duplicate submit, and uses _settingsErrorMessage', async() => {
   const saveBtn = makeElement('button');
-  const applyStayBtn = makeElement('button');
+  const settingsTabPanel = makeElement('div');
   const weatherCityInput = makeElement('input');
   weatherCityInput.value = 'Austin';
   const banner = makeElement('div');
@@ -505,7 +505,7 @@ test('app.js _submitSettingsSave disables buttons before geocode, prevents dupli
   let settingsPosts = 0;
 
   const elements = {
-    setWeatherCity: weatherCityInput,
+    settingsTabPanel, setWeatherCity: weatherCityInput,
     settingsErrorBanner: banner,
   };
 
@@ -518,7 +518,7 @@ test('app.js _submitSettingsSave disables buttons before geocode, prevents dupli
 
   const ctx = vm.createContext({
     Array, Number, String, Object, JSON,
-    saveBtn, applyStayBtn, weatherCityInput,
+    saveBtn, weatherCityInput,
     __settingsBaseline: {},
     WEATHER_LOCATION_STATE: {location_name: 'New York, NY', latitude: 40.7128, longitude: -74.006},
     SETTINGS_TV_CONTROL_BASELINE: {},
@@ -550,13 +550,13 @@ test('app.js _submitSettingsSave disables buttons before geocode, prevents dupli
     fnText,
   ].join('\n'), ctx, {filename: 'app.js'});
 
-  const first = ctx._submitSettingsSave({closeOnSuccess: false});
+  const first = ctx._submitSettingsSave();
   // Disabled immediately before geocode resolves.
   assert.equal(saveBtn.disabled, true);
-  assert.equal(applyStayBtn.disabled, true);
+  assert.equal(settingsTabPanel.inert, true);
 
   // Duplicate submit while in flight is ignored.
-  const second = await ctx._submitSettingsSave({closeOnSuccess: false});
+  const second = await ctx._submitSettingsSave();
   assert.equal(second, false);
   assert.equal(settingsPosts, 0);
 
@@ -565,7 +565,7 @@ test('app.js _submitSettingsSave disables buttons before geocode, prevents dupli
   assert.equal(firstResult, false);
   assert.equal(settingsPosts, 1);
   assert.equal(saveBtn.disabled, false);
-  assert.equal(applyStayBtn.disabled, false);
+  assert.equal(settingsTabPanel.inert, false);
   assert.match(errors[0], /Failed to save settings/i);
   assert.doesNotMatch(errors[0], /Plex/i);
 });

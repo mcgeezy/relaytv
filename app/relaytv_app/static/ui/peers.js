@@ -27,6 +27,7 @@
   const $ = (id) => document.getElementById(id);
 
   const state = {
+    manage: false,
     peers: [],
     discovered: [],
     discovery: null,
@@ -253,15 +254,18 @@
     const row = document.createElement('div');
     row.className = 'pmRow';
 
-    const pick = document.createElement('button');
-    pick.type = 'button';
+    const pick = document.createElement(state.manage ? 'div' : 'button');
     pick.className = 'pmDevice';
-    pick.disabled = state.sending === peer.id || nothingToSend() || peer.online === false;
-    pick.title = peer.online === false
-      ? _t('peers.device_offline', null, 'Device is offline')
-      : (state.mode === 'copy'
-        ? _t('peers.copy_to_named', {name: peer.name}, `Copy to ${peer.name}`)
-        : _t('peers.send_to_named', {name: peer.name}, `Send to ${peer.name}`));
+    if (!state.manage) {
+      pick.type = 'button';
+      pick.disabled = state.sending === peer.id || nothingToSend() || peer.online === false;
+      pick.title = peer.online === false
+        ? _t('peers.device_offline', null, 'Device is offline')
+        : (state.mode === 'copy'
+          ? _t('peers.copy_to_named', {name: peer.name}, `Copy to ${peer.name}`)
+          : _t('peers.send_to_named', {name: peer.name}, `Send to ${peer.name}`));
+      pick.addEventListener('click', () => sendToPeer(peer));
+    }
 
     const dot = document.createElement('span');
     dot.className = 'pmDot';
@@ -283,7 +287,6 @@
 
     pick.appendChild(dot);
     pick.appendChild(text);
-    pick.addEventListener('click', () => sendToPeer(peer));
 
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -788,6 +791,15 @@
       });
     }
     state.lastFocus = document.activeElement;
+    state.manage = !!scope.manage;
+    const title = $('peersTitle');
+    if (title) {
+      const key = state.manage ? 'settings.room_devices_btn' : 'peers.title';
+      title.setAttribute('data-i18n', key);
+      title.textContent = _t(key, null, state.manage ? 'Room devices…' : 'Send to another device');
+    }
+    if (state.manage) bd.classList.add('managePeers');
+    else bd.classList.remove('managePeers');
     bd.classList.remove('hidden');
     setStatus('');
     setAddHelper('');
@@ -809,6 +821,7 @@
       return;
     }
     bd.classList.add('hidden');
+    if (typeof resumeSettings === 'function' && resumeSettings($('setOpenPeersBtn'))) return;
     const target = state.lastFocus && typeof state.lastFocus.focus === 'function' ? state.lastFocus : $('queueSendBtn');
     if (target) {
       try { target.focus(); } catch (_e) {}

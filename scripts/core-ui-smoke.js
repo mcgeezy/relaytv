@@ -212,6 +212,27 @@ async function remoteAndNowPlaying(ctx, label) {
   check(mock.actions.some((a) => a.path === '/jellyfin/subtitle/select' && a.body.index === 3), `${label}: subtitle select did not POST index 3`);
   await page.locator('#subLangCloseBtn').click();
   await page.locator('#subLangBackdrop.hidden').waitFor({ state: 'attached' });
+
+  // Switch from this video's track picker to the corresponding library default.
+  const enabledSettings = async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, json:{...await response.json(), jellyfin_enabled:true, audio_lang:'en', sub_lang:'off'}});
+  };
+  await page.route('**/settings', enabledSettings);
+  for (const [button, link, target, inherited] of [
+    ['nowLangBtn', 'langDefaultsBtn', 'setJfAudioLangPreset', 'English'],
+    ['nowSubLangBtn', 'subLangDefaultsBtn', 'setJfSubLangPreset', 'Always off'],
+  ]) {
+    const depth = await page.evaluate(() => __uiNavDepth);
+    await page.click('#' + button);
+    await page.click('#' + link);
+    await page.waitForFunction(id => document.activeElement?.id === id, target, {timeout:5000});
+    check((await page.locator('#' + target + ' option').first().textContent()).includes(inherited), label + ' missing inherited value');
+    await page.click('#settingsCloseBtn');
+    await page.locator('#settingsBackdrop.hidden').waitFor({state:'attached'});
+    check(await page.evaluate(() => __uiNavDepth) === depth, label + ' picker left an extra history entry');
+  }
+  await page.unroute('**/settings', enabledSettings);
   await applyState(page, mock, null);
 }
 
@@ -344,6 +365,13 @@ async function settingsAndLocale(ctx, label) {
   await page.locator('#hdrMenuBtn').click();
   await page.locator('#settingsBtn').click();
   await page.locator('#settingsBackdrop:not(.hidden)').waitFor();
+  const phone = page.viewportSize().width <= 760;
+  const category = async id => {
+    if (phone && await page.locator('#settingsBackBtn').isVisible()) await page.click('#settingsBackBtn');
+    await page.click('#settingsTab' + id);
+  };
+  check(await page.locator('.settingsTabBtn').count() === 6, label + ' missing category');
+  await category('Remote');
   await page.locator('#setUiLocale').selectOption('es');
   await page.waitForFunction(() => document.documentElement.lang.startsWith('es') || /Idioma|idioma/.test(document.querySelector('label[for="setUiLocale"]')?.textContent || ''));
   const spanish = await page.locator('label[for="setUiLocale"]').textContent();
@@ -351,11 +379,50 @@ async function settingsAndLocale(ctx, label) {
   await page.locator('#setUiLocale').selectOption('en');
   await page.waitForFunction(() => /Remote language/.test(document.querySelector('label[for="setUiLocale"]')?.textContent || ''));
 
-  await page.locator('#settingsSearchInput').fill('clock');
-  await page.locator('#setIdleGroup:not(.hidden)').waitFor();
-  await page.locator('#settingsSearchClearBtn').click();
+  await category('Device');
+  const device = page.locator('#setDeviceName');
+  const name = await device.inputValue();
+  await device.fill('Draft room');
+  await page.click('#setOpenPeersBtn');
+  await page.locator('#peersBackdrop.managePeers').waitFor();
+  await page.click('#peersCloseBtn');
+  await device.waitFor();
+  check(await device.inputValue() === 'Draft room', label + ' room draft lost');
+  await category('Sources');
+  await page.click('#setIptvGroup > summary');
+  await page.click('#setIptvManageSourcesBtn');
+  await page.locator('#iptvSourcesPanel').waitFor();
+  await page.goBack();
+  await page.locator('#setIptvManageSourcesBtn').waitFor();
+  check(await device.inputValue() === 'Draft room', label + ' IPTV draft lost');
+  check(await page.locator('#settingsFooter').isVisible(), label + ' dirty state lost');
+  await category('Device');
+  await device.fill(name);
+  await page.locator('#settingsFooter').waitFor({state:'hidden'});
 
-  await page.locator('#settingsTabTv').click();
+  await category('Media');
+  check(await page.locator('#setPlexGroup > summary').evaluate(el => el.getBoundingClientRect().bottom < innerHeight), label + ' Jellyfin obscures other services');
+  await page.click('#setJfGroup > summary');
+  await page.click('label[for="setJfEnabled"]');
+  if (phone) await page.click('#settingsFindBtn');
+  await page.fill('#settingsSearchInput', 'subtitle');
+  const hit = page.locator('.settingsResult').filter({hasText:'Preferred subtitle language'});
+  await hit.click();
+  check(await page.evaluate(() => document.activeElement.id === 'setJfSubLangPreset'), label + ' wrong search destination');
+  check(await page.locator('#settingsTabPanel').evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop > 0; }), label + ' missing scroll fixture');
+  await category('Tv');
+  check(await page.locator('#settingsTabPanel').evaluate(el => el.scrollTop === 0), label + ' leaked scroll position');
+  await page.click('#settingsCloseBtn');
+  await page.click('#settingsKeepBtn');
+  await page.click('#settingsCloseBtn');
+  await page.click('#settingsCancelBtn');
+  await page.locator('#settingsBackdrop.hidden').waitFor({state:'attached'});
+  await page.click('#hdrMenuBtn');
+  await page.click('#settingsBtn');
+  await page.locator('#settingsTabPanel:not([inert])').waitFor({state:'attached'});
+  await page.fill('#settingsSearchInput', 'clock');
+  await page.locator('.settingsResult').filter({hasText:'clock format'}).click();
+  await page.waitForFunction(() => document.activeElement.id === 'setClockFormat');
   await page.locator('#setClockFormat').selectOption('24h');
   const saved = page.waitForResponse((r) => new URL(r.url()).pathname === '/settings' && r.request().method() === 'POST');
   await page.locator('#settingsSaveBtn').click();

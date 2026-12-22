@@ -130,6 +130,7 @@
   text-align: start;
   cursor: pointer;
 }
+.managePeers .pmDevice{ cursor: default; }
 .pmDevice:disabled{ cursor: default; opacity: .55; }
 
 .pmDot{

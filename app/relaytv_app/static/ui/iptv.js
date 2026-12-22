@@ -202,15 +202,29 @@
         if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
       }
     }
+    if ($('iptvShell')?.classList.contains('fromSettings')) {
+      $('iptvShell').classList.remove('fromSettings');
+      $('setIptvManageSourcesBtn').disabled = false;
+    }
+    if (typeof resumeSettings === 'function' && resumeSettings($('setIptvManageSourcesBtn'))) return;
     const target = state.lastFocus && typeof state.lastFocus.focus === 'function' ? state.lastFocus : $('iptvOpenBtn');
     target?.focus();
   }
 
-  async function openSourcesFromSettings(){
+  async function openSourcesFromSettings(trigger = null){
     if (!state.enabled) {
       await api('/settings', {method:'POST', body:{iptv_enabled:true, apply_now:false}});
       state.enabled = true;
       window.iptvUpdateLaunch({iptv_enabled:true});
+      if (trigger && typeof __settingsBaseline !== 'undefined' && __settingsBaseline) {
+        __settingsBaseline.setIptvEnabled = true;
+        _recomputeSettingsDirty();
+      }
+    }
+    if (trigger) {
+      if ($('settingsBackdrop')?.classList.contains('hidden')) return;
+      if (typeof suspendSettings === 'function') suspendSettings(trigger);
+      $('iptvShell')?.classList.add('fromSettings');
     }
     if (!state.visible) {
       const shell = $('iptvShell');
@@ -220,7 +234,7 @@
       if (wasHidden && typeof _uiPushLayer === 'function') _uiPushLayer();
       $('iptvBackBtn')?.focus();
     }
-    state.nav = ['channels'];
+    state.nav = [];
     await selectTab('sources');
   }
 
@@ -982,14 +996,14 @@
     const btn = $('setIptvManageSourcesBtn');
     if (btn) btn.disabled = true;
     try {
-      const wantEnabled = !!$('setIptvEnabled')?.checked;
-      if (!wantEnabled) {
-        const toggle = $('setIptvEnabled');
-        if (toggle) toggle.checked = true;
-      }
-      if (typeof closeSettings === 'function') closeSettings({fromNav:true, force:true});
-      await openSourcesFromSettings();
+      if (!state.enabled && !window.confirm(_t('settings.enable_iptv', null, 'Enable IPTV') + '?')) return;
+      await openSourcesFromSettings(btn);
     } catch (error) {
+      if (!state.visible) {
+        $('iptvShell')?.classList.remove('fromSettings');
+        if (btn) btn.disabled = false;
+        if (typeof resumeSettings === 'function') resumeSettings(btn);
+      }
       if (msg) {
         msg.classList.add('err');
         msg.textContent = error && error.message ? error.message : String(error);

@@ -636,9 +636,9 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
   deviceName.value = 'User Typing';
   const elements = new Map([['setDeviceName', deviceName]]);
   const save = makeEl('settingsSaveBtn');
-  const apply = makeEl('settingsApplyStayBtn');
+  const panel = makeEl('settingsTabPanel');
   elements.set('settingsSaveBtn', save);
-  elements.set('settingsApplyStayBtn', apply);
+  elements.set('settingsTabPanel', panel);
   let resolveSettings;
   const ctx = vm.createContext({
     Promise,
@@ -664,13 +664,13 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
 
   const loadPromise = ctx.loadSettingsUi();
   assert.equal(save.disabled, true);
-  assert.equal(apply.disabled, true);
+  assert.equal(panel.inert, true);
   // User starts editing before /settings resolves
   ctx.__settingsDirty = true;
   resolveSettings();
   await loadPromise;
   assert.equal(save.disabled, true, 'cannot save without the first settings snapshot');
-  assert.equal(apply.disabled, true);
+  assert.equal(panel.inert, true);
   assert.equal(deviceName.value, 'User Typing', 'in-flight loadSettingsUi must not clobber dirty form');
 });
 
@@ -874,12 +874,12 @@ test('loadSettingsUi keeps the form and disables Save when /settings fails', asy
   const deviceName = makeEl('setDeviceName');
   deviceName.value = 'Living Room';
   const saveBtn = makeEl('settingsSaveBtn');
-  const applyBtn = makeEl('settingsApplyStayBtn');
+  const panel = makeEl('settingsTabPanel');
   const banner = makeEl('settingsErrorBanner', ['hidden']);
   const elements = new Map([
     ['setDeviceName', deviceName],
     ['settingsSaveBtn', saveBtn],
-    ['settingsApplyStayBtn', applyBtn],
+    ['settingsTabPanel', panel],
     ['settingsErrorBanner', banner],
   ]);
   const errors = [];
@@ -898,7 +898,7 @@ test('loadSettingsUi keeps the form and disables Save when /settings fails', asy
   assert.equal(deviceName.value, 'Living Room');
   assert.equal(ctx.__settingsBaseline, null);
   assert.equal(saveBtn.disabled, true);
-  assert.equal(applyBtn.disabled, true);
+  assert.equal(panel.inert, true);
   assert.equal(errors.length, 1);
   assert.match(errors[0], /HTTP 500/);
 });

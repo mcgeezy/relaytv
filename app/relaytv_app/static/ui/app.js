@@ -894,7 +894,10 @@ function _uiCloseTopLayerFromNav(){
   }
   const settingsBd = document.getElementById('settingsBackdrop');
   if (!_isHiddenEl(settingsBd)) {
-    closeSettings({fromNav:true});
+    // A browser Back has already popped the layer. Replace it if the
+    // editor consumed Back or an unsaved draft kept Settings open.
+    if (!_settingsBack()) closeSettings({fromNav:true});
+    if (!_isHiddenEl(settingsBd)) _uiPushLayer();
     return true;
   }
   const aboutBd = document.getElementById('aboutBackdrop');
@@ -3162,6 +3165,11 @@ function bindNowLanguageUi(){
   const closeBtn = document.getElementById('langCloseBtn');
   const bd = document.getElementById('langBackdrop');
   if (btn) btn.onclick = openNowLanguageModal;
+  const defaults = document.getElementById('langDefaultsBtn');
+  if (defaults) defaults.onclick = () => {
+    closeNowLanguageModal({fromNav:true});
+    openSettings('setJfAudioLangPreset');
+  };
   if (closeBtn) closeBtn.onclick = () => closeNowLanguageModal();
   if (bd) bd.addEventListener('click', (e) => {
     if (e.target === bd) closeNowLanguageModal();
@@ -3316,6 +3324,11 @@ function bindNowSubtitleUi(){
   const closeBtn = document.getElementById('subLangCloseBtn');
   const bd = document.getElementById('subLangBackdrop');
   if (btn) btn.onclick = openNowSubtitleModal;
+  const defaults = document.getElementById('subLangDefaultsBtn');
+  if (defaults) defaults.onclick = () => {
+    closeNowSubtitleModal({fromNav:true});
+    openSettings('setJfSubLangPreset');
+  };
   if (closeBtn) closeBtn.onclick = () => closeNowSubtitleModal();
   if (bd) bd.addEventListener('click', (e) => {
     if (e.target === bd) closeNowSubtitleModal();
@@ -3325,7 +3338,7 @@ function bindNowSubtitleUi(){
   });
 }
 
-function openSettings(){
+function openSettings(trackDefaultId){
   closeHeaderMenu();
   const bd = document.getElementById('settingsBackdrop');
   if (!bd || !bd.classList.contains('hidden')) return;
@@ -3338,9 +3351,26 @@ function openSettings(){
   if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
   if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
   if (typeof _clearSettingsSearch === 'function') _clearSettingsSearch();
-  bd.classList.remove('hidden');
-  _uiPushLayer();
-  loadSettingsUi().catch(console.warn);
+  bd.classList.remove('hidden', 'editingSettings', 'findingSettings');
+  if (typeof __settingsBaseline !== 'undefined') __settingsBaseline = null;
+  const room = document.getElementById('settingsRoom');
+  if (room) room.textContent = '';
+  if (typeof _selectSettingsTab === 'function') _selectSettingsTab('device');
+  if (typeof _renderSettingsDirtyStatus === 'function') _renderSettingsDirtyStatus();
+  const tabs = document.getElementById('settingsTabs');
+  if (tabs) tabs.scrollTop = 0;
+  // A link from the track picker replaces its existing history layer.
+  const fromTrack = trackDefaultId === 'setJfAudioLangPreset' || trackDefaultId === 'setJfSubLangPreset';
+  if (!fromTrack) _uiPushLayer();
+  const loading = loadSettingsUi();
+  if (fromTrack) {
+    const seq = __settingsLoadSeq;
+    loading.then(() => {
+      if (seq !== __settingsLoadSeq || !__settingsBaseline || bd.classList.contains('hidden')) return;
+      if (document.activeElement !== document.getElementById('settingsCloseBtn')) return;
+      _revealSettingsTarget(document.getElementById(trackDefaultId), document.getElementById('setJfGroup'));
+    }).catch(console.warn);
+  } else loading.catch(console.warn);
   try {
     const closeEl = document.getElementById('settingsCloseBtn');
     if (closeEl && typeof closeEl.focus === 'function') closeEl.focus();
@@ -3351,11 +3381,12 @@ function closeSettings(opts){
   if (!bd) return;
   const fromNav = !!(opts && opts.fromNav);
   const force = !!(opts && opts.force);
-  if (!fromNav && !force && !bd.classList.contains('hidden') && __settingsDirty) {
-    if (typeof _confirmOrArmSettingsDiscard === 'function' && !_confirmOrArmSettingsDiscard()) {
-      return;
-    }
+  if (!force && !bd.classList.contains('hidden') && __settingsDirty) {
+    _showDiscardPrompt();
+    return;
   }
+  bd.classList.remove('editingSettings', 'findingSettings');
+  if (typeof _clearSettingsSearch === 'function') _clearSettingsSearch();
   if (typeof _stopPlexAutoPoll === 'function') _stopPlexAutoPoll();
   if (!fromNav && !bd.classList.contains('hidden') && __uiNavDepth > 0) {
     __settingsDirty = false;
@@ -3644,6 +3675,9 @@ function syncJellyfinAuthModeUi(){
   }
   const attrSel = document.getElementById('setJfCastWatchAttribution');
   const attrRow = document.getElementById('setJfCastWatchAttributionRow');
+  document.getElementById('setJfKeyOptions')?.classList.toggle('hidden', !shared);
+  const pending = document.getElementById('setJfCastPending');
+  if (pending) pending.classList.toggle('hidden', !__settingsBaseline || shared === __settingsBaseline.setJfSharedCastEnabled);
   if (attrSel) attrSel.disabled = !shared;
   if (attrRow && attrRow.classList) attrRow.classList.toggle('isDisabled', !shared);
 }
@@ -3784,12 +3818,11 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
 }
 
 let __browseServersCache = [];
-let __activeSettingsTab = 'device';
+let __activeSettingsTab = 'remote';
 var __settingsDirty = false;
 var __settingsBaseline = null;
 let __settingsSearchActive = false;
 let __settingsDiscardArmed = false;
-let __settingsDiscardTimer = null;
 let __plexAutoPollTimer = null;
 let __plexPollInFlight = false;
 let __cecAdapterAvailable = false;
@@ -3936,6 +3969,7 @@ function _getSettingsDirtyKeys(){
 }
 
 function _renderSettingsDirtyStatus(customText, customCls){
+  document.getElementById('settingsFooter')?.classList.toggle('hidden', !__settingsDirty);
   const el = document.getElementById('settingsDirtyStatus');
   if (!el) return;
   const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
@@ -3961,53 +3995,29 @@ function _renderSettingsDirtyStatus(customText, customCls){
 }
 
 function _disarmSettingsDiscardGuard(){
-  if (__settingsDiscardTimer) {
-    try { clearTimeout(__settingsDiscardTimer); } catch (_e) {}
-    __settingsDiscardTimer = null;
-  }
   __settingsDiscardArmed = false;
-  const cancelBtn = document.getElementById('settingsCancelBtn');
-  if (cancelBtn && typeof cancelBtn.getAttribute === 'function' && cancelBtn.getAttribute('data-discard-armed') === '1') {
-    const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
-    cancelBtn.setAttribute('data-discard-armed', '0');
-    if (cancelBtn.classList && typeof cancelBtn.classList.remove === 'function') cancelBtn.classList.remove('danger');
-    cancelBtn.textContent = tt('common.cancel', null, 'Cancel');
+  document.getElementById('settingsFooter')?.classList.remove('confirmDiscard');
+  const cancel = document.getElementById('settingsCancelBtn');
+  if (cancel && cancel.classList.contains('danger')) {
+    cancel.classList.remove('danger');
+    cancel.textContent = _t('common.cancel', null, 'Cancel');
   }
 }
 
-function _confirmOrArmSettingsDiscard(){
-  if (!__settingsDirty) return true;
-  const cancelBtn = document.getElementById('settingsCancelBtn');
-  if (!cancelBtn || typeof cancelBtn.setAttribute !== 'function') return true;
-  if (__settingsDiscardArmed) {
-    _disarmSettingsDiscardGuard();
-    return true;
-  }
-  const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
+function _showDiscardPrompt(){
   __settingsDiscardArmed = true;
-  cancelBtn.setAttribute('data-discard-armed', '1');
-  if (cancelBtn.classList && typeof cancelBtn.classList.add === 'function') cancelBtn.classList.add('danger');
-  cancelBtn.textContent = tt('settings.discard_changes_confirm', null, 'Discard changes?');
-  _renderSettingsDirtyStatus(
-    tt('settings.discard_changes_hint', null, 'Unsaved changes — press Cancel or Close again to discard.'),
-    'isDirty',
-  );
-  try {
-    if (typeof setTimeout === 'function') {
-      __settingsDiscardTimer = setTimeout(() => {
-        _disarmSettingsDiscardGuard();
-        _renderSettingsDirtyStatus();
-      }, 3500);
-    }
-  } catch (_e) {}
-  return false;
+  const cancel = document.getElementById('settingsCancelBtn');
+  document.getElementById('settingsFooter')?.classList.add('confirmDiscard');
+  cancel.classList.add('danger');
+  cancel.textContent = _t('settings.discard_changes_confirm', null, 'Discard changes?');
+  document.getElementById('settingsKeepBtn')?.focus();
 }
 
 function _recomputeSettingsDirty(){
   if (!__settingsBaseline) return __settingsDirty;
   const dirtyKeys = _getSettingsDirtyKeys();
   __settingsDirty = dirtyKeys.length > 0;
-  if (!__settingsDirty) _disarmSettingsDiscardGuard();
+  if (__settingsDiscardArmed) _disarmSettingsDiscardGuard();
   _renderSettingsDirtyStatus();
   return __settingsDirty;
 }
@@ -4041,8 +4051,12 @@ function _focusSettingsField(controlId){
     });
   }
   if (group) {
+    for (let parent = el.parentElement; parent && parent !== group; parent = parent.parentElement) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+    }
+    document.getElementById('settingsBackdrop')?.classList.add('editingSettings');
     const cat = String(group.getAttribute?.('data-settings-cat') || '');
-    if (cat && __activeSettingsTab !== 'all' && __activeSettingsTab !== cat) {
+    if (cat && __activeSettingsTab !== cat) {
       _selectSettingsTab(cat);
     }
     group.open = true;
@@ -4070,102 +4084,134 @@ function _showSettingsError(message, focusId){
   const text = document.getElementById('settingsErrorText');
   if (text) text.textContent = String(message || '');
   if (banner && banner.classList) banner.classList.remove('hidden');
+  document.getElementById('settingsRetryBtn')?.classList.add('hidden');
+  document.getElementById('settingsErrorDismissBtn')?.classList.remove('hidden');
   if (focusId) _focusSettingsField(focusId);
 }
 
+// Keep the form (including file inputs and unsaved secrets) in the DOM while
+// a child sheet owns focus and one additional browser history entry.
+let settingsChild = null;
+function suspendSettings(trigger){
+  const bd = document.getElementById('settingsBackdrop');
+  if (!bd || bd.classList.contains('hidden')) return;
+  settingsChild = trigger;
+  bd.classList.add('hidden');
+}
+
+function resumeSettings(trigger){
+  if (!settingsChild || settingsChild !== trigger) return false;
+  settingsChild = null;
+  document.getElementById('settingsBackdrop').classList.remove('hidden');
+  trigger.focus({preventScroll:true});
+  return true;
+}
+
+function _settingsHome(){
+  const bd = document.getElementById('settingsBackdrop');
+  bd.classList.remove('editingSettings', 'findingSettings');
+  const active = document.querySelector?.('.settingsTabBtn.active');
+  active?.focus({preventScroll:true});
+  active?.scrollIntoView({block:'nearest'});
+}
+
+function _settingsBack(){
+  const bd = document.getElementById('settingsBackdrop');
+  if (bd.classList.contains('findingSettings') || __settingsSearchActive) {
+    _clearSettingsSearch();
+    bd.classList.remove('findingSettings');
+    document.getElementById('settingsFindBtn')?.focus();
+    return true;
+  }
+  if (bd.classList.contains('editingSettings') && window.matchMedia('(max-width: 760px)').matches) {
+    _settingsHome();
+    return true;
+  }
+  return false;
+}
+
 function _selectSettingsTab(tabName){
-  const tab = String(tabName || 'device').trim().toLowerCase();
-  __activeSettingsTab = ['device', 'tv', 'media', 'sources', 'all'].includes(tab) ? tab : 'device';
-  if (typeof document.querySelectorAll !== 'function') return;
-  let activeTabId = '';
-  document.querySelectorAll('.settingsTabBtn').forEach((btn) => {
-    const active = String(btn.getAttribute('data-settings-tab') || '') === __activeSettingsTab;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    btn.setAttribute('tabindex', active ? '0' : '-1');
-    if (active && btn.id) activeTabId = btn.id;
-  });
+  __activeSettingsTab = tabName;
   const panel = document.getElementById('settingsTabPanel');
-  if (panel && activeTabId && typeof panel.setAttribute === 'function') {
-    panel.setAttribute('aria-labelledby', activeTabId);
-  }
-  if (typeof __settingsSearchActive !== 'undefined' && __settingsSearchActive) return;
-  let anyOpenInTab = false;
-  let firstInTab = null;
-  document.querySelectorAll('.settingsGroup[data-settings-cat]').forEach((group) => {
-    const cat = String(group.getAttribute('data-settings-cat') || '');
-    const visible = __activeSettingsTab === 'all' || cat === __activeSettingsTab;
-    group.classList.toggle('hidden', !visible);
-    if (visible) {
-      if (!firstInTab) firstInTab = group;
-      if (group.hasAttribute('open') || group.open) anyOpenInTab = true;
-    }
+  if (typeof document.querySelectorAll !== 'function') return;
+  document.querySelectorAll('.settingsTabBtn').forEach((btn) => {
+    const active = btn.getAttribute('data-settings-tab') === tabName;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-current', String(active));
+    if (active) panel?.setAttribute('aria-labelledby', btn.id);
   });
-  if (!anyOpenInTab && firstInTab) {
-    firstInTab.open = true;
-    firstInTab.setAttribute('open', '');
+  document.querySelectorAll('.settingsGroup[data-settings-cat]').forEach((group) => {
+    group.classList.toggle('hidden', group.getAttribute('data-settings-cat') !== tabName);
+  });
+  if (panel) panel.scrollTop = 0;
+}
+
+function _openSettingsEditor(tabName){
+  const bd = document.getElementById('settingsBackdrop');
+  if (__settingsSearchActive) _clearSettingsSearch();
+  bd.classList.remove('findingSettings');
+  bd.classList.add('editingSettings');
+  _selectSettingsTab(tabName);
+  document.getElementById('settingsTabPanel')?.focus({preventScroll:true});
+}
+
+function _revealSettingsTarget(el, group){
+  _openSettingsEditor(group.getAttribute('data-settings-cat'));
+  group.open = true;
+  for (let parent = el.parentElement; parent && parent !== group; parent = parent.parentElement) {
+    if (parent.tagName === 'DETAILS') parent.open = true;
   }
+  // Disabled integrations still have searchable preferences. Land on the
+  // enabling switch without turning anything on as a side effect of search.
+  if (el.disabled || !el.getClientRects().length) {
+    const prerequisite = el.closest('#setIdleQrSection.hidden, #setIdleWeatherSection.hidden') ? 'setIdleDashboardEnabled'
+      : el.closest('#setIdleQrSection') ? 'setIdleQrEnabled'
+      : el.closest('#setJfKeyOptions') ? 'setJfSharedCastEnabled'
+      : el.closest('#setYtInvidiousRow') ? 'setYtUseInvidious' : '';
+    const toggle = document.getElementById(prerequisite);
+    el = toggle?.getClientRects().length ? toggle :
+      Array.from(group.querySelectorAll('input:not(:disabled), select:not(:disabled)'))
+        .find(control => control.getClientRects().length) || group.querySelector('summary');
+  }
+  el?.focus({preventScroll:true});
+  el?.scrollIntoView({block:'center'});
 }
 
 function _applySettingsSearchFilter(rawQuery){
-  const q = String(rawQuery || '').trim().toLowerCase();
-  const clearBtn = document.getElementById('settingsSearchClearBtn');
-  const emptyEl = document.getElementById('settingsSearchEmpty');
-  const tabsNav = document.getElementById('settingsTabs');
-  if (clearBtn && clearBtn.classList) clearBtn.classList.toggle('hidden', !q);
-  if (typeof document.querySelectorAll !== 'function') return;
-
-  document.querySelectorAll('.settingsRowMatch').forEach((el) => {
-    el.classList.remove('settingsRowMatch');
-  });
-
-  if (!q) {
-    __settingsSearchActive = false;
-    if (emptyEl && emptyEl.classList) emptyEl.classList.add('hidden');
-    if (tabsNav && tabsNav.classList) tabsNav.classList.remove('hidden');
-    _selectSettingsTab(__activeSettingsTab);
-    return;
-  }
-
-  __settingsSearchActive = true;
-  if (tabsNav && tabsNav.classList) tabsNav.classList.add('hidden');
-  const tokens = q.split(/\s+/).filter(Boolean);
-  const matchesAll = (haystack) => {
-    const low = String(haystack || '').toLowerCase();
-    return tokens.every((tok) => low.includes(tok));
-  };
-
-  let visibleGroups = 0;
-  document.querySelectorAll('.settingsGroup[data-settings-cat]').forEach((group) => {
-    const summaryEl = typeof group.querySelector === 'function' ? group.querySelector('summary') : null;
-    const summaryMatch = summaryEl ? matchesAll(summaryEl.textContent || '') : false;
-    let rowMatchCount = 0;
-    if (typeof group.querySelectorAll === 'function') {
-      group.querySelectorAll('.fieldRow, .toggleRow, .settingsSubSection, .settingsDiag').forEach((row) => {
-        let extra = '';
-        if (typeof row.querySelectorAll === 'function') {
-          row.querySelectorAll('input, select, textarea').forEach((inp) => {
-            const ph = typeof inp.getAttribute === 'function' ? (inp.getAttribute('placeholder') || '') : '';
-            extra += ` ${ph} ${inp.id || ''}`;
-          });
-        }
-        if (matchesAll(`${row.textContent || ''} ${extra}`)) {
-          rowMatchCount += 1;
-          if (!summaryMatch && (row.classList.contains('fieldRow') || row.classList.contains('toggleRow'))) {
-            row.classList.add('settingsRowMatch');
-          }
-        }
-      });
-    }
-    const matched = summaryMatch || rowMatchCount > 0;
-    group.classList.toggle('hidden', !matched);
-    if (matched) {
-      visibleGroups += 1;
-      group.open = true;
-      if (typeof group.setAttribute === 'function') group.setAttribute('open', '');
+  const tokens = String(rawQuery || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const results = document.getElementById('settingsResults');
+  if (!results) return;
+  __settingsSearchActive = tokens.length > 0;
+  document.getElementById('settingsSearchClearBtn').classList.toggle('hidden', !__settingsSearchActive);
+  document.getElementById('settingsBackdrop').classList.toggle('hasSettingsResults', __settingsSearchActive);
+  results.classList.toggle('hidden', !__settingsSearchActive);
+  results.replaceChildren();
+  if (!__settingsSearchActive) return;
+  const matches = text => tokens.every(t => text.toLowerCase().includes(t));
+  document.querySelectorAll('.settingsGroup[data-settings-cat]').forEach(group => {
+    const summary = group.querySelector('summary');
+    const title = (summary.querySelector('.summaryTitle') || summary).textContent.trim();
+    const add = (label, target) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'settingsResult';
+      button.textContent = label;
+      button.onclick = () => _revealSettingsTarget(target, group);
+      results.appendChild(button);
+    };
+    const titleMatch = matches(title);
+    if (titleMatch) add(title, summary);
+    for (const label of group.querySelectorAll('.fieldLbl, .toggleTitle, .settingsEditor > summary, button.btn')) {
+      if (label.closest('.browseServerRow, #setBrowseServerForm, #setApiTokenWrap.hidden')) continue;
+      const text = (label.querySelector(':scope > span[id]') || label).textContent.trim();
+      if (!text || !(matches(text) || (!titleMatch && matches(title + ' ' + text)))) continue;
+      const target = label.matches('button,summary') ? label :
+        label.control || label.closest('.toggleRow, .fieldRow')?.querySelector('input, select, button');
+      if (target) add(title + ' › ' + text, target);
     }
   });
-  if (emptyEl && emptyEl.classList) emptyEl.classList.toggle('hidden', visibleGroups > 0);
+  if (!results.children.length) results.textContent = document.getElementById('settingsSearchEmpty').textContent;
+  results.scrollTop = 0;
 }
 
 function _clearSettingsSearch(){
@@ -4189,6 +4235,15 @@ function _syncJfLangPresetFromInput(presetId, inputId, presets){
 }
 
 function _syncSettingsProgressiveDisclosure(){
+  for (const [preset, base] of [['setJfAudioLangPreset','setAudioLang'], ['setJfSubLangPreset','setSubs']]) {
+    const choice = document.getElementById(base);
+    const inherit = document.getElementById(preset)?.options?.[0];
+    if (!inherit || !choice) continue;
+    const value = choice.value === 'custom' ? document.getElementById(base + 'Custom')?.value.trim() : choice.selectedOptions?.[0]?.textContent;
+    const label = _t('settings.inherit_playback_default', null, 'Inherit Playback default');
+    inherit.textContent = value ? label + ' · ' + value : label;
+  }
+
   const jfEnabled = document.getElementById('setJfEnabled');
   const jfBody = document.getElementById('setJfConfigBody');
   if (jfBody && jfEnabled && jfBody.classList) {
@@ -4228,12 +4283,12 @@ function _syncSettingsProgressiveDisclosure(){
   const qrSec = document.getElementById('setIdleQrSection');
   const qrEnabled = document.getElementById('setIdleQrEnabled');
   const qrSize = document.getElementById('setIdleQrSize');
-  if (qrSec && qrSec.classList) qrSec.classList.toggle('isDisabled', !dashOn);
+  if (qrSec && qrSec.classList) qrSec.classList.toggle('hidden', !dashOn);
   if (qrEnabled) qrEnabled.disabled = !dashOn;
   if (qrSize) qrSize.disabled = !dashOn || (qrEnabled ? !qrEnabled.checked : false);
 
   const weatherSec = document.getElementById('setIdleWeatherSection');
-  if (weatherSec && weatherSec.classList) weatherSec.classList.toggle('isDisabled', !dashOn);
+  if (weatherSec && weatherSec.classList) weatherSec.classList.toggle('hidden', !dashOn);
   const weatherToggle = (typeof document.querySelector === 'function')
     ? document.querySelector('[data-idle-enable="weather"]')
     : null;
@@ -4500,16 +4555,7 @@ async function _refreshApiTokenSettingsUi(){
 function _focusSettingsGroup(groupId){
   const group = document.getElementById(groupId);
   if (!group) return;
-  if (typeof __settingsSearchActive !== 'undefined' && __settingsSearchActive) _clearSettingsSearch();
-  const cat = String(group.getAttribute('data-settings-cat') || '');
-  if (cat && __activeSettingsTab !== 'all' && __activeSettingsTab !== cat) {
-    _selectSettingsTab(cat);
-  }
-  group.open = true;
-  if (typeof group.setAttribute === 'function') group.setAttribute('open', '');
-  if (typeof group.scrollIntoView === 'function') {
-    try { group.scrollIntoView({behavior: 'smooth', block: 'start'}); } catch (_e) {}
-  }
+  _revealSettingsTarget(group.querySelector('summary'), group);
 }
 
 function _setBrowseActionMsg(text, cls){
@@ -4833,39 +4879,14 @@ async function loadSettingsUi(){
   const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const preserveDirty = !!(opts && opts.preserveDirty);
   const resetSet = new Set(Array.isArray(opts && opts.resetIds) ? opts.resetIds : []);
-  let preservedEntries = null;
-  let preservedWeatherState = null;
-  if (preserveDirty && typeof _snapshotSettingsControls === 'function' && __settingsBaseline) {
-    const preSnap = _snapshotSettingsControls();
-    preservedEntries = {};
-    Object.keys(preSnap).forEach((k) => {
-      if (!resetSet.has(k) && Object.prototype.hasOwnProperty.call(__settingsBaseline, k) && preSnap[k] !== __settingsBaseline[k]) {
-        preservedEntries[k] = preSnap[k];
-      }
-    });
-    if (
-      Object.prototype.hasOwnProperty.call(preservedEntries, 'setWeatherCity')
-      && typeof WEATHER_LOCATION_STATE === 'object'
-      && WEATHER_LOCATION_STATE
-    ) {
-      const metaEl = document.getElementById('setWeatherLocationMeta');
-      preservedWeatherState = {
-        latitude: WEATHER_LOCATION_STATE.latitude,
-        longitude: WEATHER_LOCATION_STATE.longitude,
-        location_name: WEATHER_LOCATION_STATE.location_name,
-        metaText: metaEl ? String(metaEl.textContent || '') : '',
-      };
-    }
-  }
-
   const seq = ++__settingsLoadSeq;
   // Save stays disabled until the form has been filled from a real snapshot.
   const hasSnapshot = typeof __settingsBaseline !== 'undefined' && !!__settingsBaseline;
   const loadSaveBtn = document.getElementById('settingsSaveBtn');
-  const loadApplyBtn = document.getElementById('settingsApplyStayBtn');
+  const panel = document.getElementById('settingsTabPanel');
   if (!hasSnapshot) {
     if (loadSaveBtn) loadSaveBtn.disabled = true;
-    if (loadApplyBtn) loadApplyBtn.disabled = true;
+    if (panel) panel.inert = true;
   }
   const safeWrap = (fn) => Promise.resolve().then(fn).catch(() => null);
   const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes, capsRes, iptvSourcesRes] = await Promise.all([
@@ -4890,8 +4911,10 @@ async function loadSettingsUi(){
     if (seq !== __settingsLoadSeq) return;
     if (typeof _showSettingsError === 'function') {
       const reason = (setRes && setRes.status) ? `HTTP ${setRes.status}` : _tt('common.unavailable', null, 'Unavailable');
-      _showSettingsError(_tt('settings.load_failed', {error: reason}, `Could not load settings (${reason}). Close and reopen Settings to retry.`));
+      _showSettingsError(_tt('settings.load_failed', {error: reason}, `Could not load settings (${reason}).`));
       if (errorBanner) errorBanner.__loadError = true;
+      document.getElementById('settingsRetryBtn')?.classList.remove('hidden');
+      document.getElementById('settingsErrorDismissBtn')?.classList.toggle('hidden', !hasSnapshot);
     }
     return;
   }
@@ -4920,6 +4943,33 @@ async function loadSettingsUi(){
       if (errorBanner) errorBanner.__loadError = true;
     }
     return;
+  }
+
+  // Capture the current draft at the last synchronous boundary. The user
+  // can keep editing other sections while a provider refresh is in flight.
+  let preservedEntries = null;
+  let preservedWeatherState = null;
+  if (preserveDirty && typeof _snapshotSettingsControls === 'function' && __settingsBaseline) {
+    const preSnap = _snapshotSettingsControls();
+    preservedEntries = {};
+    Object.keys(preSnap).forEach((k) => {
+      if (!resetSet.has(k) && Object.prototype.hasOwnProperty.call(__settingsBaseline, k) && preSnap[k] !== __settingsBaseline[k]) {
+        preservedEntries[k] = preSnap[k];
+      }
+    });
+    if (
+      Object.prototype.hasOwnProperty.call(preservedEntries, 'setWeatherCity')
+      && typeof WEATHER_LOCATION_STATE === 'object'
+      && WEATHER_LOCATION_STATE
+    ) {
+      const metaEl = document.getElementById('setWeatherLocationMeta');
+      preservedWeatherState = {
+        latitude: WEATHER_LOCATION_STATE.latitude,
+        longitude: WEATHER_LOCATION_STATE.longitude,
+        location_name: WEATHER_LOCATION_STATE.location_name,
+        metaText: metaEl ? String(metaEl.textContent || '') : '',
+      };
+    }
   }
 
   const deviceName = document.getElementById('setDeviceName');
@@ -5097,6 +5147,14 @@ async function loadSettingsUi(){
     jfBadge.classList.remove('up', 'down', 'warn', 'unknown');
     jfBadge.classList.add(enabled ? (up ? 'up' : 'down') : 'unknown');
   }
+  const room = document.getElementById('settingsRoom');
+  if (room) room.textContent = cur.device_name || '';
+  const loginFailed = !!(cur.jellyfin_enabled && jfStatus && !jfStatus.authenticated &&
+    (jfStatus.last_auth_ok === false || jfStatus.auth_user_partial));
+  document.getElementById('setJfLoginWarning')?.classList.toggle('hidden', !loginFailed);
+  jfClientStatus?.classList.toggle('err', loginFailed);
+  const clearCache = document.getElementById('setJfCacheClearBtn');
+  if (clearCache) clearCache.disabled = !cur.jellyfin_enabled;
   if (jfSyncDiag) {
     if (!jfStatus) {
       if (typeof _renderDiagRows === 'function') _renderDiagRows(jfSyncDiag, [], _tt('settings.status_unavailable', null, 'Status unavailable.'));
@@ -5326,7 +5384,7 @@ async function loadSettingsUi(){
     _syncSettingsProgressiveDisclosure();
   }
   if (loadSaveBtn) loadSaveBtn.disabled = false;
-  if (loadApplyBtn) loadApplyBtn.disabled = false;
+  if (panel) panel.inert = false;
   if (errorBanner && errorBanner.__loadError) {
     errorBanner.__loadError = false;
     if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
@@ -5345,13 +5403,30 @@ function bindSettingsUi(){
   const btn = document.getElementById('settingsBtn');
   const closeBtn = document.getElementById('settingsCloseBtn');
   const cancelBtn = document.getElementById('settingsCancelBtn');
-  const applyStayBtn = document.getElementById('settingsApplyStayBtn');
   const saveBtn = document.getElementById('settingsSaveBtn');
   const bd = document.getElementById('settingsBackdrop');
 
   if (btn) btn.onclick = openSettings;
   if (closeBtn) closeBtn.onclick = () => closeSettings();
-  if (cancelBtn) cancelBtn.onclick = () => closeSettings();
+  if (cancelBtn) cancelBtn.onclick = () => closeSettings({force: __settingsDiscardArmed});
+  const keep = document.getElementById('settingsKeepBtn');
+  if (keep) keep.onclick = () => {
+    _disarmSettingsDiscardGuard();
+    cancelBtn.focus();
+  };
+  const retry = document.getElementById('settingsRetryBtn');
+  if (retry) retry.onclick = async () => {
+    retry.disabled = true;
+    try { await loadSettingsUi({preserveDirty:true}); }
+    finally { retry.disabled = false; }
+  };
+  const back = document.getElementById('settingsBackBtn');
+  if (back) back.onclick = _settingsBack;
+  const find = document.getElementById('settingsFindBtn');
+  if (find) find.onclick = () => {
+    bd.classList.add('findingSettings');
+    document.getElementById('settingsSearchInput').focus();
+  };
   if (bd) {
     bd.addEventListener('click', (e) => { if (e.target === bd) closeSettings(); });
     const markSettingsDirty = (e) => {
@@ -5378,20 +5453,17 @@ function bindSettingsUi(){
     const open = bd && !bd.classList.contains('hidden');
     if (!open) return;
     if (e.key === 'Escape') {
-      const searchEl = document.getElementById('settingsSearchInput');
-      if (searchEl && searchEl.value && typeof _clearSettingsSearch === 'function') {
-        _clearSettingsSearch();
-        e.preventDefault?.();
-        return;
-      }
-      closeSettings();
+      if (__settingsDiscardArmed) keep.click();
+      else if (!_settingsBack()) closeSettings();
+      e.preventDefault();
       return;
     }
     if (e.key === 'Tab' && typeof bd.querySelectorAll === 'function') {
       const focusable = Array.from(
         bd.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])')
       ).filter((el) => {
-        if (!el || (el.classList && el.classList.contains('hidden'))) return false;
+        if (!el || (el.getClientRects && !el.getClientRects().length)) return false;
+        if (el.classList && el.classList.contains('hidden')) return false;
         let curEl = el.parentElement;
         while (curEl && curEl !== bd) {
           if (curEl.classList && curEl.classList.contains('hidden')) return false;
@@ -5418,19 +5490,21 @@ function bindSettingsUi(){
   });
 
   if (typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('[data-settings-jump]').forEach(link => {
+      link.onclick = () => _focusSettingsGroup(link.dataset.settingsJump);
+    });
     const tabBtns = Array.from(document.querySelectorAll('.settingsTabBtn'));
     tabBtns.forEach((tabBtn, idx) => {
-      tabBtn.onclick = () => _selectSettingsTab(tabBtn.getAttribute('data-settings-tab'));
+      tabBtn.onclick = () => _openSettingsEditor(tabBtn.getAttribute('data-settings-tab'));
       tabBtn.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+        if (['ArrowDown','ArrowUp','Home','End'].includes(e.key)) {
           let nextIdx = idx;
           if (e.key === 'Home') nextIdx = 0;
           else if (e.key === 'End') nextIdx = tabBtns.length - 1;
-          else nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + tabBtns.length) % tabBtns.length;
+          else nextIdx = (idx + (e.key === 'ArrowDown' ? 1 : -1) + tabBtns.length) % tabBtns.length;
           const next = tabBtns[nextIdx];
           if (next) {
             next.focus();
-            next.click();
             e.preventDefault();
           }
         }
@@ -5443,6 +5517,14 @@ function bindSettingsUi(){
   const searchClearBtn = document.getElementById('settingsSearchClearBtn');
   const errDismissBtn = document.getElementById('settingsErrorDismissBtn');
   if (searchInput && typeof searchInput.addEventListener === 'function') {
+    searchInput.addEventListener('keydown', event => {
+      if (!__settingsSearchActive || event.isComposing) return;
+      const first = document.querySelector('#settingsResults button');
+      if (event.key === 'Enter') first?.click();
+      else if (event.key === 'ArrowDown') first?.focus();
+      else return;
+      event.preventDefault();
+    });
     searchInput.addEventListener('input', () => {
       if (typeof _applySettingsSearchFilter === 'function') _applySettingsSearchFilter(searchInput.value);
     });
@@ -5462,9 +5544,11 @@ function bindSettingsUi(){
   const openPeersBtn = document.getElementById('setOpenPeersBtn');
   if (openPeersBtn) {
     openPeersBtn.onclick = () => {
-      closeSettings({fromNav: true, force: true});
       const peersApi = (typeof window !== 'undefined' && window && window.relaytvPeers) || null;
-      if (peersApi && typeof peersApi.open === 'function') peersApi.open();
+      if (peersApi && typeof peersApi.open === 'function') {
+        suspendSettings(openPeersBtn);
+        peersApi.open({manage:true});
+      }
     };
   }
 
@@ -5783,6 +5867,7 @@ function bindSettingsUi(){
   };
 
   if (ytClearBtn) ytClearBtn.onclick = async () => {
+    if (!window.confirm(ytClearBtn.textContent.trim() + '?')) return;
     ytClearBtn.disabled = true;
     setYtCookiesStatus(_tt('settings.yt_cookies_clearing', null, 'Clearing cookies configuration…'));
     try {
@@ -5825,7 +5910,6 @@ function bindSettingsUi(){
     const jfAudioLang = (document.getElementById('setJfAudioLang')?.value || '').trim().toLowerCase();
     const jfSubLang = (document.getElementById('setJfSubLang')?.value || '').trim().toLowerCase();
     const jfPlaybackMode = (document.getElementById('setJfPlaybackMode')?.value || 'auto').trim().toLowerCase();
-    const deviceName = (document.getElementById('setDeviceName')?.value || '').trim();
 
     const jfError = jellyfinCredentialsError({
       enabled: jfEnabled, server: jfServer, shared: jfAuthMode === 'shared_api_key',
@@ -5838,7 +5922,6 @@ function bindSettingsUi(){
     }
 
     const payload = {
-      device_name: deviceName || 'RelayTV',
       jellyfin_enabled: jfEnabled,
       jellyfin_server_url: jfServer,
       jellyfin_auth_mode: jfAuthMode,
@@ -5879,7 +5962,7 @@ function bindSettingsUi(){
       await loadSettingsUi({
         preserveDirty: true,
         resetIds: [
-          'setDeviceName', 'setJfEnabled', 'setJfServerUrl', 'setJfSharedCastEnabled',
+          'setJfEnabled', 'setJfServerUrl', 'setJfSharedCastEnabled',
           'setJfCastWatchAttribution', 'setJfApiKey', 'setJfClearApiKey', 'setJfUsername',
           'setJfUserId', 'setJfPassword', 'setJfClearPassword', 'setJfAudioLang',
           'setJfSubLang', 'setJfPlaybackMode',
@@ -6063,6 +6146,7 @@ function bindSettingsUi(){
   };
 
   if (plexUnlinkBtn) plexUnlinkBtn.onclick = async () => {
+    if (!window.confirm(plexUnlinkBtn.textContent.trim() + '?')) return;
     plexUnlinkBtn.disabled = true;
     setPlexMessage(_tt('browse.plex.unlinking_account', null, 'Removing the linked Plex account…'));
     try {
@@ -6088,7 +6172,7 @@ function bindSettingsUi(){
       const response = await fetch('/integrations/plex/test', {method:'POST'});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_plexErrorMessage(body, response.status));
-      await loadSettingsUi({preserveDirty: true, resetIds: ['setPlexServer']});
+      await loadSettingsUi({preserveDirty: true});
       setPlexMessage(
         body.version
           ? _tt('browse.plex.connected_pms_version', {version: body.version}, `Connected to PMS ${body.version}.`)
@@ -6102,7 +6186,7 @@ function bindSettingsUi(){
     }
   };
 
-  async function applySeerrOnly(testAfterApply){
+  async function applySeerrOnly(){
     if (seerrApplyMsg) { seerrApplyMsg.classList.remove('ok', 'err'); seerrApplyMsg.textContent = ''; }
     const enabled = !!document.getElementById('setSeerrEnabled')?.checked;
     const serverUrl = String(document.getElementById('setSeerrServerUrl')?.value || '').trim();
@@ -6128,19 +6212,9 @@ function bindSettingsUi(){
       const response = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
-      let message = enabled
+      const message = enabled
         ? _tt('browse.seerr.settings_applied', null, 'Seerr settings applied.')
         : _tt('browse.seerr.settings_disabled', null, 'Seerr disabled.');
-      if (testAfterApply && enabled) {
-        const testResponse = await fetch('/integrations/seerr/test', {method:'POST'});
-        const testBody = await testResponse.json().catch(() => ({}));
-        if (!testResponse.ok) throw new Error(_seerrErrorMessage(testBody, testResponse.status));
-        const identity = testBody.identity || {};
-        const who = identity.display_name || identity.username;
-        message = who
-          ? _tt('browse.seerr.connected_as', {user: who}, `Connected as ${who}.`)
-          : _tt('browse.seerr.connected_dot', null, 'Connected.');
-      }
       await loadSettingsUi({
         preserveDirty: true,
         resetIds: [
@@ -6160,10 +6234,31 @@ function bindSettingsUi(){
     }
   }
 
-  if (seerrApplyBtn) seerrApplyBtn.onclick = () => applySeerrOnly(false);
-  if (seerrTestBtn) seerrTestBtn.onclick = () => applySeerrOnly(true);
+  if (seerrApplyBtn) seerrApplyBtn.onclick = applySeerrOnly;
+  if (seerrTestBtn) seerrTestBtn.onclick = async () => {
+    seerrTestBtn.disabled = true;
+    if (seerrApplyBtn) seerrApplyBtn.disabled = true;
+    if (seerrApplyMsg) { seerrApplyMsg.classList.remove('ok', 'err'); seerrApplyMsg.textContent = ''; }
+    try {
+      const testResponse = await fetch('/integrations/seerr/test', {method:'POST'});
+      const testBody = await testResponse.json().catch(() => ({}));
+      if (!testResponse.ok) throw new Error(_seerrErrorMessage(testBody, testResponse.status));
+      const identity = testBody.identity || {};
+      const who = identity.display_name || identity.username;
+      const message = who
+        ? _tt('browse.seerr.connected_as', {user: who}, `Connected as ${who}.`)
+        : _tt('browse.seerr.connected_dot', null, 'Connected.');
+      if (seerrApplyMsg) { seerrApplyMsg.classList.add('ok'); seerrApplyMsg.textContent = message; }
+    } catch (error) {
+      if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = error.message; }
+    } finally {
+      seerrTestBtn.disabled = false;
+      if (seerrApplyBtn) seerrApplyBtn.disabled = false;
+    }
+  };
 
   async function clearJellyfinCatalogCache(){
+    if (!window.confirm(jfCacheClearBtn.textContent.trim() + '?')) return;
     if (jfCacheClearMsg) {
       jfCacheClearMsg.classList.remove('ok', 'err');
       jfCacheClearMsg.textContent = '';
@@ -6196,15 +6291,16 @@ function bindSettingsUi(){
   if (jfCacheClearBtn) jfCacheClearBtn.onclick = clearJellyfinCatalogCache;
 
   let __settingsSaveInFlight = false;
-  async function _submitSettingsSave(saveOpts){
+  async function _submitSettingsSave(){
     if (__settingsSaveInFlight || !__settingsBaseline) return false;
     __settingsSaveInFlight = true;
     if (saveBtn) saveBtn.disabled = true;
-    if (applyStayBtn) applyStayBtn.disabled = true;
-    const closeOnSuccess = !(saveOpts && saveOpts.closeOnSuccess === false);
+    const panel = document.getElementById('settingsTabPanel');
+    if (panel) panel.inert = true;
     if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
 
     const failValidation = (msg, focusId) => {
+      if (panel) panel.inert = false;
       if (typeof _showSettingsError === 'function' && document.getElementById('settingsErrorBanner')) {
         _showSettingsError(msg, focusId);
       } else if (typeof alert === 'function') {
@@ -6400,26 +6496,18 @@ function bindSettingsUi(){
           if (typeof applyJfBranding === 'function') applyJfBranding(jf.server_type, !!jfServer);
         }
       } catch (_e) {}
-      if (closeOnSuccess) {
-        closeSettings();
-      } else {
-        await loadSettingsUi();
-        if (typeof _renderSettingsDirtyStatus === 'function') {
-          _renderSettingsDirtyStatus(_tt('settings.saved_status', null, 'Saved.'), 'isSaved');
-        }
-      }
+      closeSettings();
       return true;
     } catch (error) {
       return failValidation(error && error.message ? error.message : _settingsErrorMessage(null, 0));
     } finally {
       __settingsSaveInFlight = false;
       if (saveBtn) saveBtn.disabled = false;
-      if (applyStayBtn) applyStayBtn.disabled = false;
+      if (panel) panel.inert = false;
     }
   }
 
-  if (applyStayBtn) applyStayBtn.onclick = () => _submitSettingsSave({closeOnSuccess: false});
-  if (saveBtn) saveBtn.onclick = () => _submitSettingsSave({closeOnSuccess: true});
+  if (saveBtn) saveBtn.onclick = _submitSettingsSave;
 }
 
 
