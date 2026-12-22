@@ -1465,6 +1465,8 @@ class SubprocessMpvEngine:
         self._hang_next_probe_at = 0.0
         self._hang_probe_backoff = 0.0
         self._hang_probe_connects = 0
+        self._hang_probe_fail_count = 0
+        self._hang_probe_first_fail_at = 0.0
         self._last_good_props: dict[str, object] = {}
 
     def _hang_close_probe(self) -> None:
@@ -1505,6 +1507,8 @@ class SubprocessMpvEngine:
         self._hang_suspect_since = 0.0
         self._hang_probe_backoff = 0.0
         self._hang_next_probe_at = 0.0
+        self._hang_probe_fail_count = 0
+        self._hang_probe_first_fail_at = 0.0
         self._hang_close_probe()
 
     def _note_ipc_silence(self) -> None:
@@ -1526,7 +1530,11 @@ class SubprocessMpvEngine:
         return self._hang_suspect_since > 0.0 and self._hang_proc is self.proc
 
     def _hang_probe_backoff_next(self, now: float) -> None:
+        """Record a failed probe (missing socket, refusal, full backlog, EOF)."""
         self._hang_close_probe()
+        if self._hang_probe_fail_count <= 0:
+            self._hang_probe_first_fail_at = now
+        self._hang_probe_fail_count += 1
         self._hang_probe_backoff = min(5.0, max(1.0, self._hang_probe_backoff * 2.0))
         self._hang_next_probe_at = now + self._hang_probe_backoff
 
@@ -1578,7 +1586,13 @@ class SubprocessMpvEngine:
                     obj = json.loads(line.decode("utf-8"))
                 except Exception:
                     continue
-                if isinstance(obj, dict):
+                # Events and other clients' ids prove nothing about the core
+                # answering requests; only our own reply does.
+                if (
+                    isinstance(obj, dict)
+                    and obj.get("request_id") == _HANG_PROBE_REQUEST_ID
+                    and "error" in obj
+                ):
                     self._note_ipc_reply()
                     return
 
@@ -1609,9 +1623,16 @@ class SubprocessMpvEngine:
             now - self._hang_spawned_at
         ) < self.hang_startup_grace_sec:
             return False
-        if self._hang_probe_sent_at <= 0.0 or (
+        probe_unanswered = self._hang_probe_sent_at > 0.0 and (
             now - self._hang_probe_sent_at
-        ) < self.hang_probe_min_wait_sec:
+        ) >= self.hang_probe_min_wait_sec
+        # A child that never binds, refuses, has a full backlog or drops each
+        # probe never gets one outstanding; repeated failures over the same
+        # minimum window are the evidence instead.
+        probes_failing = self._hang_probe_fail_count >= 3 and (
+            now - self._hang_probe_first_fail_at
+        ) >= self.hang_probe_min_wait_sec
+        if not (probe_unanswered or probes_failing):
             return False
         return self._kill_hung_proc(proc, silent_for)
 
@@ -1628,14 +1649,16 @@ class SubprocessMpvEngine:
         self.invalidate_snapshot_cache()
         self._track_list_cache.clear()
         reaped = False
+        # A wedged core ignores SIGTERM; keep the UI-thread wait short and let
+        # check_ipc_health() reap a slow-dying process on later ticks.
         try:
             proc.terminate()
-            proc.wait(timeout=0.25)
+            proc.wait(timeout=0.05)
             reaped = True
         except Exception:
             try:
                 proc.kill()
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=0.2)
                 reaped = True
             except Exception:
                 pass
@@ -1856,6 +1879,8 @@ class SubprocessMpvEngine:
         if not names:
             return {}
         if not self.ipc_path or not os.path.exists(self.ipc_path):
+            # A running child that never binds its socket is silent too.
+            self._note_ipc_silence()
             raise RuntimeError("mpv_ipc_unavailable")
         results: dict[int, object] = {}
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1990,11 +2015,17 @@ class SubprocessMpvEngine:
             except Exception:
                 return None
 
-        track_list = self._track_list_cache.get_or_refresh(
-            aid=aid,
-            path=path,
-            fetch_fn=_fetch_tracks,
-        )
+        if sample_detail == "subprocess_runtime_ipc_partial":
+            # The core just stalled mid-batch; another blocking read would
+            # only stall the UI again. Reuse what the cache already holds.
+            cache = self._track_list_cache
+            track_list = cache.tracks if path and cache.path == path else None
+        else:
+            track_list = self._track_list_cache.get_or_refresh(
+                aid=aid,
+                path=path,
+                fetch_fn=_fetch_tracks,
+            )
 
         out = build_runtime_snapshot(
             initialized=True,
@@ -2049,14 +2080,25 @@ class SubprocessMpvEngine:
         if first == "set_property" and len(parts) >= 3:
             self.set_property(str(parts[1] or ""), parts[2])
             return
-        if first in ("stop", "quit", "playlist-clear"):
-            # An explicit stop ends any pending hang recovery.
-            self._hang_recovered = None
+        # playlist-clear keeps the current item playing, so only stop/quit
+        # end the media this engine remembers.
+        stop_like = first in ("stop", "quit")
         if not self.is_running():
+            if stop_like:
+                self._forget_media()
             raise RuntimeError("mpv_not_running")
         result = self.ipc_request(parts)
         if result.get("error") != "success":
             raise RuntimeError(str(result.get("error") or "mpv_command_failed"))
+        if stop_like:
+            self._forget_media()
+
+    def _forget_media(self) -> None:
+        """Drop the stopped item so no later hang snapshot claims it is active."""
+        self._hang_recovered = None
+        self._loaded_path = ""
+        self._last_good_props.clear()
+        self._track_list_cache.clear()
 
     def spawn(
         self,
