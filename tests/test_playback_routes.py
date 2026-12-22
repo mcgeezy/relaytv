@@ -709,7 +709,7 @@ def test_clear_resumable_session_route_stops_and_clears_state(monkeypatch) -> No
 
 
 def test_clear_resumable_session_keeps_idle_dashboard_shell(monkeypatch) -> None:
-    """Review #13: discarding a closed session must not tear down the Qt shell."""
+    """Discarding a closed session must not tear down the Qt shell."""
     stop_all_calls: list[object] = []
     keep_calls: list[bool] = []
 

@@ -24,9 +24,8 @@ environment inheritance.
 
 - **settings bus**: written at runtime by the app itself through
   `RuntimeConfig.set_value` (startup sync in `main.py`, settings apply in
-  `routes/settings.py`, `routes/jellyfin.py`, or `player.py`). Since M5,
-  these writes land in the RuntimeConfig snapshot only; `os.environ` receives
-  just the pinned `MIRRORED_TO_ENV` subset (`RELAYTV_DEVICE_NAME`).
+  `routes/settings.py`, `routes/jellyfin.py`, or `player.py`). The runtime
+  snapshot holds the applied values.
 - **child process input**: referenced by `qt_shell_app.py` or
   `overlay_app.py`, which run as child processes spawned at runtime and
   inherit the server's environment. These define the subprocess mirroring
@@ -38,43 +37,20 @@ environment inheritance.
   runtime modules.
 - **static env**: read-only operator configuration; no runtime writes.
 
-## Key Finding: The Runtime Env Bus Is Almost Entirely In-Process
+## Subprocess environment
 
-As of phase start, exactly one **settings bus** variable is referenced by a
-runtime child process module: `RELAYTV_DEVICE_NAME`, which `qt_shell_app.py`
-reads only as a legacy fallback after preferring persisted settings (settings
-are written before the env sync runs, so the fallback is effectively dormant).
-No other settings-bus variable has a child process reader; children otherwise
-consume operator-provided variables that are set before the server starts and
-never mutated at runtime. `tests/test_env_inventory.py` pins this contract.
+`RuntimeConfig.set_value` mirrors only `RELAYTV_DEVICE_NAME` into
+`os.environ`. The Qt shell uses this value if it cannot read the device
+name from persisted settings. Other settings stay in the process. For
+example, `player.py` reads the runtime snapshot when building player
+command lines.
 
-M5 status: containment is complete. `RuntimeConfig.set_value` writes the
-snapshot and mirrors only `MIRRORED_TO_ENV` (`RELAYTV_DEVICE_NAME`, kept so
-the qt_shell fallback sees the latest applied name even if the persisted
-settings file is unreadable in the child). All other runtime writes no longer
-touch `os.environ`; the environment is startup input (`refresh_from_env`) and
-child-process inheritance only. The guardrail tests fail loudly if a
-settings-bus variable gains a child process reader or an in-process consumer
-reads the bus from env without updating this document.
+`state.py` reads operator environment values to supply defaults for
+missing keys in the settings file. Removing a persisted key restores
+its configured default on load.
 
-Nuances the migration must preserve:
-
-- `player.py` builds child-process command lines (mpv, splash, idle browser)
-  from env-derived values in-process; those become snapshot reads, not env
-  mirroring.
-- `state.py` reads many settings-bus variables in its settings-defaults path
-  (`_default_settings`, `_default_ytdlp_format`). These deliberately stay
-  direct env reads: operator env is the intended default source for keys
-  missing from the persisted settings file, and applied settings are always
-  persisted before the env sync runs, so defaults never need the runtime bus.
-  Accepted M5 nuance: if an operator hand-deletes a key from the settings
-  file after changing it in the UI, the default will come from operator env
-  rather than the last applied value.
-
-M4 status: all other in-process settings-bus env reads have been migrated to
-`RuntimeConfig` snapshot reads; `tests/test_env_inventory.py` pins the allowed
-direct-reader set (`state.py` defaults, child processes, entrypoint,
-`config.py` itself).
+`tests/test_env_inventory.py` checks which modules read settings directly
+from the environment and which settings child processes consume.
 
 ## Inventory
 

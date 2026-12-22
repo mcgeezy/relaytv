@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Regression tests for review findings 4 (replacement pause state) and 10 (helper exit reap)."""
+"""Regression tests for pause state on stream replacement and display inhibitor shutdown."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _wait_for_snapshot(
 
 
 # ---------------------------------------------------------------------------
-# Finding 4 — Real engine integration tests (LibMpvEngine & SubprocessMpvEngine)
+# Real engine integration tests (LibMpvEngine & SubprocessMpvEngine)
 # ---------------------------------------------------------------------------
 
 
@@ -267,7 +267,7 @@ def test_real_subprocess_mpv_engine_unpauses_on_normal_replace_and_honors_explic
 
 
 # ---------------------------------------------------------------------------
-# Finding 4 — Deterministic unit tests across engines, controller & player.py
+# Deterministic unit tests across engines, controller & player.py
 # ---------------------------------------------------------------------------
 
 
@@ -670,7 +670,7 @@ def test_cold_start_play_item_honors_explicit_pause(
 
 
 # ---------------------------------------------------------------------------
-# Finding 10 — qt_shell_app.main() reaps running display inhibitor before exit
+# qt_shell_app.main() reaps running display inhibitor before exit
 # ---------------------------------------------------------------------------
 
 

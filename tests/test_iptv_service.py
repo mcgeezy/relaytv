@@ -722,7 +722,7 @@ def test_parse_m3u_bounds_dns_lookups_and_enforces_deferred_hosts_on_use(
 def test_refresh_discards_stale_catalog_and_worker_reschedules_new_url(
     iptv_tmp, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Finding 6: an in-flight refresh for an old URL cannot populate a newly edited source."""
+    """An in-flight refresh for an old URL cannot populate a newly edited source."""
     import threading
 
     old_url = "https://old.example/list.m3u"

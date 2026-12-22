@@ -25,69 +25,36 @@ Regenerate the table after intentional changes with:
 
     PYTHONPATH=app python3 tests/test_transition_inventory.py --write
 
-## Key Finding
+## Ownership
 
-At phase start there are 137 write sites across 7 modules. Every route module
-that hosts a playback command mutates session state directly, and the
-temporary playback stack lives in the routes package. Two notable
-concentrations:
+`state.py` owns the globals and persistence. `playback_service.py` owns
+playback commands and reconciles status reads with the current session.
+`routes/status.py` passes player observations to
+`playback_service.reconcile_status_session`.
 
-- `AUTO_NEXT_SUPPRESS_UNTIL` has 20 scattered writers across four modules —
-  the clearest first target for a single service API (roadmap M3).
-- `QUEUE` has six writer modules including `upload_store.py` (retention
-  pruning) and `routes/uploads.py`, so queue containment (roadmap M6/M7) must
-  account for non-playback writers too.
+The scan also counts writes and stack references outside the service.
 
-## Containment Contract (Phase 3 end state, M7)
+- `player.py` updates session bookkeeping during playback, monitoring,
+  and mpv handoff.
+- `routes/queue.py` edits queue contents and `upload_store.py` removes
+  entries when pruning uploads.
+- `integrations/jellyfin_service.py` updates queued URLs after language
+  changes and adds playlist entries from Jellyfin commands.
+- `routes/__init__.py` and `routes/playback.py` expose the temporary
+  playback stack through an alias and a wrapper. The scan counts these
+  references even when they only read the stack.
 
-`playback_service` owns the transition commands and `state.py` owns the
-globals. `routes/playback.py` — the module hosting every playback HTTP
-command — no longer writes any transition global. Remaining non-service
-writers are deliberate, pinned exceptions
-(`tests/test_transition_inventory.py::EXPECTED_TRANSITION_WRITERS`):
+## Regression coverage
 
-- `player.py`: the process adapter updating session bookkeeping inside
-  commands the service itself invoked (`play_item`, monitors, mpv handoff
-  mechanics under `ADVANCE_LOCK`).
-- `routes/__init__.py` `_status_payload`: status-side session reconciliation
-  (self-healing on read); candidate for a future service reconcile command.
-  This is the module's only remaining writer — the Jellyfin command
-  implementation and `routes/jellyfin.py`'s track-switch writes were
-  extracted in Phase 4 (M4/M6) and now go through `playback_service`
-  commands (`update_now_playing`, `mark_paused`).
-- `routes/queue.py`, `upload_store.py`: queue CRUD and
-  upload retention — queue content management, not playback transitions.
-  (`routes/uploads.py` enqueues now go through `playback_service.queue_item`.)
-- `integrations/jellyfin_service.py`: queue URL retargeting after Jellyfin
-  language preference changes (Phase 4 M4) and command-ingress playlist
-  enqueues (Phase 4 M6) — queue content management; its playback transitions
-  go through `playback_service` commands.
-- `_TEMP_PLAYBACK_STACK` aliases in `routes/__init__.py` and thin wrappers in
-  `routes/playback.py`: kept so existing tests observe the live stack through
-  the routes module.
-
-## Review Scenario Coverage Baseline
-
-The five Phase 3 review scenarios and where they are guarded at phase start:
-
-- Play-now interruption: `tests/test_playback_routes.py`
-  (`test_play_now_route_preserves_current_and_uses_resolved_resume`,
-  `test_play_now_route_rolls_back_preserved_current_when_start_fails`) and
-  `tests/test_smoke.py` interrupt-queue tests.
-- Close retaining queue: `tests/test_playback_routes.py`
-  (`test_close_route_preserves_queue_and_returns_closed_session`) and
-  `tests/test_smoke.py` (`test_close_preserves_interrupt_queue_items`).
-- Close not restarting interrupted media: `tests/test_smoke.py`
-  (`test_session_tracker_does_not_reopen_closed_session`,
-  `test_closed_session_does_not_prime_mpv_up_next`,
-  `test_restart_current_ignores_closed_resumable_session`).
-- Idle dashboard enabled/disabled transitions: `tests/test_smoke.py`
-  (`test_idle_settings_sync_starts_dashboard_when_enabled`, the
-  `test_natural_queue_end_*` trio,
-  `test_idle_qt_shell_is_not_reused_when_idle_dashboard_disabled`).
-- App restart resume behavior: `tests/test_playback_transitions.py`
-  (`test_app_restart_restores_resumable_closed_session`) — added in Phase 3
-  M1; previously untested.
+- `tests/test_playback_routes.py` covers play-now interruption, rollback
+  on failure, and Close with a preserved queue.
+- `tests/test_playback_ownership_races.py` exercises concurrent status
+  reads, temporary playback, queue edits, and superseding commands.
+- `tests/test_player_lifecycle_and_status.py` checks that a closed
+  session retains its queue and leaves mpv idle.
+- `tests/test_tv_browser_surfaces.py` covers dashboard setting changes.
+- `tests/test_playback_transitions.py` verifies that a closed session
+  stays resumable across an application restart.
 
 ## Writer Inventory
 

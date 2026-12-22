@@ -146,7 +146,7 @@ def _queue(*urls: str) -> None:
         state.QUEUE[:] = [{"url": url, "title": url} for url in urls]
 
 
-# --- finding 1: a status read in flight must not undo Close --------------------
+# A status read in flight must not undo Close
 
 
 @pytest.fixture
@@ -250,7 +250,7 @@ def test_status_sample_taken_before_pause_does_not_overwrite_pause(monkeypatch) 
     assert state.SESSION_STATE == "paused"
 
 
-# --- finding 2: temporary playback must not overwrite newer work ---------------
+# Temporary playback must not overwrite newer work
 
 
 def test_cancel_restores_interrupted_media_and_keeps_queue_edits(rt) -> None:
@@ -381,7 +381,7 @@ def test_pending_frame_is_not_cancellable(rt) -> None:
     assert rt.stops == 0
 
 
-# --- finding 5: idle predecessor, nested frames --------------------------------
+# Temporary clips started from idle or nested inside another clip
 
 
 def test_timeout_from_idle_stops_temporary_clip(rt) -> None:

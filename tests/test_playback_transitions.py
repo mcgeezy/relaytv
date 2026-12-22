@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Playback transition scenario guardrails (docs/ARCHITECTURE.md).
-
-Home for the review-mandated transition scenarios that lacked coverage at
-phase start. The other four scenarios are guarded in
-tests/test_playback_routes.py and tests/test_smoke.py; see the coverage
-baseline in docs/TRANSITION_INVENTORY.md.
-"""
+"""Regression tests for restoring playback sessions after restart."""
 
 import json
 
