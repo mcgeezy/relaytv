@@ -1488,6 +1488,8 @@ def auto_prefers_transcode(
     return video_profile.codec_requires_transcode(
         video_codec=detail.get("video_codec"),
         video_height=detail.get("video_height"),
+        video_width=detail.get("video_width"),
+        video_fps=detail.get("video_fps"),
         video_bit_depth=detail.get("video_bit_depth"),
         bitrate_bps=detail.get("video_bitrate"),
         video_profile_name=detail.get("video_profile") or detail.get("profile") or "",
@@ -1539,6 +1541,9 @@ def _project_detail_media_source(detail: object, media_source_id: str = "") -> d
                 "video_height",
                 "video_bit_depth",
                 "video_fps",
+                "video_range",
+                "video_range_type",
+                "dv_profile",
                 "video_bitrate",
             ):
                 if key in ms:

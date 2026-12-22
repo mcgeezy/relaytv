@@ -709,6 +709,11 @@ def _build_profile() -> dict[str, Any]:
         "av1_hwdec": bool(av1_hwdec),
         "av1_allowed": _av1_allowed(arch, av1_paths, model=model),
         "pi_generation": pi_gen,
+        "pi_hevc_verified": (
+            pi_gen == 4
+            and "rpi-hevc-dec" in (topology.get("v4l2_decoders") or [])
+            and os.getenv("_RELAYTV_PI_HEVC_VERIFIED") == "1"
+        ),
         "gpu_vendor": gpu_vendor,
         "gpu_devices": list(topology.get("gpu_devices") or []),
         "v4l2_decoders": list(topology.get("v4l2_decoders") or []),
@@ -827,10 +832,39 @@ def _is_hdr_video_range(
     return False
 
 
+def _pi_hevc_direct_ok(
+    *,
+    width: object,
+    height: int,
+    bit_depth: int,
+    fps: object,
+    bitrate: int,
+    stream_profile: str,
+    video_range: object,
+    video_range_type: object,
+) -> bool:
+    try:
+        rate = float(fps)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    ranges = {str(value or "").strip().lower() for value in (video_range, video_range_type)}
+    ranges.discard("")
+    return (
+        ranges == {"sdr"}
+        and (bit_depth, stream_profile.replace(" ", "")) in {(8, "main"), (10, "main10")}
+        and 0 < _safe_int(width) <= 1920
+        and 0 < height <= 1080
+        and 0 < rate <= 30
+        and 0 < bitrate <= 25_000_000
+    )
+
+
 def codec_requires_transcode(
     *,
     video_codec: object = "",
     video_height: object = 0,
+    video_width: object = 0,
+    video_fps: object = None,
     video_bit_depth: object = 0,
     bitrate_bps: object = 0,
     video_profile_name: object = "",
@@ -895,6 +929,19 @@ def codec_requires_transcode(
             return True, "hdr_unsupported"
         if decode_profile == "software" or (decode_profile == "arm_safe" and pi_gen != 5):
             return True, "hdr_unsupported"
+
+    if (
+        decode_profile == "arm_safe"
+        and pi_gen == 4
+        and vp.get("pi_hevc_verified") is True
+        and codec in {"hevc", "h265"}
+        and _pi_hevc_direct_ok(
+            width=video_width, height=height, bit_depth=bit_depth, fps=video_fps,
+            bitrate=bitrate, stream_profile=stream_profile, video_range=video_range,
+            video_range_type=video_range_type,
+        )
+    ):
+        return False, "direct_ok"
 
     if decode_profile in {"software", "arm_safe"}:
         if decode_profile == "arm_safe" and pi_gen == 5:

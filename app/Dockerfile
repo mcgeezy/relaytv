@@ -109,6 +109,9 @@ RUN set -eux; \
       fi; \
       pkgs="$pkgs $qt_pkgs"; \
     fi; \
+    if [ "$(dpkg --print-architecture)" = arm64 ]; then \
+      pkgs="$pkgs libepoxy0"; \
+    fi; \
     apt-get install -y --no-install-recommends $pkgs; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -179,6 +182,9 @@ RUN set -eux; \
 # Allow Debian's desktop bindings without shadowing pip's matching cffi and
 # _cffi_backend with the version pulled in by python3-pywayland.
 RUN echo /usr/lib/python3/dist-packages > "$(python3 -c 'import site; print(site.getsitepackages()[0])')/debian-desktop.pth"
+
+COPY app/pi-ffmpeg /tmp/pi-ffmpeg
+RUN sh /tmp/pi-ffmpeg/install.sh && rm -rf /tmp/pi-ffmpeg
 
 WORKDIR /app
 COPY app/relaytv_app /app/relaytv_app

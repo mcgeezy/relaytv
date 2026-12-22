@@ -3227,6 +3227,8 @@ def _extract_jf_video_detail(
     for key in (
         "video_codec",
         "video_height",
+        "video_width",
+        "video_fps",
         "video_bit_depth",
         "video_bitrate",
         "video_profile",
@@ -3274,16 +3276,8 @@ def _resolve_custom_jf_playback_url(
             prefer_transcode = True
             reason = "auto_no_detail"
         elif video_meta.get("video_codec"):
-            prefer_transcode, reason = video_profile.codec_requires_transcode(
-                video_codec=video_meta.get("video_codec"),
-                video_height=video_meta.get("video_height"),
-                video_bit_depth=video_meta.get("video_bit_depth"),
-                bitrate_bps=video_meta.get("video_bitrate"),
-                video_profile_name=video_meta.get("video_profile") or "",
-                video_range=video_meta.get("video_range") or "",
-                video_range_type=video_meta.get("video_range_type") or "",
-                dv_profile=video_meta.get("dv_profile"),
-                profile=profile,
+            prefer_transcode, reason = jellyfin_service.auto_prefers_transcode(
+                item_detail=video_meta, profile=profile,
             )
             if not prefer_transcode and isinstance(detail, dict):
                 sub_tc, sub_reason = jellyfin_service._subtitle_requires_transcode(detail, sidx)

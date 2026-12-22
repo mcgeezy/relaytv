@@ -52,6 +52,12 @@ hardware acceleration, audio, CEC, and diagnostics. Examples include:
 The generated inventory records installed Debian packages and versions when run
 inside the container or another Debian-based runtime environment.
 
+The ARM64 image also bundles FFmpeg `8:7.1.6-0+deb13u1+rpt1` from the
+[Raspberry Pi OS package and source archive](https://archive.raspberrypi.com/debian/pool/main/f/ffmpeg/).
+These files are extracted separately from the system packages. The package
+hashes and upstream license notices are in `/opt/relaytv-pi-ffmpeg/SHA256SUMS`
+and `/opt/relaytv-pi-ffmpeg/copyright` in the image.
+
 ## Bundled Assets
 
 RelayTV includes project artwork and UI assets under:
