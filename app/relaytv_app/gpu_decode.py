@@ -59,6 +59,15 @@ def _driver_identity(backend: str) -> list:
     return identity
 
 
+def _device_access(backend: str, node: str) -> list[tuple[str, bool]]:
+    # The same volume can survive a Compose change that drops a render
+    # group or exposes a different subset of the host's GPUs.
+    devices = [Path(node)]
+    if backend == "nvdec":
+        devices = [Path("/dev/nvidiactl"), *sorted(Path("/dev").glob("nvidia[0-9]*"))]
+    return [(str(device), os.access(device, os.R_OK | os.W_OK)) for device in devices]
+
+
 def _fingerprint(topology: dict, backend: str, node: str) -> str:
     # Only the digest is saved. Include the actual driver and image build so
     # changing the host stack or replacing a local build invalidates the cache.
@@ -68,11 +77,13 @@ def _fingerprint(topology: dict, backend: str, node: str) -> str:
         topology.get("gpu_devices"),
         platform.release(),
         _driver_identity(backend),
+        _device_access(backend, node),
         os.getenv("RELAYTV_IMAGE_REVISION"),
         os.getenv("RELAYTV_IMAGE_VERSION"),
         os.getenv("RELAYTV_IMAGE_CREATED"),
         os.getenv("LIBVA_DRIVER_NAME"),
         os.getenv("NVIDIA_VISIBLE_DEVICES"),
+        os.getenv("NVIDIA_DRIVER_CAPABILITIES"),
         os.getenv("CUDA_VISIBLE_DEVICES"),
     ]
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()

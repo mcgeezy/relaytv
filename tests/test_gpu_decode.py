@@ -77,12 +77,13 @@ def test_probe_only_at_startup_and_discard_changed_evidence(desktop, monkeypatch
         lambda: topology["gpu_devices"][0].update(device_id="0x164f"),
         lambda: monkeypatch.setattr(gpu_decode, "_driver_identity", lambda backend: ["version2"]),
         lambda: monkeypatch.setenv("RELAYTV_IMAGE_REVISION", "new-build"),
+        lambda: monkeypatch.setattr(gpu_decode, "_device_access", lambda *_: []),
     ):
         change()
         assert vp.refresh_profile()["hardware_decode"]["status"] == "pending"
         assert vp.verified_mpv_options() == []
         vp.warm_profile()
-    assert len(calls) == len({c["fingerprint"] for c in calls}) == 4
+    assert len(calls) == len({c["fingerprint"] for c in calls}) == 5
 
 
 def test_nvidia_requires_devices_and_real_av1_decode(desktop):
