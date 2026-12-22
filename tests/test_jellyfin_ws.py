@@ -20,7 +20,7 @@ from relaytv_app.integrations import jellyfin_receiver, jellyfin_ws
 
 
 @pytest.fixture(autouse=True)
-def _clean_socket_state():
+def _clean_socket_state(monkeypatch):
     """Leave the process-wide socket and sink exactly as they were found.
 
     routes/jellyfin.py registers the real sink at import time; a test that
@@ -28,6 +28,8 @@ def _clean_socket_state():
     """
     sink = jellyfin_receiver._COMMAND_SINK
     jellyfin_ws.stop()
+    # Switching servers mutates the receiver's primary origin in place.
+    monkeypatch.setattr(jellyfin_receiver, "_STATUS", dict(jellyfin_receiver._STATUS))
     yield
     jellyfin_ws.stop()
     jellyfin_receiver.register_command_sink(sink)

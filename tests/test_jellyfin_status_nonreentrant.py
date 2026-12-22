@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import io
 import threading
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from relaytv_app import discovery_mdns, player, routes, state
 from relaytv_app.config import runtime_config
-from relaytv_app.integrations import browse_service, jellyfin_receiver, jellyfin_service
+from relaytv_app.integrations import browse_service, jellyfin_receiver, jellyfin_service, jellyfin_ws
 from relaytv_app.main import create_app
 
 
@@ -53,6 +54,8 @@ def _configure_receiver(
 
 @pytest.fixture
 def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    # A previous receiver test may still have a control socket checking status.
+    jellyfin_ws.stop()
     for attr, val in (
         ("STATE_DIR", str(tmp_path)), ("QUEUE", state._RevisionedQueue()),
         ("HISTORY", []), ("NOW_PLAYING", None), ("SESSION_STATE", "idle"),
@@ -152,7 +155,8 @@ def test_configured_url_lock_safe_and_status_reentrancy_guard(isolated_env) -> N
     monkeypatch = isolated_env
     _configure_receiver(monkeypatch, enabled=True, server_url=f"  {PRIMARY_URL}  ")
     orig_status = jellyfin_receiver.status
-    monkeypatch.setattr(jellyfin_receiver, "status", lambda: (_ for _ in ()).throw(AssertionError("status() called")))
+    status = Mock(wraps=jellyfin_receiver.status)
+    monkeypatch.setattr(jellyfin_receiver, "status", status)
 
     assert jellyfin_receiver.configured_server_url() == PRIMARY_URL
     assert jellyfin_service._active_configured_server_url() == PRIMARY_URL
@@ -178,6 +182,7 @@ def test_configured_url_lock_safe_and_status_reentrancy_guard(isolated_env) -> N
     t.join(timeout=2.0)
     assert observed == ["http://127.0.0.1:8097"]
 
+    status.assert_not_called()
     monkeypatch.setattr(jellyfin_receiver, "status", orig_status)
     _configure_receiver(monkeypatch)
     provider_calls = 0
@@ -238,7 +243,8 @@ def test_attribution_matrix(isolated_env, cfg: dict, now_item: dict, expected: b
 def test_heartbeat_progress_and_stopped_never_call_status(isolated_env) -> None:
     """Heartbeat, progress, stopped, and watch sync avoid status() and isolate servers/unknown config."""
     monkeypatch = isolated_env
-    monkeypatch.setattr(jellyfin_receiver, "status", lambda: (_ for _ in ()).throw(AssertionError("status() called")))
+    status = Mock(wraps=jellyfin_receiver.status)
+    monkeypatch.setattr(jellyfin_receiver, "status", status)
     monkeypatch.setattr(player, "is_playing", lambda: True)
     monkeypatch.setattr(player, "mpv_get_many", lambda _k: {"pause": False, "time-pos": 120.0, "duration": 600.0})
     posted: list[str] = []
@@ -257,6 +263,7 @@ def test_heartbeat_progress_and_stopped_never_call_status(isolated_env) -> None:
     assert jellyfin_service.stopped_snapshot_from_now(primary, position_sec=120.0, duration_sec=600.0)["ItemId"] == "ep-1"
 
     for foreign in (
+        {"url": "http://[bad", "provider": "jellyfin", "jellyfin_item_id": "malformed"},
         {"url": f"{OTHER_URL}/Videos/ep-2/stream", "provider": "jellyfin", "browse_server_id": "srv_custom", "jellyfin_item_id": "ep-2"},
         {"url": f"{OTHER_URL}/Videos/ep-3/stream", "provider": "jellyfin", "jellyfin_item_id": "ep-3"},
         {"url": f"{PRIMARY_URL}/Videos/ep-4/stream", "provider": "plex", "jellyfin_item_id": "ep-4"},
@@ -288,3 +295,4 @@ def test_heartbeat_progress_and_stopped_never_call_status(isolated_env) -> None:
     monkeypatch.setattr(jellyfin_receiver, "_PROGRESS_PROVIDER", lambda: provider_called.append(1) or {})
     assert jellyfin_receiver.send_progress_once() == {"ok": False, "reason": "no_server_url"}
     assert provider_called == []
+    status.assert_not_called()
