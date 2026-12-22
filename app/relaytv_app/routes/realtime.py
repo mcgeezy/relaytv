@@ -21,6 +21,7 @@ from ..realtime import (
     SUBPROTOCOL,
     UI_CHANNEL,
     RealtimeEvent,
+    RealtimeSubscription,
     RealtimeSubscriptionClosed,
     realtime_capabilities_payload,
     realtime_hub,
@@ -51,17 +52,7 @@ def _websocket_requested_subprotocols(websocket: WebSocket) -> set[str]:
 _PENDING_OVERLAY_MAX = 8
 _PENDING_OVERLAY_MAX_TTL_SEC = 15.0
 _PENDING_OVERLAY: list[tuple[float, dict]] = []
-_PENDING_OVERLAY_LOCK = threading.Lock()
-_PUSH_OUTCOME = threading.local()
-
-
-def reset_overlay_push_outcome() -> None:
-    _PUSH_OUTCOME.value = ""
-
-
-def last_overlay_push_outcome() -> str:
-    """Outcome of this thread's latest overlay push: delivered, accepted, or unavailable."""
-    return str(getattr(_PUSH_OUTCOME, "value", "") or "")
+_PENDING_OVERLAY_LOCK = threading.RLock()
 
 
 def clear_pending_overlay_events() -> None:
@@ -105,61 +96,37 @@ def _take_pending_overlay_events() -> list[dict]:
     return items
 
 
-def _replay_pending_overlay_events(subscription: object) -> int:
-    """Hand toasts accepted before any subscriber existed to the new subscriber, once."""
-    count = 0
-    for ev in _take_pending_overlay_events():
-        try:
-            subscription.schedule(
-                RealtimeEvent.create(
-                    str(ev.get("type") or "toast"), realtime_hub.current_sequence(OVERLAY_CHANNEL), ev
-                )
-            )
-            count += 1
-        except Exception:
-            pass
-    return count
+def _subscribe_overlay(transport: str) -> RealtimeSubscription:
+    # Serialize the first subscription with the publish-or-hold decision.
+    # A connection between those steps would strand a toast until reconnect.
+    # Publish via the hub so the browser sees a fresh sequence for every toast.
+    with _PENDING_OVERLAY_LOCK:
+        subscription = realtime_hub.subscribe(OVERLAY_CHANNEL, transport=transport, maxsize=50)
+        for event in _take_pending_overlay_events():
+            realtime_hub.publish(OVERLAY_CHANNEL, str(event.get("type") or "toast"), event)
+        return subscription
 
 
 def _x11_overlay_push(event: dict) -> str:
-    """Push a toast/overlay event to connected X11 overlay clients.
-
-    Returns ``delivered`` (published to a subscriber), ``accepted`` (held briefly
-    until the surface connects) or ``unavailable`` (notifications disabled).
-    """
-    if realtime_hub.subscriber_count(OVERLAY_CHANNEL) <= 0:
-        if _overlay_notifications_enabled():
+    """Publish immediately, or briefly retain toasts while the overlay starts."""
+    with _PENDING_OVERLAY_LOCK:
+        if realtime_hub.publish(OVERLAY_CHANNEL, str(event.get("type") or "toast"), event):
+            outcome, reason = "delivered", "toast_pushed"
+        elif _overlay_notifications_enabled():
             _queue_pending_overlay_event(event)
-            outcome = "accepted"
-            reason = "toast_pending_no_subscribers"
+            outcome, reason = "accepted", "toast_pending_no_subscribers"
         else:
-            outcome = "unavailable"
-            reason = "toast_dropped_no_subscribers"
-        _PUSH_OUTCOME.value = outcome
-        try:
-            if hasattr(state, "update_overlay_delivery_state"):
-                state.update_overlay_delivery_state(
-                    "disconnected",
-                    reason,
-                    client_event=str(event.get("type") or "toast"),
-                    client_reason=reason,
-                )
-        except Exception:
-            pass
-        return outcome
+            outcome, reason = "unavailable", "toast_dropped_no_subscribers"
     try:
-        if hasattr(state, "update_overlay_delivery_state"):
-            state.update_overlay_delivery_state(
-                "displaying",
-                "toast_pushed",
-                client_event=str(event.get("type") or "toast"),
-                client_reason="toast_pushed",
-            )
+        state.update_overlay_delivery_state(
+            "displaying" if outcome == "delivered" else "disconnected",
+            reason,
+            client_event=str(event.get("type") or "toast"),
+            client_reason=reason,
+        )
     except Exception:
         pass
-    realtime_hub.publish(OVERLAY_CHANNEL, str(event.get("type") or "toast"), event)
-    _PUSH_OUTCOME.value = "delivered"
-    return "delivered"
+    return outcome
 
 
 async def _x11_overlay_sse(request: Request | None = None) -> object:
@@ -168,7 +135,7 @@ async def _x11_overlay_sse(request: Request | None = None) -> object:
         return JSONResponse({"detail": "too many realtime subscribers"}, status_code=503)
 
     async def gen():
-        subscription = realtime_hub.subscribe(OVERLAY_CHANNEL, transport="sse", maxsize=50)
+        subscription = _subscribe_overlay("sse")
         _ACTIVE_REALTIME_SUBSCRIPTIONS.add(subscription)
         try:
             if hasattr(state, "update_overlay_delivery_state"):
@@ -183,7 +150,6 @@ async def _x11_overlay_sse(request: Request | None = None) -> object:
         try:
             hello = _json.dumps({"type": "hello", "ts": time.time()})
             yield f"data: {hello}\n\n"
-            _replay_pending_overlay_events(subscription)
             while True:
                 if request is not None and await request.is_disconnected():
                     break
@@ -239,11 +205,7 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
         return
 
     await websocket.accept(subprotocol=SUBPROTOCOL)
-    subscription = realtime_hub.subscribe(
-        OVERLAY_CHANNEL,
-        transport="websocket",
-        maxsize=50,
-    )
+    subscription = _subscribe_overlay("websocket")
     _ACTIVE_REALTIME_SUBSCRIPTIONS.add(subscription)
     try:
         if hasattr(state, "update_overlay_delivery_state"):
@@ -286,7 +248,6 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
             },
         )
         await _ws_send_json(websocket, hello.envelope())
-        _replay_pending_overlay_events(subscription)
         receive_task = asyncio.create_task(websocket.receive())
         event_task = asyncio.create_task(subscription.get())
         initial_snapshot_task = asyncio.create_task(_send_initial_overlay_playback_state())

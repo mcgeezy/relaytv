@@ -336,3 +336,18 @@ def test_pending_toasts_are_bounded_expire_and_drop_when_disabled(
     assert rt._take_pending_overlay_events() == []
     assert rt._x11_overlay_push({"type": "toast", "text": "y"}) == "unavailable"
     assert rt._PENDING_OVERLAY == []
+
+
+def test_startup_toasts_have_distinct_sequences_for_browser_deduplication(
+    overlay_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from relaytv_app.routes import realtime as rt
+
+    monkeypatch.setattr(rt, "_overlay_notifications_enabled", lambda: True)
+    for text in ("one", "two"):
+        assert rt._x11_overlay_push({"type": "toast", "text": text, "duration_ms": 5000}) == "accepted"
+    with _connect_ws(overlay_client) as ws:
+        assert ws.receive_json()["event"] == "hello"
+        first, second = ws.receive_json(), ws.receive_json()
+        assert [first["data"]["text"], second["data"]["text"]] == ["one", "two"]
+        assert 0 < first["sequence"] < second["sequence"]
