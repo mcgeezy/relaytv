@@ -27,6 +27,9 @@ def playing_video(snapshot: dict) -> bool:
     )
 
 
+SHUTDOWN_WAIT_MS = 500
+
+
 class DisplayInhibitor:
     """Manage the helper from the same Qt thread that samples playback."""
 
@@ -51,6 +54,44 @@ class DisplayInhibitor:
         self.retry_after = 0.0
         if self.process.state() != self.process.ProcessState.NotRunning:
             self.process.kill()
+
+    def shutdown(self, timeout_ms: int = SHUTDOWN_WAIT_MS) -> bool:
+        """Stop the helper and wait briefly for it to be reaped at shell exit."""
+        self.retry_after = 0.0
+        not_running = self.process.ProcessState.NotRunning
+        if self.process.state() == not_running:
+            return True
+        budget_ms = max(0, int(timeout_ms))
+        deadline = time.monotonic() + (budget_ms / 1000.0)
+        starting = getattr(self.process.ProcessState, "Starting", None)
+        if starting is not None and self.process.state() == starting and budget_ms > 0:
+            wait_for_started = getattr(self.process, "waitForStarted", None)
+            if callable(wait_for_started):
+                wait_for_started(min(budget_ms, 100))
+        if self.process.state() == not_running:
+            return True
+        self.process.kill()
+        if self.process.state() == not_running:
+            return True
+        wait_for_finished = getattr(self.process, "waitForFinished", None)
+        if not callable(wait_for_finished):
+            return False
+
+        def _remaining_ms() -> int:
+            rem = deadline - time.monotonic()
+            return 0 if rem <= 0.0 else max(1, int(rem * 1000.0))
+
+        rem = _remaining_ms()
+        if rem <= 0:
+            return self.process.state() == not_running
+        if wait_for_finished(rem):
+            return True
+        if self.process.state() != not_running:
+            self.process.kill()
+            rem = _remaining_ms()
+            if rem > 0 and wait_for_finished(rem):
+                return True
+        return self.process.state() == not_running
 
 
 def _hold_session_inhibitor() -> bool:

@@ -533,6 +533,24 @@ def parse_jellyfin_sentinel_url(url: object) -> dict[str, str] | None:
     }
 
 
+def jellyfin_dedupe_scope(item: dict, url: str) -> tuple[str, str]:
+    """Identify the server and playable version, including older URL-only entries."""
+    server = str(item.get("browse_server_id") or "").strip()
+    source = str(item.get("jellyfin_media_source_id") or "").strip()
+    sentinel = parse_jellyfin_sentinel_url(url)
+    if sentinel:
+        server = server or sentinel["server_id"]
+        source = source or sentinel["media_source_id"]
+    elif parsed := url_boundary.parse_url(url):
+        server = server or parsed.raw_netloc.rpartition("@")[2]
+        if not source:
+            for key, values in parse_qs(parsed.query).items():
+                if key.lower() == "mediasourceid" and values:
+                    source = values[0].strip()
+                    break
+    return server.lower(), source.lower()
+
+
 def _default_is_upload_url(url: object) -> bool:
     parsed = url_boundary.parse_url(url)
     return bool(parsed is not None and parsed.path.startswith(_UPLOAD_URL_PREFIX))

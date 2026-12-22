@@ -284,7 +284,8 @@ def test_seamless_resume_passes_proxy_audio(monkeypatch, tmp_path, qt_control):
                 "replace",
                 "-1",
                 f"start=42,audio-files-append={local}",
-            ]
+            ],
+            ["set_property", "pause", False],
         ]
     )
 

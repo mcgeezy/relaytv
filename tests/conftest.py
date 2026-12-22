@@ -122,3 +122,13 @@ def stalled_qt_playback(monkeypatch):
         }.get(prop),
     )
     return now
+
+
+@pytest.fixture(autouse=True)
+def _clear_pending_overlay_toasts():
+    """Toasts accepted with no subscriber are held process-wide; isolate tests."""
+    from relaytv_app.routes.realtime import clear_pending_overlay_events
+
+    clear_pending_overlay_events()
+    yield
+    clear_pending_overlay_events()

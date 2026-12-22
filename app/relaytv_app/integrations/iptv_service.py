@@ -21,7 +21,7 @@ from fastapi import HTTPException
 from .. import playback_service, public_media, url_boundary
 from ..config import env_int, env_str, runtime_config
 from ..debug import get_logger
-from .iptv_store import CatalogPublishRetired, IptvStore
+from .iptv_store import CatalogPublishRetired, IptvStore, SourceRevisionMismatch
 
 
 logger = get_logger("iptv")
@@ -41,7 +41,9 @@ _REFRESH_LOCKS: dict[str, threading.Lock] = {}
 # against the same sources.
 _WORKER_LOCK = threading.Lock()
 _WORKER_STOP: threading.Event | None = None
+_WORKER_WAKE: threading.Event | None = None
 _WORKER_THREAD: threading.Thread | None = None
+_PENDING_REFRESH_SOURCES: set[str] = set()
 
 _ATTR_RE = re.compile(r"([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|'([^']*)'|([^\s,]*))")
 _SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']|\"[^\"]*\"|'[^']*')*),(.*)$")
@@ -178,6 +180,26 @@ def reset_store_for_tests() -> None:
     with _STORE_LOCK:
         _STORE = None
         _STORE_PATH = ""
+    with _WORKER_LOCK:
+        _PENDING_REFRESH_SOURCES.clear()
+
+
+def _schedule_source_refresh(source_id: str) -> bool:
+    """Queue an enabled source for an immediate worker refresh."""
+    current = store().get_source(source_id)
+    if current is None or not bool(current.get("enabled")):
+        _unschedule_source_refresh(source_id)
+        return False
+    with _WORKER_LOCK:
+        _PENDING_REFRESH_SOURCES.add(source_id)
+        if _WORKER_WAKE is not None and _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
+            _WORKER_WAKE.set()
+    return True
+
+
+def _unschedule_source_refresh(source_id: str) -> None:
+    with _WORKER_LOCK:
+        _PENDING_REFRESH_SOURCES.discard(source_id)
 
 
 def status() -> dict[str, object]:
@@ -271,6 +293,7 @@ def add_directory_source(preset_id: str) -> dict[str, object]:
 
 def update_source(source_id: str, patch: dict[str, object]) -> dict[str, object]:
     cleaned: dict[str, object] = {}
+    needs_refresh = False
     if "name" in patch:
         name = str(patch.get("name") or "").strip()[:120]
         if not name:
@@ -283,12 +306,16 @@ def update_source(source_id: str, patch: dict[str, object]) -> dict[str, object]
             str(patch.get("location") or ""), field="playlist URL"
         )
         # Point the source at the URL: clear any pasted content, flip a
-        # previously uploaded source to URL mode, and drop stale conditional
-        # validators so the new URL is fully fetched instead of 304-skipped.
+        # previously uploaded source to URL mode, drop stale conditional
+        # validators so the new URL is fully fetched instead of 304-skipped,
+        # and reset attempt/error state so the new URL is immediately due.
         cleaned["content"] = ""
         cleaned["kind"] = "url"
         cleaned["etag"] = ""
         cleaned["last_modified"] = ""
+        cleaned["last_attempt_at"] = None
+        cleaned["last_error"] = ""
+        needs_refresh = True
     if "refresh_interval_sec" in patch:
         cleaned["refresh_interval_sec"] = max(
             300, min(int(patch.get("refresh_interval_sec") or 21600), 7 * 24 * 3600)
@@ -296,12 +323,17 @@ def update_source(source_id: str, patch: dict[str, object]) -> dict[str, object]
     updated = store().update_source(source_id, cleaned)
     if updated is None:
         raise HTTPException(status_code=404, detail="IPTV source not found")
+    if not bool(updated.get("enabled")):
+        _unschedule_source_refresh(source_id)
+    elif needs_refresh or ("enabled" in cleaned and updated.get("last_attempt_at") is None):
+        _schedule_source_refresh(source_id)
     return updated
 
 
 def delete_source(source_id: str) -> None:
     if not store().delete_source(source_id):
         raise HTTPException(status_code=404, detail="IPTV source not found")
+    _unschedule_source_refresh(source_id)
 
 
 def _safe_header_value(value: object) -> str:
@@ -648,7 +680,7 @@ def _open_fetch_request(request: urllib.request.Request, *, timeout: float):
     return opener.open(request, timeout=timeout)
 
 
-def _fetch_source(source: dict[str, object]) -> tuple[str, str, str, bool]:
+def _fetch_source(source: dict[str, object]) -> tuple[str, str, str, bool, str]:
     if str(source.get("kind") or "") == "upload":
         return str(source.get("content") or ""), "", "", False, ""
     location = str(source.get("location") or "")
@@ -664,10 +696,19 @@ def _fetch_source(source: dict[str, object]) -> tuple[str, str, str, bool]:
     try:
         with _open_fetch_request(request, timeout=timeout) as response:
             if int(getattr(response, "status", 200) or 200) == 304:
+                resp_headers = getattr(response, "headers", None)
                 return (
                     "",
-                    str(source.get("etag") or ""),
-                    str(source.get("last_modified") or ""),
+                    str(
+                        (resp_headers.get("ETag") if resp_headers else None)
+                        or source.get("etag")
+                        or ""
+                    ),
+                    str(
+                        (resp_headers.get("Last-Modified") if resp_headers else None)
+                        or source.get("last_modified")
+                        or ""
+                    ),
                     True,
                     location,
                 )
@@ -688,10 +729,19 @@ def _fetch_source(source: dict[str, object]) -> tuple[str, str, str, bool]:
             )
     except urllib.error.HTTPError as exc:
         if int(exc.code) == 304:
+            err_headers = getattr(exc, "headers", None)
             return (
                 "",
-                str(source.get("etag") or ""),
-                str(source.get("last_modified") or ""),
+                str(
+                    (err_headers.get("ETag") if err_headers else None)
+                    or source.get("etag")
+                    or ""
+                ),
+                str(
+                    (err_headers.get("Last-Modified") if err_headers else None)
+                    or source.get("last_modified")
+                    or ""
+                ),
                 True,
                 location,
             )
@@ -721,14 +771,33 @@ def refresh_source(
         source_lock = _REFRESH_LOCKS.setdefault(source_id, threading.Lock())
     if not source_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="IPTV source refresh already running")
+    expected_revision: int | None = None
     try:
+        source = store().get_source(source_id)
+        if source is None:
+            raise HTTPException(status_code=404, detail="IPTV source not found")
+        if not bool(source.get("enabled")):
+            raise HTTPException(status_code=409, detail="IPTV source is disabled")
+        raw_revision = source.get("config_revision")
+        expected_revision = int(raw_revision) if raw_revision is not None else None
         if publish_guard is not None and not publish_guard():
             return _retired_refresh(source_id)
-        store().mark_refresh_attempt(source_id, publish_guard=publish_guard)
+        store().mark_refresh_attempt(
+            source_id,
+            expected_revision=expected_revision,
+            publish_guard=publish_guard,
+        )
         text, etag, last_modified, not_modified, final_url = _fetch_source(source)
         if publish_guard is not None and not publish_guard():
             return _retired_refresh(source_id)
         if not_modified:
+            store().mark_refresh_not_modified(
+                source_id,
+                etag=etag,
+                last_modified=last_modified,
+                expected_revision=expected_revision,
+                publish_guard=publish_guard,
+            )
             return {"ok": True, "source_id": source_id, "not_modified": True}
         base_url = final_url or str(source.get("location") or "")
         entries = parse_m3u(text, base_url=base_url)
@@ -738,9 +807,12 @@ def refresh_source(
             channels,
             etag=etag,
             last_modified=last_modified,
+            expected_revision=expected_revision,
             publish_guard=publish_guard,
         )
         return {"ok": True, "source_id": source_id, "not_modified": False, **result}
+    except SourceRevisionMismatch:
+        pass
     except CatalogPublishRetired:
         return _retired_refresh(source_id)
     except HTTPException:
@@ -752,13 +824,35 @@ def refresh_source(
             message = str(exc or "invalid IPTV playlist")[:500]
         else:
             message = f"playlist refresh failed ({type(exc).__name__})"
-        store().mark_refresh_error(source_id, message)
-        logger.warning(
-            "iptv_refresh_failed source_id=%s error_type=%s", source_id, type(exc).__name__
-        )
-        raise HTTPException(status_code=502, detail=message) from exc
+        try:
+            store().mark_refresh_error(
+                source_id,
+                message,
+                expected_revision=expected_revision,
+                publish_guard=publish_guard,
+            )
+        except CatalogPublishRetired:
+            return _retired_refresh(source_id)
+        except SourceRevisionMismatch:
+            pass
+        else:
+            logger.warning(
+                "iptv_refresh_failed source_id=%s error_type=%s", source_id, type(exc).__name__
+            )
+            raise HTTPException(status_code=502, detail=message) from exc
     finally:
         source_lock.release()
+
+    if publish_guard is not None and not publish_guard():
+        return _retired_refresh(source_id)
+    rescheduled = _schedule_source_refresh(source_id)
+    logger.info("iptv_refresh_stale source_id=%s rescheduled=%s", source_id, rescheduled)
+    return {
+        "ok": False,
+        "source_id": source_id,
+        "stale": True,
+        "rescheduled": rescheduled,
+    }
 
 
 def list_channels(**kwargs) -> dict[str, object]:
@@ -957,51 +1051,80 @@ def _check_due_favorites(stop: threading.Event | None = None) -> None:
 def _refresh_due_sources(stop: threading.Event | None = None) -> None:
     if not enabled():
         return
+    with _WORKER_LOCK:
+        pending = set(_PENDING_REFRESH_SOURCES)
     now = time.time()
-    for source in store().list_sources():
+    sources = store().list_sources()
+    existing_ids = {str(source["id"]) for source in sources}
+    stale_pending = pending - existing_ids
+    if stale_pending:
+        with _WORKER_LOCK:
+            _PENDING_REFRESH_SOURCES.difference_update(stale_pending)
+    for source in sources:
         if stop is not None and stop.is_set():
             return
+        sid = str(source["id"])
+        is_pending = sid in pending
         if not bool(source.get("enabled")):
+            if is_pending:
+                with _WORKER_LOCK:
+                    _PENDING_REFRESH_SOURCES.discard(sid)
             continue
         last = float(source.get("last_attempt_at") or 0.0)
         interval = max(300, int(source.get("refresh_interval_sec") or 21600))
         # Deterministic per-source jitter avoids synchronized fetch bursts;
         # a failed source backs off for twice its normal interval.
-        jitter = 0.9 + (
-            int(hashlib.sha256(str(source["id"]).encode()).hexdigest()[:2], 16) / 2550.0
-        )
+        jitter = 0.9 + (int(hashlib.sha256(sid.encode()).hexdigest()[:2], 16) / 2550.0)
         interval = int(interval * jitter * (2 if source.get("last_error") else 1))
-        if last and (now - last) < interval:
+        if not is_pending and last and (now - last) < interval:
             continue
+        if is_pending:
+            with _WORKER_LOCK:
+                _PENDING_REFRESH_SOURCES.discard(sid)
         try:
             if stop is None:
-                refresh_source(str(source["id"]))
+                refresh_source(sid)
             else:
                 refresh_source(
-                    str(source["id"]),
+                    sid,
                     publish_guard=lambda stop=stop: not stop.is_set(),
                 )
+        except HTTPException as exc:
+            if is_pending and exc.status_code == 409 and "already running" in str(exc.detail):
+                with _WORKER_LOCK:
+                    _PENDING_REFRESH_SOURCES.add(sid)
         except Exception:
             pass
 
 
 def start_worker() -> None:
-    global _WORKER_THREAD, _WORKER_STOP
+    global _WORKER_THREAD, _WORKER_STOP, _WORKER_WAKE
     with _WORKER_LOCK:
         if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
             return
         stop = threading.Event()
+        wake = threading.Event()
+        if _PENDING_REFRESH_SOURCES:
+            wake.set()
 
-        def _run(stop: threading.Event = stop) -> None:
-            # Closes over its own flag, so a later start cannot revive it and a
+        def _run(stop: threading.Event = stop, wake: threading.Event = wake) -> None:
+            # Closes over its own flags, so a later start cannot revive it and a
             # retired generation cannot outlive its stop.
-            while not stop.wait(60.0):
-                _refresh_due_sources(stop)
-                if enabled():
-                    _check_due_favorites(stop)
+            while not stop.is_set():
+                woken = wake.wait(60.0)
+                if stop.is_set():
+                    break
+                if woken:
+                    wake.clear()
+                    _refresh_due_sources(stop)
+                else:
+                    _refresh_due_sources(stop)
+                    if enabled():
+                        _check_due_favorites(stop)
 
         thread = threading.Thread(target=_run, name="relaytv-iptv-refresh", daemon=True)
         _WORKER_STOP = stop
+        _WORKER_WAKE = wake
         _WORKER_THREAD = thread
         thread.start()
 
@@ -1013,14 +1136,18 @@ def stop_worker(*, timeout: float = 2.0) -> None:
     network handles, and without the join the process could exit or a
     replacement could start while it was still running.
     """
-    global _WORKER_THREAD, _WORKER_STOP
+    global _WORKER_THREAD, _WORKER_STOP, _WORKER_WAKE
     with _WORKER_LOCK:
         stop = _WORKER_STOP
+        wake = _WORKER_WAKE
         thread = _WORKER_THREAD
         _WORKER_STOP = None
+        _WORKER_WAKE = None
         _WORKER_THREAD = None
         if stop is not None:
             stop.set()
+        if wake is not None:
+            wake.set()
     if thread is not None and thread.is_alive() and timeout > 0:
         thread.join(timeout=timeout)
         if thread.is_alive():

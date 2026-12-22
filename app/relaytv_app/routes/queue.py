@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from .. import player, playback_service, public_media, resolver, state, youtube_playlist
+from .. import media_identity, player, playback_service, public_media, resolver, state, youtube_playlist
 from ..debug import get_logger
 from ._shared import (
     _annotate_upload_item as _shared_annotate_upload_item,
@@ -98,7 +98,32 @@ class QueueMoveReq(BaseModel):
 
 
 class HistoryPlayReq(BaseModel):
-    index: int
+    # ``history_id`` is authoritative when present; ``index`` remains for
+    # older clients that only know the position they rendered.
+    index: int | None = None
+    history_id: str | None = None
+
+
+def _history_item_for_request(req: HistoryPlayReq) -> dict:
+    """Resolve a history request to a copy of the stored item, under the lock.
+
+    A supplied ``history_id`` never falls back to ``index``: if that entry was
+    evicted or cleared since the client rendered it, the answer is 409 rather
+    than acting on whatever now occupies the old position.
+    """
+    hid = str(req.history_id or "").strip()
+    with state.HISTORY_LOCK:
+        if hid:
+            for entry in state.HISTORY:
+                if isinstance(entry, dict) and str(entry.get("history_id") or "").strip() == hid:
+                    return dict(entry)
+            raise HTTPException(status_code=409, detail="history item no longer exists")
+        if req.index is None:
+            raise HTTPException(status_code=400, detail="history_id or index required")
+        idx = int(req.index)
+        if idx < 0 or idx >= len(state.HISTORY):
+            raise HTTPException(status_code=400, detail="index out of range")
+        return dict(state.HISTORY[idx])
 
 
 def _smart_item_from_url(url: str, *, lightweight: bool = False) -> dict:
@@ -607,22 +632,19 @@ def history_clear():
     with state.HISTORY_LOCK:
         state.HISTORY.clear()
     state.persist_history()
+    player.prune_history_progress_tracking()
     return {"status": "cleared"}
 
 
 @router.post("/history/requeue")
 def history_requeue(req: HistoryPlayReq):
-    """Queue an item from history by index using the server-stored URL.
+    """Queue an item from history by ID or legacy index using the server-stored URL.
 
     Public history payloads carry display-safe URLs with credentials
-    stripped, so clients requeue by index and the server rebuilds the
+    stripped, so clients requeue by ID or legacy index and the server rebuilds the
     item from its unredacted copy.
     """
-    idx = int(req.index)
-    with state.HISTORY_LOCK:
-        if idx < 0 or idx >= len(state.HISTORY):
-            raise HTTPException(status_code=400, detail="index out of range")
-        it = dict(state.HISTORY[idx])
+    it = _history_item_for_request(req)
     url = it.get("url")
     if not isinstance(url, str) or not url.strip():
         raise HTTPException(status_code=400, detail="history item missing url")
@@ -653,12 +675,8 @@ def history_requeue(req: HistoryPlayReq):
 
 @router.post("/history/play")
 def history_play(req: HistoryPlayReq):
-    """Play an item from history by index while preserving current playback."""
-    idx = int(req.index)
-    with state.HISTORY_LOCK:
-        if idx < 0 or idx >= len(state.HISTORY):
-            raise HTTPException(status_code=400, detail="index out of range")
-        it = dict(state.HISTORY[idx])
+    """Play an item from history by ID or legacy index while preserving current playback."""
+    it = _history_item_for_request(req)
     url = it.get("url")
     if not isinstance(url, str) or not url.strip():
         raise HTTPException(status_code=400, detail="history item missing url")
@@ -816,7 +834,7 @@ def queue_play(req: QueueRemoveReq):
     }
 
 
-def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
+def _queue_item_dedupe_key(item: object) -> tuple[str, ...]:
     if not isinstance(item, dict):
         return ("raw", str(item))
     provider = str(item.get("provider") or "").strip().lower()
@@ -825,13 +843,16 @@ def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
         iid = _routes_seam(
             "_canonical_jellyfin_item_id", _shared_canonical_jellyfin_item_id
         )(item.get("jellyfin_item_id"))
+        server, media_source = media_identity.jellyfin_dedupe_scope(item, url)
         if iid:
-            return ("jellyfin_id", iid)
+            # Raw Jellyfin ids are only unique within one server, and distinct
+            # media sources are distinct playable versions: keep both apart.
+            return ("jellyfin_id", server, iid, media_source)
         ukey = _routes_seam(
             "_canonical_jellyfin_url_key", _shared_canonical_jellyfin_url_key
         )(url)
         if ukey:
-            return ("jellyfin_url", ukey)
+            return ("jellyfin_url", server, ukey, media_source)
     if url:
         return ("url", url)
     title = str(item.get("title") or "").strip()
@@ -843,7 +864,7 @@ def queue_dedupe():
     with state.QUEUE_LOCK:
         state.ensure_queue_item_ids(state.QUEUE)
         original = list(state.QUEUE)
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, ...]] = set()
         deduped: list[object] = []
         removed = 0
         for entry in original:

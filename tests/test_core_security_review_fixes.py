@@ -268,7 +268,8 @@ def test_mpv_loadfile_escapes_comma_bearing_audio_urls(monkeypatch: pytest.Monke
         audio_url=injected_audio,
         start_pos=42.0,
     )
-    assert captured_ipc[-1] == [
+    assert captured_ipc[-1] == ["set_property", "pause", False]
+    assert captured_ipc[-2] == [
         "loadfile",
         "https://cdn.example.com/video.mp4",
         "replace",
@@ -280,7 +281,8 @@ def test_mpv_loadfile_escapes_comma_bearing_audio_urls(monkeypatch: pytest.Monke
     fake_libmpv = qt_shell_app._QtLibMpvPlayer()
     monkeypatch.setattr(fake_libmpv, "_command", lambda *parts: libmpv_cmds.append(parts))
     fake_libmpv.load_stream("https://cdn.example.com/video.mp4", injected_audio, 15.0)
-    assert libmpv_cmds[-1] == (
+    assert libmpv_cmds[-1] == ("set", "pause", "no")
+    assert libmpv_cmds[-2] == (
         "loadfile",
         "https://cdn.example.com/video.mp4",
         "replace",

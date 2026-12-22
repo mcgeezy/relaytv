@@ -1,11 +1,7 @@
 # RelayTV Architecture
 
-Current-state architecture reference: module ownership, service
-boundaries, the machine-checked guardrails that keep them honest, and
-deferred product enhancements. Distilled from the 2026-06/07 architecture
-review, its six-phase refactor (PRs #21–#26, merged 2026-07-03/04), and
-the post-review architecture follow-ups; per-phase milestone logs live in
-git history.
+This reference describes module ownership, service boundaries, automated
+checks, and open product work.
 
 ## Module Ownership
 
@@ -311,17 +307,6 @@ versions plus migration paths are documented. Retaining the thin SSE adapters
 indefinitely is preferable to breaking slowly updated companion installations.
 
 ## Open Follow-Ups
-
-All six post-refactor follow-ups carried from the 2026-06/07 architecture
-review — shared Jellyfin cast caller authorization and per-user `UserData` /
-`PlayedItems` watch-state attribution, hermetic CI browser smoke across core `/ui` and TV
-surfaces, versioned persisted state envelopes and migrations,
-`routes/__init__.py` decomposition and static surface extraction, unified
-`media_identity.py` provider/URL classification, and splitting `test_smoke.py`
-into behavioral domain suites — are complete.
-
-Remaining work is deferred multi-repo / catalog-language product enhancement
-rather than structural debt:
 
 - Unified media audio/subtitle track language priority lists and catalog
   metadata language preferences coordinated across direct `mpv` streams,

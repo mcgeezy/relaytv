@@ -130,7 +130,7 @@ def test_ui_integration_shells_smoke() -> None:
         in jellyfin_js
     )
     assert "itSub.textContent = itemType === 'episode' ? titleText : subtitleText;" in jellyfin_js
-    assert "item.backdrop || item.poster_local" in jellyfin_js
+    assert "_jfBindImageFallback(thumb, [item.backdrop, item.poster_local" in jellyfin_js
     assert "mkBtn(_t('browse.jellyfin.queue_last', null, 'Queue Last'), 'play_last')" in jellyfin_js
     assert "params.get('jfui')" not in jellyfin_js
     assert "relaytv_jellyfin_ui" not in jellyfin_js

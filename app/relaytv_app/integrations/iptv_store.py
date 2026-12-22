@@ -26,6 +26,10 @@ class CatalogPublishRetired(RuntimeError):
     """Raised to roll back a catalog write owned by a retired worker."""
 
 
+class SourceRevisionMismatch(RuntimeError):
+    """Raised to roll back a refresh write targeting an obsolete source revision."""
+
+
 class IptvStore:
     def __init__(self, path: str) -> None:
         self.path = str(path)
@@ -93,7 +97,8 @@ class IptvStore:
                         etag TEXT NOT NULL DEFAULT '',
                         last_modified TEXT NOT NULL DEFAULT '',
                         last_error TEXT NOT NULL DEFAULT '',
-                        channel_count INTEGER NOT NULL DEFAULT 0
+                        channel_count INTEGER NOT NULL DEFAULT 0,
+                        config_revision INTEGER NOT NULL DEFAULT 1
                     );
 
                     CREATE TABLE IF NOT EXISTS iptv_channels (
@@ -136,8 +141,15 @@ class IptvStore:
                         ON iptv_channels(source_id, active, hidden, favorite, availability);
                     """
                 )
-                # Backward-compatible column add: "added" (My Channels membership)
-                # arrived after the initial schema; ALTER any pre-existing table.
+                # Backward-compatible column adds for tables created before
+                # later fields existed; ALTER any pre-existing table in place.
+                source_cols = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(iptv_sources)").fetchall()
+                }
+                if "config_revision" not in source_cols:
+                    conn.execute(
+                        "ALTER TABLE iptv_sources ADD COLUMN config_revision INTEGER NOT NULL DEFAULT 1"
+                    )
                 channel_cols = {
                     r["name"] for r in conn.execute("PRAGMA table_info(iptv_channels)").fetchall()
                 }
@@ -160,6 +172,7 @@ class IptvStore:
         data = dict(row)
         location = str(data.pop("location", "") or "")
         data.pop("content", None)
+        data.pop("config_revision", None)
         host = ""
         if location:
             try:
@@ -237,6 +250,8 @@ class IptvStore:
             return None
         return self._source_public(row) if redacted else dict(row)
 
+    _FETCH_CONFIG_FIELDS = frozenset({"kind", "location", "content", "etag", "last_modified"})
+
     def update_source(self, source_id: str, patch: dict[str, object]) -> dict[str, object] | None:
         allowed = {
             "name",
@@ -246,17 +261,37 @@ class IptvStore:
             "content",
             "etag",
             "last_modified",
+            "last_attempt_at",
+            "last_error",
             "refresh_interval_sec",
         }
         fields = {key: value for key, value in patch.items() if key in allowed}
         if not fields:
             return self.get_source(source_id, redacted=True)
-        fields["updated_at"] = time.time()
-        assignments = ", ".join(f"{key} = ?" for key in fields)
-        values = list(fields.values()) + [source_id]
+        now = time.time()
         with self._transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT enabled FROM iptv_sources WHERE id = ?",
+                (source_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            enabled_changed = "enabled" in fields and int(bool(existing["enabled"])) != int(
+                bool(fields["enabled"])
+            )
+            bump_revision = enabled_changed or any(
+                key in self._FETCH_CONFIG_FIELDS for key in fields
+            )
+            set_clauses = [f"{key} = ?" for key in fields]
+            values: list[object] = list(fields.values())
+            set_clauses.append("updated_at = ?")
+            values.append(now)
+            if bump_revision:
+                set_clauses.append("config_revision = config_revision + 1")
+            values.append(source_id)
             cur = conn.execute(
-                f"UPDATE iptv_sources SET {assignments} WHERE id = ?",  # noqa: S608
+                f"UPDATE iptv_sources SET {', '.join(set_clauses)} WHERE id = ?",  # noqa: S608
                 values,
             )
             if cur.rowcount <= 0:
@@ -274,6 +309,7 @@ class IptvStore:
         self,
         source_id: str,
         *,
+        expected_revision: int | None = None,
         publish_guard: Callable[[], bool] | None = None,
     ) -> None:
         with self._transaction() as conn:
@@ -283,17 +319,105 @@ class IptvStore:
             # clear the live source's error.
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
-            conn.execute(
-                "UPDATE iptv_sources SET last_attempt_at = ?, last_error = '' WHERE id = ?",
-                (time.time(), source_id),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            if expected_revision is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE iptv_sources
+                    SET last_attempt_at = ?, last_error = ''
+                    WHERE id = ? AND config_revision = ?
+                    """,
+                    (time.time(), source_id, int(expected_revision)),
+                )
+                if cur.rowcount != 1:
+                    raise SourceRevisionMismatch(source_id)
+            else:
+                conn.execute(
+                    "UPDATE iptv_sources SET last_attempt_at = ?, last_error = '' WHERE id = ?",
+                    (time.time(), source_id),
+                )
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            conn.commit()
 
-    def mark_refresh_error(self, source_id: str, error: str) -> None:
+    def mark_refresh_not_modified(
+        self,
+        source_id: str,
+        *,
+        etag: str = "",
+        last_modified: str = "",
+        expected_revision: int | None = None,
+        publish_guard: Callable[[], bool] | None = None,
+    ) -> None:
+        now = time.time()
         with self._transaction() as conn:
-            conn.execute(
-                "UPDATE iptv_sources SET last_error = ?, updated_at = ? WHERE id = ?",
-                (str(error or "")[:1000], time.time(), source_id),
-            )
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            conn.execute("BEGIN IMMEDIATE")
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            if expected_revision is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE iptv_sources
+                    SET last_success_at = ?, last_error = '', etag = ?,
+                        last_modified = ?, updated_at = ?
+                    WHERE id = ? AND config_revision = ?
+                    """,
+                    (now, etag, last_modified, now, source_id, int(expected_revision)),
+                )
+                if cur.rowcount != 1:
+                    raise SourceRevisionMismatch(source_id)
+            else:
+                conn.execute(
+                    """
+                    UPDATE iptv_sources
+                    SET last_success_at = ?, last_error = '', etag = ?,
+                        last_modified = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, etag, last_modified, now, source_id),
+                )
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            conn.commit()
+
+    def mark_refresh_error(
+        self,
+        source_id: str,
+        error: str,
+        *,
+        expected_revision: int | None = None,
+        publish_guard: Callable[[], bool] | None = None,
+    ) -> None:
+        now = time.time()
+        with self._transaction() as conn:
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            conn.execute("BEGIN IMMEDIATE")
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            if expected_revision is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE iptv_sources
+                    SET last_error = ?, updated_at = ?
+                    WHERE id = ? AND config_revision = ?
+                    """,
+                    (str(error or "")[:1000], now, source_id, int(expected_revision)),
+                )
+                if cur.rowcount != 1:
+                    raise SourceRevisionMismatch(source_id)
+            else:
+                conn.execute(
+                    "UPDATE iptv_sources SET last_error = ?, updated_at = ? WHERE id = ?",
+                    (str(error or "")[:1000], now, source_id),
+                )
+            if publish_guard is not None and not publish_guard():
+                raise CatalogPublishRetired(source_id)
+            conn.commit()
 
     def replace_catalog(
         self,
@@ -302,6 +426,7 @@ class IptvStore:
         *,
         etag: str = "",
         last_modified: str = "",
+        expected_revision: int | None = None,
         publish_guard: Callable[[], bool] | None = None,
     ) -> dict[str, int]:
         def _require_publishable() -> None:
@@ -312,6 +437,16 @@ class IptvStore:
         with self._transaction() as conn:
             _require_publishable()
             conn.execute("BEGIN IMMEDIATE")
+            _require_publishable()
+            if expected_revision is not None:
+                source_row = conn.execute(
+                    "SELECT config_revision FROM iptv_sources WHERE id = ?",
+                    (source_id,),
+                ).fetchone()
+                if source_row is None or int(source_row["config_revision"]) != int(
+                    expected_revision
+                ):
+                    raise SourceRevisionMismatch(source_id)
             before = conn.execute(
                 "SELECT COUNT(*) AS n FROM iptv_channels WHERE source_id = ? AND active = 1",
                 (source_id,),
@@ -394,15 +529,28 @@ class IptvStore:
 
             count = len(channels)
             _require_publishable()
-            conn.execute(
-                """
-                UPDATE iptv_sources
-                SET last_success_at = ?, last_error = '', etag = ?,
-                    last_modified = ?, channel_count = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (now, etag, last_modified, count, now, source_id),
-            )
+            if expected_revision is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE iptv_sources
+                    SET last_success_at = ?, last_error = '', etag = ?,
+                        last_modified = ?, channel_count = ?, updated_at = ?
+                    WHERE id = ? AND config_revision = ?
+                    """,
+                    (now, etag, last_modified, count, now, source_id, int(expected_revision)),
+                )
+                if cur.rowcount != 1:
+                    raise SourceRevisionMismatch(source_id)
+            else:
+                conn.execute(
+                    """
+                    UPDATE iptv_sources
+                    SET last_success_at = ?, last_error = '', etag = ?,
+                        last_modified = ?, channel_count = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, etag, last_modified, count, now, source_id),
+                )
             _require_publishable()
             conn.commit()
         return {

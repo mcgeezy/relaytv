@@ -531,3 +531,123 @@ def test_history_replay_keeps_credentials_after_disk_reload(monkeypatch, tmp_pat
     assert "password" not in public.text
     assert client.post("/history/play", json={"index": 0}).status_code == 200
     assert replayed == [url]
+
+
+def _history_entry(hid: str, url: str) -> dict[str, object]:
+    return {"url": url, "title": hid, "history_id": hid}
+
+
+def test_history_public_payload_exposes_history_id(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    routes.state.HISTORY[:] = [_history_entry("hist-a", "https://example.com/a.mp4")]
+
+    assert client.get("/history").json()["history"][0]["history_id"] == "hist-a"
+
+
+def test_history_requeue_by_id_survives_insertion(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    routes.state.HISTORY[:] = [_history_entry("hist-a", "https://example.com/a.mp4")]
+    rendered_index = 0
+    # A second client starts C: it is inserted at the front, shifting A to 1.
+    routes.state.HISTORY.insert(0, _history_entry("hist-c", "https://example.com/c.mp4"))
+
+    response = client.post(
+        "/history/requeue", json={"history_id": "hist-a", "index": rendered_index}
+    )
+
+    assert response.status_code == 200
+    assert routes.state.QUEUE[0]["url"] == "https://example.com/a.mp4"
+
+
+def test_history_requeue_stale_id_conflicts_without_index_fallback(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    routes.state.HISTORY[:] = [_history_entry("hist-c", "https://example.com/c.mp4")]
+
+    response = client.post("/history/requeue", json={"history_id": "hist-a", "index": 0})
+
+    assert response.status_code == 409
+    assert len(routes.state.QUEUE) == 0
+
+
+def test_history_play_by_id_survives_insertion_and_stale_id_conflicts(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    played: list[object] = []
+    monkeypatch.setattr(
+        routes, "play_now", lambda req: played.append(req) or {"ok": True}
+    )
+    routes.state.HISTORY[:] = [
+        _history_entry("hist-c", "https://example.com/c.mp4"),
+        _history_entry("hist-a", "https://example.com/a.mp4"),
+    ]
+
+    assert client.post("/history/play", json={"history_id": "hist-a", "index": 0}).status_code == 200
+    assert played[-1].url == "https://example.com/a.mp4"
+    assert played[-1].history_id == "hist-a"
+
+    del routes.state.HISTORY[1]  # A deleted/evicted while the dialog was open
+    before = len(played)
+    response = client.post("/history/play", json={"history_id": "hist-a", "index": 0})
+    assert response.status_code == 409
+    assert len(played) == before
+
+
+def test_history_requests_need_id_or_index(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    routes.state.HISTORY[:] = [_history_entry("hist-a", "https://example.com/a.mp4")]
+
+    assert client.post("/history/requeue", json={}).status_code == 400
+    assert client.post("/history/play", json={}).status_code == 400
+    # Legacy index-only clients keep working.
+    assert client.post("/history/requeue", json={"index": 0}).status_code == 200
+
+
+def _jf(server: str, iid: str, **extra) -> dict[str, object]:
+    return {
+        "provider": "jellyfin",
+        "jellyfin_item_id": iid,
+        "browse_server_id": server,
+        "url": f"https://jellyfin.invalid/{server}/{iid}",
+        "title": iid,
+        **extra,
+    }
+
+
+def test_queue_dedupe_scopes_jellyfin_identity_by_server(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    routes.state.QUEUE[:] = [
+        _jf("srv-a", "ABCD-1234"),
+        _jf("srv-b", "abcd1234"),  # same raw id, different server: keep
+        _jf("srv-a", "abcd1234"),  # same server, same id: duplicate
+        _jf("srv-b", "abcd1234", jellyfin_media_source_id="ms2"),  # other version: keep
+    ]
+
+    body = client.post("/queue/dedupe").json()
+
+    assert body["removed_count"] == 1
+    assert [(i["browse_server_id"], i.get("jellyfin_media_source_id")) for i in routes.state.QUEUE] == [
+        ("srv-a", None),
+        ("srv-b", None),
+        ("srv-b", "ms2"),
+    ]
+
+
+def test_queue_dedupe_distinguishes_servers_by_real_url_host(monkeypatch) -> None:
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    one = {"provider": "jellyfin", "jellyfin_item_id": "x1", "url": "http://one.lan:8096/Videos/x1/stream"}
+    two = {"provider": "jellyfin", "jellyfin_item_id": "x1", "url": "http://two.lan:8096/Videos/x1/stream"}
+    routes.state.QUEUE[:] = [one, two, dict(one)]
+
+    assert client.post("/queue/dedupe").json()["removed_count"] == 1
+    assert len(routes.state.QUEUE) == 2
+
+
+def test_legacy_history_entries_acquire_stable_ids_on_load(monkeypatch) -> None:
+    from relaytv_app import state, thumb_cache
+
+    monkeypatch.setattr(thumb_cache, "sync_local_thumbnail", lambda item: None)
+    legacy = {"url": "https://example.com/legacy.mp4", "title": "Legacy"}
+    first = state._load_persisted_history_item(legacy)
+    second = state._load_persisted_history_item(legacy)
+    assert first["history_id"] and first["history_id"] != second["history_id"]
+    saved = state._persistable_history_item(first)
+    assert state._load_persisted_history_item(saved)["history_id"] == first["history_id"]

@@ -361,13 +361,22 @@ def test_qt_libmpv_load_stream_and_rtsp_transport_option(monkeypatch) -> None:
     monkeypatch.setattr(lib_player, "_command", lambda *parts: commands.append(parts))
 
     lib_player.load_stream("rtsp://192.168.1.50:554/front_door")
-    assert commands[-1] == ("loadfile", "rtsp://192.168.1.50:554/front_door", "replace", "-1", "ytdl=no")
+    assert commands[-2:] == [
+        ("loadfile", "rtsp://192.168.1.50:554/front_door", "replace", "-1", "ytdl=no"),
+        ("set", "pause", "no"),
+    ]
 
     lib_player.load_stream("rtsps://nvr.lan:7441/cam")
-    assert commands[-1] == ("loadfile", "rtsps://nvr.lan:7441/cam", "replace", "-1", "ytdl=no")
+    assert commands[-2:] == [
+        ("loadfile", "rtsps://nvr.lan:7441/cam", "replace", "-1", "ytdl=no"),
+        ("set", "pause", "no"),
+    ]
 
     lib_player.load_stream("https://example.com/video.mp4")
-    assert commands[-1] == ("loadfile", "https://example.com/video.mp4", "replace")
+    assert commands[-2:] == [
+        ("loadfile", "https://example.com/video.mp4", "replace"),
+        ("set", "pause", "no"),
+    ]
 
 
 def test_qt_libmpv_start_sets_rtsp_transport_and_honors_extra_override(monkeypatch) -> None:
@@ -484,12 +493,15 @@ def test_seamless_replace_passes_per_file_ytdl_no_for_rtsp(monkeypatch) -> None:
 
     ok = player._load_stream_in_existing_mpv("rtsp://192.168.1.50:554/front_door")
     assert ok is True
-    assert sent_cmds[-1] == [
-        "loadfile",
-        "rtsp://192.168.1.50:554/front_door",
-        "replace",
-        "-1",
-        "ytdl=no",
+    assert sent_cmds[-2:] == [
+        [
+            "loadfile",
+            "rtsp://192.168.1.50:554/front_door",
+            "replace",
+            "-1",
+            "ytdl=no",
+        ],
+        ["set_property", "pause", False],
     ]
 
 
@@ -829,6 +841,8 @@ def test_rtsp_cold_start_keeps_process_ytdl_enabled_for_subsequent_seamless_load
     monkeypatch,
 ) -> None:
     spawned_qt_args: list[list[str]] = []
+    # Avoid counting hardware probe subprocesses when the profile cache is cold.
+    monkeypatch.setattr(player.video_profile, "get_profile", lambda: {})
 
     class _DummyProc:
         pid = 9999
@@ -859,16 +873,22 @@ def test_rtsp_cold_start_keeps_process_ytdl_enabled_for_subsequent_seamless_load
     )
 
     assert player._load_stream_in_existing_mpv("rtsp://192.168.1.50:554/front_door") is True
-    assert sent_cmds[-1] == [
-        "loadfile",
-        "rtsp://192.168.1.50:554/front_door",
-        "replace",
-        "-1",
-        "ytdl=no",
+    assert sent_cmds[-2:] == [
+        [
+            "loadfile",
+            "rtsp://192.168.1.50:554/front_door",
+            "replace",
+            "-1",
+            "ytdl=no",
+        ],
+        ["set_property", "pause", False],
     ]
 
     assert player._load_stream_in_existing_mpv("https://www.youtube.com/watch?v=live123") is True
-    assert sent_cmds[-1] == ["loadfile", "https://www.youtube.com/watch?v=live123", "replace"]
+    assert sent_cmds[-2:] == [
+        ["loadfile", "https://www.youtube.com/watch?v=live123", "replace"],
+        ["set_property", "pause", False],
+    ]
 
 
 def test_get_mpv_log_tail_redacts_embedded_rtsp_and_http_credentials(monkeypatch, tmp_path) -> None:

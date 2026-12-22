@@ -2528,6 +2528,7 @@ def _qt_shell_runtime_load_stream(
     start_pos: float | None = None,
     *,
     options: dict[str, Any] | None = None,
+    pause: bool | None = False,
 ) -> dict[str, Any]:
     stream = str(stream_url or "").strip()
     if not stream:
@@ -2535,6 +2536,7 @@ def _qt_shell_runtime_load_stream(
     payload: dict[str, Any] = {
         "action": "load_stream",
         "stream": stream,
+        "pause": pause,
         "ts": time.time(),
     }
     audio = str(audio_url or "").strip() if isinstance(audio_url, str) else ""
@@ -3851,6 +3853,7 @@ def _load_stream_in_existing_mpv(
     http_headers: dict[str, str] | None = None,
     ytdl_format_override: str | None = None,
     ytdl_raw_options_override: str | None = None,
+    pause: bool | None = False,
 ) -> bool:
     """Try seamless in-process stream replacement on an already-running mpv."""
     global _ACTIVE_HTTP_HEADERS, _ACTIVE_YTDL_OVERRIDES
@@ -4080,24 +4083,21 @@ def _load_stream_in_existing_mpv(
             load_kwargs["start_pos"] = start_pos
         try:
             accepts_options = False
-            if load_options:
-                try:
-                    sig = inspect.signature(_qt_shell_runtime_load_stream)
-                    accepts_options = any(
-                        param.name == "options" or param.kind == inspect.Parameter.VAR_KEYWORD
-                        for param in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_options = True
+            accepts_pause = False
+            try:
+                sig = inspect.signature(_qt_shell_runtime_load_stream)
+                params = sig.parameters.values()
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+                accepts_options = has_var_kw or any(p.name == "options" for p in params)
+                accepts_pause = has_var_kw or any(p.name == "pause" for p in params)
+            except (TypeError, ValueError):
+                accepts_options = True
+                accepts_pause = True
             if load_options and accepts_options:
-                resp = _qt_shell_runtime_load_stream(
-                    stream_url,
-                    audio_url,
-                    options=load_options,
-                    **load_kwargs,
-                )
-            else:
-                resp = _qt_shell_runtime_load_stream(stream_url, audio_url, **load_kwargs)
+                load_kwargs["options"] = load_options
+            if accepts_pause:
+                load_kwargs["pause"] = pause
+            resp = _qt_shell_runtime_load_stream(stream_url, audio_url, **load_kwargs)
         except Exception:
             return False
         if not isinstance(resp, dict) or resp.get("error") != "success":
@@ -4183,6 +4183,14 @@ def _load_stream_in_existing_mpv(
             _ACTIVE_VOLUME = target_volume
             _LAST_SYNCED_SETTINGS_VOLUME = target_volume
 
+        if pause is True:
+            try:
+                pause_resp = mpv_command(["set_property", "pause", True])
+            except Exception:
+                return False
+            if not isinstance(pause_resp, dict) or pause_resp.get("error") != "success":
+                return False
+
         cmd: list[object] = ["loadfile", str(stream_url), "replace"]
         start_value = _mpv_start_option_value(start_pos)
         loadfile_opts: list[str] = []
@@ -4200,6 +4208,16 @@ def _load_stream_in_existing_mpv(
             return False
         if not isinstance(resp, dict) or resp.get("error") != "success":
             return False
+        if pause is False:
+            try:
+                pause_resp = mpv_command(["set_property", "pause", False])
+            except Exception:
+                return False
+            if not isinstance(pause_resp, dict) or pause_resp.get("error") != "success":
+                return False
+
+    if pause is not None:
+        _mpv_cache_update({"pause": pause})
 
     # Existing "up-next armed" state points at the old timeline.
     _note_playback_load_started_ts()
@@ -5360,7 +5378,11 @@ def _prime_mpv_up_next_from_queue(*, force: bool = False) -> bool:
     with state.QUEUE_LOCK:
         head = state.QUEUE[0] if state.QUEUE else None
 
-    if head is None:
+    # An appended file starts inside mpv before our EOF handler can
+    # restore an interrupted item. Disarm only the native playlist here.
+    from . import playback_service
+
+    if head is None or playback_service.temporary_restore_pending():
         with _MPV_UPNEXT_LOCK:
             had_armed = bool(_MPV_UPNEXT_ARMED_ID)
         if had_armed:
@@ -5864,7 +5886,7 @@ def _post_live_upgrade_step(token: str, expected_url: str, path_misses: int) -> 
             locked_current = ""
         if locked_current != expected_url:
             return "stop", 0
-        swapped = _load_stream_in_existing_mpv(spool, start_pos=pos)
+        swapped = _load_stream_in_existing_mpv(spool, start_pos=pos, pause=None)
     if not swapped:
         # Seamless replace declined; the progressive stream keeps playing
         # exactly as before, just without the timeline upgrade.
@@ -6655,6 +6677,18 @@ def _add_history_entry(now: dict) -> None:
     state.history_add(entry)
 
 
+def prune_history_progress_tracking() -> None:
+    """Drop throttle timestamps for history entries that no longer exist."""
+    with state.HISTORY_LOCK:
+        live = {
+            str(e.get("history_id") or "").strip()
+            for e in state.HISTORY
+            if isinstance(e, dict)
+        }
+        for key in _HISTORY_PROGRESS_LAST_PERSIST.keys() - live:
+            _HISTORY_PROGRESS_LAST_PERSIST.pop(key, None)
+
+
 def update_history_progress(
     now: dict | None,
     *,
@@ -6671,7 +6705,8 @@ def update_history_progress(
         return
     now_ts = time.monotonic()
     if not force and completed is None:
-        last_saved = _HISTORY_PROGRESS_LAST_PERSIST.get(history_id, 0.0)
+        with state.HISTORY_LOCK:
+            last_saved = _HISTORY_PROGRESS_LAST_PERSIST.get(history_id, 0.0)
         if (now_ts - last_saved) < 5.0:
             return
     updates: dict[str, object] = {}
@@ -6695,9 +6730,17 @@ def update_history_progress(
             updates["duration_sec"] = duration
     except Exception:
         pass
-    if updates:
-        if state.history_update(history_id, updates):
+    if updates and state.history_update(history_id, updates):
+        # Persistence runs outside HISTORY_LOCK. A clear or eviction can
+        # finish before the write returns, so check ownership once more.
+        with state.HISTORY_LOCK:
+            if not any(str(entry.get("history_id") or "").strip() == history_id for entry in state.HISTORY):
+                return
             _HISTORY_PROGRESS_LAST_PERSIST[history_id] = now_ts
+            limit = state.HISTORY_LIMIT
+            prune = limit > 0 and len(_HISTORY_PROGRESS_LAST_PERSIST) > limit
+        if prune:
+            prune_history_progress_tracking()
 
 
 def _effective_playback_position(
@@ -7148,6 +7191,7 @@ def play_item(
     raise_on_superseded: bool = False,
     playback_intent: int | None = None,
     video_mode: str | None = None,
+    pause: bool | None = False,
 ):
     """Play a queue item dict or a raw shared URL/text."""
     # Claim before any resolving, IPTV lookup, relay preparation, or
@@ -7178,6 +7222,7 @@ def play_item(
                     mode=mode,
                     start_pos=start_pos,
                     video_mode=video_mode,
+                    pause=pause,
                 )
         return _play_item_owned(
             item_or_text,
@@ -7188,6 +7233,7 @@ def play_item(
             mode=mode,
             start_pos=start_pos,
             video_mode=video_mode,
+            pause=pause,
         )
     except _PlaybackSuperseded as exc:
         # A newer Play, or a Stop/Close, took over while this one was still
@@ -7247,6 +7293,7 @@ def _play_item_owned(
     mode: str,
     start_pos: float | None = None,
     video_mode: str | None = None,
+    pause: bool | None = False,
 ):
     """play_item's body, guarded by ``intent`` at every irreversible effect."""
 
@@ -7645,6 +7692,10 @@ def _play_item_owned(
                     pass
             _PENDING_LOAD_PROVIDER = provider
             video_mode_kwargs = {"video_mode": video_mode} if video_mode else {}
+            load_accepts_pause = _accepts_kwarg(_load_stream_in_existing_mpv, "pause")
+            pause_load_kwargs = (
+                {"pause": pause} if (pause is not False and load_accepts_pause) else {}
+            )
             try:
                 reused_runtime = (
                     False
@@ -7655,6 +7706,7 @@ def _play_item_owned(
                         start_pos=player_start_pos,
                         **http_header_kwargs,
                         **ytdl_handoff_kwargs,
+                        **pause_load_kwargs,
                     )
                 )
                 if (not reused_runtime) and (not video_mode) and _qt_shell_backend_enabled():
@@ -7680,6 +7732,7 @@ def _play_item_owned(
                             start_pos=player_start_pos,
                             **http_header_kwargs,
                             **ytdl_handoff_kwargs,
+                            **pause_load_kwargs,
                         )
                         if reused_runtime:
                             break
@@ -7716,9 +7769,12 @@ def _play_item_owned(
             # local file for a real timeline (seeking, known duration).
             _arm_post_live_relay_upgrade(stream)
 
-        if resume_start_pos is not None:
+        if pause is not None and (
+            (reused_runtime and not load_accepts_pause)
+            or ((not reused_runtime) and (pause is True or resume_start_pos is not None))
+        ):
             try:
-                mpv_set("pause", False)
+                mpv_set("pause", pause)
             except Exception:
                 pass
 
@@ -7916,6 +7972,12 @@ def _play_item_owned(
         else:
             now["_playback_started_pos"] = 0.0
 
+        target_session_state = (
+            "paused"
+            if (pause is True or (pause is None and _current_runtime_paused()))
+            else "playing"
+        )
+
         # Publishing must be one owned effect, not a check followed by mutations.
         # Stop/Close retire intents without MPV_LOCK, so either this complete
         # history/session publication wins first and the terminal transition
@@ -7926,7 +7988,7 @@ def _play_item_owned(
             _add_history_entry(now)
             state.update_session(
                 now_playing=now,
-                session_state="playing",
+                session_state=target_session_state,
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )

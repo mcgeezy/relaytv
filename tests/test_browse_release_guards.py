@@ -33,6 +33,9 @@ def media_server(request, monkeypatch):
             path = urlsplit(self.path).path
             calls.append((self.path, self.headers.get("X-Emby-Token")))
             if "/Images/" in path:
+                if isinstance(mode["image"], int):
+                    self.send_error(mode["image"])
+                    return
                 if mode["image"] == "redirect":
                     self.send_response(302)
                     self.send_header("Location", "/redirect-target")
@@ -133,6 +136,30 @@ def test_browse_play_response_redacts_private_playback_data(media_server, monkey
     assert captured and secret in captured[0]["url"], "Playback must retain its internal credential"
     assert secret not in response.text and "stream" not in response.json()["now_playing"]
     assert _artwork_urls(response.json())
+
+
+@pytest.mark.parametrize("status", [404, 500, 403])
+def test_optional_artwork_only_skips_missing_upstream_images(media_server, status, caplog):
+    _, secret, calls, settings, *_ = media_server
+    caplog.set_level("DEBUG", logger=browse.logger.name)
+    settings["image"] = status
+    client = TestClient(create_app(testing=True))
+    path = "/browse/artwork/srv_review"
+    params = {"path": "/Items/movie/Images/Primary?tag=private-tag"}
+    expected = 404 if status == 404 else 502
+    assert client.get(path, params=params).status_code == expected
+    result = client.get(path, params={**params, "optional": "true"})
+    if status == 403:
+        assert result.status_code == expected
+    else:
+        assert result.status_code == 204
+        assert not result.content
+        assert result.headers["cache-control"] == "private, no-store"
+        assert result.headers["x-relaytv-artwork"] == "unavailable"
+    assert len(calls) == 2
+    diagnostics = [r.getMessage() for r in caplog.records if "artwork_failure" in r.getMessage()]
+    assert any(f"upstream_status={status}" in line for line in diagnostics)
+    assert all(secret not in line and "private-tag" not in line for line in diagnostics)
 
 
 @pytest.mark.parametrize("mode", ["redirect", "html", "oversize"])

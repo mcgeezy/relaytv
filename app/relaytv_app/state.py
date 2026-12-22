@@ -772,6 +772,10 @@ def _load_persisted_history_item(item: dict) -> dict | None:
         return None
     from .thumb_cache import sync_local_thumbnail
 
+    # Legacy history predates playback IDs. Give each row its own identity
+    # before any client renders it. The next ordinary save persists the ID.
+    if not out.get("history_id"):
+        out["history_id"] = uuid.uuid4().hex
     sync_local_thumbnail(out)
     return out
 

@@ -359,7 +359,18 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
     return payload
 
 
+def _status_sample_intent() -> int | None:
+    """Capture the playback generation before sampling session and player."""
+    try:
+        return int(player.current_playback_intent())
+    except Exception:
+        return None
+
+
 def _status_payload() -> dict[str, object]:
+    # Captured before any sample: reconciliation discards the sample if a
+    # Close/Stop/Clear/play claimed playback while this read was in flight.
+    sample_intent = _status_sample_intent()
     settings_snapshot = state.get_settings() if hasattr(state, "get_settings") else {}
     with state.QUEUE_LOCK:
         state.ensure_queue_item_ids(state.QUEUE)
@@ -458,6 +469,7 @@ def _status_payload() -> dict[str, object]:
         explicit_stop_hold=explicit_stop_hold,
         natural_idle_hold=natural_idle_hold,
         has_queue=bool(q),
+        sample_intent=sample_intent,
     )
     resume_avail = (sess == "closed") and bool(state.NOW_PLAYING)
     vol = props.get("volume") if playing else None

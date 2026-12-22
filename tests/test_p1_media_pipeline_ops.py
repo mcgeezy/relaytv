@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Revert-proof tests for the P1 media-pipeline and ops findings in docs/CORE_REVIEW.md."""
+"""Regression tests for media workers, resource limits, and runtime operations."""
 
 from __future__ import annotations
 

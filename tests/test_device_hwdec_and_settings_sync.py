@@ -723,7 +723,11 @@ def test_idle_qt_shell_audio_and_volume_live_sync_and_seamless_load(
     assert player._load_stream_in_existing_mpv("https://cdn.example/video.mp4") is True
     assert ("set_property", ("audio-device", "auto")) in engine_events
     assert ("set_property", ("volume", 35.0)) in engine_events
-    assert engine_events[-1] == ("command", ("loadfile", "https://cdn.example/video.mp4", "replace"))
+    assert engine_events[-3:] == [
+        ("command", ("loadfile", "https://cdn.example/video.mp4", "replace")),
+        ("set_property", ("pause", False)),
+        ("command", ("set", "pause", "no")),
+    ]
 
     # Step D: SubprocessMpvEngine running IPC load_stream resets pinned audio_device="" -> "auto"
     # before issuing loadfile.

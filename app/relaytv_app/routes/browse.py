@@ -285,10 +285,17 @@ def browse_item_action(req: BrowseItemActionReq):
 
 
 @router.get("/browse/artwork/{server_id}")
-def browse_artwork(server_id: str, path: str = ""):
+def browse_artwork(server_id: str, path: str = "", optional: bool = False):
     try:
         artwork = browse_service.fetch_server_artwork(server_id, path)
     except PlexError as exc:
+        # Only the UI opts in to empty artwork so the image element can try
+        # another candidate. Keep errors visible for auth, transport, invalid
+        # responses, and clients relying on the original status codes.
+        if optional and exc.upstream_status in (404, 500):
+            return Response(status_code=204, headers={
+                "Cache-Control": "private, no-store", "X-RelayTV-Artwork": "unavailable",
+            })
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
     return Response(
         content=artwork.body,
