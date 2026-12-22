@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from copy import deepcopy
 import os
 from contextlib import nullcontext
 import inspect
@@ -2054,6 +2055,32 @@ def _qt_shell_runtime_control_file() -> str:
     ).strip()
 
 
+# Qt publishes by atomic replacement. Retain only the last decoded file,
+# never its age or a missing/invalid result. Each reader gets its own copy.
+_QT_RUNTIME_FILE_CACHE: tuple[tuple, dict[str, Any]] | None = None
+
+
+def _qt_runtime_file_key(path: str, info: os.stat_result) -> tuple:
+    return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_qt_runtime_file(path: str) -> dict[str, Any] | None:
+    global _QT_RUNTIME_FILE_CACHE
+    cached = _QT_RUNTIME_FILE_CACHE
+    if cached is not None and cached[0] == _qt_runtime_file_key(path, os.stat(path)):
+        return deepcopy(cached[1])
+
+    with open(path, "r", encoding="utf-8") as fh:
+        # The writer can replace the file between stat and open. Only associate
+        # these bytes with the descriptor we read, never the new path target.
+        key = _qt_runtime_file_key(path, os.fstat(fh.fileno()))
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        return None
+    _QT_RUNTIME_FILE_CACHE = (key, deepcopy(data))
+    return data
+
+
 def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
     shell_module = (os.getenv("RELAYTV_QT_SHELL_MODULE") or "relaytv_app.qt_shell_app").strip()
     if shell_module != "relaytv_app.qt_shell_app":
@@ -2062,8 +2089,7 @@ def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
     if not path:
         return None, None, "missing"
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = _read_qt_runtime_file(path)
     except FileNotFoundError:
         return None, None, "missing"
     except Exception:
@@ -2239,55 +2265,37 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
     }
 
 
+_QT_MPV_FIELDS = {
+    "pause": "mpv_runtime_paused",
+    "time-pos": "mpv_runtime_time_pos",
+    "duration": "mpv_runtime_duration",
+    "path": "mpv_runtime_path",
+    "volume": "mpv_runtime_volume",
+    "mute": "mpv_runtime_mute",
+    "core-idle": "mpv_runtime_core_idle",
+    "eof-reached": "mpv_runtime_eof_reached",
+    "aid": "mpv_runtime_aid",
+    "current-vo": "mpv_runtime_current_vo",
+    "current-ao": "mpv_runtime_current_ao",
+    "hwdec-current": "mpv_runtime_hwdec_current",
+    "playlist-pos": "mpv_runtime_playlist_pos",
+    "playlist-count": "mpv_runtime_playlist_count",
+    "track-list": "mpv_runtime_track_list",
+    "demuxer-cache-state": "mpv_runtime_demuxer_cache_state",
+}
+
+
+def _qt_mpv_property(snap: dict[str, Any] | None, prop: str):
+    field = _QT_MPV_FIELDS.get(str(prop or "").strip().lower())
+    return snap.get(field) if field and snap is not None else None
+
+
 def _qt_shell_runtime_mpv_property(prop: str):
-    snap = _qt_shell_runtime_snapshot()
-    if snap is None:
-        return None
-    key = str(prop or "").strip().lower()
-    mapping = {
-        "pause": "mpv_runtime_paused",
-        "time-pos": "mpv_runtime_time_pos",
-        "duration": "mpv_runtime_duration",
-        "path": "mpv_runtime_path",
-        "volume": "mpv_runtime_volume",
-        "mute": "mpv_runtime_mute",
-        "core-idle": "mpv_runtime_core_idle",
-        "eof-reached": "mpv_runtime_eof_reached",
-        "aid": "mpv_runtime_aid",
-        "current-vo": "mpv_runtime_current_vo",
-        "current-ao": "mpv_runtime_current_ao",
-        "hwdec-current": "mpv_runtime_hwdec_current",
-        "playlist-pos": "mpv_runtime_playlist_pos",
-        "playlist-count": "mpv_runtime_playlist_count",
-        "track-list": "mpv_runtime_track_list",
-        "demuxer-cache-state": "mpv_runtime_demuxer_cache_state",
-    }
-    field = mapping.get(key)
-    if not field:
-        return None
-    return snap.get(field)
+    return _qt_mpv_property(_qt_shell_runtime_snapshot(), prop)
 
 
 def _qt_shell_runtime_supports_mpv_property(prop: str) -> bool:
-    key = str(prop or "").strip().lower()
-    return key in {
-        "pause",
-        "time-pos",
-        "duration",
-        "path",
-        "volume",
-        "mute",
-        "core-idle",
-        "eof-reached",
-        "aid",
-        "current-vo",
-        "current-ao",
-        "hwdec-current",
-        "playlist-pos",
-        "playlist-count",
-        "track-list",
-        "demuxer-cache-state",
-    }
+    return str(prop or "").strip().lower() in _QT_MPV_FIELDS
 
 
 def _qt_shell_runtime_startup_ready(*, max_age_sec: float = 1.0) -> bool:
@@ -2345,12 +2353,13 @@ def _host_runtime_mpv_property(prop: str):
 
 
 def _host_runtime_mpv_properties(props: list[str]) -> dict[str, Any]:
+    snap = _qt_shell_runtime_snapshot()
     out: dict[str, Any] = {}
     for prop in list(props or []):
         key = str(prop or "").strip()
         if not key:
             continue
-        out[key] = _host_runtime_mpv_property(key)
+        out[key] = _qt_mpv_property(snap, key)
     return out
 
 
@@ -2367,13 +2376,7 @@ def _qt_shell_runtime_requires_live_mpv_ipc(props: list[str] | None = None) -> b
         return False
     if not props:
         return snap.get("mpv_runtime_initialized") is True
-    for prop in list(props or []):
-        key = str(prop or "").strip().lower()
-        if not key:
-            continue
-        if _qt_shell_runtime_mpv_property(key) is None:
-            return True
-    return False
+    return any(value is None for value in _host_runtime_mpv_properties(props).values())
 
 
 def _qt_shell_runtime_accepts_mpv_commands() -> bool:
