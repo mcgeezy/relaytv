@@ -1848,8 +1848,26 @@ def _build_runtime_status_payload(
                     }
                 )
         else:
-            payload.update(subprocess_engine.idle_snapshot())
+            # A hang-killed mpv must not read as an idle (explicitly ended)
+            # player, or auto-next would advance past the failed item.
+            payload.update(subprocess_engine.hang_snapshot() or subprocess_engine.idle_snapshot())
     return payload
+
+
+def _subprocess_engine_tick(subprocess_engine: SubprocessMpvEngine | None) -> bool:
+    """Run the subprocess mpv watchdog; return True when the shell should quit.
+
+    An mpv that exits on its own ends the shell, as before. An mpv the hang
+    watchdog killed does not: the shell stays up to report the hang and to
+    take the recovery ``load_stream``.
+    """
+    if subprocess_engine is None:
+        return False
+    try:
+        subprocess_engine.check_ipc_health()
+    except Exception as exc:
+        logger.warning("qt_shell_mpv_hang_watchdog_failed error=%s", exc)
+    return subprocess_engine.exited()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2429,7 +2447,7 @@ def main(argv: list[str] | None = None) -> int:
             _atomic_write_json(runtime_status_file, payload)
 
     def _tick() -> None:
-        if subprocess_engine is not None and subprocess_engine.exited():
+        if _subprocess_engine_tick(subprocess_engine):
             app.quit()
 
     if runtime_control_file:

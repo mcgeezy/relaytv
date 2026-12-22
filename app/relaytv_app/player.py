@@ -9648,6 +9648,11 @@ def _qt_shell_active_video_repair_reason(
     if not isinstance(native_state, dict):
         _reset_qt_shell_playback_progress_state()
         return ""
+    if native_state.get("sample_detail") == "subprocess_runtime_ipc_hung":
+        # The Qt shell killed its wedged mpv and stayed up; resume this item
+        # in place rather than letting the gap read as a natural end.
+        _reset_qt_shell_playback_progress_state()
+        return "active_mpv_ipc_hung"
     has_video = bool(native_state.get("current_vo"))
     playback_active = bool(native_state.get("playback_active"))
     if native_state.get("sample_detail") == "property_read_degraded" and playback_active:
