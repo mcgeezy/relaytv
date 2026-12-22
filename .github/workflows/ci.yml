@@ -49,6 +49,8 @@ jobs:
           else
             npx playwright install --with-deps chromium
           fi
+      - name: Jellyfin browser smoke with seeded media servers
+        run: RELAYTV_REQUIRE_PLAYWRIGHT=1 pytest -q tests/test_jellyfin_ui_smoke.py
       - name: Browser smoke (hermetic local server)
         run: bash scripts/run-ui-smoke-suite.sh
 
