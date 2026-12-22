@@ -1025,23 +1025,10 @@ def configured_server_url() -> str:
 def attribution_runtime_state() -> dict[str, object]:
     """Return lightweight lock-safe receiver state for watch attribution without status()."""
     with _LOCK:
-        enabled = bool(_STATUS.get("enabled"))
-        server_url = str(_STATUS.get("server_url") or "").strip() if enabled else ""
-        auth_mode = str(_STATUS.get("auth_mode") or _AUTH_MODE or "user_login").strip().lower()
-        api_key_configured = bool(_STATUS.get("api_key_configured"))
-        authenticated = bool(_STATUS.get("authenticated"))
-    if auth_mode == "shared_api_key" and api_key_configured:
-        control_auth_source = "api_key"
-    elif auth_mode == "user_login" and authenticated:
-        control_auth_source = "user_session"
-    else:
-        control_auth_source = "none"
-    return {
-        "enabled": enabled,
-        "server_url": server_url,
-        "auth_mode": auth_mode,
-        "control_auth_source": control_auth_source,
-    }
+        return {
+            key: _STATUS.get(key)
+            for key in ("enabled", "server_url", "auth_mode", "api_key_configured")
+        }
 
 
 def status() -> dict[str, object]:

@@ -115,25 +115,15 @@ def _watch_attribution_user_id(
         return ""
     if cast_watch_attribution_mode() != "initiating_user":
         return ""
-    if isinstance(server_status, dict):
-        st = server_status
-        if "enabled" in st and not bool(st.get("enabled")):
-            return ""
-        configured_url = (
-            str(st.get("server_url") or "").strip()
-            if "server_url" in st
-            else _active_configured_server_url()
-        )
-    else:
-        st = jellyfin_receiver.attribution_runtime_state()
-        if not bool(st.get("enabled")):
-            return ""
-        configured_url = str(st.get("server_url") or "").strip()
-    auth_mode = str(st.get("auth_mode") or "").strip().lower()
-    control_auth_source = str(st.get("control_auth_source") or "").strip().lower()
-    if auth_mode != "shared_api_key" and control_auth_source != "api_key":
+    st = (
+        server_status
+        if isinstance(server_status, dict)
+        else jellyfin_receiver.attribution_runtime_state()
+    )
+    if st.get("auth_mode") != "shared_api_key" or not st.get("api_key_configured"):
         return ""
-    if not url_origin(configured_url):
+    configured_url = _active_configured_server_url(st)
+    if _origin_tuple(configured_url) is None:
         return ""
     if not _belongs_to_primary_jellyfin(
         now,
@@ -1369,13 +1359,15 @@ def _belongs_to_primary_jellyfin(
     parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(raw_url)
     if parsed_sentinel is not None:
         sentinel_sid = str(parsed_sentinel.get("server_id") or "").strip()
-        effective_sid = browse_sid or sentinel_sid
-        return not (effective_sid and effective_sid != "jf_primary")
-    if raw_url and _is_non_http_scheme_url(raw_url):
+        return sentinel_sid in ("", "jf_primary")
+    parsed = url_boundary.parse_url(raw_url)
+    if raw_url and (parsed is None or parsed.scheme not in ("", "http", "https")):
         return False
     item_origin = url_origin(raw_url)
     if not item_origin:
-        return True
+        # Legacy snapshots can omit a URL. Per-user writes need a verified
+        # primary origin or the explicit Jellyfin placeholder handled above.
+        return not require_configured_origin
     if configured_server_url is None:
         configured_server_url = _active_configured_server_url()
     cfg_origin = url_origin(configured_server_url)

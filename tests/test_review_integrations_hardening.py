@@ -1134,6 +1134,7 @@ def test_jellyfin_duration_sec_audio_switch_redaction_transcode_nocache_and_ws_b
     monkeypatch,
 ) -> None:
     primary_url = "http://192.168.1.10:8096"
+    monkeypatch.setattr(jellyfin_receiver, "configured_server_url", lambda: primary_url)
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
@@ -1418,6 +1419,7 @@ def test_player_and_playback_service_isolate_custom_browse_and_foreign_jellyfin_
 
     # 1) _hydrate_jellyfin_resume_metadata must never send primary credentials to foreign origins
     #    and must preserve custom Emby browse items without contacting jf_primary.
+    monkeypatch.setattr(jellyfin_receiver, "configured_server_url", lambda: "http://192.168.1.50:8096")
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
