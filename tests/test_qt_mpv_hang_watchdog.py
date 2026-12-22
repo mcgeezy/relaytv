@@ -57,7 +57,7 @@ def handle(conn):
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
             m = mode()
-            if m == "hang" or (m == "partial" and served >= 3):
+            if m == "hang" or (m == "partial" and served >= 3) or (m == "partial_path" and served >= 8):
                 while True:
                     time.sleep(3600)
             if m.startswith("slow:"):
@@ -284,12 +284,31 @@ def test_startup_silence_gets_the_longer_grace_before_a_kill(
     _start(fake_mpv, engine)
     snap = engine.runtime_snapshot(max_age_sec=0)
     assert snap["mpv_runtime_sample_detail"] == "subprocess_runtime_ipc_unresponsive"
-    fake_mpv.clock.t += 30.0
+    fake_mpv.clock.t += 0.5
+    assert engine.check_ipc_health() is False  # opens the probe
+    fake_mpv.clock.t += 30.0  # silent and probed well past the normal threshold
     assert engine.check_ipc_health() is False
     assert engine.proc.poll() is None
     fake_mpv.clock.t += 16.0
     assert engine.check_ipc_health() is True
     assert engine.hang_kills == 1
+
+
+def test_kill_waits_for_its_own_probe_to_go_unanswered(fake_mpv: _FakeMpvHarness) -> None:
+    engine = fake_mpv.engine()
+    _start(fake_mpv, engine)
+    engine.runtime_snapshot(max_age_sec=0)
+    fake_mpv.set_mode("hang")
+    engine.runtime_snapshot(max_age_sec=0)
+    # The heartbeat stalled (e.g. a long modal) so no probe was sent yet:
+    # elapsed silence alone is not evidence the player cannot answer.
+    fake_mpv.clock.t += 20.0
+    assert engine.check_ipc_health() is False
+    fake_mpv.clock.t += 4.0
+    assert engine.check_ipc_health() is False
+    assert engine.proc.poll() is None
+    fake_mpv.clock.t += 1.5
+    assert engine.check_ipc_health() is True
 
 
 def test_slow_partial_unsupported_and_idle_players_are_never_killed(
@@ -360,10 +379,23 @@ def test_replacement_is_fenced_from_the_previous_process_hang_evidence(
     engine.load_stream("https://media.example/next.mkv")
     replacement = engine.proc
     assert replacement is not first
-    fake_mpv.clock.t += 20.0  # past the first process's kill threshold
-    assert engine.check_ipc_health() is False
+    # Well past the first process's kill threshold, with time for a probe
+    # against the replacement to go unanswered.
+    fake_mpv.clock.t += 20.0
+    for _ in range(12):
+        fake_mpv.clock.t += 1.0
+        assert engine.check_ipc_health() is False
+        time.sleep(0.01)
     assert replacement.poll() is None
     assert engine.hang_kills == 0
+    # The replacement's own hang evidence still counts, with its own grace.
+    engine.runtime_snapshot(max_age_sec=0)
+    assert engine.ipc_suspect() is True
+    fake_mpv.clock.t += 0.5
+    engine.check_ipc_health()
+    fake_mpv.clock.t += 46.0
+    assert engine.check_ipc_health() is True
+    assert replacement.returncode is not None
 
 
 def test_explicit_stop_clears_a_pending_hang_recovery(fake_mpv: _FakeMpvHarness) -> None:
@@ -466,3 +498,36 @@ def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
     assert player.state.NOW_PLAYING["history_id"] == "hist-hung"
     assert player.state.SESSION_STATE == "playing"
 
+
+def test_hang_after_seamless_load_never_recovers_previous_item_position(
+    fake_mpv: _FakeMpvHarness,
+) -> None:
+    engine = fake_mpv.engine()
+    _start(fake_mpv, engine)
+    assert engine.runtime_snapshot(max_age_sec=0)["mpv_runtime_time_pos"] == 734.5
+    engine.load_stream("https://media.example/next.mkv")
+    fake_mpv.set_mode("hang")
+    engine.runtime_snapshot(max_age_sec=0)
+    engine.check_ipc_health()
+    fake_mpv.clock.t += 20
+    assert engine.check_ipc_health()
+    snapshot = engine.hang_snapshot()
+    assert snapshot["mpv_runtime_path"] == "https://media.example/next.mkv"
+    assert snapshot["mpv_runtime_time_pos"] is None
+    assert snapshot["mpv_runtime_duration"] is None
+
+
+def test_partial_reply_on_new_playlist_item_drops_previous_output_state(
+    fake_mpv: _FakeMpvHarness,
+) -> None:
+    engine = fake_mpv.engine()
+    _start(fake_mpv, engine)
+    assert engine.runtime_snapshot(max_age_sec=0)["mpv_runtime_current_vo"] == "gpu"
+    next_path = "https://media.example/next.mkv"
+    fake_mpv.set_props(dict(_PLAYING_PROPS, path=next_path))
+    fake_mpv.set_mode("partial_path")
+    snapshot = engine.runtime_snapshot(max_age_sec=0)
+    assert snapshot["mpv_runtime_path"] == next_path
+    assert snapshot["mpv_runtime_sample_detail"] == "subprocess_runtime_ipc_partial"
+    assert snapshot["mpv_runtime_current_vo"] == ""
+    assert snapshot["mpv_runtime_hwdec_current"] == ""

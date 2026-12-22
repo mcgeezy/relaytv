@@ -1952,6 +1952,12 @@ class SubprocessMpvEngine:
         if replied is not None:
             props = dict(props)
             missing = [name for name in SUBPROCESS_SNAPSHOT_PROPS if name not in replied]
+            if "path" in replied:
+                # mpv can advance its playlist without a RelayTV load command.
+                new_path = str(props.get("path") or "")
+                if new_path != self._loaded_path:
+                    self._last_good_props.clear()
+                    self._loaded_path = new_path
             for name in SUBPROCESS_SNAPSHOT_PROPS:
                 if name in replied:
                     self._last_good_props[name] = props.get(name)
@@ -2179,7 +2185,8 @@ class SubprocessMpvEngine:
         if load_res.get("error") != "success":
             raise RuntimeError(str(load_res.get("error") or "mpv_loadfile_failed"))
         self._loaded_path = stream_url
-        self._last_good_props.pop("path", None)
+        # No playback properties are valid for the replacement until it replies.
+        self._last_good_props.clear()
         for idx in range(load_cmd_index + 1, len(batch_cmds)):
             res = responses[idx] if idx < len(responses) else {}
             if res.get("error") != "success":
