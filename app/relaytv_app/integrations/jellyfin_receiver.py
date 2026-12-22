@@ -1006,6 +1006,44 @@ def _status_with_sync_health(
     return out
 
 
+_STATUS_ATTRIBUTION_GUARD = threading.local()
+
+
+def configured_server_url() -> str:
+    """Return the active configured primary server URL without running status().
+
+    Non-reentrant and lock-safe: reads only ``_STATUS["enabled"]`` and
+    ``_STATUS["server_url"]`` under ``_LOCK`` so callers inside or adjacent to
+    ``status()`` never re-enter ``status()`` or trigger attribution/player probes.
+    """
+    with _LOCK:
+        if not bool(_STATUS.get("enabled")):
+            return ""
+        return str(_STATUS.get("server_url") or "").strip()
+
+
+def attribution_runtime_state() -> dict[str, object]:
+    """Return lightweight lock-safe receiver state for watch attribution without status()."""
+    with _LOCK:
+        enabled = bool(_STATUS.get("enabled"))
+        server_url = str(_STATUS.get("server_url") or "").strip() if enabled else ""
+        auth_mode = str(_STATUS.get("auth_mode") or _AUTH_MODE or "user_login").strip().lower()
+        api_key_configured = bool(_STATUS.get("api_key_configured"))
+        authenticated = bool(_STATUS.get("authenticated"))
+    if auth_mode == "shared_api_key" and api_key_configured:
+        control_auth_source = "api_key"
+    elif auth_mode == "user_login" and authenticated:
+        control_auth_source = "user_session"
+    else:
+        control_auth_source = "none"
+    return {
+        "enabled": enabled,
+        "server_url": server_url,
+        "auth_mode": auth_mode,
+        "control_auth_source": control_auth_source,
+    }
+
+
 def status() -> dict[str, object]:
     with _LOCK:
         raw = dict(_STATUS)
@@ -1017,7 +1055,8 @@ def status() -> dict[str, object]:
     out = _with_control_socket_status(out)
     attributed = False
     provider = _ATTRIBUTION_STATUS_PROVIDER
-    if callable(provider):
+    if callable(provider) and not getattr(_STATUS_ATTRIBUTION_GUARD, "active", False):
+        _STATUS_ATTRIBUTION_GUARD.active = True
         try:
             attributed = bool(provider(out))
         except TypeError:
@@ -1027,6 +1066,8 @@ def status() -> dict[str, object]:
                 attributed = False
         except Exception:
             attributed = False
+        finally:
+            _STATUS_ATTRIBUTION_GUARD.active = False
     out["active_cast_user_attributed"] = attributed
     return out
 
@@ -3273,7 +3314,8 @@ def get_home_rows(*, limit: int = 24, refresh: bool = False) -> dict[str, object
     base, token, user_id, generation = _catalog_request_inputs()
     if not base:
         return {"rows": [], "generated_ts": int(time.time())}
-    server_type = str(status().get("server_type") or "jellyfin").strip().lower()
+    with _LOCK:
+        server_type = str(_STATUS.get("server_type") or "jellyfin").strip().lower()
     cache_key = f"home:{server_type}:{base}:{user_id}:{lim}"
     if not refresh:
         cached = _catalog_cache_get(cache_key)
@@ -4650,6 +4692,8 @@ def send_progress_once() -> dict[str, object]:
         return {"ok": False, "reason": "disabled"}
     if _PROGRESS_PROVIDER is None:
         return {"ok": False, "reason": "no_provider"}
+    if not context.server_url:
+        return {"ok": False, "reason": "no_server_url"}
     context_provider = _USER_PROGRESS_CONTEXT_PROVIDER
     progress_context = None
     if callable(context_provider):
@@ -4859,7 +4903,9 @@ def _heartbeat_worker(stop: threading.Event) -> None:
             _maybe_retry_detection()
         except Exception:
             pass
-        hb = max(2, int(float(status().get("heartbeat_sec") or 5)))
+        with _LOCK:
+            raw_hb = _STATUS.get("heartbeat_sec")
+        hb = max(2, int(float(raw_hb or 5)))
         stop.wait(hb)
 
 
@@ -4877,7 +4923,9 @@ def _start_worker() -> None:
     with _THREAD_LOCK:
         if _THREAD is not None and _THREAD.is_alive():
             return
-        if not bool(status().get("enabled")):
+        with _LOCK:
+            enabled = bool(_STATUS.get("enabled"))
+        if not enabled:
             return
         stop = threading.Event()
         _STOP_EVENT = stop

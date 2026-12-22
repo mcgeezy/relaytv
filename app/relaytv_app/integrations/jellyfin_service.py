@@ -105,33 +105,54 @@ def cast_watch_attribution_mode() -> str:
 def _watch_attribution_user_id(
     now: dict | None, *, server_status: dict | None = None
 ) -> str:
-    if cast_watch_attribution_mode() != "initiating_user":
-        return ""
     if not isinstance(now, dict):
-        return ""
-    item_id = str(now.get("jellyfin_item_id") or "").strip()
-    if not item_id or not _belongs_to_primary_jellyfin(now):
         return ""
     uid = str(now.get("jellyfin_controlling_user_id") or "").strip()
     if not jellyfin_receiver.is_server_user_id(uid):
         return ""
-    st = server_status if isinstance(server_status, dict) else jellyfin_receiver.status()
+    item_id = str(now.get("jellyfin_item_id") or "").strip()
+    if not item_id:
+        return ""
+    if cast_watch_attribution_mode() != "initiating_user":
+        return ""
+    if isinstance(server_status, dict):
+        st = server_status
+        if "enabled" in st and not bool(st.get("enabled")):
+            return ""
+        configured_url = (
+            str(st.get("server_url") or "").strip()
+            if "server_url" in st
+            else _active_configured_server_url()
+        )
+    else:
+        st = jellyfin_receiver.attribution_runtime_state()
+        if not bool(st.get("enabled")):
+            return ""
+        configured_url = str(st.get("server_url") or "").strip()
     auth_mode = str(st.get("auth_mode") or "").strip().lower()
     control_auth_source = str(st.get("control_auth_source") or "").strip().lower()
     if auth_mode != "shared_api_key" and control_auth_source != "api_key":
+        return ""
+    if not url_origin(configured_url):
+        return ""
+    if not _belongs_to_primary_jellyfin(
+        now,
+        configured_server_url=configured_url,
+        require_configured_origin=True,
+    ):
         return ""
     return uid
 
 
 def active_cast_user_attributed(server_status: dict | None = None) -> bool:
     """True when active primary-server playback is attributed to an initiating user."""
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if not _watch_attribution_user_id(now, server_status=server_status):
+        return False
     try:
-        if not bool(player.is_playing()):
-            return False
+        return bool(player.is_playing())
     except Exception:
         return False
-    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    return bool(_watch_attribution_user_id(now, server_status=server_status))
 
 
 def _authorize_command_user_id(
@@ -1317,20 +1338,21 @@ def _extract_play_session_id_from_url(url: str) -> str:
 
 
 def _active_configured_server_url(st: object = None) -> str:
-    if not isinstance(st, dict):
-        try:
-            st = jellyfin_receiver.status()
-        except Exception:
+    if isinstance(st, dict):
+        if "enabled" in st and not bool(st.get("enabled")):
             return ""
-    if not isinstance(st, dict):
+        return str(st.get("server_url") or "").strip()
+    try:
+        return str(jellyfin_receiver.configured_server_url() or "").strip()
+    except Exception:
         return ""
-    if "enabled" in st and not bool(st.get("enabled")):
-        return ""
-    return str(st.get("server_url") or "").strip()
 
 
 def _belongs_to_primary_jellyfin(
-    entry: dict | None, *, configured_server_url: str | None = None
+    entry: dict | None,
+    *,
+    configured_server_url: str | None = None,
+    require_configured_origin: bool = False,
 ) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -1338,20 +1360,28 @@ def _belongs_to_primary_jellyfin(
     if browse_sid and browse_sid != "jf_primary":
         return False
     raw_url = str(entry.get("url") or "").strip()
+    classified_provider = media_identity.classify_provider(raw_url, item=entry)
+    if classified_provider not in ("jellyfin", "emby", "other"):
+        return False
+    sentinel_provider = media_identity.is_sentinel_media_url(raw_url)
+    if sentinel_provider is not None and sentinel_provider != "jellyfin":
+        return False
     parsed_sentinel = media_identity.parse_jellyfin_sentinel_url(raw_url)
     if parsed_sentinel is not None:
         sentinel_sid = str(parsed_sentinel.get("server_id") or "").strip()
         effective_sid = browse_sid or sentinel_sid
         return not (effective_sid and effective_sid != "jf_primary")
+    if raw_url and _is_non_http_scheme_url(raw_url):
+        return False
     item_origin = url_origin(raw_url)
     if not item_origin:
         return True
     if configured_server_url is None:
         configured_server_url = _active_configured_server_url()
     cfg_origin = url_origin(configured_server_url)
-    if cfg_origin and not _same_origin(item_origin, cfg_origin):
-        return False
-    return True
+    if not cfg_origin:
+        return not require_configured_origin
+    return _same_origin(item_origin, cfg_origin)
 
 
 def _is_custom_jellyfin_item(entry: dict | None) -> bool:
