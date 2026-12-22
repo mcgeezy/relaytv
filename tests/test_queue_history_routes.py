@@ -639,3 +639,15 @@ def test_queue_dedupe_distinguishes_servers_by_real_url_host(monkeypatch) -> Non
 
     assert client.post("/queue/dedupe").json()["removed_count"] == 1
     assert len(routes.state.QUEUE) == 2
+
+
+def test_legacy_history_entries_acquire_stable_ids_on_load(monkeypatch) -> None:
+    from relaytv_app import state, thumb_cache
+
+    monkeypatch.setattr(thumb_cache, "sync_local_thumbnail", lambda item: None)
+    legacy = {"url": "https://example.com/legacy.mp4", "title": "Legacy"}
+    first = state._load_persisted_history_item(legacy)
+    second = state._load_persisted_history_item(legacy)
+    assert first["history_id"] and first["history_id"] != second["history_id"]
+    saved = state._persistable_history_item(first)
+    assert state._load_persisted_history_item(saved)["history_id"] == first["history_id"]
