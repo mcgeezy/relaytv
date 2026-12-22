@@ -310,7 +310,10 @@ def test_mpv_options_lang_list_and_load_stream_property_updates_delegation(
     assert ["set_property", "ytdl-raw-options", ""] in commands
     assert ["set_property", "user-agent", ""] in commands
     assert ["set_property", "referrer", ""] in commands
-    assert commands[-1] == ["loadfile", "https://cdn.example/next.mp4", "replace"]
+    assert commands[-2:] == [
+        ["loadfile", "https://cdn.example/next.mp4", "replace"],
+        ["set_property", "pause", False],
+    ]
     assert ("alang", "") in mpv_sets
     assert ("slang", "") in mpv_sets
     assert ("sub-auto", "exact") in mpv_sets
