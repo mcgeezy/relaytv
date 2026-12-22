@@ -841,6 +841,8 @@ def test_rtsp_cold_start_keeps_process_ytdl_enabled_for_subsequent_seamless_load
     monkeypatch,
 ) -> None:
     spawned_qt_args: list[list[str]] = []
+    # Avoid counting hardware probe subprocesses when the profile cache is cold.
+    monkeypatch.setattr(player.video_profile, "get_profile", lambda: {})
 
     class _DummyProc:
         pid = 9999
