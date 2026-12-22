@@ -4256,289 +4256,143 @@ function _syncSettingsProgressiveDisclosure(){
   if (typeof syncSeerrRequestModeUi === 'function') syncSeerrRequestModeUi();
 }
 
-const _HW_CODEC_SPECS = [
-  {key: 'h264', label: 'H.264'},
-  {key: 'hevc', label: 'HEVC'},
-  {key: 'hevc10', label: 'HEVC 10-bit'},
-  {key: 'vp9', label: 'VP9'},
-  {key: 'av1', label: 'AV1'},
+const _HW_CODECS = [
+  ['h264', 'H.264'],
+  ['hevc', 'HEVC'],
+  ['hevc10', 'HEVC 10-bit'],
+  ['vp9', 'VP9'],
+  ['av1', 'AV1'],
 ];
+const _HW_BACKEND_NAMES = {vaapi: 'VA-API', nvdec: 'NVDEC', drm: 'DRM', cuda: 'CUDA', qsv: 'QSV', vulkan: 'Vulkan', v4l2m2m: 'V4L2'};
 
-function _formatHwBackendName(rawBackend){
-  const raw = String(rawBackend ?? '').trim();
-  if (!raw) return '';
-  const map = {
-    vaapi: 'VA-API',
-    nvdec: 'NVDEC',
-    drm: 'DRM',
-    cuda: 'CUDA',
-    qsv: 'QSV',
-    vulkan: 'Vulkan',
-    v4l2m2m: 'V4L2',
-  };
-  return map[raw.toLowerCase()] || raw;
+function _fmtHwBackend(raw){
+  const s = String(raw ?? '').trim();
+  return s ? (_HW_BACKEND_NAMES[s.toLowerCase()] || s) : '';
 }
 
-function _inferLegacyHwBackend(runtimeCaps, videoProfile){
-  const vp = (videoProfile && typeof videoProfile === 'object') ? videoProfile : {};
-  const profile = String(vp.decode_profile || (runtimeCaps && runtimeCaps.decode_profile) || '').trim().toLowerCase();
-  const hwaccels = Array.isArray(vp.hwaccels)
-    ? vp.hwaccels.map((x) => String(x || '').trim().toLowerCase())
-    : [];
-  const v4l2Decoders = Array.isArray(vp.v4l2_decoders)
-    ? vp.v4l2_decoders.map((x) => String(x || '').trim().toLowerCase())
-    : [];
-  if (vp.pi_hevc_verified === true) return 'drm';
-  if (profile === 'software') return '';
-  if (profile.includes('vaapi') || hwaccels.includes('vaapi')) return 'vaapi';
-  if (profile.includes('nvidia') || profile.includes('cuda') || profile.includes('nvdec') || hwaccels.includes('nvdec') || hwaccels.includes('cuda')) return 'nvdec';
-  if (profile.includes('qsv') || hwaccels.includes('qsv')) return 'qsv';
-  if (profile.includes('vulkan') || hwaccels.includes('vulkan')) return 'vulkan';
-  if (hwaccels.includes('drm') || v4l2Decoders.includes('rpi-hevc-dec')) return 'drm';
-  if (hwaccels.includes('v4l2m2m') || v4l2Decoders.length > 0) return 'v4l2m2m';
+function _inferLegacyHwBackend(caps, vp){
+  if (vp?.pi_hevc_verified === true) return 'drm';
+  const prof = String(vp?.decode_profile || caps?.decode_profile || '').trim().toLowerCase();
+  if (prof === 'software') return '';
+  const accels = Array.isArray(vp?.hwaccels) ? vp.hwaccels.map((x) => String(x || '').toLowerCase()) : [];
+  const v4l2 = Array.isArray(vp?.v4l2_decoders) ? vp.v4l2_decoders.map((x) => String(x || '').toLowerCase()) : [];
+  if (prof.includes('vaapi') || accels.includes('vaapi')) return 'vaapi';
+  if (/nvidia|cuda|nvdec/.test(prof) || accels.includes('nvdec') || accels.includes('cuda')) return 'nvdec';
+  if (prof.includes('qsv') || accels.includes('qsv')) return 'qsv';
+  if (prof.includes('vulkan') || accels.includes('vulkan')) return 'vulkan';
+  if (accels.includes('drm') || v4l2.includes('rpi-hevc-dec')) return 'drm';
+  if (accels.includes('v4l2m2m') || v4l2.length) return 'v4l2m2m';
   return '';
-}
-
-function _formatActiveDecoderDiag(runtimeCaps){
-  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
-  const raw = String((runtimeCaps && runtimeCaps.hwdec_current) ?? '').trim();
-  const low = raw.toLowerCase();
-  const qtExplicitlyIdle = !!(
-    runtimeCaps
-    && runtimeCaps.native_qt_mpv_runtime_playback_active === false
-    && runtimeCaps.native_qt_mpv_runtime_stream_loaded === false
-    && runtimeCaps.native_qt_mpv_runtime_playback_started !== true
-  );
-  if (!low || low === 'idle') {
-    return {
-      state: 'idle',
-      tone: 'muted',
-      text: _tt('settings.diag_decoder_idle', null, 'Idle'),
-    };
-  }
-  if (low === 'no' || low === 'none' || low === 'off' || low === 'false' || low === 'software' || low === 'sw') {
-    if (qtExplicitlyIdle) {
-      return {
-        state: 'idle',
-        tone: 'muted',
-        text: _tt('settings.diag_decoder_idle', null, 'Idle'),
-      };
-    }
-    return {
-      state: 'software',
-      tone: 'warn',
-      text: _tt('settings.diag_decoder_software', null, 'Software'),
-    };
-  }
-  const decoderLabel = _formatHwBackendName(raw);
-  return {
-    state: 'hardware',
-    tone: 'ok',
-    text: _tt('settings.diag_decoder_hardware', {decoder: decoderLabel}, `Hardware (${decoderLabel})`),
-  };
-}
-
-function _buildCodecChips(codecsMap){
-  const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
-  const src = (codecsMap && typeof codecsMap === 'object' && !Array.isArray(codecsMap)) ? codecsMap : {};
-  const hasKnownBool = _HW_CODEC_SPECS.some((spec) => typeof src[spec.key] === 'boolean');
-  if (!hasKnownBool) return null;
-  return _HW_CODEC_SPECS.map((spec) => {
-    const val = src[spec.key];
-    if (val === true) {
-      return {
-        codec: spec.key,
-        label: spec.label,
-        state: 'supported',
-        symbol: '✓',
-        ariaLabel: _tt('settings.diag_codec_supported', {codec: spec.label}, `${spec.label}: hardware decode verified`),
-      };
-    }
-    if (val === false) {
-      return {
-        codec: spec.key,
-        label: spec.label,
-        state: 'unsupported',
-        symbol: '×',
-        ariaLabel: _tt('settings.diag_codec_unsupported', {codec: spec.label}, `${spec.label}: software decode`),
-      };
-    }
-    return {
-      codec: spec.key,
-      label: spec.label,
-      state: 'untested',
-      symbol: '–',
-      ariaLabel: _tt('settings.diag_codec_untested', {codec: spec.label}, `${spec.label}: not verified`),
-    };
-  });
 }
 
 function _buildHardwareDiagModel(runtimeCaps, dev){
   const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
-  const connectors = Array.isArray(dev && dev.drm_connectors) ? dev.drm_connectors : [];
+  const connectors = Array.isArray(dev?.drm_connectors) ? dev.drm_connectors : [];
   const activeConn = connectors.find((c) => c && (c.status === 'connected' || c.connected)) || connectors[0] || null;
   const connLabel = activeConn ? String(activeConn.name || activeConn.connector || '') : '';
   const modeStr = String(runtimeCaps.visual_runtime_mode || runtimeCaps.player_backend || 'auto');
   const capHeight = runtimeCaps.display_cap_height ? `${runtimeCaps.display_cap_height}p` : _tt('common.auto', null, 'Auto');
-  const videoProfile = (runtimeCaps.video_profile && typeof runtimeCaps.video_profile === 'object' && !Array.isArray(runtimeCaps.video_profile))
-    ? runtimeCaps.video_profile
-    : null;
-  const decodeProfName = String(runtimeCaps.decode_profile || (videoProfile && videoProfile.decode_profile) || 'auto');
-  const gpuVendor = String(runtimeCaps.gpu_vendor || (videoProfile && videoProfile.gpu_vendor) || '');
-  const decodeProf = [decodeProfName, gpuVendor].filter(Boolean).join(' · ');
+  const vp = (runtimeCaps.video_profile && typeof runtimeCaps.video_profile === 'object' && !Array.isArray(runtimeCaps.video_profile)) ? runtimeCaps.video_profile : null;
+  const decodeProfName = String(runtimeCaps.decode_profile || vp?.decode_profile || 'auto');
+  const decodeProf = [decodeProfName, String(runtimeCaps.gpu_vendor || vp?.gpu_vendor || '')].filter(Boolean).join(' · ');
+  const hw = (vp?.hardware_decode && typeof vp.hardware_decode === 'object' && !Array.isArray(vp.hardware_decode)) ? vp.hardware_decode : null;
 
-  const rawHwDecode = (videoProfile && videoProfile.hardware_decode && typeof videoProfile.hardware_decode === 'object' && !Array.isArray(videoProfile.hardware_decode))
-    ? videoProfile.hardware_decode
-    : null;
-
-  const statusLabels = {
-    verified: _tt('settings.diag_hw_status_verified', null, 'Verified'),
-    partial: _tt('settings.diag_hw_status_partial', null, 'Partial'),
-    failed: _tt('settings.diag_hw_status_failed', null, 'Failed'),
-    disabled: _tt('common.disabled', null, 'Disabled'),
-    unavailable: _tt('common.unavailable', null, 'Unavailable'),
-    pending: _tt('settings.diag_hw_status_pending', null, 'Pending'),
-  };
-  const statusTones = {
-    verified: 'ok',
-    partial: 'warn',
-    failed: 'err',
-    disabled: 'muted',
-    unavailable: 'muted',
-    pending: 'muted',
+  const mkChips = (map) => {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
+    if (!_HW_CODECS.some(([k]) => typeof map[k] === 'boolean')) return null;
+    return _HW_CODECS.map(([codec, label]) => {
+      const v = map[codec];
+      if (v === true) return {codec, label, state: 'supported', symbol: '✓', ariaLabel: _tt('settings.diag_codec_supported', {codec: label}, `${label}: hardware decode verified`)};
+      if (v === false) return {codec, label, state: 'unsupported', symbol: '×', ariaLabel: _tt('settings.diag_codec_unsupported', {codec: label}, `${label}: hardware decode unsupported`)};
+      return {codec, label, state: 'untested', symbol: '–', ariaLabel: _tt('settings.diag_codec_untested', {codec: label}, `${label}: not verified`)};
+    });
   };
 
-  let hwDecodeValue = '';
-  let hwDecodeTone = '';
-  let hwDecodeState = '';
-  let codecsRow = null;
-  let codecsFallbackText = '';
+  const statusMeta = {
+    verified: [_tt('settings.diag_hw_status_verified', null, 'Verified'), 'ok'],
+    partial: [_tt('settings.diag_hw_status_partial', null, 'Partial'), 'warn'],
+    failed: [_tt('settings.diag_hw_status_failed', null, 'Failed'), 'err'],
+    disabled: [_tt('settings.diag_hw_status_manual', null, 'Manual'), 'muted'],
+    unavailable: [_tt('common.unavailable', null, 'Unavailable'), 'muted'],
+    pending: [_tt('settings.diag_hw_status_pending', null, 'Pending'), 'muted'],
+  };
 
-  if (rawHwDecode) {
-    const backendLabel = _formatHwBackendName(rawHwDecode.backend);
-    const rawStatus = String(rawHwDecode.status ?? '').trim().toLowerCase();
-    const knownStatusLabel = statusLabels[rawStatus] || '';
-    hwDecodeTone = statusTones[rawStatus] || '';
-    hwDecodeState = rawStatus || 'unknown';
-    hwDecodeValue = [backendLabel, knownStatusLabel || (!backendLabel ? _tt('common.unknown', null, 'Unknown') : '')]
-      .filter(Boolean)
-      .join(' · ');
-
-    if (rawStatus === 'disabled') {
-      codecsFallbackText = _tt('settings.diag_codecs_disabled', null, 'Disabled (software decode)');
-      codecsRow = {
-        label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'),
-        value: codecsFallbackText,
-        tone: 'muted',
-        attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': 'disabled'},
-      };
+  let hwValue = '', hwTone = 'muted', hwState = 'unverified', codecsChips = null, codecsText = '', codecsTone = 'muted';
+  if (hw) {
+    const backend = _fmtHwBackend(hw.backend);
+    const st = String(hw.status ?? '').trim().toLowerCase();
+    const [stLabel, stTone] = statusMeta[st] || ['', ''];
+    hwState = st || 'unknown';
+    hwTone = stTone;
+    hwValue = [backend, stLabel || (!backend ? _tt('common.unknown', null, 'Unknown') : '')].filter(Boolean).join(' · ');
+    if (st === 'disabled') {
+      codecsText = _tt('settings.diag_codecs_manual', null, 'Manual configuration');
+    } else if ((codecsChips = mkChips(hw.codecs))) {
+      codecsText = codecsChips.map((c) => `${c.symbol} ${c.label}`).join(', ');
+    } else if (st === 'pending') {
+      codecsText = _tt('settings.diag_codecs_pending', null, 'Verification pending…');
+    } else if (st === 'unavailable') {
+      codecsText = _tt('settings.diag_codecs_unverified', null, 'Codec probe unavailable');
+    } else if (st === 'failed') {
+      codecsText = _tt('settings.diag_codecs_failed', null, 'Probe failed');
+      codecsTone = 'err';
     } else {
-      const chips = _buildCodecChips(rawHwDecode.codecs);
-      if (chips) {
-        codecsFallbackText = chips.map((c) => `${c.symbol} ${c.label}`).join(', ');
-        codecsRow = {
-          label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'),
-          chips,
-          attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': hwDecodeState},
-        };
-      } else {
-        let emptyText = _tt('settings.diag_codecs_none_reported', null, 'Not reported');
-        let emptyTone = 'muted';
-        if (rawStatus === 'pending') {
-          emptyText = _tt('settings.diag_codecs_pending', null, 'Verification pending…');
-        } else if (rawStatus === 'unavailable') {
-          emptyText = _tt('settings.diag_codecs_unavailable', null, 'Unavailable (software decode)');
-        } else if (rawStatus === 'failed') {
-          emptyText = _tt('settings.diag_codecs_failed', null, 'Probe failed (software decode)');
-          emptyTone = 'err';
-        }
-        codecsFallbackText = emptyText;
-        codecsRow = {
-          label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'),
-          value: emptyText,
-          tone: emptyTone,
-          attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': hwDecodeState},
-        };
-      }
+      codecsText = _tt('settings.diag_codecs_none_reported', null, 'Not reported');
     }
-  } else if (videoProfile && videoProfile.pi_hevc_verified === true) {
-    const backendLabel = _formatHwBackendName('drm');
-    hwDecodeState = 'partial';
-    hwDecodeTone = 'warn';
-    hwDecodeValue = [backendLabel, statusLabels.partial].filter(Boolean).join(' · ');
-    const piChips = _buildCodecChips({hevc: true, hevc10: true});
-    codecsFallbackText = piChips.map((c) => `${c.symbol} ${c.label}`).join(', ');
-    codecsRow = {
-      label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'),
-      chips: piChips,
-      attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': 'pi-legacy'},
-    };
+  } else if (vp?.pi_hevc_verified === true) {
+    hwState = 'partial';
+    hwTone = 'warn';
+    hwValue = `${_fmtHwBackend('drm')} · ${statusMeta.partial[0]}`;
+    codecsChips = mkChips({hevc: true, hevc10: true});
+    codecsText = codecsChips.map((c) => `${c.symbol} ${c.label}`).join(', ');
+  } else if (decodeProfName.trim().toLowerCase() === 'software') {
+    hwState = 'unavailable';
+    hwValue = statusMeta.unavailable[0];
+    codecsText = _tt('settings.diag_codecs_unverified', null, 'Codec probe unavailable');
   } else {
-    const legacyBackend = _formatHwBackendName(_inferLegacyHwBackend(runtimeCaps, videoProfile));
-    const isSoftwareProfile = decodeProfName.trim().toLowerCase() === 'software';
-    const unverifiedLabel = _tt('settings.diag_hw_status_unverified', null, 'Not verified');
-    if (isSoftwareProfile) {
-      hwDecodeState = 'unavailable';
-      hwDecodeTone = 'muted';
-      hwDecodeValue = statusLabels.unavailable;
-      codecsFallbackText = _tt('settings.diag_codecs_unavailable', null, 'Unavailable (software decode)');
-    } else {
-      hwDecodeState = 'unverified';
-      hwDecodeTone = 'muted';
-      hwDecodeValue = [legacyBackend, unverifiedLabel].filter(Boolean).join(' · ');
-      const hasAv1Flag = typeof runtimeCaps.av1_hwdec === 'boolean'
-        || (videoProfile && typeof videoProfile.av1_hwdec === 'boolean');
-      if (hasAv1Flag) {
-        const av1Yes = (typeof runtimeCaps.av1_hwdec === 'boolean')
-          ? runtimeCaps.av1_hwdec
-          : videoProfile.av1_hwdec;
-        const yesNo = av1Yes
-          ? _tt('settings.diag_yes', null, 'Yes')
-          : _tt('settings.diag_no', null, 'No');
-        codecsFallbackText = _tt('settings.diag_codecs_legacy_av1', {value: yesNo}, `Not verified · AV1 hwdec: ${yesNo}`);
-      } else {
-        codecsFallbackText = _tt('settings.diag_codecs_unverified', null, 'Codec probe unavailable');
-      }
-    }
-    codecsRow = {
-      label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'),
-      value: codecsFallbackText,
-      tone: 'muted',
-      attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': hwDecodeState},
-    };
+    hwValue = [_fmtHwBackend(_inferLegacyHwBackend(runtimeCaps, vp)), _tt('settings.diag_hw_status_unverified', null, 'Not verified')].filter(Boolean).join(' · ');
+    const av1Flag = typeof runtimeCaps.av1_hwdec === 'boolean' ? runtimeCaps.av1_hwdec : (typeof vp?.av1_hwdec === 'boolean' ? vp.av1_hwdec : null);
+    codecsText = av1Flag !== null
+      ? _tt('settings.diag_codecs_legacy_av1', {value: av1Flag ? _tt('settings.diag_yes', null, 'Yes') : _tt('settings.diag_no', null, 'No')}, `Not verified · AV1 hwdec: ${av1Flag ? 'Yes' : 'No'}`)
+      : _tt('settings.diag_codecs_unverified', null, 'Codec probe unavailable');
   }
 
-  const activeDecoder = _formatActiveDecoderDiag(runtimeCaps);
+  const rawDec = String(runtimeCaps.hwdec_current ?? '').trim();
+  const decLow = rawDec.toLowerCase();
+  const engine = String(runtimeCaps.player_runtime_engine || '').trim().toLowerCase();
+  const externalMpv = engine === 'qt_external_mpv' || engine === 'mpv_process';
+  const qtIdle = !externalMpv
+    && runtimeCaps.native_qt_mpv_runtime_playback_active === false
+    && runtimeCaps.native_qt_mpv_runtime_stream_loaded === false
+    && runtimeCaps.native_qt_mpv_runtime_playback_started !== true;
+  const isSwToken = ['no', 'none', 'off', 'false', 'software', 'sw'].includes(decLow);
+  let decState = 'hardware', decTone = 'ok', decText = '';
+  if (!decLow || decLow === 'idle' || (isSwToken && qtIdle)) {
+    decState = 'idle'; decTone = 'muted'; decText = _tt('settings.diag_decoder_idle', null, 'Idle');
+  } else if (isSwToken) {
+    decState = 'software'; decTone = 'warn'; decText = _tt('settings.diag_decoder_software', null, 'Software');
+  } else {
+    const lbl = _fmtHwBackend(rawDec);
+    decText = _tt('settings.diag_decoder_hardware', {decoder: lbl}, `Hardware (${lbl})`);
+  }
+
   const rows = [
     {label: _tt('settings.diag_display_runtime', null, 'Display runtime'), value: connLabel ? `${modeStr} (${connLabel})` : modeStr},
     {label: _tt('settings.diag_display_cap', null, 'Display cap'), value: capHeight},
     {label: _tt('settings.diag_decode_profile', null, 'Decode profile'), value: decodeProf},
-    {
-      label: _tt('settings.diag_hardware_decode', null, 'Hardware decode'),
-      value: hwDecodeValue,
-      tone: hwDecodeTone,
-      attrs: {'data-diag-field': 'hardware-decode', 'data-hw-status': hwDecodeState},
-    },
-    codecsRow,
-    {
-      label: _tt('settings.diag_active_decoder', null, 'Active decoder'),
-      value: activeDecoder.text,
-      tone: activeDecoder.tone,
-      attrs: {'data-diag-field': 'active-decoder', 'data-decoder-state': activeDecoder.state},
-    },
+    {label: _tt('settings.diag_hardware_decode', null, 'Hardware decode'), value: hwValue, tone: hwTone, attrs: {'data-diag-field': 'hardware-decode', 'data-hw-status': hwState}},
+    codecsChips
+      ? {label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'), chips: codecsChips, attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': hw ? hwState : 'pi-legacy'}}
+      : {label: _tt('settings.diag_verified_codecs', null, 'Verified codecs'), value: codecsText, tone: codecsTone, attrs: {'data-diag-field': 'verified-codecs', 'data-hw-status': hwState}},
+    {label: _tt('settings.diag_active_decoder', null, 'Active decoder'), value: decText, tone: decTone, attrs: {'data-diag-field': 'active-decoder', 'data-decoder-state': decState}},
   ];
-  const fallbackText = `Mode: ${modeStr}${connLabel ? ` (${connLabel})` : ''} · Cap: ${capHeight} · Decode: ${decodeProf} · Hardware: ${hwDecodeValue} · Codecs: ${codecsFallbackText} · Active: ${activeDecoder.text}`;
+  const fallbackText = `Mode: ${modeStr}${connLabel ? ` (${connLabel})` : ''} · Cap: ${capHeight} · Decode: ${decodeProf} · Hardware: ${hwValue} · Codecs: ${codecsText} · Active: ${decText}`;
   return {rows, fallbackText};
 }
 
 function _renderDiagRows(hostEl, rows, fallbackText){
   if (!hostEl) return;
-  if (
-    !Array.isArray(rows)
-    || !rows.length
-    || typeof hostEl.replaceChildren !== 'function'
-    || typeof document.createElement !== 'function'
-  ) {
+  if (!Array.isArray(rows) || !rows.length || typeof hostEl.replaceChildren !== 'function' || typeof document.createElement !== 'function') {
     hostEl.textContent = String(fallbackText || '');
     return;
   }
@@ -4547,12 +4401,8 @@ function _renderDiagRows(hostEl, rows, fallbackText){
     if (!item) return;
     const row = document.createElement('div');
     row.className = 'settingsDiagRow';
-    if (item.attrs && typeof item.attrs === 'object' && typeof row.setAttribute === 'function') {
-      Object.entries(item.attrs).forEach(([attrName, attrVal]) => {
-        if (attrVal !== undefined && attrVal !== null && attrVal !== '') {
-          row.setAttribute(attrName, String(attrVal));
-        }
-      });
+    if (item.attrs && typeof row.setAttribute === 'function') {
+      Object.entries(item.attrs).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') row.setAttribute(k, String(v)); });
     }
     const k = document.createElement('span');
     k.className = 'settingsDiagKey';
@@ -4562,23 +4412,20 @@ function _renderDiagRows(hostEl, rows, fallbackText){
     if (Array.isArray(item.chips) && item.chips.length) {
       const list = document.createElement('span');
       list.className = 'settingsDiagChipList';
-      item.chips.forEach((chipSpec) => {
-        if (!chipSpec) return;
+      item.chips.forEach((c) => {
+        if (!c) return;
         const chip = document.createElement('span');
-        const stateCls = chipSpec.state === 'supported'
-          ? 'is-ok'
-          : (chipSpec.state === 'unsupported' ? 'is-no' : 'is-unknown');
-        chip.className = `settingsDiagChip ${stateCls}`;
+        chip.className = `settingsDiagChip ${c.state === 'supported' ? 'is-ok' : (c.state === 'unsupported' ? 'is-no' : 'is-unknown')}`;
         if (typeof chip.setAttribute === 'function') {
           chip.setAttribute('dir', 'ltr');
-          if (chipSpec.codec) chip.setAttribute('data-codec', String(chipSpec.codec));
-          if (chipSpec.state) chip.setAttribute('data-state', String(chipSpec.state));
-          if (chipSpec.ariaLabel) {
-            chip.setAttribute('aria-label', String(chipSpec.ariaLabel));
-            chip.setAttribute('title', String(chipSpec.ariaLabel));
+          if (c.codec) chip.setAttribute('data-codec', String(c.codec));
+          if (c.state) chip.setAttribute('data-state', String(c.state));
+          if (c.ariaLabel) {
+            chip.setAttribute('aria-label', String(c.ariaLabel));
+            chip.setAttribute('title', String(c.ariaLabel));
           }
         }
-        chip.textContent = `${chipSpec.symbol || ''} ${chipSpec.label || ''}`.trim();
+        chip.textContent = `${c.symbol || ''} ${c.label || ''}`.trim();
         list.appendChild(chip);
       });
       v.appendChild(list);
