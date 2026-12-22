@@ -413,6 +413,68 @@ test('app.js renderHistory preserves existing list while loading, ignores stale 
   assert.equal(list.children[0].textContent, 'Something went wrong');
 });
 
+test('app.js history Play and Queue send history_id, keep index for legacy rows, and re-render on 409', async() => {
+  const list = makeElement('div');
+  const posts = [];
+  let postStatus = 200;
+  let historyFetches = 0;
+  const ctx = vm.createContext({
+    Array, Number, String, JSON,
+    fetch: async(url, opts) => {
+      if(url === '/history'){
+        historyFetches += 1;
+        return {ok: true, json: async() => ({history: [
+          {title: 'With id', history_id: 'hid-1'},
+          {title: 'Legacy'},
+        ]})};
+      }
+      posts.push({url, body: JSON.parse(opts.body)});
+      return {ok: postStatus < 400, status: postStatus};
+    },
+    _t: (_k, _v, fb) => fb,
+    _uploadBadge: () => '',
+    thumbUrl: () => '',
+    faviconUrl: () => '',
+    displaySub: () => '',
+    _fmtTs: () => 'now',
+    _fmtTsFull: () => 'now',
+    fmtTime: s => String(s),
+    closeHistory: () => {},
+    refresh: async() => {},
+    window: {addEventListener(){}},
+    document: {
+      createElement: tag => makeElement(tag),
+      getElementById: id => (id === 'histList' ? list : null),
+    },
+    setTimeout,
+  });
+  vm.runInContext([
+    'let __historyRenderSeq = 0;',
+    extractFunction(APP_JS, 'fetchHistory'),
+    extractFunction(APP_JS, 'renderHistory'),
+    extractFunction(APP_JS, 'bindHistoryUi'),
+  ].join('\n'), ctx, {filename: 'app.js'});
+
+  await ctx.renderHistory();
+  const btnsOf = i => list.children[i].children[1].children[3].children;
+  await btnsOf(0)[0].onclick();
+  await btnsOf(0)[1].onclick();
+  await btnsOf(1)[0].onclick();
+  await btnsOf(1)[1].onclick();
+  assert.deepEqual(posts.map(p => [p.url, p.body]), [
+    ['/history/play', {history_id: 'hid-1', index: 0}],
+    ['/history/requeue', {history_id: 'hid-1', index: 0}],
+    ['/history/play', {index: 1}],
+    ['/history/requeue', {index: 1}],
+  ]);
+
+  postStatus = 409;
+  const before = historyFetches;
+  await btnsOf(0)[0].onclick();
+  await btnsOf(0)[1].onclick();
+  assert.equal(historyFetches, before + 2);
+});
+
 // --- UI-7: Offline weather geocoding & settings save guard ---
 
 test('app.js geocodeWeatherCity and geocodeWeatherCandidates survive offline fetch rejections', async() => {

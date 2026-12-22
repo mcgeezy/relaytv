@@ -2835,6 +2835,11 @@ async function renderHistory(){
     const btns = document.createElement('div');
     btns.className = 'histBtns';
 
+    // Identify by history_id so a list that changed under an open dialog can't
+    // redirect the click to another row; index stays for entries without an id.
+    const histId = (it && it.history_id) ? String(it.history_id) : '';
+    const histReqBody = histId ? {history_id: histId, index: idx} : {index: idx};
+
     const play = document.createElement('button');
     play.className = 'histPlayBtn';
     play.textContent = _t('remote.play', null, 'Play');
@@ -2842,7 +2847,8 @@ async function renderHistory(){
     play.onclick = async () => {
       if (!available) return;
       try {
-        const res = await fetch('/history/play', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: idx})});
+        const res = await fetch('/history/play', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(histReqBody)});
+        if (res && res.status === 409) { await renderHistory(); return; }
         if (!res || !res.ok) return;
         closeHistory();
         await refresh();
@@ -2858,7 +2864,8 @@ async function renderHistory(){
       try {
         // Requeue by index so the server uses its stored (unredacted) URL —
         // the url in this payload is display-safe and may lack credentials.
-        const res = await fetch('/history/requeue', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({index: idx})});
+        const res = await fetch('/history/requeue', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(histReqBody)});
+        if (res && res.status === 409) { await renderHistory(); return; }
         if (!res || !res.ok) return;
         await refresh();
       } catch (_e) {}
