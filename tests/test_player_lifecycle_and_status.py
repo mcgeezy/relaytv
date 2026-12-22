@@ -1986,11 +1986,12 @@ def test_playback_state_exposes_transition_during_manual_play_handoff(
 
 
 def test_resume_clear_sets_explicit_stop_hold(monkeypatch: pytest.MonkeyPatch) -> None:
-    stop_calls: list[str] = []
+    stop_calls: list[bool] = []
     persisted: list[str] = []
 
     monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
-    monkeypatch.setattr(routes.player, "stop_mpv", lambda: stop_calls.append("stop"))
+    monkeypatch.setattr(routes, "_idle_visual_surface_enabled_for_player", lambda: False)
+    monkeypatch.setattr(routes.player, "stop_mpv", lambda *, restart_splash: stop_calls.append(restart_splash))
     monkeypatch.setattr(routes.state, "set_now_playing", lambda value: None)
     monkeypatch.setattr(routes.state, "set_session_position", lambda value: None)
     monkeypatch.setattr(routes.state, "set_session_state", lambda value: None)
@@ -1999,7 +2000,7 @@ def test_resume_clear_sets_explicit_stop_hold(monkeypatch: pytest.MonkeyPatch) -
     response = routes.clear_resumable_session()
 
     assert response == {"status": "cleared", "resume_available": False}
-    assert stop_calls == ["stop"]
+    assert stop_calls == [False]
     assert persisted == ["persist"]
     assert routes.state.AUTO_NEXT_SUPPRESS_UNTIL > routes.time.time() + 3600.0
 
