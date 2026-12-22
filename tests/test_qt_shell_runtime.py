@@ -115,14 +115,6 @@ def test_qt_cursor_manager_uses_persistent_sweep() -> None:
     assert "app.changeOverrideCursor(blank)" in text
 
 
-def test_qt_overlay_fallback_hides_cursor() -> None:
-    text = (ROOT_DIR / "app/relaytv_app/overlay_app.py").read_text()
-
-    assert "from PySide6.QtGui import QCursor" in text
-    assert "blank_cursor = QCursor(Qt.BlankCursor)" in text
-    assert "cursor_timer.timeout.connect(_hide_cursor)" in text
-
-
 def test_qt_overlay_watchdog_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("RELAYTV_QT_OVERLAY_WATCHDOG", raising=False)
     monkeypatch.delenv("RELAYTV_QT_OVERLAY_MAX_RSS_MB", raising=False)
@@ -585,9 +577,7 @@ def test_ensure_qt_shell_idle_waits_for_boot_grace(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
     monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
     monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
-    monkeypatch.setattr(
-        player, "_idle_qt_shell_enabled", lambda allow_notification_fallback=False: True
-    )
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
     monkeypatch.setattr(player, "_has_x11_display", lambda: False)
     monkeypatch.setattr(player, "_has_wayland_display", lambda: True)
     monkeypatch.setattr(player, "playback_transitioning", lambda: False)
@@ -608,9 +598,7 @@ def test_ensure_qt_shell_idle_starts_after_boot_grace(monkeypatch: pytest.Monkey
     monkeypatch.setenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "0")
     monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
     monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
-    monkeypatch.setattr(
-        player, "_idle_qt_shell_enabled", lambda allow_notification_fallback=False: True
-    )
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
     monkeypatch.setattr(player, "_has_x11_display", lambda: False)
     monkeypatch.setattr(player, "_has_wayland_display", lambda: True)
     monkeypatch.setattr(player, "playback_transitioning", lambda: False)
@@ -1663,9 +1651,9 @@ def test_reconcile_idle_surfaces_eof_stop_mpv_and_keep_shell_transitions(
     monkeypatch.setattr(
         player,
         "ensure_qt_shell_idle",
-        lambda force=False, allow_notification_fallback=False: (
+        lambda force=False: (
             shell_state.__setitem__("running", True)
-            or events.append(f"ensure_qt_idle:{force}:{allow_notification_fallback}")
+            or events.append(f"ensure_qt_idle:{force}")
         ),
     )
     monkeypatch.setattr(player, "stop_splash_screen", lambda: events.append("stop_splash"))
@@ -1683,7 +1671,14 @@ def test_reconcile_idle_surfaces_eof_stop_mpv_and_keep_shell_transitions(
 
     # 1. Desktop notifications mode uncovers desktop by stopping idle Qt shell and starting x11_overlay.
     assert player.reconcile_idle_surfaces() == "idle_notifications"
-    assert events == ["stop_qt_shell", "start_x11_overlay"]
+    assert events == ["stop_qt_shell", "stop_splash", "start_x11_overlay"]
+
+    # A failed overlay launch must not bring back the fullscreen shell.
+    with monkeypatch.context() as m:
+        m.setattr(x11_overlay, "start_overlay", lambda: None)
+        overlay_state["running"] = False
+        assert player.reconcile_idle_surfaces() == "idle_notifications"
+        assert not shell_state["running"]
 
     # 2. Natural EOF when idle dashboard is disabled stops mpv and restarts x11_overlay.
     events.clear()
@@ -1716,7 +1711,7 @@ def test_reconcile_idle_surfaces_eof_stop_mpv_and_keep_shell_transitions(
     flags["notifications"] = False
     flags["x11_available"] = False
     assert player.reconcile_idle_surfaces() == "desktop"
-    assert events == ["stop_x11_overlay", "stop_qt_shell", "stop_splash"]
+    assert events == ["stop_qt_shell", "stop_splash", "stop_x11_overlay"]
 
     # 5. stop_current() and non-resumable close_current() keep Qt shell alive when idle shell enabled.
     flags["dashboard"] = True

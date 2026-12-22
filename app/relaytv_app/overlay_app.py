@@ -78,7 +78,7 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
         Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.X11BypassWindowManagerHint
     )
     if click_through:
-        flags |= Qt.WindowTransparentForInput
+        flags |= Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus
     win.setWindowFlags(flags)
     win.setAttribute(Qt.WA_TranslucentBackground, True)
     win.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -92,13 +92,11 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
         view.setAttribute(Qt.WA_TransparentForMouseEvents, True)
     view.setStyleSheet("background: transparent;")
     view.page().setBackgroundColor(Qt.transparent)
-    blank_cursor = QCursor(Qt.BlankCursor)
-    try:
+    if click_through:
+        view.setFocusPolicy(Qt.NoFocus)
+    else:
+        blank_cursor = QCursor(Qt.BlankCursor)
         app.setOverrideCursor(blank_cursor)
-        win.setCursor(blank_cursor)
-        view.setCursor(blank_cursor)
-    except Exception:
-        pass
     try:
         profile = view.page().profile()
         profile.setHttpCacheType(QWebEngineProfile.NoCache)
@@ -130,7 +128,9 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
         if screen is not None:
             win.setGeometry(screen.geometry())
         view.setGeometry(win.rect())
-        win.showFullScreen()
+        if not win.isVisible():
+            # Size to the display without asking the desktop to enter fullscreen.
+            win.show()
         win.raise_()
 
     QTimer.singleShot(0, _layout)
@@ -138,10 +138,11 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
     keep_above.setInterval(2000)
     keep_above.timeout.connect(_layout)
     keep_above.start()
-    cursor_timer = QTimer()
-    cursor_timer.setInterval(1000)
-    cursor_timer.timeout.connect(_hide_cursor)
-    cursor_timer.start()
+    if not click_through:
+        cursor_timer = QTimer()
+        cursor_timer.setInterval(1000)
+        cursor_timer.timeout.connect(_hide_cursor)
+        cursor_timer.start()
 
     view.load(QUrl(url))
     return int(app.exec())
@@ -152,6 +153,7 @@ def _run_gtk_overlay(url: str, *, click_through: bool) -> int:
         import gi
 
         gi.require_version("Gtk", "3.0")
+        gi.require_foreign("cairo")
 
         # Prefer WebKitGTK 4.1 (Ubuntu 24.04 / newer Debian). Fall back to 4.0 if needed.
         try:
@@ -179,6 +181,7 @@ def _run_gtk_overlay(url: str, *, click_through: bool) -> int:
     win.set_skip_taskbar_hint(True)
     win.set_skip_pager_hint(True)
     win.set_accept_focus(False)
+    win.set_focus_on_map(False)
     win.set_app_paintable(True)
 
     # Transparency
@@ -216,8 +219,6 @@ def _run_gtk_overlay(url: str, *, click_through: bool) -> int:
             pass
         return False
 
-    GLib.idle_add(_go_fullscreen)
-
     def _on_key(_w, ev):
         # Escape closes overlay.
         try:
@@ -231,23 +232,22 @@ def _run_gtk_overlay(url: str, *, click_through: bool) -> int:
 
     win.connect("key-press-event", _on_key)
 
-    # Optional click-through: make the window input-transparent to mouse events.
-    # This only works on X11 and requires an X11 window to exist (after realize).
-    def _enable_click_through():
-        if not click_through:
-            return
+    # Apply the input shape before mapping. A failed realize callback would
+    # otherwise leave a transparent but input-blocking window over the desktop.
+    if click_through:
         try:
-            gdk_win = win.get_window()
-            if not gdk_win:
-                return
-            # Empty input shape region -> all input passes through.
             import cairo
 
-            gdk_win.input_shape_combine_region(cairo.Region(), 0, 0)
+            win.realize()
+            if not win.get_display().supports_input_shapes():
+                raise RuntimeError("display lacks input shape support")
+            win.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
         except Exception as exc:
-            _eprint("Overlay click-through unavailable:", exc)
+            _eprint("GTK click-through unavailable, trying Qt:", exc)
+            win.destroy()
+            return _run_qt_overlay(url, click_through=True)
 
-    win.connect("realize", lambda *_: _enable_click_through())
+    GLib.idle_add(_go_fullscreen)
 
     # Close behavior
     win.connect("destroy", lambda *_: Gtk.main_quit())

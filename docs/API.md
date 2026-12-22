@@ -929,8 +929,10 @@ native Qt control surface.
     - `restart_recommended`
   - idle visual settings are applied live when playback is idle:
     - enabling `idle_dashboard_enabled` starts the idle dashboard immediately
-    - disabling `idle_dashboard_enabled` can still leave a transparent
-      notification surface active when `idle_notifications_enabled` is true
+    - with `idle_dashboard_enabled` false and `idle_notifications_enabled`
+      true, desktop notifications on X11 or Xwayland pass clicks and scrolling
+      through to the underlying app and leave keyboard focus unchanged by
+      default. If the overlay is unavailable the desktop stays accessible
     - disabling both idle dashboard and idle notifications stops idle visual
       surfaces and returns control to the desktop/session background
 

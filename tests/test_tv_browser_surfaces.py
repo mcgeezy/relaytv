@@ -601,4 +601,4 @@ def test_notification_surface_does_not_start_x11_overlay_when_qt_shell_running(
 
     routes._ensure_notification_surface(wait_for_subscriber=False)
 
-    assert calls == ["stop_overlay", "ensure_qt"]
+    assert calls == ["stop_overlay"]

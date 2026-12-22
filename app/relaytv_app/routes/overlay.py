@@ -427,7 +427,7 @@ def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
             pass
     elif dashboard_enabled_fn() and qt_backend:
         try:
-            player.ensure_qt_shell_idle(force=True, allow_notification_fallback=True)
+            player.ensure_qt_shell_idle(force=True)
         except Exception:
             pass
     else:
@@ -435,17 +435,6 @@ def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
             x11_overlay.start_overlay()
         except Exception:
             pass
-    try:
-        overlay_running = bool(x11_overlay.overlay_running())
-    except Exception:
-        overlay_running = False
-    try:
-        if not overlay_running and bool(
-            getattr(player, "_qt_shell_backend_enabled", lambda: False)()
-        ):
-            player.ensure_qt_shell_idle(force=True, allow_notification_fallback=True)
-    except Exception:
-        pass
     if not wait_for_subscriber:
         return
     deadline = time.monotonic() + 1.0
@@ -523,13 +512,11 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
             "_idle_dashboard_enabled_for_player", _idle_dashboard_enabled_for_player
         )
         try:
-            if (
-                not dashboard_enabled_fn()
-                and bool(getattr(player, "_qt_shell_running", lambda: False)())
-                and x11_overlay.overlay_enabled()
-                and x11_overlay.x11_session()
-            ):
-                _stop_idle_surfaces_locked()
+            if not dashboard_enabled_fn():
+                if player._qt_shell_running():
+                    _stop_idle_surfaces_locked()
+                else:
+                    player.stop_splash_screen()
         except Exception:
             pass
         _routes_seam("_ensure_idle_dashboard_surface", _ensure_idle_dashboard_surface)()
