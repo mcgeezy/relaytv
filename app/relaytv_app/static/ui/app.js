@@ -2862,7 +2862,7 @@ async function renderHistory(){
     queue.onclick = async () => {
       if (!available) return;
       try {
-        // Requeue by index so the server uses its stored (unredacted) URL —
+        // Requeue by reference so the server uses its stored (unredacted) URL —
         // the url in this payload is display-safe and may lack credentials.
         const res = await fetch('/history/requeue', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(histReqBody)});
         if (res && res.status === 409) { await renderHistory(); return; }

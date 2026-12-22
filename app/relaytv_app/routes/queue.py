@@ -633,19 +633,16 @@ def history_clear():
     with state.HISTORY_LOCK:
         state.HISTORY.clear()
     state.persist_history()
-    try:
-        player.prune_history_progress_tracking()
-    except Exception:
-        pass
+    player.prune_history_progress_tracking()
     return {"status": "cleared"}
 
 
 @router.post("/history/requeue")
 def history_requeue(req: HistoryPlayReq):
-    """Queue an item from history by index using the server-stored URL.
+    """Queue an item from history by ID or legacy index using the server-stored URL.
 
     Public history payloads carry display-safe URLs with credentials
-    stripped, so clients requeue by index and the server rebuilds the
+    stripped, so clients requeue by ID or legacy index and the server rebuilds the
     item from its unredacted copy.
     """
     it = _history_item_for_request(req)
@@ -679,7 +676,7 @@ def history_requeue(req: HistoryPlayReq):
 
 @router.post("/history/play")
 def history_play(req: HistoryPlayReq):
-    """Play an item from history by index while preserving current playback."""
+    """Play an item from history by ID or legacy index while preserving current playback."""
     it = _history_item_for_request(req)
     url = it.get("url")
     if not isinstance(url, str) or not url.strip():

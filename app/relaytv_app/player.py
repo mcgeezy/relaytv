@@ -6663,8 +6663,8 @@ def prune_history_progress_tracking() -> None:
             for e in state.HISTORY
             if isinstance(e, dict)
         }
-    for key in [k for k in list(_HISTORY_PROGRESS_LAST_PERSIST) if k not in live]:
-        _HISTORY_PROGRESS_LAST_PERSIST.pop(key, None)
+        for key in _HISTORY_PROGRESS_LAST_PERSIST.keys() - live:
+            _HISTORY_PROGRESS_LAST_PERSIST.pop(key, None)
 
 
 def update_history_progress(
@@ -6683,7 +6683,8 @@ def update_history_progress(
         return
     now_ts = time.monotonic()
     if not force and completed is None:
-        last_saved = _HISTORY_PROGRESS_LAST_PERSIST.get(history_id, 0.0)
+        with state.HISTORY_LOCK:
+            last_saved = _HISTORY_PROGRESS_LAST_PERSIST.get(history_id, 0.0)
         if (now_ts - last_saved) < 5.0:
             return
     updates: dict[str, object] = {}
@@ -6707,14 +6708,17 @@ def update_history_progress(
             updates["duration_sec"] = duration
     except Exception:
         pass
-    if updates:
-        if state.history_update(history_id, updates):
+    if updates and state.history_update(history_id, updates):
+        # Persistence runs outside HISTORY_LOCK. A clear or eviction can
+        # finish before the write returns, so check ownership once more.
+        with state.HISTORY_LOCK:
+            if not any(str(entry.get("history_id") or "").strip() == history_id for entry in state.HISTORY):
+                return
             _HISTORY_PROGRESS_LAST_PERSIST[history_id] = now_ts
-            # Bound the map: it can only legitimately hold ids still in
-            # history, so prune once it outgrows the history limit.
-            history_limit = int(state.HISTORY_LIMIT or 0)
-            if history_limit > 0 and len(_HISTORY_PROGRESS_LAST_PERSIST) > history_limit:
-                prune_history_progress_tracking()
+            limit = state.HISTORY_LIMIT
+            prune = limit > 0 and len(_HISTORY_PROGRESS_LAST_PERSIST) > limit
+        if prune:
+            prune_history_progress_tracking()
 
 
 def _effective_playback_position(

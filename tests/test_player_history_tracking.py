@@ -40,3 +40,32 @@ def test_history_clear_route_prunes_progress_tracking(monkeypatch) -> None:
 
     assert TestClient(create_app(testing=True)).post("/history/clear").status_code == 200
     assert player._HISTORY_PROGRESS_LAST_PERSIST == {}
+
+
+def test_inflight_progress_does_not_repopulate_tracking_after_clear(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from relaytv_app.routes.queue import history_clear
+
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(state, "HISTORY", [{"history_id": "gone"}])
+    monkeypatch.setattr(state, "persist_history", lambda: None)
+    monkeypatch.setattr(player, "_HISTORY_PROGRESS_LAST_PERSIST", {})
+
+    def persist():
+        entered.set()
+        assert release.wait(4)
+
+    monkeypatch.setattr(state, "_persist_history", persist)
+    with ThreadPoolExecutor(1) as executor:
+        future = executor.submit(
+            player.update_history_progress, {"history_id": "gone"}, position_sec=1.0, force=True
+        )
+        try:
+            assert entered.wait(3)
+            history_clear()
+        finally:
+            release.set()
+        future.result()
+    assert not player._HISTORY_PROGRESS_LAST_PERSIST
