@@ -819,7 +819,7 @@ function _jfPreloadImage(url){
       };
       img.onload = finish;
       img.onerror = finish;
-      img.src = src;
+      img.src = _jfArtworkUrl(src);
       setTimeout(finish, 1200);
     } catch (_e) {
       resolve();
@@ -827,10 +827,18 @@ function _jfPreloadImage(url){
   });
 }
 
-function _jfBindImageFallback(img){
-  if (!img) return;
+function _jfArtworkUrl(src){
+  return src.startsWith('/browse/artwork/') ? src + '&optional=true' : src;
+}
+
+function _jfBindImageFallback(img, candidates){
+  const sources = [...new Set(candidates.filter(s => typeof s === "string" && s))];
   img.addEventListener('error', () => {
     if (img.dataset.jfFallback === '1') return;
+    if (sources.length) {
+      img.src = _jfArtworkUrl(sources.shift());
+      return;
+    }
     img.dataset.jfFallback = '1';
     // A broken poster with no label is a dead end; swap in a titled tile.
     const fallbackTitle = String(img.dataset.fallbackTitle || '').trim();
@@ -845,6 +853,8 @@ function _jfBindImageFallback(img){
     img.classList.add('jfImageFallback');
     img.src = '/pwa/weather/not-available.svg';
   });
+  if (sources.length) img.src = _jfArtworkUrl(sources.shift());
+  else img.src = '/pwa/weather/not-available.svg';
 }
 
 function _jfDetailPlaceholder(text){
@@ -898,8 +908,7 @@ function _jfRenderDetail(item){
   thumb.className = 'jfDetailThumb';
   thumb.alt = '';
   thumb.loading = 'eager';
-  thumb.src = item.backdrop || item.poster_local || item.poster || item.thumbnail_local || item.thumbnail || '/pwa/weather/not-available.svg';
-  _jfBindImageFallback(thumb);
+  _jfBindImageFallback(thumb, [item.backdrop, item.poster_local, item.poster, item.thumbnail_local, item.thumbnail]);
   thumbWrap.appendChild(thumb);
 
   const prevLabel = _t('browse.jellyfin.prev_episode', null, 'Previous episode');
@@ -1106,8 +1115,7 @@ function _jfBuildRowItemCard(item, rowId){
   img.loading = 'lazy';
   img.decoding = 'async';
   img.dataset.fallbackTitle = itemType === 'episode' ? (subtitleText || titleText) : titleText;
-  img.src = item.poster_local || item.poster || item.thumbnail_local || item.thumbnail || '/pwa/weather/not-available.svg';
-  _jfBindImageFallback(img);
+  _jfBindImageFallback(img, [item.poster_local, item.poster, item.thumbnail_local, item.thumbnail, item.backdrop]);
   tWrap.appendChild(img);
 
   const badgeText = itemType === 'episode'
@@ -1459,8 +1467,7 @@ function _jfRenderRows(rows){
       const artImg = document.createElement('img');
       artImg.alt = '';
       artImg.loading = 'eager';
-      artImg.src = row.backdrop || row.thumbnail || '/pwa/weather/not-available.svg';
-      _jfBindImageFallback(artImg);
+      _jfBindImageFallback(artImg, [row.backdrop, row.thumbnail]);
       art.appendChild(artImg);
       const shade = document.createElement('div');
       shade.className = 'jfSeriesHeroShade';
@@ -1566,8 +1573,7 @@ function _jfRenderRows(rows){
         const optionImg = document.createElement('img');
         optionImg.alt = '';
         optionImg.loading = 'lazy';
-        optionImg.src = season.thumbnail_local || season.thumbnail || '/pwa/weather/not-available.svg';
-        _jfBindImageFallback(optionImg);
+        _jfBindImageFallback(optionImg, [season.thumbnail_local, season.thumbnail]);
         const optionText = document.createElement('span');
         const defaultSeasonTxt = _t('browse.jellyfin.season_number', {number: seasonNumber}, `Season ${seasonNumber}`);
         const rawSeasonTitle = String((season && season.title) || '').trim();

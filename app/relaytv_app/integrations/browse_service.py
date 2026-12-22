@@ -4079,23 +4079,34 @@ def fetch_server_artwork(server_id: str, path: str) -> PlexBinaryResponse:
                 raise ValueError("Custom media server URL unavailable")
             body, media_type = fetched
         if not body or len(body) > MAX_BINARY_RESPONSE_BYTES or media_type not in SAFE_IMAGE_TYPES:
-            raise ValueError("Invalid image response")
+            reason = "empty" if not body else (
+                "oversize" if len(body) > MAX_BINARY_RESPONSE_BYTES else "unsupported_type"
+            )
+            logger.warning("artwork_failure reason=%s", reason)
+            raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502)
     except _urlerror.HTTPError as exc:
         code = int(getattr(exc, "code", 0) or 0)
         try:
             exc.close()
         except Exception:
             pass
+        # Do not log the request, upstream response, or URL. A missing poster
+        # is normal on sparse libraries, so keep per-image diagnostics at debug.
+        logger.debug("artwork_failure reason=upstream upstream_status=%d", code)
         if code == 404:
             raise PlexError(
-                "browse_artwork_not_found", "Media artwork not found", status_code=404
+                "browse_artwork_not_found", "Media artwork not found", status_code=404, upstream_status=code
             ) from None
-        raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502) from None
+        raise PlexError(
+            "browse_artwork_unavailable", "Media artwork is unavailable", status_code=502, upstream_status=code
+        ) from None
     except PlexError as exc:
-        if exc.status_code == 404:
+        if exc.status_code == 404 or exc.code == "browse_artwork_unavailable":
             raise
+        logger.debug("artwork_failure reason=server")
         raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502) from None
-    except Exception:
+    except Exception as exc:
+        logger.debug("artwork_failure reason=fetch error_type=%s", type(exc).__name__)
         raise PlexError("browse_artwork_unavailable", "Media artwork is unavailable", status_code=502) from None
     return PlexBinaryResponse(body=body, content_type=media_type)
 
