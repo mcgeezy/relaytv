@@ -1,0 +1,855 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Focused concurrency, circuit-breaker, socket-generation, and coalescing tests for mpv_ipc."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+from fastapi import HTTPException
+
+from relaytv_app import mpv_ipc, qt_control_ipc
+
+
+def test_prolonged_read_outage_keeps_backoff_bounded():
+    gen = mpv_ipc._EndpointGeneration(None)
+    start = time.monotonic()
+    for epoch in range(1100):
+        gen.release_slot(is_readonly=True, is_probe=True, stall_epoch=epoch, ok=False, stalled=True)
+    assert start + mpv_ipc._IPC_BREAKER_MAX_COOLDOWN_SEC <= gen.read_lane.open_until_mono
+    assert gen.read_lane.open_until_mono <= time.monotonic() + mpv_ipc._IPC_BREAKER_MAX_COOLDOWN_SEC
+
+
+class _SwitchableUnixIpcServer:
+    """Real AF_UNIX listener that either stalls accepted sockets or replies to JSON IPC."""
+
+    def __init__(self, sock_path: str, *, mode: str = "stall") -> None:
+        self.sock_path = sock_path
+        self._lock = threading.Lock()
+        self._mode = mode
+        self.accepted_count = 0
+        self.first_accepted = threading.Event()
+        self._stalled: list[socket.socket] = []
+        self._stop = threading.Event()
+        self.values: dict[str, Any] = {"pause": False, "time-pos": 42.5, "volume": 85.0}
+        self.reply_delay_sec = 0.0
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(sock_path)
+        self._srv.listen(64)
+        self._srv.settimeout(0.05)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self._mode = mode
+
+    def _reply(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(1.0)
+            buf = b""
+            while True:
+                try:
+                    chunk = conn.recv(4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if not raw.strip():
+                        continue
+                    req = json.loads(raw.decode("utf-8", "replace"))
+                    if self.reply_delay_sec > 0:
+                        time.sleep(self.reply_delay_sec)
+                    cmd = req.get("command") or []
+                    data = self.values.get(str(cmd[1])) if cmd[:1] == ["get_property"] else "ok"
+                    msg = {"request_id": req.get("request_id"), "error": "success", "data": data}
+                    conn.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+                if not buf:
+                    return
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self.accepted_count += 1
+                self.first_accepted.set()
+                if self._mode == "stall":
+                    self._stalled.append(conn)
+                    continue
+            threading.Thread(target=self._reply, args=(conn,), daemon=True).start()
+
+    def close(self, *, unlink: bool = True) -> None:
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=1.5)
+        with self._lock:
+            stalled, self._stalled = list(self._stalled), []
+        for c in stalled:
+            try:
+                c.close()
+            except OSError:
+                pass
+        if unlink and os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+
+
+class _PropsHarness:
+    def __init__(self, ipc_path: str) -> None:
+        self.ipc_path = ipc_path
+        self.cache = mpv_ipc.MpvPropertyCache()
+        self.now = 1000.0
+        self.host: dict[str, Any] = {}
+        self.live: dict[str, Any] = {}
+        self.batch_calls: list[list[str]] = []
+        self.single_calls: list[str] = []
+        self.lock = threading.Lock()
+        self.on_batch: Callable[[int, list[str]], dict[str, Any] | None] | None = None
+
+    def _ipc_many(self, payloads: list[dict], timeout: float = 0.5) -> list[dict]:
+        props = [str(p["command"][1]) for p in payloads]
+        with self.lock:
+            self.batch_calls.append(props)
+            n = len(self.batch_calls)
+        override = self.on_batch(n, props) if self.on_batch is not None else None
+        src = override if isinstance(override, dict) else self.live
+        return [{"error": "success", "data": src.get(p)} for p in props]
+
+    def _cmd_single(self, cmd: list) -> dict:
+        prop = str(cmd[1])
+        with self.lock:
+            self.single_calls.append(prop)
+        return {"error": "success", "data": self.live.get(prop)}
+
+    def get_many(
+        self,
+        props: list[str],
+        *,
+        fresh: bool = False,
+        prefer_host: bool = True,
+        live_ipc_required: bool = True,
+    ) -> dict[str, Any]:
+        return mpv_ipc.get_properties_many(
+            props,
+            fresh=fresh,
+            prefer_host=prefer_host,
+            live_ipc_required=live_ipc_required,
+            ipc_path=self.ipc_path,
+            runtime_snapshot=lambda: {
+                "mpv_runtime_initialized": True,
+                "mpv_runtime_sample_detail": "subprocess_runtime",
+            },
+            host_properties=lambda names: {n: self.host.get(n) for n in names},
+            runtime_supports_property=lambda _n: True,
+            cache_ttl_sec=lambda: 0.5,
+            cache_stale_sec=lambda: 1.5,
+            poll_ipc_timeout_sec=lambda: 0.5,
+            cache_get_many=lambda names, max_age_sec, project_playback=False: self.cache.get_many(
+                names, max_age_sec=max_age_sec, project_playback=project_playback, now=self.now
+            ),
+            cache_update=lambda vals: self.cache.update(vals, now=self.now),
+            get_cached_path=lambda: self.cache.get("path", max_age_sec=60.0, now=self.now),
+            ipc_request_many=self._ipc_many,
+            project_properties=lambda vals: dict(vals),
+        )
+
+    def get_one(self, prop: str, *, live_ipc_required: bool = True, ipc_path: str = "") -> Any:
+        return mpv_ipc.get_property(
+            prop,
+            prefer_host=True,
+            live_ipc_required=live_ipc_required,
+            ipc_path=ipc_path,
+            cache_ttl_sec=lambda: 0.5,
+            cache_stale_sec=lambda: 1.5,
+            cache_get=lambda name, max_age: self.cache.get(name, max_age, now=self.now),
+            cache_update=lambda vals: self.cache.update(vals, now=self.now),
+            host_property=lambda name: self.host.get(name),
+            runtime_supports_property=lambda _n: True,
+            command_fn=self._cmd_single,
+            project_property=lambda _n, v: v,
+        )
+
+
+@pytest.fixture(autouse=True)
+def _clean_ipc_backpressure_state() -> Any:
+    mpv_ipc.reset_ipc_backpressure_state()
+    yield
+    mpv_ipc.reset_ipc_backpressure_state()
+
+
+def _run_parallel(count: int, fn: Callable[[int], None]) -> list[float]:
+    gate = threading.Barrier(count + 1)
+    durations = [0.0] * count
+
+    def _entry(idx: int) -> None:
+        gate.wait(timeout=2.0)
+        t0 = time.monotonic()
+        try:
+            fn(idx)
+        finally:
+            durations[idx] = time.monotonic() - t0
+
+    threads = [threading.Thread(target=_entry, args=(i,), daemon=True) for i in range(count)]
+    for t in threads:
+        t.start()
+    gate.wait(timeout=2.0)
+    for t in threads:
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    return durations
+
+
+def test_stalled_unix_listener_bounds_connections_fails_fast_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mpv_ipc, "_IPC_SLOT_WAIT_SEC", 0.03)
+    monkeypatch.setattr(mpv_ipc, "_IPC_BREAKER_BASE_COOLDOWN_SEC", 0.12)
+    monkeypatch.setattr(mpv_ipc, "_IPC_BREAKER_MAX_COOLDOWN_SEC", 0.24)
+    sock_path = qt_control_ipc.control_socket_path(str(tmp_path / "mpv-hung"))
+    srv = _SwitchableUnixIpcServer(sock_path, mode="stall")
+    try:
+        statuses = [0] * 16
+
+        def _wave1(idx: int) -> None:
+            try:
+                if idx % 3 == 0:
+                    mpv_ipc.mpv_ipc_request_many(
+                        sock_path,
+                        [{"command": ["get_property", "time-pos"]}],
+                        timeout=0.16,
+                        attempts=2,
+                        backoff=0.01,
+                    )
+                elif idx == 1:
+                    mpv_ipc.mpv_ipc_request(
+                        sock_path, {"command": ["set_property", "pause", True]}, timeout=0.16, attempts=2
+                    )
+                else:
+                    mpv_ipc.mpv_ipc_request(
+                        sock_path, {"command": ["get_property", "volume"]}, timeout=0.16, attempts=2
+                    )
+            except HTTPException as exc:
+                statuses[idx] = exc.status_code
+
+        durations = _run_parallel(16, _wave1)
+        assert statuses == [409] * 16
+        wave1_accepted = srv.accepted_count
+        assert 1 <= wave1_accepted <= 2
+        assert sum(1 for d in durations if d < 0.11) >= 14
+
+        t_open = time.monotonic()
+        for _ in range(8):
+            with pytest.raises(HTTPException) as exc_info:
+                mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "pause"]})
+            assert exc_info.value.status_code == 409
+        assert (time.monotonic() - t_open) < 0.05
+        assert srv.accepted_count == wave1_accepted
+
+        time.sleep(0.13)
+        probe_codes = [0] * 6
+        probe_durs = _run_parallel(
+            6,
+            lambda i: pytest.raises(
+                HTTPException,
+                mpv_ipc.mpv_ipc_request_many,
+                sock_path,
+                [{"command": ["get_property", "time-pos"]}],
+                timeout=0.12,
+            )
+            and probe_codes.__setitem__(i, 409),
+        )
+        assert probe_codes == [409] * 6
+        assert srv.accepted_count == wave1_accepted + 1
+        assert sum(1 for d in probe_durs if d < 0.05) == 5
+
+        srv.set_mode("healthy")
+        time.sleep(0.25)
+        assert mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "volume"]})["data"] == 85.0
+        batches: list[list[dict]] = [[] for _ in range(6)]
+        _run_parallel(
+            6,
+            lambda i: batches.__setitem__(
+                i,
+                mpv_ipc.mpv_ipc_request_many(
+                    sock_path,
+                    [{"command": ["get_property", "pause"]}, {"command": ["get_property", "time-pos"]}],
+                ),
+            ),
+        )
+        assert all([r["data"] for r in b] == [False, 42.5] for b in batches)
+    finally:
+        srv.close()
+
+
+def test_new_socket_generation_recovers_immediately_and_isolates_retired_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mpv_ipc, "_IPC_BREAKER_BASE_COOLDOWN_SEC", 5.0)
+    monkeypatch.setattr(mpv_ipc, "_IPC_BREAKER_MAX_COOLDOWN_SEC", 5.0)
+    sock_path = qt_control_ipc.control_socket_path(str(tmp_path / "mpv-gen"))
+    gen1 = _SwitchableUnixIpcServer(sock_path, mode="stall")
+    gen2: _SwitchableUnixIpcServer | None = None
+    try:
+        with pytest.raises(HTTPException):
+            mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "pause"]}, timeout=0.06, attempts=1)
+        assert gen1.accepted_count == 1
+
+        gen1.close(unlink=True)
+        gen_mid = _SwitchableUnixIpcServer(sock_path, mode="stall")
+        late_done = threading.Event()
+
+        def _old_reader() -> None:
+            try:
+                mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "pause"]}, timeout=0.18, attempts=1)
+            except HTTPException:
+                pass
+            finally:
+                late_done.set()
+
+        threading.Thread(target=_old_reader, daemon=True).start()
+        assert gen_mid.first_accepted.wait(timeout=1.0)
+
+        os.unlink(sock_path)
+        gen2 = _SwitchableUnixIpcServer(sock_path, mode="healthy")
+        gen2.values["time-pos"] = 99.25
+
+        t0 = time.monotonic()
+        res = mpv_ipc.mpv_ipc_request_many(sock_path, [{"command": ["get_property", "time-pos"]}])
+        assert (time.monotonic() - t0) < 0.2 and res[0]["data"] == 99.25
+
+        assert late_done.wait(timeout=1.5)
+        gen_mid.close(unlink=False)
+        assert mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "time-pos"]})["data"] == 99.25
+    finally:
+        gen1.close(unlink=False)
+        if gen2 is not None:
+            gen2.close(unlink=True)
+
+
+@pytest.mark.parametrize("is_batch", [False, True])
+def test_mutating_commands_do_not_retry_post_send_while_startup_refused_remains_retryable(
+    tmp_path: Path, is_batch: bool
+) -> None:
+    rst_sock = qt_control_ipc.control_socket_path(str(tmp_path / f"mpv-rst-{int(is_batch)}"))
+    rst_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    rst_srv.bind(rst_sock)
+    rst_srv.listen(4)
+    applied: list[list[Any]] = []
+    stop_rst = threading.Event()
+
+    def _rst_after_peek() -> None:
+        rst_srv.settimeout(0.05)
+        while not stop_rst.is_set():
+            try:
+                conn, _ = rst_srv.accept()
+            except OSError:
+                continue
+            with conn:
+                peeked = conn.recv(4096, socket.MSG_PEEK)
+                if len(peeked) > 1:
+                    _ = conn.recv(len(peeked) - 1)
+                for ln in peeked.decode("utf-8", "replace").splitlines():
+                    if ln.strip():
+                        applied.append(list(json.loads(ln).get("command") or []))
+
+    t_rst = threading.Thread(target=_rst_after_peek, daemon=True)
+    t_rst.start()
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            if is_batch:
+                mpv_ipc.mpv_ipc_request_many(
+                    rst_sock,
+                    [{"command": ["get_property", "pause"]}, {"command": ["seek", 10.0, "relative"]}],
+                    timeout=0.4,
+                    attempts=3,
+                    backoff=0.01,
+                )
+            else:
+                mpv_ipc.mpv_ipc_request(
+                    rst_sock, {"command": ["playlist-next", "force"]}, timeout=0.4, attempts=3, backoff=0.01
+                )
+        assert exc_info.value.status_code == 409
+        expected = [["get_property", "pause"], ["seek", 10.0, "relative"]] if is_batch else [["playlist-next", "force"]]
+        assert applied == expected
+    finally:
+        stop_rst.set()
+        rst_srv.close()
+        t_rst.join(timeout=1.0)
+        if os.path.exists(rst_sock):
+            os.unlink(rst_sock)
+
+    if not is_batch:
+        race_sock = qt_control_ipc.control_socket_path(str(tmp_path / "mpv-race"))
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(race_sock)
+        dead.close()
+        live_srv: list[_SwitchableUnixIpcServer] = []
+        threading.Thread(
+            target=lambda: (time.sleep(0.015), live_srv.append(_SwitchableUnixIpcServer(race_sock, mode="healthy"))),
+            daemon=True,
+        ).start()
+        try:
+            ack = mpv_ipc.mpv_ipc_request(
+                race_sock, {"command": ["set_property", "pause", True]}, timeout=0.5, attempts=5, backoff=0.015
+            )
+            assert ack["error"] == "success"
+        finally:
+            for s in live_srv:
+                s.close()
+            if os.path.exists(race_sock):
+                os.unlink(race_sock)
+
+
+def test_coalescing_respects_endpoint_generation_fresh_barrier_and_avoids_wrong_media_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock_a, sock_b = tmp_path / "mpv-a.sock", tmp_path / "mpv-b.sock"
+    sock_a.write_text("", encoding="utf-8")
+    sock_b.write_text("", encoding="utf-8")
+
+    ha = _PropsHarness(str(sock_a))
+    ha.host = {"pause": False, "path": "https://cdn.example/v1.mp4"}
+    ha.live = {"pause": False, "path": "https://cdn.example/v1.mp4", "time-pos": 33.5, "duration": None}
+
+    in_batch, release_batch = threading.Event(), threading.Event()
+    ha.on_batch = lambda n, _p: (in_batch.set(), release_batch.wait(2.0), None)[2] if n == 1 else None
+
+    full = ["pause", "path", "time-pos", "duration"]
+    subset = ["pause", "time-pos", "duration"]
+    results: list[Any] = [None] * 6
+    t_lead = threading.Thread(target=lambda: results.__setitem__(0, ha.get_many(full)), daemon=True)
+    t_lead.start()
+    assert in_batch.wait(timeout=1.5)
+
+    # Unrelated socket path OR omitted ipc_path MUST NOT join sock_a's in-flight batch.
+    hb = _PropsHarness(str(sock_b))
+    hb.live = {"time-pos": 999.0}
+    assert hb.get_one("time-pos", ipc_path=str(sock_b)) == 999.0
+    assert ha.get_one("time-pos", ipc_path="") == 33.5 and len(ha.single_calls) == 1
+
+    # Same endpoint + generation exact/subset followers coalesce onto 1 IPC batch.
+    gate = threading.Barrier(6)
+    followers = [
+        threading.Thread(
+            target=lambda idx=i: (
+                gate.wait(timeout=1.5),
+                results.__setitem__(
+                    idx,
+                    ha.get_one("time-pos", ipc_path=str(sock_a))
+                    if idx == 5
+                    else ha.get_many(subset if idx % 2 else full),
+                ),
+            ),
+            daemon=True,
+        )
+        for i in range(1, 6)
+    ]
+    for t in followers:
+        t.start()
+    gate.wait(timeout=1.5)
+    time.sleep(0.015)
+    release_batch.set()
+    t_lead.join(timeout=1.5)
+    for t in followers:
+        t.join(timeout=1.5)
+
+    assert len(ha.batch_calls) == 1 and len(ha.single_calls) == 1
+    assert results[5] == 33.5 and all(results[i]["time-pos"] == 33.5 for i in range(5))
+
+    # Stale read completing AFTER fresh=True OR socket rotation MUST NOT overwrite newer cache.
+    for rotate_socket in (False, True):
+        stale_in, stale_release = threading.Event(), threading.Event()
+        hf = _PropsHarness(str(sock_a))
+        hf.on_batch = lambda n, _p, si=stale_in, sr=stale_release: (
+            (si.set(), sr.wait(2.0), {"time-pos": 10.0})[2] if n == 1 else {"time-pos": 77.5}
+        )
+        t_stale = threading.Thread(
+            target=lambda h=hf: h.get_many(["time-pos"], prefer_host=False, live_ipc_required=False),
+            daemon=True,
+        )
+        t_stale.start()
+        assert stale_in.wait(timeout=1.5)
+        if rotate_socket:
+            sock_a.unlink()
+            sock_a.write_text("gen2", encoding="utf-8")
+            newer = hf.get_many(["time-pos"], fresh=False, prefer_host=False, live_ipc_required=False)
+        else:
+            newer = hf.get_many(["time-pos"], fresh=True, prefer_host=False, live_ipc_required=False)
+        assert newer["time-pos"] == 77.5
+        stale_release.set()
+        t_stale.join(timeout=1.5)
+        assert hf.cache.get("time-pos", max_age_sec=10.0, now=hf.now) == 77.5
+
+    # Wrong-media & unverified-host-sample guardrails (even when "path" is not requested).
+    hw = _PropsHarness(str(sock_a))
+    hw.host = {"path": "https://cdn.example/v1.mp4", "pause": False, "time-pos": 120.0, "duration": 300.0}
+    assert hw.get_many(["path", "pause", "time-pos", "duration"], live_ipc_required=False)["time-pos"] == 120.0
+    hw.host = {"path": "https://cdn.example/v2.mp4", "pause": False, "time-pos": None, "duration": None}
+    hw.live = {"pause": False, "time-pos": None, "duration": None}
+    after_switch = hw.get_many(["time-pos", "duration", "pause"], live_ipc_required=False)
+    assert after_switch["time-pos"] is None and after_switch["duration"] is None
+
+    hl = _PropsHarness(str(sock_a))
+    hl.host, hl.live = {"pause": False, "time-pos": 10.0}, {"pause": False, "time-pos": 55.0}
+    assert hl.get_many(["pause", "time-pos"], live_ipc_required=False)["time-pos"] == 10.0
+    hl.host = {"pause": False, "time-pos": None}
+    assert hl.get_many(["pause", "time-pos"], live_ipc_required=True)["time-pos"] == 55.0
+    assert hl.get_one("time-pos", live_ipc_required=True, ipc_path=str(sock_a)) == 55.0
+
+    monkeypatch.setattr(mpv_ipc, "_IPC_MAX_ENDPOINTS", 8)
+    for i in range(20):
+        ep = tmp_path / f"cap-{i}.sock"
+        ep.write_text("", encoding="utf-8")
+        mpv_ipc._get_or_rotate_ipc_generation(str(ep), mpv_ipc._stat_ipc_signature(str(ep)))
+    assert len(mpv_ipc._IPC_ENDPOINT_GATES) <= 8
+
+
+def test_independent_cmd_lane_healthy_150ms_budgets_and_socket_ctor_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock_path = qt_control_ipc.control_socket_path(str(tmp_path / "mpv-lanes"))
+    srv = _SwitchableUnixIpcServer(sock_path, mode="stall")
+    try:
+        # 1. socket.socket() creation failure after slot lease acquired wraps to 409 without leaking slot.
+        real_socket_cls = mpv_ipc.socket.socket
+
+        def _emfile_socket(*_a: Any, **_kw: Any) -> Any:
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(mpv_ipc.socket, "socket", _emfile_socket)
+        for fn in (
+            lambda: mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "pause"]}),
+            lambda: mpv_ipc.mpv_ipc_request_many(
+                sock_path, [{"command": ["get_property", "pause"]}]
+            ),
+            lambda: mpv_ipc.mpv_ipc_request(
+                sock_path, {"command": ["set_property", "pause", True]}
+            ),
+        ):
+            with pytest.raises(HTTPException) as em_exc:
+                fn()
+            assert em_exc.value.status_code == 409
+        gen = next(iter(mpv_ipc._IPC_ENDPOINT_GATES.values()))
+        assert gen.read_lane.in_flight == 0 and gen.cmd_lane.in_flight == 0
+        monkeypatch.setattr(mpv_ipc.socket, "socket", real_socket_cls)
+
+        # 2. Read cooldown does NOT block pause/seek writes; stalled writes stay bounded on cmd_lane.
+        monkeypatch.setattr(mpv_ipc, "_IPC_BREAKER_BASE_COOLDOWN_SEC", 3.0)
+        monkeypatch.setattr(mpv_ipc, "_IPC_BREAKER_MAX_COOLDOWN_SEC", 3.0)
+        with pytest.raises(HTTPException):
+            mpv_ipc.mpv_ipc_request(
+                sock_path, {"command": ["get_property", "time-pos"]}, timeout=0.06, attempts=1
+            )
+        accepts_after_read_stall = srv.accepted_count
+        # Confirm read lane is open (0 new sockets).
+        with pytest.raises(HTTPException):
+            mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "time-pos"]})
+        assert srv.accepted_count == accepts_after_read_stall
+
+        # Permit pause & seek writes while read lane is in cooldown.
+        srv.set_mode("healthy")
+        assert (
+            mpv_ipc.mpv_ipc_request(sock_path, {"command": ["set_property", "pause", True]})[
+                "error"
+            ]
+            == "success"
+        )
+        assert (
+            mpv_ipc.mpv_ipc_request(sock_path, {"command": ["seek", 30.0, "absolute"]})["error"]
+            == "success"
+        )
+        # Read lane is STILL in cooldown independently.
+        with pytest.raises(HTTPException):
+            mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "time-pos"]})
+
+        # If writes stall concurrently, cmd_lane serializes to 1 socket within timeout;
+        # after a timed-out loadfile, queued and follow-up writes still run (no cmd breaker).
+        srv.set_mode("stall")
+        before_cmd_stall = srv.accepted_count
+        cmd_codes = [0] * 6
+        _run_parallel(
+            6,
+            lambda i: pytest.raises(
+                HTTPException,
+                mpv_ipc.mpv_ipc_request,
+                sock_path,
+                {"command": ["seek", float(i), "relative"]},
+                timeout=0.07,
+                attempts=2,
+            )
+            and cmd_codes.__setitem__(i, 409),
+        )
+        assert cmd_codes == [409] * 6
+        assert srv.accepted_count == before_cmd_stall + 1
+
+        # P8: slow loadfile times out (0.08s), but queued pause (0.6s) and immediate follow-up
+        # pause are serialized rather than rejected by any command breaker.
+        p8_out: dict[str, str] = {}
+
+        def _p8_cmd(label: str, cmd: list[Any], to: float) -> None:
+            try:
+                mpv_ipc.mpv_ipc_request(sock_path, {"command": cmd}, timeout=to, attempts=1)
+                p8_out[label] = "ok"
+            except HTTPException as exc:
+                p8_out[label] = f"409:{exc.detail}"
+
+        t_lf = threading.Thread(
+            target=_p8_cmd, args=("loadfile", ["loadfile", "x"], 0.08), daemon=True
+        )
+        t_lf.start()
+        time.sleep(0.015)
+        t_qp = threading.Thread(
+            target=_p8_cmd, args=("queued_pause", ["set_property", "pause", True], 0.6), daemon=True
+        )
+        t_qp.start()
+        time.sleep(0.03)
+        srv.set_mode("healthy")  # Healthy once loadfile finishes timing out at 0.08s.
+        t_lf.join(timeout=1.0)
+        t_qp.join(timeout=1.0)
+        _p8_cmd("pause_after_stall", ["set_property", "pause", False], 0.6)
+        assert p8_out["loadfile"].startswith("409:")
+        assert p8_out["queued_pause"] == "ok"
+        assert p8_out["pause_after_stall"] == "ok"
+    finally:
+        srv.close()
+
+    # 3. Healthy 150ms request (> 50ms _IPC_SLOT_WAIT_SEC) does NOT drop a second write,
+    #    a fresh=True read, OR a post-write (new-epoch) read while an older poll is active (P5/P5b).
+    slow_sock = qt_control_ipc.control_socket_path(str(tmp_path / "mpv-150ms"))
+    slow_srv = _SwitchableUnixIpcServer(slow_sock, mode="healthy")
+    slow_srv.reply_delay_sec = 0.06
+    try:
+        # P5 & P5b: 2-prop poll takes ~120ms (> 50ms); write finishes on cmd_lane at ~60ms;
+        # post-write get_property AND raw mpv_ipc_request read wait out older poll and see True.
+        p5_poll_done = threading.Event()
+
+        def _p5_poll() -> None:
+            mpv_ipc.mpv_ipc_request_many(
+                slow_sock,
+                [
+                    {"command": ["get_property", "pause"]},
+                    {"command": ["get_property", "time-pos"]},
+                ],
+                timeout=1.0,
+                attempts=1,
+            )
+            p5_poll_done.set()
+
+        tp = threading.Thread(target=_p5_poll, daemon=True)
+        tp.start()
+        assert slow_srv.first_accepted.wait(timeout=1.0)
+        time.sleep(0.01)
+        mpv_ipc.mpv_ipc_request(
+            slow_sock, {"command": ["set_property", "pause", True]}, timeout=1.0, attempts=1
+        )
+        slow_srv.values["pause"] = True
+        p5_cache = mpv_ipc.MpvPropertyCache()
+        p5_cache.update({"pause": False})
+        p5_val = mpv_ipc.get_property(
+            "pause",
+            ipc_path=slow_sock,
+            prefer_host=False,
+            live_ipc_required=False,
+            cache_ttl_sec=lambda: 0.0,
+            cache_stale_sec=lambda: 5.0,
+            cache_get=p5_cache.get,
+            cache_update=p5_cache.update,
+            host_property=lambda _n: None,
+            runtime_supports_property=lambda _n: False,
+            command_fn=lambda cmd: mpv_ipc.mpv_ipc_request(
+                slow_sock, {"command": cmd}, timeout=1.0, attempts=1
+            ),
+            project_property=lambda _k, v: v,
+        )
+        assert p5_val is True
+        tp.join(timeout=1.5)
+
+        slow_srv.first_accepted.clear()
+        slow_srv.values["pause"] = False
+        tp2 = threading.Thread(target=_p5_poll, daemon=True)
+        tp2.start()
+        assert slow_srv.first_accepted.wait(timeout=1.0)
+        time.sleep(0.01)
+        mpv_ipc.mpv_ipc_request(
+            slow_sock, {"command": ["set_property", "pause", True]}, timeout=1.0, attempts=1
+        )
+        slow_srv.values["pause"] = True
+        p5b_raw = mpv_ipc.mpv_ipc_request(
+            slow_sock, {"command": ["get_property", "pause"]}, timeout=1.0, attempts=1
+        )
+        assert p5b_raw["data"] is True
+        tp2.join(timeout=1.5)
+
+        slow_srv.first_accepted.clear()
+        slow_srv.reply_delay_sec = 0.15
+        write_acks: list[dict] = [{}, {}]
+        _run_parallel(
+            2,
+            lambda i: write_acks.__setitem__(
+                i,
+                mpv_ipc.mpv_ipc_request(
+                    slow_sock,
+                    {"command": ["set_property", "pause", bool(i)]},
+                    timeout=0.7,
+                    attempts=1,
+                ),
+            ),
+        )
+        assert [a.get("error") for a in write_acks] == ["success", "success"]
+
+        cache = mpv_ipc.MpvPropertyCache()
+        read_outs: list[dict[str, Any]] = [{}, {}]
+
+        def _live_many(fresh: bool) -> dict[str, Any]:
+            return mpv_ipc.get_properties_many(
+                ["time-pos"],
+                fresh=fresh,
+                prefer_host=False,
+                live_ipc_required=False,
+                ipc_path=slow_sock,
+                runtime_snapshot=lambda: None,
+                host_properties=lambda _n: {},
+                runtime_supports_property=lambda _n: False,
+                cache_ttl_sec=lambda: 0.0,
+                cache_stale_sec=lambda: 0.0,
+                poll_ipc_timeout_sec=lambda: 0.7,
+                cache_get_many=lambda *_a, **_kw: {},
+                cache_update=lambda vals: cache.update(vals),
+                get_cached_path=lambda: None,
+                ipc_request_many=lambda payloads, timeout=0.7: mpv_ipc.mpv_ipc_request_many(
+                    slow_sock, payloads, timeout=timeout, attempts=1
+                ),
+                project_properties=lambda vals: dict(vals),
+            )
+
+        t_r1 = threading.Thread(
+            target=lambda: read_outs.__setitem__(0, _live_many(False)), daemon=True
+        )
+        t_r1.start()
+        time.sleep(0.02)
+        read_outs[1] = _live_many(True)
+        t_r1.join(timeout=1.5)
+        assert read_outs[0]["time-pos"] == 42.5 and read_outs[1]["time-pos"] == 42.5
+    finally:
+        slow_srv.close()
+
+
+def test_coalesced_220ms_budget_distinct_errors_write_overlap_and_cross_socket_fences(
+    tmp_path: Path,
+) -> None:
+    sock_a, sock_b = tmp_path / "fence-a.sock", tmp_path / "fence-b.sock"
+    sock_a.write_text("", encoding="utf-8")
+    sock_b.write_text("", encoding="utf-8")
+
+    # 1. Coalesced followers wait full 0.6s poll budget (succeeding on 220ms > 0.15s batch).
+    h_slow = _PropsHarness(str(sock_a))
+    h_slow.live = {"time-pos": 64.0}
+    h_slow.on_batch = lambda _n, _p: (time.sleep(0.22), None)[1]
+    slow_res: list[dict[str, Any]] = [{}] * 4
+    _run_parallel(4, lambda i: slow_res.__setitem__(i, h_slow.get_many(["time-pos"])))
+    assert len(h_slow.batch_calls) == 1
+    assert all(r["time-pos"] == 64.0 for r in slow_res)
+
+    # 2. Failed coalesced read raises distinct exception instances per thread (no shared __traceback__).
+    err_in, err_go = threading.Event(), threading.Event()
+    caught: list[BaseException] = [RuntimeError()] * 3
+
+    def _run_err(idx: int) -> None:
+        if idx > 0:
+            assert err_in.wait(timeout=1.5)
+        try:
+            mpv_ipc._coalesced_read(
+                str(sock_a),
+                ("time-pos",),
+                fresh=False,
+                timeout_sec=0.6,
+                cache_ok=[True],
+                fetch_fn=lambda: (
+                    err_in.set(),
+                    err_go.wait(1.5),
+                    (_ for _ in ()).throw(HTTPException(status_code=409, detail="ipc boom")),
+                )[2],
+            )
+        except BaseException as exc:
+            caught[idx] = exc
+
+    ts = [threading.Thread(target=_run_err, args=(i,), daemon=True) for i in range(3)]
+    for t in ts:
+        t.start()
+    assert err_in.wait(timeout=1.5)
+    time.sleep(0.015)
+    err_go.set()
+    for t in ts:
+        t.join(timeout=1.5)
+    assert all(isinstance(e, HTTPException) and e.status_code == 409 for e in caught)
+    assert len({id(e) for e in caught}) == 3
+
+    # 3. Write/read overlap fence: in-flight read completing after a write MUST NOT clobber cache,
+    #    and post-write live_ipc_required read MUST NOT coalesce onto pre-write flight or TTL cache.
+    w_in, w_go = threading.Event(), threading.Event()
+    hw = _PropsHarness(str(sock_a))
+    hw.on_batch = (
+        lambda n, _p: (w_in.set(), w_go.wait(1.5), {"pause": False})[2]
+        if n == 1
+        else {"pause": True}
+    )
+    t_rd = threading.Thread(target=lambda: hw.get_many(["pause"]), daemon=True)
+    t_rd.start()
+    assert w_in.wait(timeout=1.5)
+    mpv_ipc.execute_mpv_command(
+        ["set_property", "pause", True],
+        runtime_accepts_commands=lambda: True,
+        runtime_preferred=lambda: True,
+        runtime_requires_live_ipc=lambda: False,
+        seek_wait_sec=lambda: 0.5,
+        pause_wait_sec=lambda: 0.5,
+        submit_runtime_command=lambda _cmd, timeout_sec=None: {"error": "success"},
+        ipc_request=lambda _p: {"error": "success"},
+    )
+    hw.cache.update({"pause": True}, now=hw.now)
+    post_write = hw.get_many(["pause"], live_ipc_required=True)
+    assert post_write["pause"] is True and len(hw.batch_calls) == 2
+    w_go.set()
+    t_rd.join(timeout=1.5)
+    assert hw.cache.get("pause", max_age_sec=10.0, now=hw.now) is True
+
+    # 4. Cross-socket cache publication fence: outgoing sock_a read cannot overwrite shared cache after sock_b.
+    cs_in, cs_go = threading.Event(), threading.Event()
+    shared_cache = mpv_ipc.MpvPropertyCache()
+    ha = _PropsHarness(str(sock_a))
+    hb = _PropsHarness(str(sock_b))
+    ha.cache = hb.cache = shared_cache
+    ha.on_batch = lambda _n, _p: (cs_in.set(), cs_go.wait(1.5), {"time-pos": 10.0})[2]
+    hb.live = {"time-pos": 88.0}
+    t_old_sock = threading.Thread(
+        target=lambda: ha.get_many(["time-pos"], prefer_host=False, live_ipc_required=False),
+        daemon=True,
+    )
+    t_old_sock.start()
+    assert cs_in.wait(timeout=1.5)
+    assert hb.get_many(["time-pos"], prefer_host=False, live_ipc_required=False)["time-pos"] == 88.0
+    cs_go.set()
+    t_old_sock.join(timeout=1.5)
+    assert shared_cache.get("time-pos", max_age_sec=10.0, now=hb.now) == 88.0

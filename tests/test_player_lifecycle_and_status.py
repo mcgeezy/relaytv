@@ -2093,22 +2093,8 @@ def test_plex_conversion_position_projects_server_offset(
         },
         raising=False,
     )
-    monkeypatch.setattr(routes.player, "_qt_shell_runtime_preferred", lambda: True)
-    monkeypatch.setattr(
-        routes.player,
-        "_qt_shell_runtime_requires_live_mpv_ipc",
-        lambda _props=None: False,
-    )
-    monkeypatch.setattr(
-        routes.player,
-        "_host_runtime_mpv_property",
-        lambda prop: {"time-pos": 5.0}.get(prop),
-    )
-    monkeypatch.setattr(
-        routes.player,
-        "_host_runtime_mpv_properties",
-        lambda _props: {"time-pos": 5.0, "duration": 300.0, "pause": False},
-    )
+    snap = {"mpv_runtime_time_pos": 5.0, "mpv_runtime_duration": 300.0, "mpv_runtime_paused": False}
+    monkeypatch.setattr(routes.player, "_qt_shell_runtime_read", lambda: (snap, 0.01, "ok"))
 
     assert routes.player.mpv_get("time-pos") == 65.0
     assert routes.player.mpv_get_many(["time-pos", "duration", "pause"]) == {

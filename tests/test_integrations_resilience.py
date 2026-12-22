@@ -90,6 +90,7 @@ def jellyfin_play(monkeypatch):
         "media_source_id": "ms-a",
     }
     detail_calls: list[str] = []
+    monkeypatch.setattr(jellyfin_receiver, "configured_server_url", lambda: "http://jf.local")
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",

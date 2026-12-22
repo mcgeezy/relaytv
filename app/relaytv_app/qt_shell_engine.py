@@ -82,6 +82,23 @@ SUBPROCESS_SNAPSHOT_PROPS: tuple[str, ...] = (
     "demuxer-cache-state",
 )
 
+# Sustained IPC silence (after the first reply) before a subprocess mpv is
+# declared hung, and the longer window allowed before it has ever replied.
+MPV_IPC_HANG_AFTER_SEC = 15.0
+MPV_IPC_HANG_STARTUP_GRACE_SEC = 45.0
+# The single liveness probe must itself be outstanding this long.
+MPV_IPC_HANG_PROBE_MIN_WAIT_SEC = 5.0
+# Blocking commands fail fast once IPC has been silent this long.
+MPV_IPC_COMMAND_FAIL_FAST_SEC = 2.0
+_HANG_PROBE_REQUEST_ID = 0x52545648
+_HANG_PROBE_PAYLOAD = (
+    json.dumps(
+        {"command": ["get_property", "pid"], "request_id": _HANG_PROBE_REQUEST_ID},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    + b"\n"
+)
+
 STAGEABLE_MPV_PROPERTIES: frozenset[str] = frozenset(
     {
         "volume",
@@ -1387,6 +1404,10 @@ class SubprocessMpvEngine:
         popen_factory: Callable[..., Any] | None = None,
         spawn_settle_sec: float = 0.25,
         proc: Any = None,
+        hang_after_sec: float = MPV_IPC_HANG_AFTER_SEC,
+        hang_startup_grace_sec: float = MPV_IPC_HANG_STARTUP_GRACE_SEC,
+        hang_probe_min_wait_sec: float = MPV_IPC_HANG_PROBE_MIN_WAIT_SEC,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.wid = int(wid)
         self.ipc_path = str(ipc_path or "").strip()
@@ -1411,6 +1432,307 @@ class SubprocessMpvEngine:
         self._track_list_cache = TrackListCache(refresh_sec=track_list_refresh_sec)
         self._snapshot_cache_ts = 0.0
         self._snapshot_cache_data: dict[str, object] | None = None
+        # IPC hang watchdog. Everything below runs on the Qt main thread; the
+        # fence is the Popen object the evidence was gathered against.
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self.hang_after_sec = max(1.0, float(hang_after_sec))
+        self.hang_startup_grace_sec = max(self.hang_after_sec, float(hang_startup_grace_sec))
+        self.hang_probe_min_wait_sec = max(0.5, float(hang_probe_min_wait_sec))
+        self.hang_kills = 0
+        self._hang_recovered: dict[str, object] | None = None
+        self._hang_reap_pending: list[Any] = []
+        self._hang_probe_sock: socket.socket | None = None
+        self._last_get_props_replied: set[str] | None = None
+        self._loaded_path = ""
+        self._hang_reset(proc)
+
+    # -- IPC hang watchdog -------------------------------------------------
+    #
+    # A wedged mpv core (seen with forced ``v4l2m2m-copy``) keeps its IPC
+    # listener accepting while every client thread blocks forever, so each
+    # fresh connection leaks one mpv thread and every blocking read stalls
+    # the Qt main thread for its full timeout. Once one read gets no reply at
+    # all, the engine stops issuing blocking IPC and watches a single
+    # non-blocking probe connection instead. Only sustained silence on that
+    # probe, past the startup grace, kills the process it was opened against.
+
+    def _hang_reset(self, proc: Any) -> None:
+        self._hang_close_probe()
+        self._hang_proc: Any = proc
+        self._hang_spawned_at = self._clock()
+        self._hang_ever_replied = False
+        self._hang_suspect_since = 0.0
+        self._hang_next_probe_at = 0.0
+        self._hang_probe_backoff = 0.0
+        self._hang_probe_connects = 0
+        self._hang_probe_fail_count = 0
+        self._hang_probe_first_fail_at = 0.0
+        self._last_good_props: dict[str, object] = {}
+
+    def _hang_close_probe(self) -> None:
+        sock = self._hang_probe_sock
+        self._hang_probe_sock = None
+        self._hang_probe_sent_at = 0.0
+        self._hang_probe_buf = b""
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _hang_tracking(self) -> Any:
+        """Return the live process the watchdog tracks, re-fencing on replacement."""
+        proc = self.proc
+        if proc is None:
+            return None
+        try:
+            if proc.poll() is not None:
+                return None
+        except Exception:
+            return None
+        if self._hang_proc is not proc:
+            self._hang_reset(proc)
+        return proc
+
+    def _note_ipc_reply(self) -> None:
+        if self._hang_tracking() is None:
+            return
+        self._hang_ever_replied = True
+        if self._hang_suspect_since > 0.0:
+            logger.warning(
+                "qt_shell_mpv_ipc_recovered pid=%s silent_sec=%.1f",
+                getattr(self.proc, "pid", "?"),
+                self._clock() - self._hang_suspect_since,
+            )
+        self._hang_suspect_since = 0.0
+        self._hang_probe_backoff = 0.0
+        self._hang_next_probe_at = 0.0
+        self._hang_probe_fail_count = 0
+        self._hang_probe_first_fail_at = 0.0
+        self._hang_close_probe()
+
+    def _note_ipc_silence(self) -> None:
+        if self._hang_tracking() is None:
+            return
+        if self._hang_suspect_since <= 0.0:
+            self._hang_suspect_since = self._clock()
+            logger.warning(
+                "qt_shell_mpv_ipc_unresponsive pid=%s", getattr(self.proc, "pid", "?")
+            )
+
+    def ipc_unresponsive_sec(self) -> float:
+        """Seconds the tracked process has gone without any IPC reply, else 0."""
+        if self._hang_suspect_since <= 0.0 or self._hang_proc is not self.proc:
+            return 0.0
+        return max(0.0, self._clock() - self._hang_suspect_since)
+
+    def ipc_suspect(self) -> bool:
+        return self._hang_suspect_since > 0.0 and self._hang_proc is self.proc
+
+    def _hang_probe_backoff_next(self, now: float) -> None:
+        """Record a failed probe (missing socket, refusal, full backlog, EOF)."""
+        self._hang_close_probe()
+        if self._hang_probe_fail_count <= 0:
+            self._hang_probe_first_fail_at = now
+        self._hang_probe_fail_count += 1
+        self._hang_probe_backoff = min(5.0, max(1.0, self._hang_probe_backoff * 2.0))
+        self._hang_next_probe_at = now + self._hang_probe_backoff
+
+    def _poll_hang_probe(self) -> None:
+        """Advance the single outstanding liveness probe without blocking."""
+        if not self.ipc_suspect():
+            return
+        now = self._clock()
+        sock = self._hang_probe_sock
+        if sock is None:
+            first_bind = not self._hang_ever_replied and self._hang_probe_connects == 0
+            if not first_bind and now < self._hang_next_probe_at:
+                return
+            if not self.ipc_path or not os.path.exists(self.ipc_path):
+                if now >= self._hang_next_probe_at:
+                    self._hang_probe_backoff_next(now)
+                return
+            if first_bind and self._hang_probe_fail_count:
+                # Missing a socket at startup says nothing about response time
+                # once it exists. Let the first command through immediately.
+                self._hang_suspect_since = now
+                self._hang_probe_backoff = 0.0
+                self._hang_probe_fail_count = 0
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.setblocking(False)
+            self._hang_probe_connects += 1
+            try:
+                sock.connect(self.ipc_path)
+                sock.send(_HANG_PROBE_PAYLOAD)
+            except OSError:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                self._hang_probe_backoff_next(now)
+                return
+            self._hang_probe_sock = sock
+            self._hang_probe_sent_at = now
+            self._hang_probe_buf = b""
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                self._hang_probe_backoff_next(now)
+                return
+            if not chunk:
+                # mpv closed the probe: not a reply, but not proof of a hang
+                # either. Reconnect later instead of spinning on connects.
+                self._hang_probe_backoff_next(now)
+                return
+            self._hang_probe_buf += chunk
+            while b"\n" in self._hang_probe_buf:
+                line, self._hang_probe_buf = self._hang_probe_buf.split(b"\n", 1)
+                try:
+                    obj = json.loads(line.decode("utf-8"))
+                except Exception:
+                    continue
+                # Events and other clients' ids prove nothing about the core
+                # answering requests; only our own reply does.
+                if (
+                    isinstance(obj, dict)
+                    and obj.get("request_id") == _HANG_PROBE_REQUEST_ID
+                    and "error" in obj
+                ):
+                    self._note_ipc_reply()
+                    return
+
+    def _reap_hung_procs(self) -> None:
+        pending = []
+        for proc in self._hang_reap_pending:
+            try:
+                if proc.poll() is None:
+                    pending.append(proc)
+            except Exception:
+                pass
+        self._hang_reap_pending = pending
+
+    def check_ipc_health(self) -> bool:
+        """Drive the hang watchdog; return True when a hung mpv was just killed."""
+        self._reap_hung_procs()
+        proc = self._hang_tracking()
+        if proc is None or self._hang_suspect_since <= 0.0:
+            return False
+        self._poll_hang_probe()
+        if not self.ipc_suspect():
+            return False
+        now = self._clock()
+        silent_for = now - self._hang_suspect_since
+        if silent_for < self.hang_after_sec:
+            return False
+        if not self._hang_ever_replied and (
+            now - self._hang_spawned_at
+        ) < self.hang_startup_grace_sec:
+            return False
+        probe_unanswered = self._hang_probe_sent_at > 0.0 and (
+            now - self._hang_probe_sent_at
+        ) >= self.hang_probe_min_wait_sec
+        # A child that never binds, refuses, has a full backlog or drops each
+        # probe never gets one outstanding; repeated failures over the same
+        # minimum window are the evidence instead.
+        probes_failing = self._hang_probe_fail_count >= 3 and (
+            now - self._hang_probe_first_fail_at
+        ) >= self.hang_probe_min_wait_sec
+        if not (probe_unanswered or probes_failing):
+            return False
+        return self._kill_hung_proc(proc, silent_for)
+
+    def _kill_hung_proc(self, proc: Any, silent_for: float) -> bool:
+        if self.proc is not proc or self._hang_proc is not proc:
+            return False
+        pid = getattr(proc, "pid", None)
+        path = str(self._last_good_props.get("path") or self._loaded_path or "").strip()
+        last_good = dict(self._last_good_props)
+        self._hang_close_probe()
+        self.proc = None
+        self._hang_proc = None
+        self._hang_suspect_since = 0.0
+        self.invalidate_snapshot_cache()
+        self._track_list_cache.clear()
+        reaped = False
+        # A wedged core ignores SIGTERM; keep the UI-thread wait short and let
+        # check_ipc_health() reap a slow-dying process on later ticks.
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.05)
+            reaped = True
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.2)
+                reaped = True
+            except Exception:
+                pass
+        if not reaped:
+            self._hang_reap_pending.append(proc)
+        # The stale socket still routes to the wedged listener if the kernel
+        # has not let the process die yet; nothing should connect to it.
+        if self.ipc_path:
+            try:
+                os.remove(self.ipc_path)
+            except Exception:
+                pass
+        self.hang_kills += 1
+        self._hang_recovered = {
+            "pid": pid,
+            "silent_sec": round(float(silent_for), 3),
+            "reaped": reaped,
+            "path": path,
+            "props": last_good,
+            "ts": time.time(),
+        }
+        logger.warning(
+            "qt_shell_mpv_ipc_hung_killed pid=%s silent_sec=%.1f reaped=%s probe_connects=%s",
+            pid,
+            silent_for,
+            reaped,
+            self._hang_probe_connects,
+        )
+        return True
+
+    def _unresponsive_snapshot(self) -> dict[str, object]:
+        last = self._last_good_props
+        out = build_runtime_snapshot(
+            initialized=True,
+            error="mpv_ipc_unresponsive",
+            volume=optional_float(last.get("volume")),
+            mute=optional_bool(last.get("mute")),
+            path=str(last.get("path") or self._loaded_path or ""),
+            sample_detail="subprocess_runtime_ipc_unresponsive",
+        )
+        out["mpv_runtime_ipc_unresponsive_sec"] = round(self.ipc_unresponsive_sec(), 3)
+        out["mpv_runtime_hang_kills"] = self.hang_kills
+        return out
+
+    def hang_snapshot(self) -> dict[str, object] | None:
+        """Telemetry for a killed hung mpv until the next spawn or stop."""
+        info = self._hang_recovered
+        if not isinstance(info, dict) or self.proc is not None:
+            return None
+        last = info.get("props") if isinstance(info.get("props"), dict) else {}
+        assert isinstance(last, dict)
+        out = build_runtime_snapshot(
+            initialized=True,
+            error="mpv_ipc_hung",
+            paused=optional_bool(last.get("pause")),
+            time_pos=optional_float(last.get("time-pos")),
+            duration=optional_float(last.get("duration")),
+            volume=optional_float(last.get("volume")),
+            mute=optional_bool(last.get("mute")),
+            path=str(info.get("path") or ""),
+            sample_detail="subprocess_runtime_ipc_hung",
+        )
+        out["mpv_runtime_hang_recovered"] = True
+        out["mpv_runtime_hang_pid"] = info.get("pid")
+        out["mpv_runtime_hang_kills"] = self.hang_kills
+        return out
 
     def is_running(self) -> bool:
         try:
@@ -1472,6 +1794,12 @@ class SubprocessMpvEngine:
             raise RuntimeError("mpv_ipc_unavailable")
         if wait_for_ipc and not self.wait_for_ipc(timeout_sec=max(timeout_sec, 0.5)):
             raise RuntimeError("mpv_ipc_unavailable")
+        self._poll_hang_probe()
+        if self.ipc_unresponsive_sec() >= MPV_IPC_COMMAND_FAIL_FAST_SEC:
+            # Every blocking attempt on a wedged mpv stalls the UI for the
+            # full timeout and leaks an mpv client thread.
+            raise RuntimeError("mpv_ipc_unresponsive")
+        results: dict[int, dict[str, object]] = {}
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             eff_timeout = max(0.2, float(timeout_sec or 0.0))
@@ -1487,7 +1815,6 @@ class SubprocessMpvEngine:
                 for idx, cmd in enumerate(commands)
             )
             client.sendall(payload)
-            results: dict[int, dict[str, object]] = {}
             unnamed_idx = 0
             buf = b""
             deadline = time.monotonic() + eff_timeout
@@ -1528,6 +1855,10 @@ class SubprocessMpvEngine:
                 client.close()
             except Exception:
                 pass
+            if results:
+                self._note_ipc_reply()
+            else:
+                self._note_ipc_silence()
 
     def ipc_request(
         self,
@@ -1546,8 +1877,20 @@ class SubprocessMpvEngine:
         return responses[0]
 
     def get_props(self, names: list[str], *, timeout_sec: float = 0.5) -> dict[str, object]:
+        """Read properties in one connection.
+
+        A property mpv answers with an error (unavailable, unsupported) reads
+        as ``None``. No reply at all raises ``mpv_ipc_no_response``; which
+        names did reply is left in ``_last_get_props_replied``.
+        """
+        self._last_get_props_replied = set()
+        if not names:
+            return {}
         if not self.ipc_path or not os.path.exists(self.ipc_path):
+            # A running child that never binds its socket is silent too.
+            self._note_ipc_silence()
             raise RuntimeError("mpv_ipc_unavailable")
+        results: dict[int, object] = {}
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             eff_timeout = max(0.2, float(timeout_sec or 0.0))
@@ -1563,7 +1906,6 @@ class SubprocessMpvEngine:
                 for idx, name in enumerate(names)
             )
             client.sendall(payload)
-            results: dict[int, object] = {}
             buf = b""
             deadline = time.monotonic() + eff_timeout
             while len(results) < len(names) and time.monotonic() < deadline:
@@ -1589,16 +1931,26 @@ class SubprocessMpvEngine:
                     rid = obj.get("request_id")
                     if isinstance(rid, int) and 0 <= rid < len(names):
                         results[rid] = obj.get("data") if obj.get("error") == "success" else None
-            return {name: results.get(idx) for idx, name in enumerate(names)}
+        except OSError:
+            pass
         finally:
             try:
                 client.close()
             except Exception:
                 pass
+        if not results:
+            self._note_ipc_silence()
+            raise RuntimeError("mpv_ipc_no_response")
+        self._note_ipc_reply()
+        self._last_get_props_replied = {names[idx] for idx in results}
+        return {name: results.get(idx) for idx, name in enumerate(names)}
 
     def runtime_snapshot(self, max_age_sec: float | None = None) -> dict[str, object] | None:
-        if not self.is_running():
-            return self.idle_snapshot()
+        if self.check_ipc_health() or not self.is_running():
+            return self.hang_snapshot() or self.idle_snapshot()
+        if self.ipc_suspect():
+            # Never publish a wedged player as healthy, and never block on it.
+            return self._unresponsive_snapshot()
 
         ttl = self.snapshot_cache_ttl_sec if max_age_sec is None else max(0.0, float(max_age_sec))
         now = time.monotonic()
@@ -1621,10 +1973,33 @@ class SubprocessMpvEngine:
         except Exception:
             pass
 
+        self._last_get_props_replied = None
         try:
             props = self.get_props(list(SUBPROCESS_SNAPSHOT_PROPS))
         except Exception:
+            if self.ipc_suspect():
+                return self._unresponsive_snapshot()
             return None
+        sample_detail = "subprocess_runtime_ipc"
+        replied = self._last_get_props_replied
+        if replied is not None:
+            props = dict(props)
+            missing = [name for name in SUBPROCESS_SNAPSHOT_PROPS if name not in replied]
+            if "path" in replied:
+                # mpv can advance its playlist without a RelayTV load command.
+                new_path = str(props.get("path") or "")
+                if new_path != self._loaded_path:
+                    self._last_good_props.clear()
+                    self._loaded_path = new_path
+            for name in SUBPROCESS_SNAPSHOT_PROPS:
+                if name in replied:
+                    self._last_good_props[name] = props.get(name)
+            if missing:
+                # A reply that timed out part-way is not a sample of an idle
+                # player: carry the last answered values for the gaps.
+                sample_detail = "subprocess_runtime_ipc_partial"
+                for name in missing:
+                    props[name] = self._last_good_props.get(name)
 
         paused = optional_bool(props.get("pause"))
         time_pos = optional_float(props.get("time-pos"))
@@ -1648,11 +2023,17 @@ class SubprocessMpvEngine:
             except Exception:
                 return None
 
-        track_list = self._track_list_cache.get_or_refresh(
-            aid=aid,
-            path=path,
-            fetch_fn=_fetch_tracks,
-        )
+        if sample_detail == "subprocess_runtime_ipc_partial":
+            # The core just stalled mid-batch; another blocking read would
+            # only stall the UI again. Reuse what the cache already holds.
+            cache = self._track_list_cache
+            track_list = cache.tracks if path and cache.path == path else None
+        else:
+            track_list = self._track_list_cache.get_or_refresh(
+                aid=aid,
+                path=path,
+                fetch_fn=_fetch_tracks,
+            )
 
         out = build_runtime_snapshot(
             initialized=True,
@@ -1673,7 +2054,7 @@ class SubprocessMpvEngine:
             playlist_count=playlist_count,
             track_list=track_list,
             demuxer_cache_state=demuxer_cache_state,
-            sample_detail="subprocess_runtime_ipc",
+            sample_detail=sample_detail,
         )
         self._snapshot_cache_ts = time.monotonic()
         self._snapshot_cache_data = out
@@ -1707,11 +2088,25 @@ class SubprocessMpvEngine:
         if first == "set_property" and len(parts) >= 3:
             self.set_property(str(parts[1] or ""), parts[2])
             return
+        # playlist-clear keeps the current item playing, so only stop/quit
+        # end the media this engine remembers.
+        stop_like = first in ("stop", "quit")
         if not self.is_running():
+            if stop_like:
+                self._forget_media()
             raise RuntimeError("mpv_not_running")
         result = self.ipc_request(parts)
         if result.get("error") != "success":
             raise RuntimeError(str(result.get("error") or "mpv_command_failed"))
+        if stop_like:
+            self._forget_media()
+
+    def _forget_media(self) -> None:
+        """Drop the stopped item so no later hang snapshot claims it is active."""
+        self._hang_recovered = None
+        self._loaded_path = ""
+        self._last_good_props.clear()
+        self._track_list_cache.clear()
 
     def spawn(
         self,
@@ -1767,6 +2162,9 @@ class SubprocessMpvEngine:
             pause=pause,
         )
         self.proc = self._popen_factory(cmd, env=mpv_env)
+        self._hang_reset(self.proc)
+        self._hang_recovered = None
+        self._loaded_path = s
         if self.debug:
             logger.info("qt-shell mpv spawn pid=%s wid=%s", getattr(self.proc, "pid", "?"), self.wid)
         if self._spawn_settle_sec > 0.0:
@@ -1836,6 +2234,9 @@ class SubprocessMpvEngine:
         load_res = responses[load_cmd_index] if load_cmd_index < len(responses) else {}
         if load_res.get("error") != "success":
             raise RuntimeError(str(load_res.get("error") or "mpv_loadfile_failed"))
+        self._loaded_path = stream_url
+        # No playback properties are valid for the replacement until it replies.
+        self._last_good_props.clear()
         for idx in range(load_cmd_index + 1, len(batch_cmds)):
             res = responses[idx] if idx < len(responses) else {}
             if res.get("error") != "success":
@@ -1844,6 +2245,8 @@ class SubprocessMpvEngine:
     def terminate(self) -> None:
         proc = self.proc
         self.proc = None
+        self._hang_reset(None)
+        self._hang_recovered = None
         self.invalidate_snapshot_cache()
         self._track_list_cache.clear()
         if proc is None:

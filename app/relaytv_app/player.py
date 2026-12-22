@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from copy import deepcopy
 import os
 from contextlib import nullcontext
 import inspect
@@ -2054,6 +2055,45 @@ def _qt_shell_runtime_control_file() -> str:
     ).strip()
 
 
+# Qt publishes by atomic replacement. Retain only the last decoded file,
+# never its age. Treat cached data as read-only and copy mutable outputs.
+_QT_RUNTIME_CACHE_LOCK = threading.Lock()
+_QT_RUNTIME_FILE_CACHE: tuple[tuple, dict[str, Any]] | None = None
+
+
+def _qt_runtime_file_key(path: str, info: os.stat_result) -> tuple:
+    return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_qt_runtime_file(path: str) -> dict[str, Any] | None:
+    global _QT_RUNTIME_FILE_CACHE
+    cached = _QT_RUNTIME_FILE_CACHE
+    try:
+        if (
+            cached
+            and cached[0][0] == path
+            and cached[0] == _qt_runtime_file_key(path, os.stat(path))
+        ):
+            return cached[1]
+        with open(path, "r", encoding="utf-8") as fh:
+            key = _qt_runtime_file_key(path, os.fstat(fh.fileno()))
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("invalid Qt runtime payload")
+    except Exception:
+        with _QT_RUNTIME_CACHE_LOCK:
+            if cached and cached[0][0] == path and _QT_RUNTIME_FILE_CACHE is cached:
+                _QT_RUNTIME_FILE_CACHE = None
+        raise
+
+    # Decode outside the lock. A reader that finished late must not replace
+    # a newer entry with bytes belonging to an unlinked file.
+    with _QT_RUNTIME_CACHE_LOCK:
+        if key == _qt_runtime_file_key(path, os.stat(path)):
+            _QT_RUNTIME_FILE_CACHE = (key, data)
+    return data
+
+
 def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
     shell_module = (os.getenv("RELAYTV_QT_SHELL_MODULE") or "relaytv_app.qt_shell_app").strip()
     if shell_module != "relaytv_app.qt_shell_app":
@@ -2062,8 +2102,7 @@ def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
     if not path:
         return None, None, "missing"
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = _read_qt_runtime_file(path)
     except FileNotFoundError:
         return None, None, "missing"
     except Exception:
@@ -2078,15 +2117,18 @@ def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
     return data, age, "ok"
 
 
+def _qt_snapshot_fresh(data: dict | None, age: float | None, max_age_sec: float) -> bool:
+    return (
+        data is not None
+        and age is not None
+        and age <= max(0.2, max_age_sec)
+        and (data.get("alive") is not False or age <= 0.5)
+    )
+
+
 def _qt_shell_runtime_snapshot(*, max_age_sec: float = 3.0) -> dict[str, Any] | None:
-    data, age, state = _qt_shell_runtime_read()
-    if state != "ok" or data is None:
-        return None
-    if age is None or age > max(0.2, float(max_age_sec)):
-        return None
-    if (data.get("alive") is False) and age > 0.5:
-        return None
-    return data
+    data, age, _ = _qt_shell_runtime_read()
+    return deepcopy(data) if _qt_snapshot_fresh(data, age, max_age_sec) else None
 
 
 _QT_SHELL_FD_DIAG_LOCK = threading.Lock()
@@ -2185,7 +2227,7 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "contract_version": _QT_RUNTIME_TELEMETRY_CONTRACT_VERSION,
         "path": _qt_shell_runtime_status_file(),
         "source": "qt_runtime" if available else "none",
-        "selected": bool(_qt_shell_runtime_preferred()) if state != "disabled" else False,
+        "selected": _qt_snapshot_fresh(data, age, 3.0),
         "available": available,
         "freshness": freshness,
         "age_sec": age,
@@ -2232,62 +2274,45 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "mpv_runtime_aid": (data or {}).get("mpv_runtime_aid"),
         "mpv_runtime_playlist_pos": (data or {}).get("mpv_runtime_playlist_pos"),
         "mpv_runtime_playlist_count": (data or {}).get("mpv_runtime_playlist_count"),
-        "mpv_runtime_track_list": (data or {}).get("mpv_runtime_track_list"),
-        "mpv_runtime_demuxer_cache_state": (data or {}).get("mpv_runtime_demuxer_cache_state"),
+        "mpv_runtime_track_list": _qt_mpv_property(data, "track-list"),
+        "mpv_runtime_demuxer_cache_state": _qt_mpv_property(data, "demuxer-cache-state"),
         "mpv_runtime_sample_detail": str((data or {}).get("mpv_runtime_sample_detail") or ""),
         **fd_diag,
     }
 
 
+_QT_MPV_FIELDS = {
+    "pause": "mpv_runtime_paused",
+    "time-pos": "mpv_runtime_time_pos",
+    "duration": "mpv_runtime_duration",
+    "path": "mpv_runtime_path",
+    "volume": "mpv_runtime_volume",
+    "mute": "mpv_runtime_mute",
+    "core-idle": "mpv_runtime_core_idle",
+    "eof-reached": "mpv_runtime_eof_reached",
+    "aid": "mpv_runtime_aid",
+    "current-vo": "mpv_runtime_current_vo",
+    "current-ao": "mpv_runtime_current_ao",
+    "hwdec-current": "mpv_runtime_hwdec_current",
+    "playlist-pos": "mpv_runtime_playlist_pos",
+    "playlist-count": "mpv_runtime_playlist_count",
+    "track-list": "mpv_runtime_track_list",
+    "demuxer-cache-state": "mpv_runtime_demuxer_cache_state",
+}
+
+
+def _qt_mpv_property(snap: dict[str, Any] | None, prop: str):
+    field = _QT_MPV_FIELDS.get(str(prop or "").strip().lower())
+    value = snap.get(field) if field and snap is not None else None
+    return deepcopy(value) if isinstance(value, (dict, list)) else value
+
+
 def _qt_shell_runtime_mpv_property(prop: str):
-    snap = _qt_shell_runtime_snapshot()
-    if snap is None:
-        return None
-    key = str(prop or "").strip().lower()
-    mapping = {
-        "pause": "mpv_runtime_paused",
-        "time-pos": "mpv_runtime_time_pos",
-        "duration": "mpv_runtime_duration",
-        "path": "mpv_runtime_path",
-        "volume": "mpv_runtime_volume",
-        "mute": "mpv_runtime_mute",
-        "core-idle": "mpv_runtime_core_idle",
-        "eof-reached": "mpv_runtime_eof_reached",
-        "aid": "mpv_runtime_aid",
-        "current-vo": "mpv_runtime_current_vo",
-        "current-ao": "mpv_runtime_current_ao",
-        "hwdec-current": "mpv_runtime_hwdec_current",
-        "playlist-pos": "mpv_runtime_playlist_pos",
-        "playlist-count": "mpv_runtime_playlist_count",
-        "track-list": "mpv_runtime_track_list",
-        "demuxer-cache-state": "mpv_runtime_demuxer_cache_state",
-    }
-    field = mapping.get(key)
-    if not field:
-        return None
-    return snap.get(field)
+    return _qt_mpv_property(_qt_shell_runtime_snapshot(), prop)
 
 
 def _qt_shell_runtime_supports_mpv_property(prop: str) -> bool:
-    key = str(prop or "").strip().lower()
-    return key in {
-        "pause",
-        "time-pos",
-        "duration",
-        "path",
-        "volume",
-        "mute",
-        "core-idle",
-        "eof-reached",
-        "aid",
-        "current-vo",
-        "current-ao",
-        "hwdec-current",
-        "playlist-pos",
-        "playlist-count",
-        "track-list",
-        "demuxer-cache-state",
-    }
+    return str(prop or "").strip().lower() in _QT_MPV_FIELDS
 
 
 def _qt_shell_runtime_startup_ready(*, max_age_sec: float = 1.0) -> bool:
@@ -2340,40 +2365,46 @@ def _qt_shell_runtime_output_state(*, max_age_sec: float = 1.0) -> dict[str, Any
     }
 
 
-def _host_runtime_mpv_property(prop: str):
-    return _qt_shell_runtime_mpv_property(prop)
-
-
-def _host_runtime_mpv_properties(props: list[str]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for prop in list(props or []):
-        key = str(prop or "").strip()
-        if not key:
-            continue
-        out[key] = _host_runtime_mpv_property(key)
-    return out
-
-
 def _qt_shell_runtime_preferred() -> bool:
-    return _qt_shell_runtime_snapshot() is not None
+    data, age, _ = _qt_shell_runtime_read()
+    return _qt_snapshot_fresh(data, age, 3.0)
 
 
-def _qt_shell_runtime_requires_live_mpv_ipc(props: list[str] | None = None) -> bool:
-    snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
-    if not isinstance(snap, dict):
+# During a confirmed IPC outage Qt owns the only health probe. A second
+# connection can strand another mpv client thread until the child is reaped.
+_QT_IPC_RECOVERY = {"subprocess_runtime_ipc_unresponsive", "subprocess_runtime_ipc_hung"}
+
+
+def _qt_ipc_recovering(snap: dict | None) -> bool:
+    return snap is not None and snap.get("mpv_runtime_sample_detail") in _QT_IPC_RECOVERY
+
+
+def _qt_requires_live_ipc(snap: dict | None, props: list[str] | None) -> bool:
+    if not snap:
         return False
-    sample_detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
-    if not sample_detail.startswith("subprocess_runtime"):
+    detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+    if detail in _QT_IPC_RECOVERY or not detail.startswith("subprocess_runtime"):
         return False
     if not props:
         return snap.get("mpv_runtime_initialized") is True
-    for prop in list(props or []):
-        key = str(prop or "").strip().lower()
-        if not key:
-            continue
-        if _qt_shell_runtime_mpv_property(key) is None:
-            return True
-    return False
+    return any(snap.get(_QT_MPV_FIELDS.get(p.strip().lower(), "")) is None for p in props if p.strip())
+
+
+def _qt_shell_runtime_requires_live_mpv_ipc(props: list[str] | None = None) -> bool:
+    return _qt_requires_live_ipc(_qt_shell_runtime_snapshot(max_age_sec=10.0), props)
+
+
+def _qt_mpv_sample(props: list[str]) -> tuple[dict | None, bool]:
+    """Base routing, freshness and returned properties on one Qt publication."""
+    data, age, _ = _qt_shell_runtime_read()
+    if _qt_snapshot_fresh(data, age, 3.0):
+        return data, _qt_requires_live_ipc(data, props)
+    # For a stale subprocess sample, keep probing instead of trusting a
+    # property cache until the longer subprocess detection window expires.
+    if _qt_snapshot_fresh(data, age, 10.0):
+        detail = str(data.get("mpv_runtime_sample_detail") or "").strip().lower()
+        return None, detail.startswith("subprocess_runtime")
+    return None, False
 
 
 def _qt_shell_runtime_accepts_mpv_commands() -> bool:
@@ -2941,6 +2972,10 @@ def _is_playing() -> bool:
                 core_idle = props.get("core-idle")
                 if core_idle is True:
                     return _qt_runtime_active(require_active_session=True)
+                if core_idle is None and not props.get("path"):
+                    snap, _ = _qt_mpv_sample(["path"])
+                    if _qt_ipc_recovering(snap):
+                        return _qt_runtime_active(require_active_session=True)
             except Exception:
                 pass
             return True
@@ -3597,6 +3632,9 @@ def _audio_output_ready() -> bool:
         if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
             return True
         sample_detail = str(native_state.get("sample_detail") or "").strip().lower()
+        if sample_detail in _QT_IPC_RECOVERY:
+            # Avoid switching audio devices while the watchdog owns recovery.
+            return True
         if sample_detail == "property_read_degraded" and native_state.get("playback_active"):
             return True
         if not (sample_detail.startswith("subprocess_runtime") and not ao and aid is None):
@@ -4579,15 +4617,19 @@ def _project_plex_conversion_properties(values: dict[str, Any]) -> dict[str, Any
 
 def mpv_get(prop: str):
     key = str(prop or "").strip()
+    snap, live_ipc = _qt_mpv_sample([key])
+    if _qt_ipc_recovering(snap):
+        return _project_plex_conversion_property(key, _qt_mpv_property(snap, key))
     return mpv_ipc.get_property(
         prop,
-        prefer_host=_qt_shell_runtime_preferred(),
-        live_ipc_required=_qt_shell_runtime_requires_live_mpv_ipc([key]),
+        ipc_path=IPC_PATH,
+        prefer_host=snap is not None,
+        live_ipc_required=live_ipc,
         cache_ttl_sec=_mpv_poll_cache_ttl_sec,
         cache_stale_sec=_mpv_poll_cache_stale_sec,
         cache_get=lambda name, max_age: _mpv_cache_get(name, max_age_sec=max_age),
         cache_update=lambda values: _mpv_cache_update(values),
-        host_property=lambda name: _host_runtime_mpv_property(name),
+        host_property=lambda name: _qt_mpv_property(snap, name),
         runtime_supports_property=lambda name: _qt_shell_runtime_supports_mpv_property(name),
         command_fn=lambda cmd: mpv_command(cmd),
         project_property=lambda name, val: _project_plex_conversion_property(name, val),
@@ -4608,14 +4650,21 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
         with _MPV_PROP_CACHE_LOCK:
             return _MPV_PROP_CACHE.get("path")
 
+    snap, live_ipc = _qt_mpv_sample(normalized)
+    if _qt_ipc_recovering(snap):
+        if fresh:
+            return {}
+        return _project_plex_conversion_properties(
+            {name: _qt_mpv_property(snap, name) for name in normalized}
+        )
     return mpv_ipc.get_properties_many(
         normalized,
         fresh=fresh,
-        prefer_host=_qt_shell_runtime_preferred(),
-        live_ipc_required=_qt_shell_runtime_requires_live_mpv_ipc(normalized),
+        prefer_host=snap is not None,
+        live_ipc_required=live_ipc,
         ipc_path=IPC_PATH,
-        runtime_snapshot=lambda: _qt_shell_runtime_snapshot(),
-        host_properties=lambda names: _host_runtime_mpv_properties(names),
+        runtime_snapshot=lambda: snap,
+        host_properties=lambda names: {name: _qt_mpv_property(snap, name) for name in names},
         runtime_supports_property=lambda name: _qt_shell_runtime_supports_mpv_property(name),
         cache_ttl_sec=_mpv_poll_cache_ttl_sec,
         cache_stale_sec=_mpv_poll_cache_stale_sec,
@@ -6054,6 +6103,12 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             and current.get("started") == started_marker
         )
 
+    def _recovering() -> bool:
+        # Qt may need the whole startup grace period to reap a silent child.
+        # Its supervisor owns the restart, including the current queue entry.
+        snap, _ = _qt_mpv_sample(["time-pos"])
+        return _qt_ipc_recovering(snap)
+
     def _run() -> None:
         poll_sec = max(0.05, min(2.0, timeout / 5.0))
         deadline = time.monotonic() + timeout
@@ -6061,9 +6116,9 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             time.sleep(poll_sec)
             if not _same_playback():
                 return
-            if _playback_runtime_started():
+            if not _recovering() and _playback_runtime_started():
                 return
-        if not _same_playback() or _playback_runtime_started():
+        if not _same_playback() or _recovering() or _playback_runtime_started():
             return
         if str(getattr(state, "SESSION_STATE", "") or "").strip().lower() == "paused":
             return
@@ -9624,6 +9679,11 @@ def _qt_shell_active_video_repair_reason(
     if not isinstance(native_state, dict):
         _reset_qt_shell_playback_progress_state()
         return ""
+    if native_state.get("sample_detail") == "subprocess_runtime_ipc_hung":
+        # The Qt shell killed its wedged mpv and stayed up; resume this item
+        # in place rather than letting the gap read as a natural end.
+        _reset_qt_shell_playback_progress_state()
+        return "active_mpv_ipc_hung"
     has_video = bool(native_state.get("current_vo"))
     playback_active = bool(native_state.get("playback_active"))
     if native_state.get("sample_detail") == "property_read_degraded" and playback_active:
@@ -9730,9 +9790,12 @@ def _current_runtime_position() -> float | None:
 
 def _current_runtime_paused() -> bool:
     try:
-        return bool(mpv_get("pause"))
+        paused = mpv_get("pause")
     except Exception:
+        paused = None
+    if paused is None:
         return str(getattr(state, "SESSION_STATE", "") or "").strip().lower() == "paused"
+    return bool(paused)
 
 
 def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | None = None) -> bool:
@@ -9856,18 +9919,25 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                 paused = _current_runtime_paused()
                 _mark_playback_transition(window_sec=8.0)
                 headers = _item_http_headers(updated)
-                start_mpv(
-                    stream,
-                    audio_url=audio,
-                    start_pos=start_pos,
-                    **({"http_headers": headers} if headers else {}),
-                    **ytdl_restart_kwargs,
+                # The watchdog already reaped the child. Keep the responsive
+                # Qt shell so recovery does not race a second display startup.
+                load_kwargs = dict(ytdl_restart_kwargs)
+                if headers:
+                    load_kwargs["http_headers"] = headers
+                reused_shell = reason == "active_mpv_ipc_hung" and _load_stream_in_existing_mpv(
+                    stream, audio_url=audio, start_pos=start_pos, pause=paused, **load_kwargs
                 )
+                if reused_shell:
+                    _set_mpv_process_start_option_active(_normalize_start_pos(start_pos) is not None)
+                else:
+                    if not still_current():
+                        return False
+                    start_mpv(stream, audio_url=audio, start_pos=start_pos, **load_kwargs)
                 # Stop retires intents before waiting for MPV_LOCK. Never
                 # publish the captured item over that terminal transition.
                 if not playback_intent_current(intent):
                     return False
-                if paused:
+                if paused and not reused_shell:
                     try:
                         mpv_set("pause", True)
                     except Exception:
