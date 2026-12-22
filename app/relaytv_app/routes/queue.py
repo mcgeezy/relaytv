@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import time
-from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 from typing import Literal
 
@@ -835,32 +834,7 @@ def queue_play(req: QueueRemoveReq):
     }
 
 
-def _jellyfin_dedupe_scope(item: dict, url: str) -> tuple[str, str]:
-    """Return (normalized server identity, media source id) for dedupe keys."""
-    server = str(item.get("browse_server_id") or "").strip().lower()
-    media_source = str(item.get("jellyfin_media_source_id") or "").strip().lower()
-    parsed = None
-    try:
-        parsed = media_identity.parse_jellyfin_sentinel_url(url)
-    except Exception:
-        parsed = None
-    if parsed:
-        server = server or str(parsed.get("server_id") or "").strip().lower()
-        media_source = media_source or str(parsed.get("media_source_id") or "").strip().lower()
-    elif url:
-        try:
-            parts = urlsplit(url)
-            if not server:
-                server = (parts.netloc.rpartition("@")[2] or "").lower()
-            if not media_source:
-                q = dict(parse_qsl(parts.query, keep_blank_values=True))
-                media_source = str(q.get("mediaSourceId") or q.get("MediaSourceId") or "").strip().lower()
-        except Exception:
-            pass
-    return server, media_source
-
-
-def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
+def _queue_item_dedupe_key(item: object) -> tuple[str, ...]:
     if not isinstance(item, dict):
         return ("raw", str(item))
     provider = str(item.get("provider") or "").strip().lower()
@@ -869,16 +843,16 @@ def _queue_item_dedupe_key(item: object) -> tuple[str, str]:
         iid = _routes_seam(
             "_canonical_jellyfin_item_id", _shared_canonical_jellyfin_item_id
         )(item.get("jellyfin_item_id"))
-        server, media_source = _jellyfin_dedupe_scope(item, url)
+        server, media_source = media_identity.jellyfin_dedupe_scope(item, url)
         if iid:
             # Raw Jellyfin ids are only unique within one server, and distinct
             # media sources are distinct playable versions: keep both apart.
-            return ("jellyfin_id", f"{server}|{iid}|{media_source}")
+            return ("jellyfin_id", server, iid, media_source)
         ukey = _routes_seam(
             "_canonical_jellyfin_url_key", _shared_canonical_jellyfin_url_key
         )(url)
         if ukey:
-            return ("jellyfin_url", f"{server}|{ukey}")
+            return ("jellyfin_url", server, ukey, media_source)
     if url:
         return ("url", url)
     title = str(item.get("title") or "").strip()
@@ -890,7 +864,7 @@ def queue_dedupe():
     with state.QUEUE_LOCK:
         state.ensure_queue_item_ids(state.QUEUE)
         original = list(state.QUEUE)
-        seen: set[tuple[str, str]] = set()
+        seen: set[tuple[str, ...]] = set()
         deduped: list[object] = []
         removed = 0
         for entry in original:
