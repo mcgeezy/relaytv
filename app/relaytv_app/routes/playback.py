@@ -132,6 +132,9 @@ class ShareReq(BaseModel):
 class PlayTemporaryReq(BaseModel):
     url: str
     resume: bool = True
+    # Accepted for client compatibility; only "auto" exists and any value
+    # behaves like it: restore the interrupted media when there was any,
+    # otherwise stop the temporary clip on timeout or cancel.
     resume_mode: str = "auto"
     timeout_sec: float | None = Field(default=15.0, allow_inf_nan=False)
     volume_override: float | None = Field(default=None, allow_inf_nan=False)
@@ -594,14 +597,18 @@ def play_now(req: PlayNowReq):
 @router.post("/play_temporary")
 def play_temporary(req: PlayTemporaryReq):
     playback_service.suppress_auto_next(2.0)
-    snapshot = _capture_current_playback_state()
-    frame_id = str(uuid.uuid4())
-    frame = {
-        "id": frame_id,
-        "resume": bool(req.resume),
-        "snapshot": snapshot,
-        "started_at": time.time(),
-    }
+    # The frame owns playback only under its own generation; any later
+    # command claims a newer one and retires the frame instead of being
+    # restored over. The claim is conditional on nothing having taken
+    # playback while the snapshot was read.
+    try:
+        frame = playback_service.begin_temporary_playback(
+            _capture_current_playback_state, resume=bool(req.resume)
+        )
+    except playback_service.TemporaryPlaybackConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    frame_id = str(frame["id"])
+    intent = int(frame["intent"])
 
     if req.volume_override is not None:
         try:
@@ -610,12 +617,15 @@ def play_temporary(req: PlayTemporaryReq):
             pass
 
     stack = _temporary_playback_stack()
-    with _temporary_playback_lock():
-        stack.append(frame)
 
     try:
         now = playback_service.play_now(
-            req.url, use_resolver=True, cec=False, clear_queue=False, mode="play_temporary"
+            req.url,
+            use_resolver=True,
+            cec=False,
+            clear_queue=False,
+            mode="play_temporary",
+            playback_intent=intent,
         )
     except Exception as exc:
         with _temporary_playback_lock():
@@ -657,10 +667,11 @@ def play_temporary(req: PlayTemporaryReq):
 @router.post("/play_temporary/cancel")
 def play_temporary_cancel():
     stack = _temporary_playback_stack()
-    with _temporary_playback_lock():
-        if not stack:
-            raise HTTPException(status_code=400, detail="No temporary playback in progress")
-        frame_id = stack[-1].get("id")
+    # Frames a newer command already superseded are not cancellable: there is
+    # nothing left to restore over the user's later choice.
+    frame_id = playback_service.active_temporary_frame_id()
+    if not frame_id:
+        raise HTTPException(status_code=400, detail="No temporary playback in progress")
     restored = _complete_temporary_playback(frame_id, reason="cancel")
     return {"ok": restored, "stack_depth": len(stack)}
 

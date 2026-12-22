@@ -854,6 +854,10 @@ def test_play_temporary_route_captures_current_state_and_starts_watchdog(monkeyp
         assert body["stack_depth"] == 1
         assert body["now_playing"]["title"] == "Temporary"
         assert set_calls == [("volume", 40.0)]
+        frame = routes._TEMP_PLAYBACK_STACK[-1]
+        # The clip plays under the generation the frame records, so any later
+        # command claims a newer one and retires the frame.
+        assert isinstance(frame["intent"], int)
         assert play_calls == [
             {
                 "item": "https://example.com/temp.mp4",
@@ -861,14 +865,15 @@ def test_play_temporary_route_captures_current_state_and_starts_watchdog(monkeyp
                 "cec": False,
                 "clear_queue": False,
                 "mode": "play_temporary",
+                "playback_intent": frame["intent"],
             }
         ]
-        frame = routes._TEMP_PLAYBACK_STACK[-1]
         assert frame["id"] == body["temporary_id"]
         assert frame["resume"] is True
         assert frame["snapshot"]["now_playing"]["title"] == "Current"
         assert frame["snapshot"]["position"] == 14.25
-        assert frame["snapshot"]["queue"] == [{"url": "https://example.com/queued.mp4"}]
+        # Restore never rewrites the queue, so the frame does not carry one.
+        assert "queue" not in frame["snapshot"]
         assert toast_calls[-1]["text"] == "Temporary playback: Temporary"
         assert thread_calls[-1]["args"] == (body["temporary_id"], 12.5)
         assert thread_calls[-1]["daemon"] is True
@@ -888,7 +893,9 @@ def test_play_temporary_cancel_route_restores_top_frame(monkeypatch) -> None:
         }
     )
     monkeypatch.setattr(
-        playback_service, "restore_playback_state", lambda snapshot: restored.append(dict(snapshot))
+        playback_service,
+        "restore_playback_state",
+        lambda snapshot, **_kw: restored.append(dict(snapshot)) or True,
     )
 
     try:

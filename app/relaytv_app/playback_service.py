@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any, Callable
 
@@ -455,6 +456,10 @@ def natural_end() -> str:
     transition guards, suppression window) stays with the monitor; this is
     the decision policy. Returns the action taken, for logging/tests.
     """
+    # A temporary clip that still owns playback returns to what it
+    # interrupted; advancing the queue here would strand the restore.
+    if complete_temporary_playback_on_natural_end():
+        return "temporary_restored"
     with state.QUEUE_LOCK:
         has_queue = bool(state.QUEUE)
     if not has_queue:
@@ -1507,9 +1512,27 @@ def stop_current() -> dict[str, Any]:
 # for /play_temporary; completing (or timing out / ending) the top frame
 # restores the captured session. routes/__init__.py keeps aliases to the same
 # objects for compatibility with existing callers and tests.
+#
+# Ownership: each frame records the playback intent its temporary clip was
+# started under (``intent``). The top frame owns playback only while that
+# generation is current; any newer play, Next, resume, Stop, Close or Clear
+# claims a newer one, which makes every frame obsolete — the user's later
+# command wins and nothing is restored over it. Restore re-claims ownership
+# atomically from the frame's own generation, so a command racing the restore
+# supersedes it at play_item's checks instead of being overwritten.
+#
+# A restore puts back only the interrupted media, position and pause state;
+# the queue is never part of a frame, so queue edits made meanwhile survive.
+# A frame with nothing to restore (started from idle, or ``resume=false``)
+# stops its own clip on timeout or cancel; a natural end leaves the normal
+# end-of-media policy in charge. A nested frame suspends the outer frame's
+# watchdog rather than ending it: the outer deadline keeps counting, and if it
+# lapsed meanwhile, completing the inner frame unwinds both and restores the
+# outer frame's predecessor directly.
 
 _TEMP_PLAYBACK_LOCK = threading.Lock()
 _TEMP_PLAYBACK_STACK: list[dict] = []
+_TEMP_WATCHDOG_POLL_SEC = 0.25
 
 
 def discard_temporary_playback(reason: str) -> int:
@@ -1529,6 +1552,102 @@ def discard_interrupted_playback_state(reason: str) -> None:
     discard_temporary_playback(reason)
 
 
+def _prune_superseded_temporary_frames_locked(observed_intent: int | None) -> int:
+    """Drop every frame once a newer command has taken playback from the top one.
+
+    ``observed_intent`` is read *before* taking the stack lock: the intent lock
+    is acquired inside the stack lock elsewhere (peer handoff discards frames
+    from inside an intent-owned effect), so it is never taken under this one.
+    Generations only grow, so a frame generation older than a value observed
+    as current is definitely superseded; an equal or newer one is kept and
+    re-examined on the next tick.
+    """
+    if observed_intent is None or not _TEMP_PLAYBACK_STACK:
+        return 0
+    top = _TEMP_PLAYBACK_STACK[-1]
+    if top.get("completing") or top.get("restoring"):
+        return 0
+    top_intent = top.get("intent")
+    # A pending frame (intent None) has not claimed yet: pruning waits for it.
+    if not isinstance(top_intent, int) or top_intent >= observed_intent:
+        return 0
+    count = len(_TEMP_PLAYBACK_STACK)
+    _TEMP_PLAYBACK_STACK.clear()
+    return count
+
+
+def _observed_playback_intent() -> int | None:
+    try:
+        return int(player.current_playback_intent())
+    except Exception:
+        return None
+
+
+def _log_superseded_frames(count: int) -> None:
+    if count:
+        logger.info("temporary_playback_superseded count=%s", count)
+
+
+def active_temporary_frame_id() -> str | None:
+    """Return the top frame's id once frames obsoleted by newer commands are gone."""
+    observed = _observed_playback_intent()
+    with _TEMP_PLAYBACK_LOCK:
+        pruned = _prune_superseded_temporary_frames_locked(observed)
+        top = _TEMP_PLAYBACK_STACK[-1] if _TEMP_PLAYBACK_STACK else None
+        # A pending frame has not claimed playback yet; it is not cancellable.
+        frame_id = top.get("id") if top is not None and not top.get("pending") else None
+    _log_superseded_frames(pruned)
+    return frame_id
+
+
+class TemporaryPlaybackConflictError(RuntimeError):
+    """A newer command took playback while a temporary frame was captured."""
+
+
+def begin_temporary_playback(capture: Callable[[], dict | None], *, resume: bool) -> dict:
+    """Capture the interrupted state and claim playback for a temporary clip.
+
+    The capture reads mpv and can be slow, so the claim is a compare-and-claim
+    against the generation observed *before* capturing: a command that took
+    playback meanwhile makes the snapshot describe the wrong media, and
+    claiming over it would undo the user's newer choice, so the request fails.
+
+    Frames that generation already superseded are pruned before the push, so
+    an obsolete parent can never be restored later from under the new frame.
+    The frame is then pushed as ``pending`` before claiming: claiming moves the
+    generation past a live parent's, and a parent watchdog seeing that before
+    the push would read it as a newer command and discard the parent.
+    """
+    observed = player.current_playback_intent()
+    snapshot = capture()
+    frame = {
+        "id": str(uuid.uuid4()),
+        "resume": bool(resume),
+        "snapshot": snapshot,
+        "started_at": time.time(),
+        "intent": None,
+        "pending": True,
+    }
+    with _TEMP_PLAYBACK_LOCK:
+        pruned = _prune_superseded_temporary_frames_locked(observed)
+        _TEMP_PLAYBACK_STACK.append(frame)
+    _log_superseded_frames(pruned)
+    # retire_playback_intent_if_current moves the generation by exactly one,
+    # so on success this frame owns observed + 1.
+    claimed = bool(player.retire_playback_intent_if_current(observed))
+    with _TEMP_PLAYBACK_LOCK:
+        if claimed and frame in _TEMP_PLAYBACK_STACK:
+            frame["intent"] = observed + 1
+            frame.pop("pending", None)
+            return frame
+        if frame in _TEMP_PLAYBACK_STACK:
+            _TEMP_PLAYBACK_STACK.remove(frame)
+    # Not claimed: a newer command owns playback. Claimed but gone: Stop/Close
+    # discarded the stack between push and claim and retired generations.
+    logger.info("temporary_playback_begin_rejected claimed=%s", claimed)
+    raise TemporaryPlaybackConflictError("playback changed while starting temporary playback")
+
+
 def capture_current_playback_state() -> dict | None:
     if not player.is_playing() or not isinstance(state.NOW_PLAYING, dict):
         return None
@@ -1542,25 +1661,23 @@ def capture_current_playback_state() -> dict | None:
     except Exception:
         pos_f = None
 
-    with state.QUEUE_LOCK:
-        queue_snapshot = list(state.QUEUE)
-
     return {
         "now_playing": dict(state.NOW_PLAYING),
         "position": pos_f,
         "paused": paused,
-        "queue": queue_snapshot,
     }
 
 
-def restore_playback_state(snapshot: dict) -> None:
+def restore_playback_state(snapshot: dict, *, playback_intent: int | None = None) -> bool:
+    """Restore the interrupted media, position and pause state.
+
+    The queue is left as it is now. ``playback_intent`` is the generation the
+    caller already owns for this restore; when omitted a fresh one is claimed.
+    Returns False when a newer command superseded the restore.
+    """
     now = snapshot.get("now_playing") if isinstance(snapshot, dict) else None
     if not isinstance(now, dict):
-        return
-
-    with state.QUEUE_LOCK:
-        state.QUEUE[:] = list(snapshot.get("queue") or [])
-    state.persist_queue()
+        return False
 
     is_rtsp = str(now.get("provider") or "").strip().lower() == "rtsp"
     start_pos = None if is_rtsp else snapshot.get("position")
@@ -1580,57 +1697,280 @@ def restore_playback_state(snapshot: dict) -> None:
         restore_target["title"] = str(
             restore_target.get("title") or restore_target.get("url") or "IPTV channel"
         )
-    resumed = play_now(
-        restore_target,
-        use_resolver=not is_iptv,
-        cec=False,
-        clear_queue=False,
-        mode="temporary_resume",
-        start_pos=(float(start_pos) if start_pos is not None else None),
+    intent = player.claim_playback_intent() if playback_intent is None else playback_intent
+    try:
+        resumed = play_now(
+            restore_target,
+            use_resolver=not is_iptv,
+            cec=False,
+            clear_queue=False,
+            mode="temporary_resume",
+            start_pos=(float(start_pos) if start_pos is not None else None),
+            raise_on_superseded=True,
+            playback_intent=intent,
+        )
+    except player.PlaybackSupersededError:
+        logger.info("temporary_restore_superseded stage=load")
+        return False
+
+    want_paused = bool(snapshot.get("paused"))
+
+    def _publish_restored() -> None:
+        paused = False
+        if want_paused:
+            try:
+                player.mpv_set("pause", True)
+                paused = True
+            except Exception:
+                pass
+        state.update_session(
+            session_state="paused" if paused else "playing",
+            pause_reason="temporary" if paused else None,
+            now_playing=resumed,
+            persist=False,
+        )
+
+    # The load can be superseded after play_item returned: publish only while
+    # this restore still owns playback.
+    if not player.apply_playback_intent(intent, _publish_restored):
+        logger.info("temporary_restore_superseded stage=publish")
+        return False
+    state.persist_session()
+    return True
+
+
+def _stop_owned_temporary_clip(intent: int) -> bool:
+    """Stop a temporary clip that has nothing to restore, if it still owns playback."""
+    stopped_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    keep_qt_shell = bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)()) and bool(
+        getattr(player, "_idle_qt_shell_enabled", lambda: False)()
     )
-    paused = False
-    if snapshot.get("paused"):
-        try:
-            player.mpv_set("pause", True)
-            paused = True
-        except Exception:
-            pass
-    state.update_session(
-        session_state="paused" if paused else "playing",
-        pause_reason="temporary" if paused else None,
-        now_playing=resumed,
+
+    def finish() -> None:
+        # Back to idle like Stop: the autoplay worker must not start queued
+        # items the user had not started before the interruption.
+        suppress_auto_next(3600 * 24)
+        # Process adapters only: this callback runs under the intent lock, so
+        # nothing here may claim or retire a generation.
+        stopped_in_place = keep_qt_shell and bool(player.stop_playback_keep_qt_shell())
+        if not stopped_in_place:
+            player.stop_mpv()
+        state.update_session(
+            now_playing=None,
+            session_position=None,
+            session_state="idle",
+            pause_reason=None,
+            persist=False,
+        )
+
+    with player.MPV_LOCK:
+        completed = player.finish_playback_intent(intent, finish)
+    if not completed:
+        logger.info("temporary_stop_skipped reason=playback_changed")
+        return False
+    state.persist_session()
+    try:
+        player.close_postlive_relay_for_item(stopped_now, reason="temporary playback ended")
+    except Exception:
+        pass
+    return True
+
+
+def _temporary_frame_expired(frame: dict, now_ts: float) -> bool:
+    deadline = frame.get("deadline")
+    return isinstance(deadline, (int, float)) and now_ts >= float(deadline)
+
+
+def _frame_has_restore_target(frame: dict) -> bool:
+    snapshot = frame.get("snapshot")
+    return bool(
+        frame.get("resume")
+        and isinstance(snapshot, dict)
+        and isinstance(snapshot.get("now_playing"), dict)
     )
 
 
 def complete_temporary_playback(frame_id: str, reason: str) -> bool:
     with _TEMP_PLAYBACK_LOCK:
-        if not _TEMP_PLAYBACK_STACK or _TEMP_PLAYBACK_STACK[-1].get("id") != frame_id:
+        if not _TEMP_PLAYBACK_STACK:
             return False
-        frame = _TEMP_PLAYBACK_STACK.pop()
+        frame = _TEMP_PLAYBACK_STACK[-1]
+        if frame.get("id") != frame_id or frame.get("completing"):
+            return False
+        # One completer per frame: cancel, the watchdog and natural end race.
+        frame["completing"] = True
+        frame_intent = frame.get("intent")
 
-    if frame.get("resume") and isinstance(frame.get("snapshot"), dict):
-        try:
-            restore_playback_state(frame["snapshot"])
-        except Exception as e:
-            logger.warning("temporary_restore_failed frame_id=%s error=%s", frame_id, e)
+    if "intent" in frame and not isinstance(frame_intent, int):
+        return False  # pending: never claimed playback, so nothing to complete
+    if isinstance(frame_intent, int):
+        # Compare-and-claim: retiring the clip's own generation succeeds only
+        # while no newer command owns playback, and the generation it moves to
+        # is the one this restore owns. A command that lands afterwards claims
+        # a newer one and supersedes the restore.
+        owned = bool(player.retire_playback_intent_if_current(frame_intent))
+        restore_intent = frame_intent + 1
+    else:  # frames created before ownership tracking
+        owned = True
+        restore_intent = player.claim_playback_intent()
+
+    if not owned:
+        with _TEMP_PLAYBACK_LOCK:
+            if frame in _TEMP_PLAYBACK_STACK:
+                # This frame and every frame it interrupted are obsolete; a
+                # newer temporary frame pushed above it keeps its own state.
+                del _TEMP_PLAYBACK_STACK[: _TEMP_PLAYBACK_STACK.index(frame) + 1]
+        logger.info("temporary_playback_superseded frame_id=%s reason=%s", frame_id, reason)
+        return False
+
+    new_top: dict | None = None
+    with _TEMP_PLAYBACK_LOCK:
+        if frame not in _TEMP_PLAYBACK_STACK:
+            # Stop/Close discarded the stack and retired the generation first.
             return False
-    return True
+        index = _TEMP_PLAYBACK_STACK.index(frame)
+        del _TEMP_PLAYBACK_STACK[index]
+        target = frame
+        if index == len(_TEMP_PLAYBACK_STACK):
+            now_ts = time.time()
+            while (
+                _TEMP_PLAYBACK_STACK
+                and not _TEMP_PLAYBACK_STACK[-1].get("completing")
+                and _temporary_frame_expired(_TEMP_PLAYBACK_STACK[-1], now_ts)
+            ):
+                target = _TEMP_PLAYBACK_STACK.pop()
+            if _TEMP_PLAYBACK_STACK:
+                # Ownership returns to the interrupted temporary clip, under
+                # the generation that restores it.
+                new_top = _TEMP_PLAYBACK_STACK[-1]
+                new_top["intent"] = restore_intent
+                new_top["restoring"] = True
+
+    try:
+        if _frame_has_restore_target(target):
+            return bool(restore_playback_state(target["snapshot"], playback_intent=restore_intent))
+        if reason == "ended":
+            # The clip already finished; end-of-media policy owns the surface.
+            return True
+        return _stop_owned_temporary_clip(restore_intent)
+    except Exception as e:
+        logger.warning("temporary_restore_failed frame_id=%s error=%s", frame_id, e)
+        return False
+    finally:
+        if new_top is not None:
+            with _TEMP_PLAYBACK_LOCK:
+                new_top.pop("restoring", None)
+
+
+def complete_temporary_playback_on_natural_end() -> bool:
+    """Restore the interrupted media when the owning temporary clip ends.
+
+    Called before the end-of-media policy so a natural end of a temporary clip
+    returns to what it interrupted instead of advancing the queue under it.
+    """
+    observed = _observed_playback_intent()
+    with _TEMP_PLAYBACK_LOCK:
+        pruned = _prune_superseded_temporary_frames_locked(observed)
+        top = _TEMP_PLAYBACK_STACK[-1] if _TEMP_PLAYBACK_STACK else None
+        frame_id = None
+        if (
+            top is not None
+            and not top.get("completing")
+            and not top.get("restoring")
+            and top.get("intent") == observed
+            and _frame_has_restore_target(top)
+        ):
+            frame_id = top.get("id")
+    _log_superseded_frames(pruned)
+    if not frame_id:
+        return False
+    return complete_temporary_playback(str(frame_id), reason="ended")
 
 
 def temporary_watchdog(frame_id: str, timeout_sec: float | None) -> None:
     started = time.time()
+    with _TEMP_PLAYBACK_LOCK:
+        frame = next((f for f in _TEMP_PLAYBACK_STACK if f.get("id") == frame_id), None)
+        if frame is None:
+            return
+        if timeout_sec is not None:
+            frame["deadline"] = started + float(timeout_sec)
     while True:
-        time.sleep(0.25)
+        time.sleep(_TEMP_WATCHDOG_POLL_SEC)
+        observed = _observed_playback_intent()
         with _TEMP_PLAYBACK_LOCK:
-            is_top = bool(_TEMP_PLAYBACK_STACK) and _TEMP_PLAYBACK_STACK[-1].get("id") == frame_id
-        if not is_top:
+            pruned = _prune_superseded_temporary_frames_locked(observed)
+            if frame not in _TEMP_PLAYBACK_STACK:
+                done = True
+            else:
+                done = False
+                # A nested frame suspends this one; its deadline keeps
+                # counting and is applied when the nested frame completes.
+                owns = (
+                    _TEMP_PLAYBACK_STACK[-1] is frame
+                    and not frame.get("completing")
+                    and not frame.get("restoring")
+                )
+                expired = _temporary_frame_expired(frame, time.time())
+        _log_superseded_frames(pruned)
+        if done:
             return
-        if timeout_sec is not None and (time.time() - started) >= float(timeout_sec):
+        if not owns:
+            continue
+        if expired:
             complete_temporary_playback(frame_id, reason="timeout")
-            return
+            continue
         if not player.is_playing():
             complete_temporary_playback(frame_id, reason="ended")
-            return
+
+
+def _playback_intent_still_current(intent: int) -> bool:
+    current = getattr(player, "playback_intent_current", None)
+    if current is None:
+        return True
+    return bool(current(intent))
+
+
+def _observe_live_session(
+    live_sess: str, live_now: object, playing: bool, paused: bool
+) -> tuple[str, object, bool, bool]:
+    """Describe the live session without trusting a superseded player sample."""
+    normalized = str(live_sess or "idle").strip().lower()
+    if normalized in ("closed", "idle"):
+        return live_sess, live_now, False, False
+    if normalized == "paused" and isinstance(live_now, dict):
+        return live_sess, live_now, True, True
+    if normalized == "playing" and isinstance(live_now, dict):
+        return live_sess, live_now, True, False
+    return live_sess, live_now, playing, paused
+
+
+def _apply_status_patch_if_unchanged(
+    sample_intent: int, live_sess: str, live_now: object, session_patch: dict[str, object]
+) -> bool:
+    """Write a status-derived patch only over the session it was derived from.
+
+    Close/Stop/Clear retire the generation before writing the session, so
+    checking the generation under the intent lock orders this write strictly
+    before theirs or skips it. The session comparison covers pause/resume,
+    which change the session without claiming a generation.
+    """
+    applied = False
+
+    def _write() -> None:
+        nonlocal applied
+        with state.SESSION_LOCK:
+            if state.SESSION_STATE != live_sess or state.NOW_PLAYING is not live_now:
+                return
+            state.update_session(**session_patch, persist=False)
+            applied = True
+
+    run_if_current = getattr(player, "run_if_playback_intent_current", None)
+    if run_if_current is None:
+        _write()
+    else:
+        run_if_current(sample_intent, _write)
+    return applied
 
 
 def reconcile_status_session(
@@ -1641,8 +1981,18 @@ def reconcile_status_session(
     explicit_stop_hold: bool = False,
     natural_idle_hold: bool = False,
     has_queue: bool = False,
+    sample_intent: int | None = None,
 ) -> tuple[str, object, bool, bool]:
-    """Reconcile stale session state on status read when no playback transition is active."""
+    """Reconcile stale session state on status read when no playback transition is active.
+
+    ``sample_intent`` is the playback generation the caller captured *before*
+    sampling ``sess``/``playing``/``paused``. When given, the sample is only
+    trusted while that generation and the sampled session state are still
+    live: a Close, Stop, Clear, resume or new play that landed while the
+    caller was waiting on the player owns the session, so a pre-transition
+    "playing" sample must not be written over it. The write itself is a
+    compare-and-set against the same generation and the session it read.
+    """
     mpv_lock = getattr(player, "MPV_LOCK", None)
     acquired = mpv_lock.acquire(blocking=False) if mpv_lock is not None else True
     if not acquired:
@@ -1668,6 +2018,12 @@ def reconcile_status_session(
         queue_handoff_transition = (
             (live_sess in ("playing", "paused")) or isinstance(live_now, dict)
         ) and bool(getattr(player, "auto_next_transitioning", lambda: False)())
+        if sample_intent is not None and (
+            live_sess != sess or not _playback_intent_still_current(sample_intent)
+        ):
+            # The sample predates a newer transition. Report the live session
+            # observationally and write nothing.
+            return _observe_live_session(live_sess, live_now, playing, paused)
         if intent_loading or manual_transition or queue_handoff_transition:
             if not playing and live_sess == "paused" and isinstance(live_now, dict):
                 playing = True
@@ -1757,8 +2113,20 @@ def reconcile_status_session(
 
         if session_patch:
             try:
-                state.update_session(**session_patch, persist=False)
-                should_persist = True
+                if sample_intent is None:
+                    state.update_session(**session_patch, persist=False)
+                    should_persist = True
+                else:
+                    should_persist = _apply_status_patch_if_unchanged(
+                        sample_intent, live_sess, live_now, session_patch
+                    )
+                    if not should_persist:
+                        return _observe_live_session(
+                            getattr(state, "SESSION_STATE", live_sess),
+                            state.NOW_PLAYING,
+                            playing,
+                            paused,
+                        )
             except Exception:
                 pass
     finally:
