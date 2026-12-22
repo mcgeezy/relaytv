@@ -2056,7 +2056,8 @@ def _qt_shell_runtime_control_file() -> str:
 
 
 # Qt publishes by atomic replacement. Retain only the last decoded file,
-# never its age or a missing/invalid result. Each reader gets its own copy.
+# never its age. Treat cached data as read-only and copy mutable outputs.
+_QT_RUNTIME_CACHE_LOCK = threading.Lock()
 _QT_RUNTIME_FILE_CACHE: tuple[tuple, dict[str, Any]] | None = None
 
 
@@ -2067,17 +2068,29 @@ def _qt_runtime_file_key(path: str, info: os.stat_result) -> tuple:
 def _read_qt_runtime_file(path: str) -> dict[str, Any] | None:
     global _QT_RUNTIME_FILE_CACHE
     cached = _QT_RUNTIME_FILE_CACHE
-    if cached is not None and cached[0] == _qt_runtime_file_key(path, os.stat(path)):
-        return deepcopy(cached[1])
+    try:
+        if (
+            cached
+            and cached[0][0] == path
+            and cached[0] == _qt_runtime_file_key(path, os.stat(path))
+        ):
+            return cached[1]
+        with open(path, "r", encoding="utf-8") as fh:
+            key = _qt_runtime_file_key(path, os.fstat(fh.fileno()))
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("invalid Qt runtime payload")
+    except Exception:
+        with _QT_RUNTIME_CACHE_LOCK:
+            if cached and cached[0][0] == path and _QT_RUNTIME_FILE_CACHE is cached:
+                _QT_RUNTIME_FILE_CACHE = None
+        raise
 
-    with open(path, "r", encoding="utf-8") as fh:
-        # The writer can replace the file between stat and open. Only associate
-        # these bytes with the descriptor we read, never the new path target.
-        key = _qt_runtime_file_key(path, os.fstat(fh.fileno()))
-        data = json.load(fh)
-    if not isinstance(data, dict):
-        return None
-    _QT_RUNTIME_FILE_CACHE = (key, deepcopy(data))
+    # Decode outside the lock. A reader that finished late must not replace
+    # a newer entry with bytes belonging to an unlinked file.
+    with _QT_RUNTIME_CACHE_LOCK:
+        if key == _qt_runtime_file_key(path, os.stat(path)):
+            _QT_RUNTIME_FILE_CACHE = (key, data)
     return data
 
 
@@ -2104,15 +2117,18 @@ def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
     return data, age, "ok"
 
 
+def _qt_snapshot_fresh(data: dict | None, age: float | None, max_age_sec: float) -> bool:
+    return (
+        data is not None
+        and age is not None
+        and age <= max(0.2, max_age_sec)
+        and (data.get("alive") is not False or age <= 0.5)
+    )
+
+
 def _qt_shell_runtime_snapshot(*, max_age_sec: float = 3.0) -> dict[str, Any] | None:
-    data, age, state = _qt_shell_runtime_read()
-    if state != "ok" or data is None:
-        return None
-    if age is None or age > max(0.2, float(max_age_sec)):
-        return None
-    if (data.get("alive") is False) and age > 0.5:
-        return None
-    return data
+    data, age, _ = _qt_shell_runtime_read()
+    return deepcopy(data) if _qt_snapshot_fresh(data, age, max_age_sec) else None
 
 
 _QT_SHELL_FD_DIAG_LOCK = threading.Lock()
@@ -2211,7 +2227,7 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "contract_version": _QT_RUNTIME_TELEMETRY_CONTRACT_VERSION,
         "path": _qt_shell_runtime_status_file(),
         "source": "qt_runtime" if available else "none",
-        "selected": bool(_qt_shell_runtime_preferred()) if state != "disabled" else False,
+        "selected": _qt_snapshot_fresh(data, age, 3.0),
         "available": available,
         "freshness": freshness,
         "age_sec": age,
@@ -2258,8 +2274,8 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "mpv_runtime_aid": (data or {}).get("mpv_runtime_aid"),
         "mpv_runtime_playlist_pos": (data or {}).get("mpv_runtime_playlist_pos"),
         "mpv_runtime_playlist_count": (data or {}).get("mpv_runtime_playlist_count"),
-        "mpv_runtime_track_list": (data or {}).get("mpv_runtime_track_list"),
-        "mpv_runtime_demuxer_cache_state": (data or {}).get("mpv_runtime_demuxer_cache_state"),
+        "mpv_runtime_track_list": _qt_mpv_property(data, "track-list"),
+        "mpv_runtime_demuxer_cache_state": _qt_mpv_property(data, "demuxer-cache-state"),
         "mpv_runtime_sample_detail": str((data or {}).get("mpv_runtime_sample_detail") or ""),
         **fd_diag,
     }
@@ -2287,7 +2303,8 @@ _QT_MPV_FIELDS = {
 
 def _qt_mpv_property(snap: dict[str, Any] | None, prop: str):
     field = _QT_MPV_FIELDS.get(str(prop or "").strip().lower())
-    return snap.get(field) if field and snap is not None else None
+    value = snap.get(field) if field and snap is not None else None
+    return deepcopy(value) if isinstance(value, (dict, list)) else value
 
 
 def _qt_shell_runtime_mpv_property(prop: str):
@@ -2348,35 +2365,37 @@ def _qt_shell_runtime_output_state(*, max_age_sec: float = 1.0) -> dict[str, Any
     }
 
 
-def _host_runtime_mpv_property(prop: str):
-    return _qt_shell_runtime_mpv_property(prop)
-
-
-def _host_runtime_mpv_properties(props: list[str]) -> dict[str, Any]:
-    snap = _qt_shell_runtime_snapshot()
-    out: dict[str, Any] = {}
-    for prop in list(props or []):
-        key = str(prop or "").strip()
-        if not key:
-            continue
-        out[key] = _qt_mpv_property(snap, key)
-    return out
-
-
 def _qt_shell_runtime_preferred() -> bool:
-    return _qt_shell_runtime_snapshot() is not None
+    data, age, _ = _qt_shell_runtime_read()
+    return _qt_snapshot_fresh(data, age, 3.0)
 
 
-def _qt_shell_runtime_requires_live_mpv_ipc(props: list[str] | None = None) -> bool:
-    snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
-    if not isinstance(snap, dict):
+def _qt_requires_live_ipc(snap: dict | None, props: list[str] | None) -> bool:
+    if not snap:
         return False
-    sample_detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
-    if not sample_detail.startswith("subprocess_runtime"):
+    detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+    if not detail.startswith("subprocess_runtime"):
         return False
     if not props:
         return snap.get("mpv_runtime_initialized") is True
-    return any(value is None for value in _host_runtime_mpv_properties(props).values())
+    return any(snap.get(_QT_MPV_FIELDS.get(p.strip().lower(), "")) is None for p in props if p.strip())
+
+
+def _qt_shell_runtime_requires_live_mpv_ipc(props: list[str] | None = None) -> bool:
+    return _qt_requires_live_ipc(_qt_shell_runtime_snapshot(max_age_sec=10.0), props)
+
+
+def _qt_mpv_sample(props: list[str]) -> tuple[dict | None, bool]:
+    """Base routing, freshness and returned properties on one Qt publication."""
+    data, age, _ = _qt_shell_runtime_read()
+    if _qt_snapshot_fresh(data, age, 3.0):
+        return data, _qt_requires_live_ipc(data, props)
+    # For a stale subprocess sample, keep probing instead of trusting a
+    # property cache until the longer subprocess detection window expires.
+    if _qt_snapshot_fresh(data, age, 10.0):
+        detail = str(data.get("mpv_runtime_sample_detail") or "").strip().lower()
+        return None, detail.startswith("subprocess_runtime")
+    return None, False
 
 
 def _qt_shell_runtime_accepts_mpv_commands() -> bool:
@@ -4582,15 +4601,16 @@ def _project_plex_conversion_properties(values: dict[str, Any]) -> dict[str, Any
 
 def mpv_get(prop: str):
     key = str(prop or "").strip()
+    snap, live_ipc = _qt_mpv_sample([key])
     return mpv_ipc.get_property(
         prop,
-        prefer_host=_qt_shell_runtime_preferred(),
-        live_ipc_required=_qt_shell_runtime_requires_live_mpv_ipc([key]),
+        prefer_host=snap is not None,
+        live_ipc_required=live_ipc,
         cache_ttl_sec=_mpv_poll_cache_ttl_sec,
         cache_stale_sec=_mpv_poll_cache_stale_sec,
         cache_get=lambda name, max_age: _mpv_cache_get(name, max_age_sec=max_age),
         cache_update=lambda values: _mpv_cache_update(values),
-        host_property=lambda name: _host_runtime_mpv_property(name),
+        host_property=lambda name: _qt_mpv_property(snap, name),
         runtime_supports_property=lambda name: _qt_shell_runtime_supports_mpv_property(name),
         command_fn=lambda cmd: mpv_command(cmd),
         project_property=lambda name, val: _project_plex_conversion_property(name, val),
@@ -4611,14 +4631,15 @@ def mpv_get_many(props: list[str], *, fresh: bool = False) -> dict[str, Any]:
         with _MPV_PROP_CACHE_LOCK:
             return _MPV_PROP_CACHE.get("path")
 
+    snap, live_ipc = _qt_mpv_sample(normalized)
     return mpv_ipc.get_properties_many(
         normalized,
         fresh=fresh,
-        prefer_host=_qt_shell_runtime_preferred(),
-        live_ipc_required=_qt_shell_runtime_requires_live_mpv_ipc(normalized),
+        prefer_host=snap is not None,
+        live_ipc_required=live_ipc,
         ipc_path=IPC_PATH,
-        runtime_snapshot=lambda: _qt_shell_runtime_snapshot(),
-        host_properties=lambda names: _host_runtime_mpv_properties(names),
+        runtime_snapshot=lambda: snap,
+        host_properties=lambda names: {name: _qt_mpv_property(snap, name) for name in names},
         runtime_supports_property=lambda name: _qt_shell_runtime_supports_mpv_property(name),
         cache_ttl_sec=_mpv_poll_cache_ttl_sec,
         cache_stale_sec=_mpv_poll_cache_stale_sec,

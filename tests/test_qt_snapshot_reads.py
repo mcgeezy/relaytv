@@ -76,17 +76,19 @@ def test_runtime_age_is_recomputed_and_failed_reads_are_not_cached(runtime_file,
 
 def test_properties_share_one_generation_during_replacement(runtime_file, monkeypatch):
     entered, release = Event(), Event()
+    decoded = []
     load = json.load
 
     def block_old_file(fh):
         old = load(fh)
+        decoded.append(old["mpv_runtime_volume"])
         if old.get("mpv_runtime_volume") == 11:
             entered.set()
             assert release.wait(5)
         return old
 
     monkeypatch.setattr(json, "load", block_old_file)
-    read = player._host_runtime_mpv_properties
+    read = player.mpv_get_many
     keys = ["volume", "pause"]
     with ThreadPoolExecutor(max_workers=1) as pool:
         old_read = pool.submit(read, keys)
@@ -106,3 +108,31 @@ def test_properties_share_one_generation_during_replacement(runtime_file, monkey
             release.set()
         assert old_read.result(timeout=5) == {"volume": 11, "pause": False}
     assert read(keys) == {"volume": 22, "pause": True}
+    assert decoded == [11, 22]
+
+
+def test_scalar_reads_do_not_copy_tracks_and_mutable_outputs_are_isolated(
+    runtime_file, monkeypatch
+):
+    copies = []
+    copy = player.deepcopy
+
+    def observe(value):
+        copies.append(value)
+        return copy(value)
+
+    monkeypatch.setattr(player, "deepcopy", observe)
+    assert player.mpv_get_many(["pause", "volume"]) == {"pause": False, "volume": 11}
+    assert player.mpv_get("volume") == 11
+    assert copies == []
+    player.mpv_get("track-list")[0]["id"] = 8
+    player.qt_shell_runtime_telemetry()["mpv_runtime_track_list"].clear()
+    assert player.mpv_get_many(["track-list"])["track-list"] == [{"id": 1}]
+
+
+def test_stale_subprocess_still_requires_live_ipc(monkeypatch):
+    raw = {"mpv_runtime_sample_detail": "subprocess_runtime_ipc", "mpv_runtime_paused": True}
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (raw, 4.0, "ok"))
+    assert player._qt_mpv_sample(["pause"]) == (None, True)
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (raw, 11.0, "ok"))
+    assert player._qt_mpv_sample(["pause"]) == (None, False)

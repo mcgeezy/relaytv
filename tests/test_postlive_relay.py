@@ -1093,19 +1093,10 @@ def test_buffering_postlive_stream_does_not_inherit_stale_position_or_duration(
     # 2. Transition starts: qt_shell has loaded the relay URL, but byte 1 has
     # not arrived so time-pos and duration are None on the host runtime.
     player.note_playback_started(None)
-    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
-    monkeypatch.setattr(player, "_qt_shell_runtime_requires_live_mpv_ipc", lambda _props=None: False)
     monkeypatch.setattr(
         player,
-        "_host_runtime_mpv_properties",
-        lambda props: {
-            p: (
-                False
-                if p == "pause"
-                else (relay_url if p == "path" else None)
-            )
-            for p in props
-        },
+        "_qt_shell_runtime_read",
+        lambda: ({"mpv_runtime_paused": False, "mpv_runtime_path": relay_url}, 0.01, "ok"),
     )
     monkeypatch.setattr(
         player,
@@ -1205,8 +1196,6 @@ def test_mpv_get_many_does_not_self_renew_stale_cache_or_bridge_across_items(
     active_host_path = ["https://example.com/v1.mp4"]
     monkeypatch.setattr(player.time, "time", lambda: fake_now[0])
     monkeypatch.setenv("RELAYTV_MPV_POLL_CACHE_STALE_SEC", "1.0")
-    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
-    monkeypatch.setattr(player, "_qt_shell_runtime_requires_live_mpv_ipc", lambda _props=None: False)
 
     player._mpv_cache_update(
         {
@@ -1220,11 +1209,8 @@ def test_mpv_get_many_does_not_self_renew_stale_cache_or_bridge_across_items(
     )
     monkeypatch.setattr(
         player,
-        "_host_runtime_mpv_properties",
-        lambda props: {
-            p: (False if p == "pause" else (active_host_path[0] if p == "path" else None))
-            for p in props
-        },
+        "_qt_shell_runtime_read",
+        lambda: ({"mpv_runtime_paused": False, "mpv_runtime_path": active_host_path[0]}, 0.01, "ok"),
     )
     monkeypatch.setattr(
         player,

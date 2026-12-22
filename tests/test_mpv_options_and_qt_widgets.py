@@ -446,10 +446,7 @@ def test_mpv_get_many_fresh_queries_live_ipc_on_initialized_libmpv_engine(
             "mpv_runtime_time_pos": 10.0,
             "mpv_runtime_paused": False,
         }
-        monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: True)
-        monkeypatch.setattr(
-            player, "_qt_shell_runtime_snapshot", lambda max_age_sec=3.0: dict(stale_snap)
-        )
+        monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (dict(stale_snap), 0.01, "ok"))
 
         # fresh=False uses host snapshot without touching IPC socket.
         cached = player.mpv_get_many(["time-pos", "pause"], fresh=False)
