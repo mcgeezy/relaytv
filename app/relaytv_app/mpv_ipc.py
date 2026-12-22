@@ -396,12 +396,13 @@ _READONLY_IPC_COMMANDS: frozenset[str] = frozenset(
 # Per-endpoint IPC backpressure and circuit-breaker bounds.
 _IPC_MAX_ENDPOINTS = 64
 _IPC_MAX_READ_IN_FLIGHT = 1
-_IPC_MAX_TOTAL_IN_FLIGHT = 2
+_IPC_MAX_CMD_IN_FLIGHT = 1
 _IPC_SLOT_WAIT_SEC = 0.05
 _IPC_BREAKER_BASE_COOLDOWN_SEC = 0.25
 _IPC_BREAKER_MAX_COOLDOWN_SEC = 1.0
 _IPC_HALF_OPEN_MAX_TIMEOUT_SEC = 0.5
-_IPC_COALESCE_WAIT_SEC = 0.15
+
+_TLS = threading.local()
 
 
 def _next_ipc_request_id() -> int:
@@ -460,30 +461,67 @@ def _stat_ipc_signature(ipc_path: str) -> tuple[int, int, int] | None:
     return (int(st.st_dev), int(st.st_ino), int(st.st_ctime_ns))
 
 
+def _clone_ipc_exception(exc: BaseException) -> Callable[[], BaseException]:
+    if isinstance(exc, HTTPException):
+        code, detail, headers = exc.status_code, exc.detail, exc.headers
+        return lambda: HTTPException(status_code=code, detail=detail, headers=headers)
+    exc_type = type(exc)
+    msg = str(exc)
+
+    def _factory() -> BaseException:
+        try:
+            return exc_type(msg)
+        except Exception:
+            return RuntimeError(msg)
+
+    return _factory
+
+
 class _CoalescedRead:
     def __init__(self, epoch: int, props: tuple[str, ...]) -> None:
         self.epoch = epoch
         self.prop_index = {p: idx for idx, p in enumerate(props)}
         self.done = threading.Event()
         self.resps: list[dict] | None = None
-        self.error: BaseException | None = None
+        self.error_factory: Callable[[], BaseException] | None = None
 
 
-class _EndpointGeneration:
-    """Per-(endpoint, socket-generation) concurrency cap, breaker, and read fence."""
+class _LaneGate:
+    """Independent concurrency cap and short stall breaker for one lane (read or cmd)."""
 
-    def __init__(self, sig: tuple[int, int, int] | None) -> None:
-        self.sig = sig
-        self.cond = threading.Condition(threading.Lock())
-        self.total_in_flight = 0
-        self.read_in_flight = 0
+    def __init__(self) -> None:
+        self.in_flight = 0
         self.stall_clock_mono = 0.0
         self.open_until_mono = 0.0
         self.consecutive_stalls = 0
         self.half_open_probe_active = False
+
+    def reset_breaker(self) -> None:
+        self.open_until_mono = 0.0
+        self.consecutive_stalls = 0
+
+
+class _EndpointGeneration:
+    """Per-(endpoint, socket-generation) independent read/cmd lanes and read fence."""
+
+    def __init__(self, sig: tuple[int, int, int] | None) -> None:
+        self.sig = sig
+        self.cond = threading.Condition(threading.Lock())
+        self.read_lane = _LaneGate()
+        self.cmd_lane = _LaneGate()
         self.fresh_epoch = 0
         self.active_read: _CoalescedRead | None = None
         self.retired = False
+
+    def lane(self, is_readonly: bool) -> _LaneGate:
+        return self.read_lane if is_readonly else self.cmd_lane
+
+    def is_idle(self) -> bool:
+        return (
+            self.read_lane.in_flight <= 0
+            and self.cmd_lane.in_flight <= 0
+            and self.active_read is None
+        )
 
     def release_slot(
         self,
@@ -496,36 +534,54 @@ class _EndpointGeneration:
         missing: bool = False,
         peer_refused: bool = False,
     ) -> None:
+        if not is_readonly:
+            _bump_global_fence_epoch()
         with self.cond:
-            self.total_in_flight = max(0, self.total_in_flight - 1)
-            if is_readonly:
-                self.read_in_flight = max(0, self.read_in_flight - 1)
+            lane = self.lane(is_readonly)
+            lane.in_flight = max(0, lane.in_flight - 1)
             if is_probe:
-                self.half_open_probe_active = False
+                lane.half_open_probe_active = False
+            if not is_readonly:
+                self.fresh_epoch += 1
             now = time.monotonic()
             if missing:
                 self.retired = True
-                self.open_until_mono = 0.0
-                self.consecutive_stalls = 0
+                self.read_lane.reset_breaker()
+                self.cmd_lane.reset_breaker()
             elif ok:
-                self.stall_clock_mono = now
-                self.consecutive_stalls = 0
-                self.open_until_mono = 0.0
+                lane.stall_clock_mono = now
+                lane.reset_breaker()
             elif stalled and not self.retired:
-                if self.consecutive_stalls <= stall_epoch:
-                    self.consecutive_stalls = stall_epoch + 1
+                if lane.consecutive_stalls <= stall_epoch:
+                    lane.consecutive_stalls = stall_epoch + 1
                 base_cd = max(0.01, float(_IPC_BREAKER_BASE_COOLDOWN_SEC))
                 max_cd = max(base_cd, float(_IPC_BREAKER_MAX_COOLDOWN_SEC))
-                cooldown = min(max_cd, base_cd * (2 ** max(0, self.consecutive_stalls - 1)))
-                self.open_until_mono = max(self.open_until_mono, now + cooldown)
+                cooldown = min(max_cd, base_cd * (2 ** max(0, lane.consecutive_stalls - 1)))
+                lane.open_until_mono = max(lane.open_until_mono, now + cooldown)
             elif peer_refused and not self.retired:
-                self.consecutive_stalls = 0
-                self.open_until_mono = 0.0
+                lane.reset_breaker()
             self.cond.notify_all()
 
 
 _IPC_ENDPOINT_GATES_LOCK = threading.Lock()
 _IPC_ENDPOINT_GATES: OrderedDict[str, _EndpointGeneration] = OrderedDict()
+_LAST_ACTIVE_ENDPOINT_KEY = ""
+_ENDPOINT_SWITCH_SEQ = 0
+_GLOBAL_FENCE_EPOCH = 0
+
+
+def _bump_global_fence_epoch(*, bump_all_gens: bool = False) -> int:
+    global _GLOBAL_FENCE_EPOCH
+    gens: list[_EndpointGeneration] = []
+    with _IPC_ENDPOINT_GATES_LOCK:
+        _GLOBAL_FENCE_EPOCH += 1
+        val = _GLOBAL_FENCE_EPOCH
+        if bump_all_gens:
+            gens = list(_IPC_ENDPOINT_GATES.values())
+    for g in gens:
+        with g.cond:
+            g.fresh_epoch += 1
+    return val
 
 
 def _retire_generation(gen: _EndpointGeneration | None) -> None:
@@ -533,39 +589,45 @@ def _retire_generation(gen: _EndpointGeneration | None) -> None:
         return
     with gen.cond:
         gen.retired = True
-        gen.open_until_mono = 0.0
-        gen.consecutive_stalls = 0
+        gen.read_lane.reset_breaker()
+        gen.cmd_lane.reset_breaker()
         gen.cond.notify_all()
 
 
 def _retire_ipc_endpoint(ipc_path: str) -> None:
+    global _GLOBAL_FENCE_EPOCH
     key = _normalize_ipc_endpoint_key(ipc_path)
     if key:
         with _IPC_ENDPOINT_GATES_LOCK:
+            _GLOBAL_FENCE_EPOCH += 1
             old = _IPC_ENDPOINT_GATES.pop(key, None)
         _retire_generation(old)
 
 
 def _get_or_rotate_ipc_generation(
     ipc_path: str, sig: tuple[int, int, int] | None
-) -> _EndpointGeneration:
+) -> tuple[_EndpointGeneration, int]:
+    global _LAST_ACTIVE_ENDPOINT_KEY, _ENDPOINT_SWITCH_SEQ, _GLOBAL_FENCE_EPOCH
     key = _normalize_ipc_endpoint_key(ipc_path)
     retired: list[_EndpointGeneration] = []
     with _IPC_ENDPOINT_GATES_LOCK:
+        if key and key != _LAST_ACTIVE_ENDPOINT_KEY:
+            if _LAST_ACTIVE_ENDPOINT_KEY:
+                _ENDPOINT_SWITCH_SEQ += 1
+                _GLOBAL_FENCE_EPOCH += 1
+            _LAST_ACTIVE_ENDPOINT_KEY = key
+        switch_seq = _ENDPOINT_SWITCH_SEQ
         cur = _IPC_ENDPOINT_GATES.get(key)
         if cur is not None and not cur.retired and cur.sig == sig:
             _IPC_ENDPOINT_GATES.move_to_end(key)
-            return cur
+            return cur, switch_seq
         if cur is not None:
+            _GLOBAL_FENCE_EPOCH += 1
             _IPC_ENDPOINT_GATES.pop(key, None)
             retired.append(cur)
         max_entries = max(4, int(_IPC_MAX_ENDPOINTS))
         if len(_IPC_ENDPOINT_GATES) >= max_entries:
-            for k in [
-                k
-                for k, g in _IPC_ENDPOINT_GATES.items()
-                if g.total_in_flight <= 0 and g.active_read is None
-            ]:
+            for k in [k for k, g in _IPC_ENDPOINT_GATES.items() if g.is_idle()]:
                 if len(_IPC_ENDPOINT_GATES) < max_entries:
                     break
                 retired.append(_IPC_ENDPOINT_GATES.pop(k))
@@ -575,14 +637,18 @@ def _get_or_rotate_ipc_generation(
         _IPC_ENDPOINT_GATES[key] = fresh
     for old in retired:
         _retire_generation(old)
-    return fresh
+    return fresh, switch_seq
 
 
 def reset_ipc_backpressure_state() -> None:
     """Clear endpoint breaker/coalescing state (test helper)."""
+    global _LAST_ACTIVE_ENDPOINT_KEY, _ENDPOINT_SWITCH_SEQ, _GLOBAL_FENCE_EPOCH
     with _IPC_ENDPOINT_GATES_LOCK:
         gates = list(_IPC_ENDPOINT_GATES.values())
         _IPC_ENDPOINT_GATES.clear()
+        _LAST_ACTIVE_ENDPOINT_KEY = ""
+        _ENDPOINT_SWITCH_SEQ = 0
+        _GLOBAL_FENCE_EPOCH += 1
     for g in gates:
         _retire_generation(g)
 
@@ -596,6 +662,7 @@ def _acquire_ipc_slot(
         )
     call_deadline = time.monotonic() + max(0.01, float(timeout))
     slot_stall_window = max(0.005, float(_IPC_SLOT_WAIT_SEC))
+    use_full_budget = (not is_readonly) or bool(getattr(_TLS, "fresh_read", False))
 
     for _ in range(3):
         sig = _stat_ipc_signature(ipc_path)
@@ -604,56 +671,64 @@ def _acquire_ipc_slot(
             raise HTTPException(
                 status_code=409, detail="mpv IPC socket not available (is it playing?)"
             )
-        gen = _get_or_rotate_ipc_generation(ipc_path, sig)
+        gen, _ = _get_or_rotate_ipc_generation(ipc_path, sig)
+        if not is_readonly:
+            _bump_global_fence_epoch()
         with gen.cond:
+            lane = gen.lane(is_readonly)
+            lane_limit = max(
+                1,
+                int(_IPC_MAX_READ_IN_FLIGHT if is_readonly else _IPC_MAX_CMD_IN_FLIGHT),
+            )
             while not gen.retired:
                 now = time.monotonic()
-                if now < gen.open_until_mono:
+                if now < lane.open_until_mono:
                     raise HTTPException(
                         status_code=409,
                         detail="mpv IPC not available: endpoint temporarily unresponsive",
                     )
-                if gen.consecutive_stalls > 0:
-                    if gen.half_open_probe_active or gen.total_in_flight > 0:
+                if lane.consecutive_stalls > 0:
+                    if lane.half_open_probe_active or lane.in_flight > 0:
                         raise HTTPException(
                             status_code=409,
                             detail="mpv IPC not available: recovery probe in flight",
                         )
-                    gen.half_open_probe_active = True
-                    gen.total_in_flight = 1
-                    if is_readonly:
-                        gen.read_in_flight = 1
-                    gen.stall_clock_mono = now
+                    lane.half_open_probe_active = True
+                    lane.in_flight = 1
+                    lane.stall_clock_mono = now
+                    if not is_readonly:
+                        gen.fresh_epoch += 1
                     eff = min(
                         max(0.01, call_deadline - now),
                         max(0.01, float(_IPC_HALF_OPEN_MAX_TIMEOUT_SEC)),
                     )
-                    return gen, True, gen.consecutive_stalls, eff
+                    return gen, True, lane.consecutive_stalls, eff
 
-                max_total = max(1, int(_IPC_MAX_TOTAL_IN_FLIGHT))
-                max_read = min(max_total, max(1, int(_IPC_MAX_READ_IN_FLIGHT)))
-                if gen.total_in_flight < max_total and (
-                    not is_readonly or gen.read_in_flight < max_read
-                ):
-                    if gen.total_in_flight == 0:
-                        gen.stall_clock_mono = now
-                    gen.total_in_flight += 1
-                    if is_readonly:
-                        gen.read_in_flight += 1
-                    return gen, False, gen.consecutive_stalls, max(0.01, call_deadline - now)
+                if lane.in_flight < lane_limit:
+                    if lane.in_flight == 0:
+                        lane.stall_clock_mono = now
+                    lane.in_flight += 1
+                    if not is_readonly:
+                        gen.fresh_epoch += 1
+                    return gen, False, lane.consecutive_stalls, max(0.01, call_deadline - now)
 
-                unanswered = max(0.0, now - gen.stall_clock_mono)
-                if unanswered >= slot_stall_window:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="mpv IPC not available: endpoint busy without progress",
-                    )
                 remaining = call_deadline - now
                 if remaining <= 0:
                     raise HTTPException(
                         status_code=409, detail="mpv IPC not available: mpv IPC timed out"
                     )
-                gen.cond.wait(timeout=min(remaining, max(0.001, slot_stall_window - unanswered)))
+                if use_full_budget:
+                    gen.cond.wait(timeout=remaining)
+                else:
+                    unanswered = max(0.0, now - lane.stall_clock_mono)
+                    if unanswered >= slot_stall_window:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="mpv IPC not available: endpoint busy without progress",
+                        )
+                    gen.cond.wait(
+                        timeout=min(remaining, max(0.001, slot_stall_window - unanswered))
+                    )
 
     raise HTTPException(
         status_code=409, detail="mpv IPC not available: socket generation unstable"
@@ -691,6 +766,7 @@ def _send_ipc_frames(
         attempt_timeout = (
             req_timeout if attempt == 0 else min(req_timeout, max(0.01, rem_overall))
         )
+        on_line, finalize = make_parser()
         gen, is_probe, stall_epoch, eff_timeout = _acquire_ipc_slot(
             ipc_path, is_readonly=is_readonly, timeout=attempt_timeout
         )
@@ -700,7 +776,6 @@ def _send_ipc_frames(
         lease_stalled = False
         lease_missing = False
         lease_refused = False
-        on_line, finalize = make_parser()
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(max(0.01, deadline - time.monotonic()))
@@ -744,7 +819,12 @@ def _send_ipc_frames(
                 or time.monotonic() >= deadline
             ):
                 lease_stalled = True
-            if lease_stalled or (sent_bytes and not is_readonly) or attempt + 1 >= max_attempts:
+            if (
+                lease_stalled
+                or err in (errno.EMFILE, errno.ENFILE)
+                or (sent_bytes and not is_readonly)
+                or attempt + 1 >= max_attempts
+            ):
                 break
         finally:
             gen.release_slot(
@@ -907,36 +987,43 @@ def execute_mpv_command(
     ipc_request: Callable[[dict], dict],
 ) -> dict[str, Any]:
     command_name = str((list(cmd_list or [None])[0]) or "").strip().lower()
-    runtime_cmd_allowed = False
-    runtime_timeout: float | None = None
-    if command_name != "get_property":
-        runtime_cmd_allowed = runtime_accepts_commands()
-        if not runtime_cmd_allowed and runtime_preferred():
-            try:
-                runtime_cmd_allowed = not runtime_requires_live_ipc()
-            except Exception:
-                runtime_cmd_allowed = False
-    if command_name == "seek":
-        runtime_timeout = seek_wait_sec()
-    elif (
-        command_name == "set_property"
-        and len(cmd_list or []) >= 3
-        and str((cmd_list or [None, None])[1] or "").strip().lower() == "pause"
-    ):
-        runtime_timeout = pause_wait_sec()
-    if runtime_cmd_allowed:
-        return submit_runtime_command(cmd_list, timeout_sec=runtime_timeout)
+    is_write = bool(command_name) and command_name not in _READONLY_IPC_COMMANDS
+    if is_write:
+        _bump_global_fence_epoch(bump_all_gens=True)
     try:
-        result = ipc_request({"command": cmd_list})
-    except Exception:
+        runtime_cmd_allowed = False
+        runtime_timeout: float | None = None
+        if command_name != "get_property":
+            runtime_cmd_allowed = runtime_accepts_commands()
+            if not runtime_cmd_allowed and runtime_preferred():
+                try:
+                    runtime_cmd_allowed = not runtime_requires_live_ipc()
+                except Exception:
+                    runtime_cmd_allowed = False
+        if command_name == "seek":
+            runtime_timeout = seek_wait_sec()
+        elif (
+            command_name == "set_property"
+            and len(cmd_list or []) >= 3
+            and str((cmd_list or [None, None])[1] or "").strip().lower() == "pause"
+        ):
+            runtime_timeout = pause_wait_sec()
         if runtime_cmd_allowed:
             return submit_runtime_command(cmd_list, timeout_sec=runtime_timeout)
-        raise
-    if isinstance(result, dict) and result.get("error") == "success":
+        try:
+            result = ipc_request({"command": cmd_list})
+        except Exception:
+            if runtime_cmd_allowed:
+                return submit_runtime_command(cmd_list, timeout_sec=runtime_timeout)
+            raise
+        if isinstance(result, dict) and result.get("error") == "success":
+            return result
+        if runtime_cmd_allowed:
+            return submit_runtime_command(cmd_list, timeout_sec=runtime_timeout)
         return result
-    if runtime_cmd_allowed:
-        return submit_runtime_command(cmd_list, timeout_sec=runtime_timeout)
-    return result
+    finally:
+        if is_write:
+            _bump_global_fence_epoch(bump_all_gens=True)
 
 
 def seek_absolute_with_retry(
@@ -992,10 +1079,19 @@ def _coalesced_read(
     """Run or join an exact/subset read on (endpoint, socket-generation) with epoch fence."""
     raw_path = str(ipc_path or "").strip()
     if not raw_path or not props:
-        cache_ok[0] = True
-        return fetch_fn()
+        with _IPC_ENDPOINT_GATES_LOCK:
+            start_fence = _GLOBAL_FENCE_EPOCH
+        try:
+            return fetch_fn()
+        finally:
+            with _IPC_ENDPOINT_GATES_LOCK:
+                cache_ok[0] = _GLOBAL_FENCE_EPOCH == start_fence
 
-    gen = _get_or_rotate_ipc_generation(raw_path, _stat_ipc_signature(raw_path))
+    if fresh:
+        _bump_global_fence_epoch()
+    gen, start_switch_seq = _get_or_rotate_ipc_generation(
+        raw_path, _stat_ipc_signature(raw_path)
+    )
     join_flight: _CoalescedRead | None = None
     own_flight: _CoalescedRead | None = None
     with gen.cond:
@@ -1019,13 +1115,11 @@ def _coalesced_read(
 
     if join_flight is not None:
         cache_ok[0] = False
-        wait_sec = min(
-            max(0.01, float(timeout_sec)), max(0.01, float(_IPC_COALESCE_WAIT_SEC))
-        )
+        wait_sec = max(0.01, float(timeout_sec))
         if not join_flight.done.wait(timeout=wait_sec):
             raise TimeoutError("mpv IPC coalesced read timed out")
-        if join_flight.error is not None:
-            raise join_flight.error
+        if join_flight.error_factory is not None:
+            raise join_flight.error_factory()
         raw_resps = join_flight.resps or []
         if not raw_resps:
             return []
@@ -1036,6 +1130,9 @@ def _coalesced_read(
             for p in props
         ]
 
+    prev_fresh_tls = getattr(_TLS, "fresh_read", False)
+    if fresh:
+        _TLS.fresh_read = True
     try:
         resps = fetch_fn()
         if own_flight is not None:
@@ -1043,15 +1140,22 @@ def _coalesced_read(
         return resps
     except BaseException as exc:
         if own_flight is not None:
-            own_flight.error = exc
+            own_flight.error_factory = _clone_ipc_exception(exc)
         raise
     finally:
+        if fresh:
+            _TLS.fresh_read = prev_fresh_tls
         cur_sig = _stat_ipc_signature(raw_path)
+        with _IPC_ENDPOINT_GATES_LOCK:
+            same_endpoint = _ENDPOINT_SWITCH_SEQ == start_switch_seq
         with gen.cond:
             if own_flight is not None and gen.active_read is own_flight:
                 gen.active_read = None
             cache_ok[0] = (
-                (not gen.retired) and (gen.fresh_epoch == epoch) and (cur_sig == gen.sig)
+                same_endpoint
+                and (not gen.retired)
+                and (gen.fresh_epoch == epoch)
+                and (cur_sig == gen.sig)
             )
         if own_flight is not None:
             own_flight.done.set()
