@@ -845,7 +845,10 @@ native Qt control surface.
     sample did not verify hardware decoding.
   - `verified` and `partial` mean all or some tested samples passed. Other
     states are `failed`, `pending`, `disabled` (manual selection) and
-    `unavailable`. The live decoder is reported separately in `hwdec_current`.
+    `unavailable`. VA-API reports its selected `render_node`. The live
+    decoder is reported separately in `hwdec_current`. The top-level
+    `av1_hwdec` flag stays boolean. Inside `video_profile`, a manual decoder
+    choice or incomplete probe can leave `av1_hwdec` unknown (`null`).
 - `GET /tv/status`
   - HDMI-CEC / TV control status
 - `GET /devices`

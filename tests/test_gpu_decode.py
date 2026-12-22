@@ -54,9 +54,9 @@ def desktop(monkeypatch, tmp_path):
     monkeypatch.setattr(vp, "_ffmpeg_hwaccels", lambda: ["vaapi", "cuda"])
     monkeypatch.setattr(vp, "_probe_vainfo", lambda *a, **kw: {"usable": True, "av1": True})
     monkeypatch.setattr(vp, "_host_model", lambda: "")
-    vp.invalidate_cache()
+    vp.reset_cache_for_tests()
     yield topology, calls
-    vp.invalidate_cache()
+    vp.reset_cache_for_tests()
 
 
 def test_probe_only_at_startup_and_discard_changed_evidence(desktop, monkeypatch, tmp_path):
@@ -161,3 +161,52 @@ def test_missing_vainfo_and_probe_error_keep_usable_profile(desktop, monkeypatch
     assert profile["hardware_decode"]["status"] == "unavailable"
     assert profile["av1_hwdec"] is False
     assert vp.verified_mpv_options() == []
+
+
+def test_tuning_and_display_invalidation_preserve_selection(desktop, monkeypatch):
+    monkeypatch.setenv("MPV_ARGS", "--hwdec-extra-frames=8")
+    vp.warm_profile()
+    flags = vp.verified_mpv_options()
+    assert "--hwdec=vaapi,vaapi-copy" in flags
+    vp.invalidate_cache()
+    assert vp.verified_mpv_options() == flags
+
+
+def test_unmeasured_av1_is_not_a_negative_result(desktop, monkeypatch):
+    monkeypatch.setenv("RELAYTV_MPV_HWDEC", "vaapi")
+    vp.warm_profile()
+    assert vp.get_profile()["av1_hwdec"] is None
+    monkeypatch.delenv("RELAYTV_MPV_HWDEC")
+    monkeypatch.setattr(
+        gpu_probe,
+        "verify",
+        lambda **kw: {
+            "backend": "vaapi",
+            "status": "partial",
+            "codecs": {"h264": True},
+            "cached": False,
+        },
+    )
+    vp.warm_profile()
+    profile = dict(vp.get_profile(), display_cap_height=2160)
+    assert profile["av1_hwdec"] is None
+    assert vp.codec_requires_transcode(video_codec="av1", video_height=2160, profile=profile) == (
+        False,
+        "direct_ok",
+    )
+
+
+def test_gpu_choice_honors_mapped_render_nodes(tmp_path):
+    drm, dev = tmp_path / "drm", tmp_path / "dev"
+    for node, vendor in (("renderD128", "0x8086"), ("renderD129", "0x1002")):
+        directory = drm / node / "device"
+        directory.mkdir(parents=True)
+        (directory / "vendor").write_text(vendor)
+    (dev / "dri").mkdir(parents=True)
+    (dev / "dri/renderD129").touch()
+    topology = vp.host_topology.probe_gpu_topology(drm_root=drm, dev_root=dev, v4l2_root=tmp_path)
+    assert topology["gpu_vendor"] == "amd"
+    assert (
+        vp._select_vainfo_render_node(topology["gpu_devices"], topology["render_nodes"], "intel")
+        == ""
+    )

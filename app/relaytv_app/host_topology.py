@@ -306,7 +306,11 @@ def probe_gpu_topology(
     # Only rank NVIDIA above Intel/AMD when NVIDIA container/driver runtime
     # nodes are actually exposed inside this environment; otherwise a hybrid
     # iGPU+dGPU host without NVIDIA CDI still uses its Intel/AMD render node.
-    candidate_vendors = {v for v in vendors if v != "nvidia"}
+    visible_vaapi = {
+        d["vendor"] for d in gpu_devices
+        if d.get("render_node") and d.get("vendor") in {"intel", "amd"}
+    }
+    candidate_vendors = visible_vaapi or {v for v in vendors if v != "nvidia"}
     if has_nvidia_runtime:
         candidate_vendors.add("nvidia")
     elif not (candidate_vendors - {"virtual"}) and ("nvidia" in vendors or proc_nvidia.is_file()):

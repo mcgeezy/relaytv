@@ -45,15 +45,19 @@ def _cache_ttl_sec() -> float:
 
 
 def invalidate_cache() -> None:
-    global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE
+    global _CACHE_TS, _CACHE_KEY
     with _REFRESH_COND:
+        # A display settings change forces rediscovery on the next profile
+        # read, but an immediate player launch still needs the startup result.
         _CACHE_TS = 0.0
         _CACHE_KEY = None
-        _CACHE_PROFILE = None
 
 
 def reset_cache_for_tests() -> None:
+    global _CACHE_PROFILE
     invalidate_cache()
+    with _REFRESH_COND:
+        _CACHE_PROFILE = None
 
 
 def _run(argv: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess:
@@ -569,6 +573,8 @@ def _select_vainfo_render_node(
             rn = str(dev.get("render_node") or "").strip()
             if rn and str(dev.get("vendor") or "").strip().lower() == gpu_vendor:
                 return rn
+        if any(dev.get("render_node") for dev in gpu_devices):
+            return ""
     for dev in gpu_devices:
         rn = str(dev.get("render_node") or "").strip()
         if rn and str(dev.get("vendor") or "").strip().lower() not in ("virtual", ""):
@@ -657,7 +663,12 @@ def _build_profile(*, startup: bool = False) -> dict[str, Any]:
         accel = "cuda" if hardware["backend"] == "nvdec" else "vaapi"
         if accel not in hwaccels:
             hwaccels.append(accel)
-    av1_hwdec = hardware["codecs"].get("av1") is True
+    av1_hwdec = hardware["codecs"].get("av1")
+    if av1_hwdec is None and (
+        hardware["status"] in {"pending", "unavailable"}
+        or os.getenv("RELAYTV_MPV_HWDEC", "").strip().lower() == "no"
+    ):
+        av1_hwdec = False
     av1_paths = [hardware["backend"]] if av1_hwdec else []
     if "libdav1d" in decoders:
         av1_paths.append("libdav1d")
@@ -678,7 +689,7 @@ def _build_profile(*, startup: bool = False) -> dict[str, Any]:
         "decode_profile": _decode_profile(arch, has_dri, hwaccels, gpu_vendor=gpu_vendor),
         "hardware_decode": hardware,
         "av1_decode_paths": av1_paths,
-        "av1_hwdec": bool(av1_hwdec),
+        "av1_hwdec": av1_hwdec,
         "av1_allowed": _av1_allowed(arch, av1_paths, model=model),
         "pi_generation": pi_gen,
         "pi_hevc_verified": (

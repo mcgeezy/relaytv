@@ -8,7 +8,11 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 from typing import Any
+
+from . import gpu_probe
+from .mpv_options import canonical_mpv_flag
 
 # Published once before the workers start. A profile refresh may discard stale
 # evidence, but must never launch a decode job on behalf of an HTTP request.
@@ -29,7 +33,20 @@ def _manual_selection() -> bool:
         except ValueError:
             return True
         if any(
-            t.startswith(("--hwdec", "--no-hwdec", "--vaapi-device", "--cuda-decode-device"))
+            canonical_mpv_flag(t)
+            in {
+                "--hwdec",
+                "--hwdec-codecs",
+                "--vaapi-device",
+                "--cuda-decode-device",
+                "--hwdec-add",
+                "--hwdec-append",
+                "--hwdec-set",
+                "--hwdec-pre",
+                "--hwdec-clr",
+                "--hwdec-del",
+                "--hwdec-remove",
+            }
             for t in tokens
         ):
             return True
@@ -38,10 +55,17 @@ def _manual_selection() -> bool:
 
 def _driver_identity(backend: str) -> list:
     lib = Path("/usr/lib/x86_64-linux-gnu")
-    files = [Path("/usr/bin/mpv"), *lib.glob("libavcodec.so.*"), *lib.glob("libmpv.so.*")]
+    files = [
+        Path(shutil.which("mpv") or "/usr/bin/mpv"),
+        *lib.glob("libavcodec.so.*"),
+        *lib.glob("libmpv.so.*"),
+        *gpu_probe.PROBE_CLIPS_DIR.glob("*.mkv"),
+    ]
+    search = [Path(d) for d in os.getenv("LD_LIBRARY_PATH", "").split(":") if d.startswith("/")]
     identity = []
     if backend == "nvdec":
-        files += [lib / "libnvcuvid.so.1", lib / "libcuda.so.1"]
+        for directory in [lib, Path("/usr/lib64"), Path("/usr/local/nvidia/lib64"), *search]:
+            files.extend([directory / "libnvcuvid.so.1", directory / "libcuda.so.1"])
         root = Path("/proc/driver/nvidia")
         for path in [root / "version", *sorted(root.glob("gpus/*/information"))]:
             try:
@@ -49,7 +73,11 @@ def _driver_identity(backend: str) -> list:
             except OSError:
                 pass
     else:
-        files.extend((lib / "dri").glob("*_drv_video.so"))
+        drivers = os.getenv("LIBVA_DRIVERS_PATH", "").split(":")
+        for directory in [lib / "dri", *(Path(d) for d in drivers if d.startswith("/"))]:
+            files.extend(directory.glob("*_drv_video.so"))
+        for directory in [lib, *search]:
+            files.extend(directory.glob("libva*.so.*"))
     for path in sorted(files):
         try:
             info = path.stat()
@@ -82,6 +110,8 @@ def _fingerprint(topology: dict, backend: str, node: str) -> str:
         os.getenv("RELAYTV_IMAGE_VERSION"),
         os.getenv("RELAYTV_IMAGE_CREATED"),
         os.getenv("LIBVA_DRIVER_NAME"),
+        os.getenv("LIBVA_DRIVERS_PATH"),
+        os.getenv("LD_LIBRARY_PATH"),
         os.getenv("NVIDIA_VISIBLE_DEVICES"),
         os.getenv("NVIDIA_DRIVER_CAPABILITIES"),
         os.getenv("CUDA_VISIBLE_DEVICES"),
@@ -106,7 +136,7 @@ def describe(arch: str, topology: dict, node: str, *, startup: bool = False) -> 
         return {**info, "status": "disabled"}
     key = _fingerprint(topology, backend, node)
     if startup:
-        from . import gpu_probe, state
+        from . import state
 
         try:
             result = gpu_probe.verify(
