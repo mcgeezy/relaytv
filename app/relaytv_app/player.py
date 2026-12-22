@@ -9916,18 +9916,25 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                 paused = _current_runtime_paused()
                 _mark_playback_transition(window_sec=8.0)
                 headers = _item_http_headers(updated)
-                start_mpv(
-                    stream,
-                    audio_url=audio,
-                    start_pos=start_pos,
-                    **({"http_headers": headers} if headers else {}),
-                    **ytdl_restart_kwargs,
+                # The watchdog already reaped the child. Keep the responsive
+                # Qt shell so recovery does not race a second display startup.
+                load_kwargs = dict(ytdl_restart_kwargs)
+                if headers:
+                    load_kwargs["http_headers"] = headers
+                reused_shell = reason == "active_mpv_ipc_hung" and _load_stream_in_existing_mpv(
+                    stream, audio_url=audio, start_pos=start_pos, pause=paused, **load_kwargs
                 )
+                if reused_shell:
+                    _set_mpv_process_start_option_active(_normalize_start_pos(start_pos) is not None)
+                else:
+                    if not still_current():
+                        return False
+                    start_mpv(stream, audio_url=audio, start_pos=start_pos, **load_kwargs)
                 # Stop retires intents before waiting for MPV_LOCK. Never
                 # publish the captured item over that terminal transition.
                 if not playback_intent_current(intent):
                     return False
-                if paused:
+                if paused and not reused_shell:
                     try:
                         mpv_set("pause", True)
                     except Exception:

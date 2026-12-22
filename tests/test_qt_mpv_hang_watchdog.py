@@ -431,8 +431,9 @@ def _hung_payload(tmp_path: Path) -> dict[str, object]:
         harness.close()
 
 
+@pytest.mark.parametrize("reuse", [True, False])
 def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reuse: bool
 ) -> None:
     hung = _hung_payload(tmp_path)
     calls: list[dict[str, object]] = []
@@ -490,8 +491,25 @@ def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
             {"stream": stream, "start_pos": start_pos}
         ),
     )
+    controls = []
+    monkeypatch.setenv("RELAYTV_MPV_SEAMLESS_REPLACE", "1")
+    monkeypatch.setattr(player, "_MPV_PROCESS_START_OPTION_ACTIVE", False)
+
+    def submit(payload, **kwargs):
+        controls.append(payload)
+        return {"error": "success" if reuse else "timeout"}
+
+    monkeypatch.setattr(player, "_qt_shell_runtime_submit_control", submit)
     assert player._qt_shell_supervisor_tick(now_mono=500.0) is True
-    assert calls == [{"stream": "https://media.example/film.mkv", "start_pos": 734.5}]
+    assert len(controls) == 1
+    assert controls[0]["action"] == "load_stream"
+    assert controls[0]["stream"] == now["stream"]
+    assert controls[0]["start_pos"] == 734.5
+    assert controls[0]["pause"] is False
+    if reuse:
+        assert not calls and player._MPV_PROCESS_START_OPTION_ACTIVE
+    else:
+        assert calls == [{"stream": now["stream"], "start_pos": 734.5}]
     supervisor = player.qt_shell_supervisor_state()
     assert supervisor["last_reason"] == "active_mpv_ipc_hung"
     assert player.state.NOW_PLAYING["mode"] == "supervisor_recover"
