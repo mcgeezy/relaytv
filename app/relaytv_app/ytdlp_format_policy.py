@@ -112,8 +112,10 @@ def _av1_hwdec(profile: dict[str, Any] | None) -> bool | None:
     return None
 
 
-def _verified_sw_only(profile: dict[str, Any] | None, codec_key: str) -> bool:
-    return video_profile.verified_hwdec_support(profile, codec_key) is False
+def _verified_or(profile: dict[str, Any] | None, codec_key: str, fallback: bool | None) -> bool | None:
+    """A completed decode probe beats the older heuristic hardware flag."""
+    verified = video_profile.verified_hwdec_support(profile, codec_key)
+    return fallback if verified is None else verified
 
 
 def _arm_default_quality_cap() -> int:
@@ -138,26 +140,25 @@ def _auto_provider_format(
         )
     if p in ("twitch", "tiktok", "bitchute"):
         return f"best[height<={cap}][fps<=60]/best"
-    # Above 1080p, keep codecs that would decode in software out of the
-    # high-res pick; the 1080p fallback still accepts them.
-    no_vp9 = "[vcodec!*=vp9][vcodec!*=vp09]" if vp9_hwdec is False and cap > 1080 else ""
-    if not av1_allowed:
-        if no_vp9:
-            return (
-                f"bestvideo[vcodec!*=av01]{no_vp9}[height<={cap}][fps<=60]+bestaudio"
-                f"/bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio"
-                f"/best[vcodec!*=av01]{no_vp9}[height<={cap}]/best"
-            )
+    high_res = cap > 1080
+    no_vp9 = "[vcodec!*=vp9][vcodec!*=vp09]" if vp9_hwdec is False and high_res else ""
+    never_av1 = "" if av1_allowed else "[vcodec!*=av01]"
+    if not av1_allowed and not no_vp9:
         return (
             f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio"
             f"/best[vcodec!*=av01][height<={cap}]/best"
         )
-    no_av1 = "[vcodec!*=av01]" if av1_hwdec is False and cap > 1080 else ""
+    no_av1 = "[vcodec!*=av01]" if never_av1 or (av1_hwdec is False and high_res) else ""
     if no_av1 or no_vp9:
+        # One grouped video branch: a >=1080p pick without the software-only
+        # codecs, else the best <=1080p video in any allowed codec. Grouping
+        # keeps the 1080p fallback when post_live splits video from audio, and
+        # the >=1080 floor stops a 360p H.264 rendition beating 1080p VP9/AV1.
+        excl = f"{no_av1}{no_vp9}"
         return (
-            f"bestvideo{no_av1}{no_vp9}[height<={cap}][fps<=60]+bestaudio"
-            f"/bestvideo[height<=1080][fps<=60]+bestaudio"
-            f"/best{no_av1}{no_vp9}[height<={cap}]/best"
+            f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
+            f"/bestvideo{never_av1}[height<=1080][fps<=60])+bestaudio"
+            f"/best{excl}[height<={cap}]/best"
         )
     return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 
@@ -266,7 +267,7 @@ def effective_ytdlp_format(
         provider,
         cap,
         av1_allowed=_av1_allowed(profile),
-        av1_hwdec=False if _verified_sw_only(profile, "av1") else _av1_hwdec(profile),
-        vp9_hwdec=False if _verified_sw_only(profile, "vp9") else None,
+        av1_hwdec=_verified_or(profile, "av1", _av1_hwdec(profile)),
+        vp9_hwdec=_verified_or(profile, "vp9", None),
     )
     return _arm_safe_if_needed(out, mode=mode, cap=cap)

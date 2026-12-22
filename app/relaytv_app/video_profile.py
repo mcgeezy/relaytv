@@ -865,8 +865,14 @@ def hwdec_codec_key(codec: object, bit_depth: object = 0, stream_profile: object
     if c in {"h264", "avc", "avc1"}:
         return "h264"
     if c in {"hevc", "h265"}:
+        depth = _safe_int(bit_depth)
         sp = str(stream_profile or "").strip().lower().replace(" ", "")
-        return "hevc10" if _safe_int(bit_depth) > 8 or "main10" in sp else "hevc"
+        # The probe covers Main and Main 10 (4:2:0) only; 12-bit and range
+        # extensions (Rext, 4:2:2, 4:4:4) stay on the heuristic policy.
+        ext_tags = ("rext", "range", "4:2:2", "4:4:4", "422", "444", "12")
+        if depth > 10 or any(tag in sp for tag in ext_tags):
+            return ""
+        return "hevc10" if depth > 8 or "main10" in sp else "hevc"
     if c in {"vp9", "vp09"}:
         return "vp9"
     if c in {"av1", "av01"}:
@@ -946,7 +952,12 @@ def codec_requires_transcode(
 
     if codec in {"av1", "av01"} and not av1_allowed:
         return True, "av1_not_allowed"
-    if codec in {"av1", "av01"} and height > 1080 and vp.get("av1_hwdec") is False:
+    if (
+        codec in {"av1", "av01"}
+        and height > 1080
+        and vp.get("av1_hwdec") is False
+        and verified_hwdec_support(vp, "av1") is not True
+    ):
         return True, "av1_software_high_res"
     if display_cap_height > 0 and height > 0 and height > display_cap_height:
         return True, "exceeds_display_cap"
@@ -1000,6 +1011,11 @@ def codec_requires_transcode(
     # GPU verifiably cannot decode is transcoded instead of burning the CPU.
     hw_key = hwdec_codec_key(codec, bit_depth, stream_profile)
     hw_ok = verified_hwdec_support(vp, hw_key)
+    if not hw_key and codec in {"hevc", "h265"}:
+        # 12-bit / range extensions: a passing Main or Main 10 probe proves
+        # nothing, but a failing one still means software decode.
+        base = verified_hwdec_support(vp, "hevc10" if bit_depth > 8 else "hevc")
+        hw_ok = False if base is False else None
     if hw_ok is False and height > 1080:
         return True, "hwdec_unsupported_high_res"
     if hw_ok is True and hw_key == "hevc10":

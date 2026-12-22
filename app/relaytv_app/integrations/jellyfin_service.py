@@ -1478,6 +1478,29 @@ def target_max_streaming_bitrate(
     return 35_000_000
 
 
+def transcode_target_limits(
+    *,
+    profile: dict | None = None,
+    settings: dict | None = None,
+) -> tuple[int, int]:
+    """Return ``(max_height, max_streaming_bitrate)`` for an H.264 transcode target.
+
+    ``max_height`` is 0 when uncapped. A desktop GPU whose probe shows H.264
+    decodes in software gets at most a 1080p target, with the bitrate of that
+    height; lower caps and an explicit bitrate override still win.
+    """
+    vp = profile if isinstance(profile, dict) else {}
+    try:
+        cap_height = max(0, int(vp.get("display_cap_height") or 0))
+    except Exception:
+        cap_height = 0
+    bitrate = target_max_streaming_bitrate(profile=vp, settings=settings)
+    if video_profile.verified_hwdec_support(vp, "h264") is False:
+        cap_height = min(cap_height, 1080) if cap_height > 0 else 1080
+        bitrate = min(bitrate, target_max_streaming_bitrate(profile={"display_cap_height": 1080}))
+    return cap_height, bitrate
+
+
 def auto_prefers_transcode(
     *,
     item_detail: dict | None,
@@ -1689,11 +1712,7 @@ def select_playback_url(
     if not prefer_transcode:
         return {"url": src, "mode": "direct", "reason": reason, "media_source_id": mid}
 
-    try:
-        cap_height = int(profile.get("display_cap_height") or 0)
-    except Exception:
-        cap_height = 0
-    target_bitrate = target_max_streaming_bitrate(
+    cap_height, target_bitrate = transcode_target_limits(
         profile=profile, settings=settings if isinstance(settings, dict) else None
     )
     selected = jellyfin_receiver.resolve_playback_url(

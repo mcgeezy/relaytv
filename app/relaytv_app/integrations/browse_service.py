@@ -3308,8 +3308,7 @@ def _resolve_custom_jf_playback_url(
             "play_session_id": "",
         }
 
-    cap_height = _safe_int(profile.get("display_cap_height")) or 0
-    target_bitrate = jellyfin_service.target_max_streaming_bitrate(
+    cap_height, target_bitrate = jellyfin_service.transcode_target_limits(
         profile=profile, settings=settings_snap
     )
 

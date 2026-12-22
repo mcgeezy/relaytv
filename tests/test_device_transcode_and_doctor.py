@@ -62,8 +62,8 @@ def test_ytdlp_format_policy_av1_hwdec_handling(monkeypatch: pytest.MonkeyPatch)
         profile={"display_cap_height": 2160, "av1_allowed": True, "av1_hwdec": False},
     )
     assert fmt_4k_sw_av1 == (
-        "bestvideo[vcodec!*=av01][height<=2160][fps<=60]+bestaudio"
-        "/bestvideo[height<=1080][fps<=60]+bestaudio"
+        "(bestvideo[vcodec!*=av01][height>=1080][height<=2160][fps<=60]"
+        "/bestvideo[height<=1080][fps<=60])+bestaudio"
         "/best[vcodec!*=av01][height<=2160]/best"
     )
 
