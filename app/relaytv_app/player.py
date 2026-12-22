@@ -6098,6 +6098,12 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             and current.get("started") == started_marker
         )
 
+    def _recovering() -> bool:
+        # Qt may need the whole startup grace period to reap a silent child.
+        # Its supervisor owns the restart, including the current queue entry.
+        snap, _ = _qt_mpv_sample(["time-pos"])
+        return _qt_ipc_recovering(snap)
+
     def _run() -> None:
         poll_sec = max(0.05, min(2.0, timeout / 5.0))
         deadline = time.monotonic() + timeout
@@ -6105,9 +6111,9 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             time.sleep(poll_sec)
             if not _same_playback():
                 return
-            if _playback_runtime_started():
+            if not _recovering() and _playback_runtime_started():
                 return
-        if not _same_playback() or _playback_runtime_started():
+        if not _same_playback() or _recovering() or _playback_runtime_started():
             return
         if str(getattr(state, "SESSION_STATE", "") or "").strip().lower() == "paused":
             return

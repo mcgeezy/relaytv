@@ -573,3 +573,26 @@ def test_api_leaves_stalled_socket_to_qt_watchdog(
     runtime.write_text(json.dumps(snap))
     assert player.mpv_get_many(["core-idle"], fresh=True) == {"core-idle": False}
     assert fake_mpv.accepts() > before
+
+
+def test_start_timeout_does_not_compete_with_ipc_recovery(monkeypatch, tmp_path):
+    from relaytv_app import playback_service
+
+    runtime = tmp_path / "qt.json"
+    runtime.write_text(json.dumps({
+        "ts": time.time(), "alive": True,
+        "mpv_runtime_sample_detail": "subprocess_runtime_ipc_unresponsive",
+    }))
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_STATUS_FILE", str(runtime))
+    monkeypatch.setenv("RELAYTV_PLAYBACK_START_TIMEOUT_SEC", "0.1")
+    now = {"history_id": "cold", "started": time.time(), "url": _PLAYING_PROPS["path"]}
+    monkeypatch.setattr(player.state, "NOW_PLAYING", now)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "playing")
+    actions = []
+    monkeypatch.setattr(player, "mpv_command", lambda cmd: actions.append(cmd))
+    monkeypatch.setattr(player, "_notify_warn_toast", lambda text: actions.append(text))
+    monkeypatch.setattr(playback_service, "natural_end", lambda: actions.append("advance"))
+    # Run the actual timeout loop to completion before inspecting the commands.
+    monkeypatch.setattr(player.threading.Thread, "start", lambda thread: thread.run())
+    player._arm_playback_start_watchdog(now)
+    assert actions == []
