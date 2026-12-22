@@ -2364,7 +2364,10 @@ def main(argv: list[str] | None = None) -> int:
     def _shutdown(*_a):
         nonlocal libmpv_player, subprocess_engine, control_socket_server, inhibitor
         if inhibitor is not None:
-            inhibitor.release()
+            try:
+                inhibitor.shutdown()
+            except Exception:
+                pass
             inhibitor = None
         try:
             if control_socket_server is not None:

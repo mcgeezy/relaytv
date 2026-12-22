@@ -976,7 +976,10 @@ def test_reused_mpv_process_keeps_resume_start_up_next_guard(
 
         assert player._load_stream_in_existing_mpv("https://example.com/replacement.mp4") is True
 
-        assert commands == [["loadfile", "https://example.com/replacement.mp4", "replace"]]
+        assert commands == [
+            ["loadfile", "https://example.com/replacement.mp4", "replace"],
+            ["set_property", "pause", False],
+        ]
         assert player._mpv_up_next_load_target({"url": "https://example.com/next.mp4"}) is None
     finally:
         player._set_mpv_process_start_option_active(False)

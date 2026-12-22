@@ -649,7 +649,8 @@ def test_seamless_replace_and_start_mpv_fallback_preserve_and_reset_ytdl_overrid
     captured_commands.clear()
     assert player._load_stream_in_existing_mpv("https://www.youtube.com/watch?v=vod789")
     assert captured_commands == [
-        ["loadfile", "https://www.youtube.com/watch?v=vod789", "replace"]
+        ["loadfile", "https://www.youtube.com/watch?v=vod789", "replace"],
+        ["set_property", "pause", False],
     ]
 
 

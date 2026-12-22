@@ -160,3 +160,152 @@ def test_denied_bus_and_missing_wayland_bindings(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "relaytv_app.wayland_inhibit", None)
     assert inhibit.main() == 1
     assert capsys.readouterr().err.strip() == "RelayTV display inhibitor unavailable"
+
+
+class _AsyncQProcess:
+    """Fake QProcess whose kill() is asynchronous until waitForFinished() reaps it."""
+
+    ProcessState = SimpleNamespace(
+        NotRunning="stopped",
+        Starting="starting",
+        Running="running",
+    )
+
+    def __init__(self, *, initial_state="stopped", reap_on_wait=True, start_reaps_to=None):
+        self._state = initial_state
+        self.reap_on_wait = reap_on_wait
+        self.start_reaps_to = start_reaps_to
+        self.events: list[tuple[str, object]] = []
+        self.killed = False
+
+    def state(self):
+        return self._state
+
+    def start(self, program, args):
+        self._state = self.ProcessState.Running
+        self.killed = False
+        self.events.append(("start", (program, args)))
+
+    def kill(self):
+        self.killed = True
+        self.events.append(("kill", self._state))
+
+    def waitForStarted(self, ms: int) -> bool:  # noqa: N802
+        self.events.append(("waitForStarted", ms))
+        if self._state == self.ProcessState.Starting:
+            if self.start_reaps_to is not None:
+                self._state = self.start_reaps_to
+            else:
+                self._state = self.ProcessState.Running
+        return self._state == self.ProcessState.Running
+
+    def waitForFinished(self, ms: int) -> bool:  # noqa: N802
+        self.events.append(("waitForFinished", ms))
+        if self.reap_on_wait and self.killed:
+            self._state = self.ProcessState.NotRunning
+            return True
+        return False
+
+
+def test_pause_release_stays_asynchronous_while_shutdown_reaps_with_bounded_wait():
+    proc = _AsyncQProcess()
+    owner = inhibit.DisplayInhibitor(proc)
+
+    owner.update(snapshot())
+    assert proc.state() == proc.ProcessState.Running
+
+    # Normal pause / idle release sends kill asynchronously and never blocks in waitForFinished.
+    owner.update(snapshot(paused=True))
+    assert ("kill", proc.ProcessState.Running) in proc.events
+    assert not any(kind in ("waitForStarted", "waitForFinished") for kind, _ in proc.events)
+    assert proc.state() == proc.ProcessState.Running  # still waiting to be reaped by event loop
+
+    # Final shutdown reaps the running helper within the bounded timeout.
+    proc.events.clear()
+    assert owner.shutdown(timeout_ms=250) is True
+    assert proc.state() == proc.ProcessState.NotRunning
+    wait_calls = [ms for kind, ms in proc.events if kind == "waitForFinished"]
+    assert len(wait_calls) == 1
+    assert 0 < wait_calls[0] <= 250
+
+    # Already stopped: shutdown is a no-op.
+    proc.events.clear()
+    assert owner.shutdown(timeout_ms=250) is True
+    assert proc.events == []
+
+
+def test_shutdown_handles_starting_state_and_bounded_timeout_fallback(monkeypatch):
+    # Starting helper transitions to Running via bounded waitForStarted, then kill + reap.
+    starting_proc = _AsyncQProcess(initial_state=_AsyncQProcess.ProcessState.Starting)
+    owner_starting = inhibit.DisplayInhibitor(starting_proc)
+    assert owner_starting.shutdown(timeout_ms=300) is True
+    assert starting_proc.state() == starting_proc.ProcessState.NotRunning
+    started_waits = [ms for kind, ms in starting_proc.events if kind == "waitForStarted"]
+    finished_waits = [ms for kind, ms in starting_proc.events if kind == "waitForFinished"]
+    assert started_waits == [100]
+    assert len(finished_waits) == 1 and 0 < finished_waits[0] <= 300
+
+    # Wedged helper that never exits must fall back and return False once the budget elapses.
+    clock = [100.0]
+    monkeypatch.setattr(inhibit.time, "monotonic", lambda: clock[0])
+
+    class _WedgedQProcess(_AsyncQProcess):
+        def waitForFinished(self, ms: int) -> bool:  # noqa: N802
+            self.events.append(("waitForFinished", ms))
+            clock[0] += ms / 1000.0
+            return False
+
+    wedged = _WedgedQProcess(initial_state=_AsyncQProcess.ProcessState.Running, reap_on_wait=False)
+    owner_wedged = inhibit.DisplayInhibitor(wedged)
+    assert owner_wedged.shutdown(timeout_ms=200) is False
+    assert wedged.state() == wedged.ProcessState.Running
+    assert [kind for kind, _ in wedged.events] == ["kill", "waitForFinished", "kill"]
+    assert wedged.events[1] == ("waitForFinished", 200)
+    assert clock[0] == pytest.approx(100.2, abs=1e-6)
+
+
+def test_shutdown_reaps_real_subprocess():
+    import subprocess
+    import time
+
+    class _SubprocessQProcess:
+        ProcessState = SimpleNamespace(NotRunning=0, Starting=1, Running=2)
+
+        def __init__(self, popen: subprocess.Popen):
+            self._popen = popen
+
+        def state(self) -> int:
+            return (
+                self.ProcessState.NotRunning
+                if self._popen.poll() is not None
+                else self.ProcessState.Running
+            )
+
+        def kill(self) -> None:
+            self._popen.kill()
+
+        def waitForFinished(self, ms: int) -> bool:  # noqa: N802
+            try:
+                self._popen.wait(timeout=max(0.0, ms / 1000.0))
+                return True
+            except subprocess.TimeoutExpired:
+                return False
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        adapter = _SubprocessQProcess(child)
+        owner = inhibit.DisplayInhibitor(adapter)
+        t0 = time.monotonic()
+        assert owner.shutdown(timeout_ms=500) is True
+        elapsed = time.monotonic() - t0
+        assert child.poll() is not None
+        assert adapter.state() == adapter.ProcessState.NotRunning
+        assert elapsed < 0.5
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)

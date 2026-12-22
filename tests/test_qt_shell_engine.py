@@ -438,7 +438,10 @@ def test_atomic_load_stream_options_on_subprocess_spawn_and_reuse(tmp_path: Path
         assert ["set_property", "slang", ""] in srv.received_commands
         assert ["set_property", "sid", "no"] in srv.received_commands
         assert ["set_property", "volume", 45.0] in srv.received_commands
-        assert srv.received_commands[-1] == ["loadfile", "https://vod.example/movie.mp4", "replace"]
+        assert srv.received_commands[-2:] == [
+            ["loadfile", "https://vod.example/movie.mp4", "replace"],
+            ["set_property", "pause", False],
+        ]
 
         # 3. Re-enable subtitles with a specific language after forced off -> sid="auto".
         srv.received_commands.clear()
@@ -531,23 +534,26 @@ def test_atomic_load_stream_options_on_libmpv_engine(monkeypatch: pytest.MonkeyP
     assert ("volume", 70.0) in set_calls
     assert load_calls[-1][0] == "loadfile"
     assert load_calls[-1][1] == "https://cdn.example/clip.m3u8"
-    # Options were applied BEFORE loadfile.
-    last_set_idx = max(idx for idx, (kind, _) in enumerate(events) if kind == "set_property")
+    # Options were applied BEFORE loadfile, and unpause AFTER loadfile.
     load_idx = next(idx for idx, (kind, val) in enumerate(events) if kind == "cmd" and val[0] == "loadfile")
-    assert last_set_idx < load_idx
+    last_opt_set_idx = max(
+        idx for idx, (kind, val) in enumerate(events) if kind == "set_property" and val[0] != "pause"
+    )
+    assert last_opt_set_idx < load_idx
+    assert events[-1] == ("cmd", ("set", "pause", "no"))
 
     # Follow-up with sub_off=False + sub_lang="de" restores sid="auto".
     events.clear()
     engine.load_stream("https://cdn.example/clip2.mp4", options={"sub_off": False, "sub_lang": "de"})
     set_calls2 = [val for kind, val in events if kind == "set_property"]
-    assert set_calls2 == [("sub-auto", "fuzzy"), ("slang", "de"), ("sid", "auto")]
+    assert set_calls2 == [("sub-auto", "fuzzy"), ("slang", "de"), ("sid", "auto"), ("pause", False)]
 
     # Force off again, then sub_off=False + sub_lang="" restores sub-auto="exact" & sid="auto".
     engine.load_stream("https://cdn.example/clip3.mp4", options={"sub_off": True})
     events.clear()
     engine.load_stream("https://cdn.example/clip4.mp4", options={"sub_off": False, "sub_lang": ""})
     set_calls3 = [val for kind, val in events if kind == "set_property"]
-    assert set_calls3 == [("slang", ""), ("sub-auto", "exact"), ("sid", "auto")]
+    assert set_calls3 == [("slang", ""), ("sub-auto", "exact"), ("sid", "auto"), ("pause", False)]
 
 
 @pytest.mark.parametrize(

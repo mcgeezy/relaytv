@@ -238,6 +238,7 @@ def build_mpv_args(
     rtsp_transport: str = "",
     hwdec: str | None = None,
     log_file: str = "/tmp/mpv.log",
+    pause: bool | None = None,
 ) -> list[str]:
     extra_tokens = filter_protected_extra_args(extra)
     arch = (machine if machine is not None else (platform.machine() or "")).strip().lower()
@@ -318,6 +319,8 @@ def build_mpv_args(
         args.append(f"--volume={float(volume):g}")
     if mute is not None:
         args.append(f"--mute={'yes' if mute else 'no'}")
+    if pause is True:
+        args.append("--pause=yes")
     if ytdl_enabled:
         args.append("--ytdl=yes")
         ypath = (ytdl_path or "").strip() or "yt-dlp"
@@ -856,6 +859,7 @@ class LibMpvEngine:
         start_pos: float | None = None,
         *,
         options: dict[str, object] | None = None,
+        pause: bool | None = False,
     ) -> None:
         s = str(stream or "").strip()
         if not s:
@@ -882,10 +886,14 @@ class LibMpvEngine:
             load_opts.append(format_loadfile_opt("audio-files-append", a))
         if s.lower().startswith(("rtsp://", "rtsps://")):
             load_opts.append("ytdl=no")
+        if pause is True:
+            self.set_property("pause", True)
         if load_opts:
             self._command("loadfile", s, "replace", "-1", ",".join(load_opts))
-            return
-        self._command("loadfile", s, "replace")
+        else:
+            self._command("loadfile", s, "replace")
+        if pause is False:
+            self.set_property("pause", False)
 
     def set_property(self, name: str, value: object) -> None:
         key = str(name or "").strip()
@@ -1710,6 +1718,8 @@ class SubprocessMpvEngine:
         stream_url: str,
         audio_url: str | None = None,
         start_pos: float | None = None,
+        *,
+        pause: bool | None = None,
     ) -> None:
         s = str(stream_url or "").strip()
         if not s:
@@ -1754,6 +1764,7 @@ class SubprocessMpvEngine:
             rtsp_transport=self.rtsp_transport,
             hwdec=effective_mpv_hwdec(self.hwdec, env=mpv_env),
             log_file=(self.staged.log_file or self.log_file),
+            pause=pause,
         )
         self.proc = self._popen_factory(cmd, env=mpv_env)
         if self.debug:
@@ -1770,6 +1781,7 @@ class SubprocessMpvEngine:
         start_pos: float | None = None,
         *,
         options: dict[str, object] | None = None,
+        pause: bool | None = False,
     ) -> None:
         stream_url = str(stream or "").strip()
         if not stream_url:
@@ -1782,7 +1794,7 @@ class SubprocessMpvEngine:
 
         if not self.is_running():
             self.staged.merge_load_options(options)
-            self.spawn(stream_url, audio_url, pos)
+            self.spawn(stream_url, audio_url, pos, pause=pause)
             self._sub_forced_off = bool(self.staged.sub_off)
             if not self.wait_for_ipc():
                 raise RuntimeError("mpv_ipc_unavailable")
@@ -1807,16 +1819,27 @@ class SubprocessMpvEngine:
         batch_cmds: list[list[object]] = [
             ["set_property", prop_name, prop_val] for prop_name, prop_val in prop_updates
         ]
+        if pause is True:
+            batch_cmds.append(["set_property", "pause", True])
+        load_cmd_index = len(batch_cmds)
         batch_cmds.append(command)
+        if pause is False:
+            batch_cmds.append(["set_property", "pause", False])
+
         responses = self.ipc_batch_commands(batch_cmds)
-        for res in responses[:-1]:
+        for idx in range(load_cmd_index):
+            res = responses[idx] if idx < len(responses) else {}
             if res.get("error") != "success":
                 raise RuntimeError(str(res.get("error") or "mpv_set_property_failed"))
         self.staged.merge_load_options(options)
         self._sub_forced_off = next_sub_off
-        load_res = responses[-1] if responses else {}
+        load_res = responses[load_cmd_index] if load_cmd_index < len(responses) else {}
         if load_res.get("error") != "success":
             raise RuntimeError(str(load_res.get("error") or "mpv_loadfile_failed"))
+        for idx in range(load_cmd_index + 1, len(batch_cmds)):
+            res = responses[idx] if idx < len(responses) else {}
+            if res.get("error") != "success":
+                raise RuntimeError(str(res.get("error") or "mpv_set_property_failed"))
 
     def terminate(self) -> None:
         proc = self.proc
@@ -1964,7 +1987,22 @@ class QtRuntimeController:
                     start_pos = optional_float(payload.get("start_pos"))
                     raw_options = payload.get("options")
                     options = raw_options if isinstance(raw_options, dict) else None
-                    self.engine.load_stream(stream_url, audio_url, start_pos, options=options)
+                    if "pause" in payload:
+                        raw_pause = payload.get("pause")
+                        if raw_pause is None:
+                            pause = None
+                        else:
+                            parsed_pause = optional_bool(raw_pause)
+                            pause = False if parsed_pause is None else parsed_pause
+                    else:
+                        pause = False
+                    self.engine.load_stream(
+                        stream_url,
+                        audio_url,
+                        start_pos,
+                        options=options,
+                        pause=pause,
+                    )
                     if callable(self._on_stream_loaded):
                         self._on_stream_loaded()
                 elif action == "command":

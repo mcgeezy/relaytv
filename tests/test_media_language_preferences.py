@@ -586,7 +586,7 @@ def test_undoing_off_while_idle_unhides_subtitles_on_next_item(
     # Recovery is one-shot: ordinary loads leave visibility alone.
     mpv.sent.clear()
     _play(monkeypatch, mpv, next_provider, "later")
-    assert mpv.sent == []
+    assert [prop for prop, _ in mpv.sent if prop != "pause"] == []
 
 
 def test_startup_sync_unhides_subtitles_unless_they_are_still_off(monkeypatch, tmp_path) -> None:
@@ -677,7 +677,7 @@ def test_live_audio_changes_reach_the_next_item(
     # mpv already has it, so an unchanged next item must not resend anything.
     mpv.sent.clear()
     assert _play(monkeypatch, mpv, provider, "second")["alang"] == "ja,jpn"
-    assert mpv.sent == []
+    assert [prop for prop, _ in mpv.sent if prop != "pause"] == []
 
     if last_change_live:
         mpv.save(**{scope: after})
