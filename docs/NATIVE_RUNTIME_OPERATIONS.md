@@ -49,6 +49,29 @@ cd /path/to/relaytv
 
 The mode flags force a coherent launch profile even if `.env` was generated under a different session type.
 
+## Screen sleep during video
+
+The Qt player asks the desktop to keep the display awake while a selected video
+track is playing. Pausing, stopping, reaching the end, or exiting releases the
+request. Audio-only playback, album art, idle screens and notifications leave
+the normal idle timer alone. Manual locking and power settings stay under user
+control.
+
+The Qt image includes the required desktop bindings. Upgrade the image when
+testing a branch that adds this feature. Mounting the Python source alone over
+an older image will lack `python3-jeepney` and `python3-pywayland`.
+
+- On GNOME, run `gnome-session-inhibit --list` during playback and again after
+  pausing. Look for `RelayTV: Playing video (idle)` only during playback.
+  Other desktops can provide the `org.freedesktop.ScreenSaver` session service.
+- On Raspberry Pi OS with labwc, the player can use XWayland while a transparent
+  one-pixel Wayland surface holds the idle inhibitor. It takes no input or
+  keyboard focus. This fallback requires the Wayland socket and the layer-shell,
+  single-pixel-buffer and idle-inhibit protocols.
+- If neither service is available, playback continues with the host's normal
+  sleep policy. Check the Qt shell logs for `RelayTV display inhibitor` and
+  confirm the container can access the desktop user's runtime directory.
+
 ## Idle Screen
 
 Default desktop Qt path on current product builds is the embedded `libmpv` player with the browser-backed idle screen rendered through the Qt web overlay.

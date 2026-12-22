@@ -45,6 +45,7 @@ hardware acceleration, audio, CEC, and diagnostics. Examples include:
 - `cec-utils`
 - `ffmpeg`
 - `alsa-utils`
+- `python3-jeepney` and `python3-pywayland` for Qt display sleep inhibition
 - Mesa, VA-API, DRM, Wayland, Vulkan, and Qt runtime libraries
 - optional debug/headless packages when build bundles are enabled
 

@@ -675,6 +675,7 @@ qt_root = _make_stub_mod("PySide6")
 qt_core = _make_stub_mod("PySide6.QtCore")
 qt_core.QEvent = type("QEvent", (), {"Resize": 14, "MouseMove": 5, "MouseButtonPress": 2, "MouseButtonRelease": 3, "Wheel": 31})
 qt_core.QObject = _DummyObj
+qt_core.QProcess = _DummyObj
 qt_core.QSocketNotifier = _DummyObj
 qt_core.QTimer = _DummyObj
 qt_core.QFileSystemWatcher = _DummyObj
