@@ -596,3 +596,23 @@ def test_start_timeout_does_not_compete_with_ipc_recovery(monkeypatch, tmp_path)
     monkeypatch.setattr(player.threading.Thread, "start", lambda thread: thread.run())
     player._arm_playback_start_watchdog(now)
     assert actions == []
+
+
+def test_silent_idle_child_does_not_revive_playback(fake_mpv, monkeypatch, tmp_path):
+    engine = fake_mpv.engine()
+    _start(fake_mpv, engine)
+    engine.command_list(["stop"])
+    fake_mpv.set_mode("hang")
+    snap = engine.runtime_snapshot(max_age_sec=0)
+    assert not snap["mpv_runtime_path"]
+    runtime = tmp_path / "qt.json"
+    runtime.write_text(json.dumps(dict(snap, ts=time.time(), alive=True)))
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_STATUS_FILE", str(runtime))
+    monkeypatch.setattr(player, "IPC_PATH", str(fake_mpv.sock))
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player.state, "NOW_PLAYING", None)
+    monkeypatch.setattr(player.state, "SESSION_STATE", "idle")
+    assert not player._is_playing()

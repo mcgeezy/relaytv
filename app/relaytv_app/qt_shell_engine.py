@@ -1545,11 +1545,19 @@ class SubprocessMpvEngine:
         now = self._clock()
         sock = self._hang_probe_sock
         if sock is None:
-            if now < self._hang_next_probe_at:
+            first_bind = not self._hang_ever_replied and self._hang_probe_connects == 0
+            if not first_bind and now < self._hang_next_probe_at:
                 return
             if not self.ipc_path or not os.path.exists(self.ipc_path):
-                self._hang_probe_backoff_next(now)
+                if now >= self._hang_next_probe_at:
+                    self._hang_probe_backoff_next(now)
                 return
+            if first_bind and self._hang_probe_fail_count:
+                # Missing a socket at startup says nothing about response time
+                # once it exists. Let the first command through immediately.
+                self._hang_suspect_since = now
+                self._hang_probe_backoff = 0.0
+                self._hang_probe_fail_count = 0
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.setblocking(False)
             self._hang_probe_connects += 1

@@ -368,3 +368,17 @@ def test_reap_wait_on_the_ui_thread_is_bounded_and_finished_later(tmp_path: Path
     proc.dead = True
     engine.check_ipc_health()
     assert engine._hang_reap_pending == []
+
+
+def test_first_command_after_late_bind_skips_missing_socket_backoff(fake: _Fake):
+    fake.put("startup", "bindlate:0.3")
+    engine = fake.engine(healthy=False)
+    engine.runtime_snapshot(max_age_sec=0)
+    engine.check_ipc_health()
+    fake.clock.t += 1.1
+    engine.check_ipc_health()
+    assert engine.wait_for_ipc(timeout_sec=5)
+    fake.clock.t += 1.2
+    engine.set_property("volume", 70)
+    assert fake.requests("set_property") == 1
+    assert not engine.ipc_suspect()

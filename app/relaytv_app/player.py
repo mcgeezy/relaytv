@@ -2972,6 +2972,10 @@ def _is_playing() -> bool:
                 core_idle = props.get("core-idle")
                 if core_idle is True:
                     return _qt_runtime_active(require_active_session=True)
+                if core_idle is None and not props.get("path"):
+                    snap, _ = _qt_mpv_sample(["path"])
+                    if _qt_ipc_recovering(snap):
+                        return _qt_runtime_active(require_active_session=True)
             except Exception:
                 pass
             return True
