@@ -3422,6 +3422,54 @@ html[dir="rtl"] .settingsBody select.input{
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.settingsDiagVal.is-ok{
+  color: #a7f3d0;
+}
+.settingsDiagVal.is-warn{
+  color: #fde68a;
+}
+.settingsDiagVal.is-err{
+  color: #fecaca;
+}
+.settingsDiagVal.is-muted{
+  color: var(--muted);
+}
+.settingsDiagChipList{
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.settingsDiagChip{
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, .28);
+  background: rgba(148, 163, 184, .12);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.settingsDiagChip.is-ok{
+  color: #a7f3d0;
+  border-color: rgba(52, 211, 153, .45);
+  background: rgba(16, 185, 129, .16);
+}
+.settingsDiagChip.is-no{
+  color: var(--muted);
+  border-color: rgba(148, 163, 184, .24);
+  background: rgba(15, 23, 42, .24);
+  opacity: .82;
+}
+.settingsDiagChip.is-unknown{
+  color: var(--muted2);
+  border-style: dashed;
+  border-color: rgba(148, 163, 184, .30);
+  background: transparent;
+}
 @media (max-width: 600px){
   #settingsBackdrop.modalBackdrop{
     padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom));
@@ -3592,4 +3640,28 @@ html[dir="rtl"] .hdrMenuPanel{
   .settingsDirtyStatus.ok{ color: #065f46; }
   .settingsDirtyStatus.warn{ color: #991b1b; }
   .weatherLocMeta.err{ color: #991b1b; }
+  .settingsDiagVal.is-ok{ color: #065f46; }
+  .settingsDiagVal.is-warn{ color: #92400e; }
+  .settingsDiagVal.is-err{ color: #991b1b; }
+  .settingsDiagVal.is-muted{ color: rgba(12, 19, 36, .62); }
+  .settingsDiagChip{
+    color: rgba(12, 19, 36, .70);
+    border-color: rgba(37, 99, 235, .18);
+    background: rgba(255, 255, 255, .72);
+  }
+  .settingsDiagChip.is-ok{
+    color: #065f46;
+    border-color: rgba(16, 185, 129, .45);
+    background: rgba(16, 185, 129, .16);
+  }
+  .settingsDiagChip.is-no{
+    color: rgba(12, 19, 36, .58);
+    border-color: rgba(15, 23, 42, .16);
+    background: rgba(15, 23, 42, .05);
+  }
+  .settingsDiagChip.is-unknown{
+    color: rgba(12, 19, 36, .52);
+    border-color: rgba(15, 23, 42, .22);
+    background: transparent;
+  }
 }
