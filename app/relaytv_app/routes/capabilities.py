@@ -602,7 +602,8 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
         "av1_hwdec": bool(profile.get("av1_hwdec")),
         "gpu_vendor": str(profile.get("gpu_vendor") or ""),
         "hwdec_current": str(
-            qt_runtime_telemetry.get("mpv_runtime_hwdec_current")
+            (native_qt_telemetry_source == "qt_runtime"
+             and qt_runtime_telemetry.get("mpv_runtime_hwdec_current"))
             or getattr(player, "current_hwdec", lambda: "")()
             or ""
         ),

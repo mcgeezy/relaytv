@@ -440,6 +440,23 @@ def test_hwdec_current_telemetry_across_engines_and_capabilities_endpoint(
     assert body_qt["gpu_vendor"] == "intel"
     assert player.current_hwdec() == "vaapi"
 
+    # The companion dashboard can still publish a different decoder while
+    # external mpv owns playback. Verify against its actual IPC socket.
+    external_path = tmp_path / "external.sock"
+    external = _MiniMpvUnixServer(external_path, {"hwdec-current": "nvdec-copy"})
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(player, "IPC_PATH", str(external_path))
+            m.setattr(player, "qt_runtime_mode_effective", lambda: "external_mpv")
+            m.setattr(player, "_qt_runtime_uses_external_mpv", lambda: True)
+            m.setattr(player, "is_playing", lambda: True)
+            body = client.get("/runtime/capabilities").json()
+            assert body["native_qt_mpv_runtime_hwdec_current"] == "vaapi"
+            assert body["hwdec_current"] == "nvdec-copy"
+            assert ["get_property", "hwdec-current"] in external.received_commands
+    finally:
+        external.close()
+
     # 4. Classic mpv fallback via player.current_hwdec() when Qt shell is inactive
     monkeypatch.setenv("RELAYTV_QT_RUNTIME_STATUS_FILE", str(tmp_path / "missing-status.json"))
     monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)

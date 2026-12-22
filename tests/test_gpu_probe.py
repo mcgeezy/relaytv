@@ -106,9 +106,7 @@ echo "Exiting... (End of file)"
         "cached": False,
     }
     calls = log_file.read_text(encoding="utf-8").splitlines()
-    assert calls == [
-        f"vaapi-copy|/dev/dri/renderD129|{codec}.mkv" for codec in gpu_probe.CODECS
-    ]
+    assert calls == [f"vaapi-copy|/dev/dri/renderD129|{codec}.mkv" for codec in gpu_probe.CODECS]
 
     # Second call hits disk cache without spawning mpv.
     cached_res = gpu_probe.verify(
@@ -176,7 +174,7 @@ echo "Exiting... (End of file)"
     assert all(val is False for val in nv_mismatch["codecs"].values())
 
 
-def test_vaapi_device_option_fallback_when_mpv_lacks_option(
+def test_rejected_vaapi_device_never_retries_on_default_gpu(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     clips_dir = _make_probe_clips(tmp_path / "clips")
@@ -215,13 +213,9 @@ echo "Exiting... (End of file)"
         fingerprint="fp-no-vaapi-opt",
         cache_dir=tmp_path / "cache",
     )
-    assert res["status"] == "verified"
-    assert all(res["codecs"].values())
-    lines = log_file.read_text(encoding="utf-8").splitlines()
-    assert lines == [
-        "rejected|--vaapi-device=/dev/dri/renderD128",
-        *[f"ok|{codec}.mkv" for codec in gpu_probe.CODECS],
-    ]
+    assert res["status"] == "failed"
+    assert res["codecs"] == {}
+    assert set(log_file.read_text().splitlines()) == {"rejected|--vaapi-device=/dev/dri/renderD128"}
 
 
 def test_rejects_software_midstream_fallback_stalled_frames_and_unplayed_eof(
@@ -285,7 +279,7 @@ esac
     assert res == {
         "backend": "vaapi",
         "status": "failed",
-        "codecs": {codec: False for codec in gpu_probe.CODECS},
+        "codecs": {"h264": False, "hevc": False, "hevc10": False},
         "cached": False,
     }
     assert not (cache_dir / gpu_probe.CACHE_FILENAME).exists()
@@ -335,7 +329,6 @@ echo "Exiting... (End of file)"
             "hevc": True,
             "hevc10": True,
             "vp9": True,
-            "av1": False,
         },
         "cached": False,
     }
@@ -386,64 +379,25 @@ echo "Exiting... (End of file)"
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
 
     valid_codecs = {codec: True for codec in gpu_probe.CODECS}
-    invalid_payloads = [
-        "{corrupt-json",
-        "[]",
-        json.dumps(
-            {
-                "schema_version": True,
-                "fingerprint": "fp-1",
-                "backend": "vaapi",
-                "render_node": "/dev/dri/renderD128",
-                "codecs": valid_codecs,
-            }
-        ),
-        json.dumps(
-            {
-                "schema_version": gpu_probe.SCHEMA_VERSION + 1,
-                "fingerprint": "fp-1",
-                "backend": "vaapi",
-                "render_node": "/dev/dri/renderD128",
-                "codecs": valid_codecs,
-            }
-        ),
-        json.dumps(
-            {
-                "schema_version": gpu_probe.SCHEMA_VERSION,
-                "fingerprint": "other-fp",
-                "backend": "vaapi",
-                "render_node": "/dev/dri/renderD128",
-                "codecs": valid_codecs,
-            }
-        ),
-        json.dumps(
-            {
-                "schema_version": gpu_probe.SCHEMA_VERSION,
-                "fingerprint": "fp-1",
-                "backend": "vaapi",
-                "render_node": "/dev/dri/renderD128",
-                "codecs": dict(valid_codecs, h264=1),
-            }
-        ),
-        json.dumps(
-            {
-                "schema_version": gpu_probe.SCHEMA_VERSION,
-                "fingerprint": "fp-1",
-                "backend": "vaapi",
-                "render_node": "/dev/dri/renderD128",
-                "codecs": {codec: False for codec in gpu_probe.CODECS},
-            }
-        ),
-        json.dumps(
-            {
-                "schema_version": gpu_probe.SCHEMA_VERSION,
-                "fingerprint": "fp-1",
-                "backend": "vaapi",
-                "render_node": "/dev/dri/renderD128",
-                "codecs": {"h264": True},
-            }
-        ),
-    ]
+    valid = dict(
+        schema_version=gpu_probe.SCHEMA_VERSION,
+        fingerprint="fp-1",
+        backend="vaapi",
+        render_node="/dev/dri/renderD128",
+        codecs=valid_codecs,
+    )
+    invalid_payloads = ["{corrupt-json", "[]"]
+    for change in (
+        {"schema_version": True},
+        {"schema_version": gpu_probe.SCHEMA_VERSION + 1},
+        {"fingerprint": "other-fp"},
+        {"backend": "nvdec"},
+        {"render_node": "/dev/dri/renderD129"},
+        {"codecs": dict(valid_codecs, h264=1)},
+        {"codecs": dict.fromkeys(gpu_probe.CODECS, False)},
+        {"codecs": {"h264": True}},
+    ):
+        invalid_payloads.append(json.dumps(valid | change))
 
     for bad in invalid_payloads:
         cache_file.write_text(bad, encoding="utf-8")
@@ -579,85 +533,15 @@ def test_real_mpv_binary_strips_display_and_rejects_software_fallback(
     clips_dir.mkdir()
     cache_dir = tmp_path / "real_cache"
 
-    encoders: dict[str, list[str]] = {
-        "h264": ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"],
-        "hevc": [
-            "-c:v",
-            "libx265",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-            "-x265-params",
-            "pools=none:frame-threads=1:log-level=error",
-        ],
-        "hevc10": [
-            "-c:v",
-            "libx265",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-x265-params",
-            "pools=none:frame-threads=1:log-level=error",
-        ],
-        "vp9": ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv420p"],
-        "av1": ["-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-pix_fmt", "yuv420p"],
-    }
-    for codec, enc_args in encoders.items():
-        target = clips_dir / f"{codec}.mkv"
-        proc = subprocess.run(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=160x160:r=24",
-                "-frames:v",
-                "3",
-                "-an",
-                *enc_args,
-                str(target),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if proc.returncode != 0 and codec == "av1":
-            proc = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=160x160:r=24",
-                    "-frames:v",
-                    "3",
-                    "-an",
-                    "-c:v",
-                    "libsvtav1",
-                    "-preset",
-                    "12",
-                    "-pix_fmt",
-                    "yuv420p",
-                    str(target),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        if proc.returncode != 0:
-            pytest.skip(f"ffmpeg encoder unavailable for {codec}: {proc.stderr.strip()}")
+    script = Path(__file__).resolve().parents[1] / "app" / "gpu-clips.sh"
+    if (
+        not shutil.which("dpkg")
+        or subprocess.check_output(["dpkg", "--print-architecture"]).strip() != b"amd64"
+    ):
+        pytest.skip("the image packages desktop probes on Debian amd64")
+    # Use the actual image builder to catch drift in sample names and formats.
+    subprocess.run(["sh", str(script), str(clips_dir)], timeout=30, check=True)
+    assert all((clips_dir / f"{name}.mkv").is_file() for name in gpu_probe.CODECS)
 
     monkeypatch.setattr(gpu_probe, "PROBE_CLIPS_DIR", clips_dir)
     monkeypatch.setenv("DISPLAY", os.environ.get("DISPLAY") or ":0")

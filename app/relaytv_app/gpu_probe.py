@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import pathlib
 from pathlib import Path
 import re
 import stat
@@ -33,8 +32,7 @@ _BACKEND_CONFIG: dict[str, tuple[str, frozenset[str]]] = {
 _PLAY_PREFIX = "RELAYTV_GPU_PROBE_PLAY "
 _STATUS_PREFIX = "RELAYTV_GPU_PROBE_STATUS "
 _PLAY_MSG = (
-    f"{_PLAY_PREFIX}"
-    "hwdec=${hwdec-current} vo=${vo-configured} w=${video-out-params/w}"
+    f"{_PLAY_PREFIX}hwdec=${{hwdec-current}} vo=${{vo-configured}} w=${{video-out-params/w}}"
 )
 _STATUS_MSG = (
     f"{_STATUS_PREFIX}"
@@ -71,7 +69,7 @@ def _normalize_render_node(backend: str, render_node: str) -> str | None:
 
 
 def _status_for_codecs(codecs: dict[str, bool]) -> str:
-    if all(codecs.values()):
+    if len(codecs) == len(CODECS) and all(codecs.values()):
         return "verified"
     if any(codecs.values()):
         return "partial"
@@ -81,17 +79,9 @@ def _status_for_codecs(codecs: dict[str, bool]) -> str:
 def _validate_cached_codecs(raw: Any) -> dict[str, bool] | None:
     if not isinstance(raw, dict) or set(raw.keys()) != set(CODECS):
         return None
-    validated: dict[str, bool] = {}
-    for codec in CODECS:
-        val = raw.get(codec)
-        if type(val) is not bool:
-            return None
-        validated[codec] = val
-    # Never serve an all-false record from cache; re-probe so transient
-    # device/driver failures cannot lock out hardware decode permanently.
-    if not any(validated.values()):
+    if not all(isinstance(value, bool) for value in raw.values()):
         return None
-    return validated
+    return raw if any(raw.values()) else None
 
 
 def read_cached(
@@ -99,7 +89,7 @@ def read_cached(
     backend: str,
     render_node: str,
     fingerprint: str,
-    cache_dir: pathlib.Path,
+    cache_dir: Path,
 ) -> dict[str, Any] | None:
     """Return a validated cached ``hardware_decode`` payload, or ``None``."""
     norm_backend = str(backend or "").strip().lower()
@@ -172,7 +162,6 @@ def _write_cache(
             fh.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target)
         tmp_path = ""
     except OSError:
@@ -250,15 +239,6 @@ def _build_mpv_cmd(
     return cmd
 
 
-def _is_vaapi_device_unsupported(output: str) -> bool:
-    low = output.lower()
-    return "vaapi-device" in low and (
-        "option not found" in low
-        or "error parsing option" in low
-        or "unknown option" in low
-    )
-
-
 def _parse_probe_records(output: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     cleaned = _ANSI_CSI_RE.sub("", output).replace("\r", "\n")
     play_records: list[dict[str, str]] = []
@@ -281,32 +261,32 @@ def _evaluate_mpv_output(
     returncode: int,
     output: str,
     allowed_hwdecs: frozenset[str],
-) -> tuple[bool, bool]:
-    """Return ``(passed, transient)`` for a completed mpv clip run."""
+) -> bool | None:
+    """None means the clip did not finish or telemetry was incomplete."""
     if returncode != 0:
-        return False, True
+        return None
 
     low_out = output.lower()
     if "end of file" not in low_out:
-        return False, True
+        return None
 
     play_records, status_records = _parse_probe_records(output)
     if not play_records or not status_records:
-        return False, True
+        return None
 
     for rec in play_records:
         if rec.get("vo") != "yes":
-            return False, True
+            return None
         try:
             if int(rec.get("w") or "0") <= 0:
-                return False, True
+                return None
         except ValueError:
-            return False, True
+            return None
 
     progressed = False
     for rec in status_records:
         if rec.get("vo") != "yes":
-            return False, True
+            return None
         try:
             if int(rec.get("frame") or "-1") >= 1:
                 progressed = True
@@ -319,17 +299,19 @@ def _evaluate_mpv_output(
             pass
 
     if not progressed:
-        return False, True
+        return None
 
     if any(marker in low_out for marker in _SOFTWARE_FALLBACK_MARKERS):
-        return False, False
+        return False
 
     for rec in (*play_records, *status_records):
         hwdec = (rec.get("hwdec") or "").strip().lower()
+        if hwdec in ("", "(unavailable)"):
+            return None
         if hwdec not in allowed_hwdecs:
-            return False, False
+            return False
 
-    return True, False
+    return True
 
 
 def verify(
@@ -337,7 +319,7 @@ def verify(
     backend: str,
     render_node: str,
     fingerprint: str,
-    cache_dir: pathlib.Path,
+    cache_dir: Path,
 ) -> dict[str, Any]:
     """Verify per-codec hardware decode with display-free mpv and persistent cache."""
     norm_backend = str(backend or "").strip().lower()
@@ -348,120 +330,68 @@ def verify(
     if norm_node is None:
         return _unavailable(norm_backend)
 
-    norm_fp = str(fingerprint or "").strip()
-    cache_root = Path(cache_dir) if cache_dir is not None else None
-
-    if norm_fp and cache_root is not None:
-        cached = read_cached(
-            backend=norm_backend,
-            render_node=norm_node,
-            fingerprint=norm_fp,
-            cache_dir=cache_root,
-        )
-        if cached is not None:
-            return cached
-
     clips = _resolve_probe_clips(PROBE_CLIPS_DIR)
     if clips is None:
         return _unavailable(norm_backend)
 
+    cached = read_cached(
+        backend=norm_backend, render_node=norm_node, fingerprint=fingerprint, cache_dir=cache_dir
+    )
+    if cached is not None:
+        return cached
+
     hwdec_arg, allowed_hwdecs = _BACKEND_CONFIG[norm_backend]
     env = _build_probe_env()
-    use_vaapi_device = bool(norm_backend == "vaapi" and norm_node)
     deadline = time.monotonic() + _TOTAL_TIMEOUT_SEC
-
     codecs: dict[str, bool] = {}
-    any_transient = False
-
-    for codec in CODECS:
+    for codec, clip in clips.items():
         remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            codecs[codec] = False
-            any_transient = True
-            continue
-
-        clip_path = clips[codec]
-        vaapi_dev = norm_node if use_vaapi_device else ""
-        cmd = _build_mpv_cmd(
-            hwdec_arg=hwdec_arg,
-            clip_path=clip_path,
-            vaapi_device=vaapi_dev,
-        )
+        if remaining <= 0:
+            break
+        # Never retry against a different GPU if this mpv cannot select the
+        # requested device. A positive result would apply to the wrong node.
+        cmd = _build_mpv_cmd(hwdec_arg=hwdec_arg, clip_path=clip, vaapi_device=norm_node)
         try:
             proc = subprocess.run(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=min(_CLIP_TIMEOUT_SEC, remaining),
-                check=False,
                 env=env,
             )
         except FileNotFoundError:
             return _unavailable(norm_backend)
         except (OSError, subprocess.TimeoutExpired):
-            codecs[codec] = False
-            any_transient = True
             continue
-
-        output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        if vaapi_dev and proc.returncode != 0 and _is_vaapi_device_unsupported(output):
-            use_vaapi_device = False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                codecs[codec] = False
-                any_transient = True
-                continue
-            retry_cmd = _build_mpv_cmd(
-                hwdec_arg=hwdec_arg,
-                clip_path=clip_path,
-                vaapi_device="",
-            )
-            try:
-                proc = subprocess.run(
-                    retry_cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=min(_CLIP_TIMEOUT_SEC, remaining),
-                    check=False,
-                    env=env,
-                )
-            except FileNotFoundError:
-                return _unavailable(norm_backend)
-            except (OSError, subprocess.TimeoutExpired):
-                codecs[codec] = False
-                any_transient = True
-                continue
-            output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-
-        passed, transient = _evaluate_mpv_output(
+        result = _evaluate_mpv_output(
             returncode=proc.returncode,
-            output=output,
+            output=f"{proc.stdout}\n{proc.stderr}",
             allowed_hwdecs=allowed_hwdecs,
         )
-        codecs[codec] = passed
-        if transient:
-            any_transient = True
+        if result is not None:
+            codecs[codec] = result
 
-    status = _status_for_codecs(codecs)
+    # Incomplete runs should neither poison future boots nor teach the
+    # stream policy that a timeout means a codec is unsupported.
     if (
-        norm_fp
-        and cache_root is not None
-        and not any_transient
-        and status in {"verified", "partial"}
+        fingerprint
+        and cache_dir is not None
+        and len(codecs) == len(CODECS)
+        and any(codecs.values())
     ):
         _write_cache(
-            cache_dir=cache_root,
+            cache_dir=cache_dir,
             backend=norm_backend,
             render_node=norm_node,
-            fingerprint=norm_fp,
+            fingerprint=fingerprint,
             codecs=codecs,
         )
 
     return {
         "backend": norm_backend,
-        "status": status,
+        "status": _status_for_codecs(codecs),
         "codecs": codecs,
         "cached": False,
     }

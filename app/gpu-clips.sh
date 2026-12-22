@@ -3,7 +3,7 @@
 # Produce short, local decoder samples with the image's own FFmpeg.
 set -eu
 [ "$(dpkg --print-architecture)" = amd64 ] || exit 0
-dest=/opt/relaytv-gpu-probes
+dest=${1:-/opt/relaytv-gpu-probes}
 mkdir -p "$dest"
 clip() {
     name=$1

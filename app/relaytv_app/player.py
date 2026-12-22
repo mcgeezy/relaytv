@@ -2402,16 +2402,19 @@ def _qt_shell_runtime_accepts_mpv_commands() -> bool:
 def current_hwdec() -> str:
     """Return live mpv ``hwdec-current`` from active Qt shell or mpv IPC."""
     snap = _qt_shell_runtime_snapshot()
-    if isinstance(snap, dict):
-        qt_val = str(snap.get("mpv_runtime_hwdec_current") or "").strip()
-        if qt_val:
-            return qt_val
-        if not _qt_runtime_uses_external_mpv():
-            return ""
+    embedded = _qt_shell_backend_enabled() and not _qt_runtime_uses_external_mpv()
+    if embedded and isinstance(snap, dict):
+        return str(snap.get("mpv_runtime_hwdec_current") or "").strip()
     if not is_playing():
         return ""
     try:
-        raw = mpv_get("hwdec-current")
+        if isinstance(snap, dict):
+            # An idle companion shell may still publish its own decoder.
+            # mpv_get prefers that snapshot, so ask the external player directly.
+            response = _mpv_ipc_request({"command": ["get_property", "hwdec-current"]}, timeout=0.35)
+            raw = response.get("data") if response.get("error") == "success" else None
+        else:
+            raw = mpv_get("hwdec-current")
     except Exception:
         return ""
     return str(raw or "").strip() if raw is not None else ""
