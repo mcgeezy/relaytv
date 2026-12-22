@@ -1218,7 +1218,12 @@ def _start_qt_shell(
 
     with QT_SHELL_LOCK:
         _stop_qt_shell()
-        QT_SHELL_PROC = subprocess.Popen(args, env=refresh_display_credentials(os.environ))
+        launch_env = dict(refresh_display_credentials(os.environ))
+        gpu_args = video_profile.verified_mpv_options()
+        if gpu_args:
+            base = launch_env.get("RELAYTV_QT_SHELL_MPV_ARGS", "").strip() or launch_env.get("MPV_ARGS", "")
+            launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(gpu_args)).strip()
+        QT_SHELL_PROC = subprocess.Popen(args, env=launch_env)
         _record_startup_audio_volume_state(audio_dev, startup_volume)
     return False
 
@@ -2428,16 +2433,19 @@ def _qt_shell_runtime_accepts_mpv_commands() -> bool:
 def current_hwdec() -> str:
     """Return live mpv ``hwdec-current`` from active Qt shell or mpv IPC."""
     snap = _qt_shell_runtime_snapshot()
-    if isinstance(snap, dict):
-        qt_val = str(snap.get("mpv_runtime_hwdec_current") or "").strip()
-        if qt_val:
-            return qt_val
-        if not _qt_runtime_uses_external_mpv():
-            return ""
+    embedded = _qt_shell_backend_enabled() and not _qt_runtime_uses_external_mpv()
+    if embedded and isinstance(snap, dict):
+        return str(snap.get("mpv_runtime_hwdec_current") or "").strip()
     if not is_playing():
         return ""
     try:
-        raw = mpv_get("hwdec-current")
+        if isinstance(snap, dict):
+            # An idle companion shell may still publish its own decoder.
+            # mpv_get prefers that snapshot, so ask the external player directly.
+            response = _mpv_ipc_request({"command": ["get_property", "hwdec-current"]}, timeout=0.35)
+            raw = response.get("data") if response.get("error") == "success" else None
+        else:
+            raw = mpv_get("hwdec-current")
     except Exception:
         return ""
     return str(raw or "").strip() if raw is not None else ""
@@ -3335,8 +3343,8 @@ def _build_mpv_args(
     settings = getattr(state, "get_settings", lambda: {})()
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
     extra = mpv_options.filter_protected_extra_args(_split_env_args("MPV_ARGS"))
-    # Keep auto-tune opt-in so default playback args do not force decode
-    # profile/hwdec choices unless explicitly requested by environment policy.
+    extra.extend(video_profile.verified_mpv_options())
+    # Additional profile tuning remains opt-in.
     tune_enabled = _env_bool("RELAYTV_MPV_AUTO_TUNE", False)
     try:
         runtime_profile = dict(video_profile.get_profile() or {}) if tune_enabled else {}

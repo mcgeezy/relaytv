@@ -62,8 +62,8 @@ def test_ytdlp_format_policy_av1_hwdec_handling(monkeypatch: pytest.MonkeyPatch)
         profile={"display_cap_height": 2160, "av1_allowed": True, "av1_hwdec": False},
     )
     assert fmt_4k_sw_av1 == (
-        "bestvideo[vcodec!*=av01][height<=2160][fps<=60]+bestaudio"
-        "/bestvideo[height<=1080][fps<=60]+bestaudio"
+        "(bestvideo[vcodec!*=av01][height>=1080][height<=2160][fps<=60]"
+        "/bestvideo[height<=1080][fps<=60])+bestaudio"
         "/best[vcodec!*=av01][height<=2160]/best"
     )
 
@@ -380,7 +380,7 @@ if [[ "$args" == *"/runtime/capabilities"* ]]; then
     echo "missing auth header on stdin" >&2
     exit 22
   fi
-  printf '%s\\n' '{{"decode_profile":"intel_amd64_qsv","av1_allowed":true,"video_profile":{{"av1_hwdec":false}},"hwdec_current":"qsv"}}'
+  printf '%s\\n' '{{"decode_profile":"intel_amd64_qsv","av1_allowed":true,"video_profile":{{"av1_hwdec":false,"hardware_decode":{{"backend":"vaapi","status":"partial","cached":true,"codecs":{{"h264":true,"av1":false}}}}}},"hwdec_current":"qsv"}}'
   exit 0
 fi
 if [[ "$args" == *"-w %{{http_code}}"* ]]; then
@@ -438,6 +438,9 @@ esac
     assert "av1_allowed:             True" in proc.stdout
     assert "av1_hwdec:               False" in proc.stdout
     assert "hwdec_current:           qsv" in proc.stdout
+    assert "vaapi partial (cached)" in proc.stdout
+    assert "verified_codecs:         h264" in proc.stdout
+    assert "unverified_codecs:       av1" in proc.stdout
 
 
 def test_amd_vaapi_bypasses_jellyfin_native_auto_transcode_guard(

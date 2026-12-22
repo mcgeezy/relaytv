@@ -195,7 +195,7 @@ for vf in /sys/class/drm/renderD*/device/vendor /sys/class/drm/card*/device/vend
 done
 kv "DRM GPU vendor(s):" "${drm_vendors:-none detected}"
 
-for p in /dev/dri /dev/dri/renderD128 /dev/snd /dev/cec0 /sys/class/drm /dev/tty0; do
+for p in /dev/dri /dev/dri/renderD* /dev/snd /dev/cec0 /sys/class/drm /dev/tty0; do
   if [[ -e "$p" ]]; then
     kv "$p" "✓ present"
   else
@@ -256,10 +256,20 @@ else
 fi
 
 say "Container VAAPI"
-if command -v docker >/dev/null 2>&1 && [[ -e /dev/dri/renderD128 ]]; then
+for render_node in /dev/dri/renderD*; do
+  if [[ ! -e "$render_node" ]] || ! command -v docker >/dev/null 2>&1; then
+    kv "VAAPI ($CONTAINER_NAME):" "skipped (no render node or Docker)"
+    break
+  fi
+  vendor_file="/sys/class/drm/${render_node##*/}/device/vendor"
+  if [[ -r "$vendor_file" && "$(cat "$vendor_file")" == 0x10de ]]; then
+    kv "$render_node" "NVIDIA (see NVDEC results below)"
+    continue
+  fi
+  kv "Render node:" "$render_node"
   if "${DOCKER_CMD[@]}" inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null | grep -qx 'true'; then
     vainfo_rc=0
-    vainfo_out="$("${DOCKER_CMD[@]}" exec "${CONTAINER_NAME}" vainfo --display drm --device /dev/dri/renderD128 2>&1)" || vainfo_rc=$?
+    vainfo_out="$("${DOCKER_CMD[@]}" exec "${CONTAINER_NAME}" vainfo --display drm --device "$render_node" 2>&1)" || vainfo_rc=$?
     driver_line="$(printf '%s\n' "$vainfo_out" | grep -iE 'Driver version:|Trying to open' | tail -n 1 || true)"
     if (( vainfo_rc == 0 )) || printf '%s\n' "$vainfo_out" | grep -qE 'VAProfile|Driver version:'; then
       kv "VAAPI (${CONTAINER_NAME}):" "ok (${driver_line:-vainfo succeeded})"
@@ -272,9 +282,7 @@ if command -v docker >/dev/null 2>&1 && [[ -e /dev/dri/renderD128 ]]; then
   else
     kv "VAAPI (${CONTAINER_NAME}):" "skipped (container ${CONTAINER_NAME} not running)"
   fi
-else
-  kv "VAAPI (${CONTAINER_NAME}):" "skipped (/dev/dri/renderD128 or docker unavailable)"
-fi
+done
 
 port="$(read_configured_port)"
 say "HTTP health checks"
@@ -323,6 +331,20 @@ def pick(*vals):
             return v
     return "unknown"
 print("decode_profile=" + str(pick(data.get("decode_profile"), vp.get("decode_profile"))))
+hw = vp.get("hardware_decode") or {}
+if hw:
+    print("hardware_decode=" + str(hw.get("backend") or "-") + " " + str(hw.get("status") or "unknown")
+          + (" (cached)" if hw.get("cached") else ""))
+    codecs = hw.get("codecs") or {}
+    if codecs:
+        print("verified_codecs=" + (", ".join(k for k, v in codecs.items() if v is True) or "none"))
+        if any(v is False for v in codecs.values()):
+            print("unverified_codecs=" + ", ".join(k for k, v in codecs.items() if v is False))
+    if hw.get("status") in ("failed", "unavailable"):
+        if vp.get("gpu_vendor") == "nvidia":
+            print("driver_check=Check nvidia-smi, NVIDIA Container Toolkit or CDI, and container video capability.")
+        elif vp.get("gpu_vendor") in ("intel", "amd"):
+            print("driver_check=Check /dev/dri/renderD* permissions and container vainfo output.")
 print("av1_allowed=" + str(pick(data.get("av1_allowed"), vp.get("av1_allowed"))))
 print("av1_hwdec=" + str(pick(data.get("av1_hwdec"), vp.get("av1_hwdec"))))
 print("hwdec_current=" + str(pick(data.get("hwdec_current"), data.get("mpv_hwdec_current"), vp.get("hwdec_current"))))

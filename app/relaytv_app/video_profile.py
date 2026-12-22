@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from . import devices, host_topology
+from . import devices, gpu_decode, host_topology
 from .config import env_bool as _env_bool
 
 _CACHE_LOCK = threading.Lock()
@@ -33,7 +33,6 @@ _FB_SYSFS_CANDIDATES: tuple[str, ...] = (
 )
 
 _FFMPEG_DECODER_LINE_RE = re.compile(r"^\s*[VAS\.][A-Z\.]{5}\s+([A-Za-z0-9_]+)\b")
-_AV1_HWDEC_METHODS = frozenset({"vaapi", "nvdec", "cuda", "vulkan", "v4l2m2m", "drm"})
 
 
 def _cache_ttl_sec() -> float:
@@ -46,15 +45,19 @@ def _cache_ttl_sec() -> float:
 
 
 def invalidate_cache() -> None:
-    global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE
+    global _CACHE_TS, _CACHE_KEY
     with _REFRESH_COND:
+        # A display settings change forces rediscovery on the next profile
+        # read, but an immediate player launch still needs the startup result.
         _CACHE_TS = 0.0
         _CACHE_KEY = None
-        _CACHE_PROFILE = None
 
 
 def reset_cache_for_tests() -> None:
+    global _CACHE_PROFILE
     invalidate_cache()
+    with _REFRESH_COND:
+        _CACHE_PROFILE = None
 
 
 def _run(argv: list[str], timeout: float = 2.0) -> subprocess.CompletedProcess:
@@ -267,21 +270,6 @@ def _ffmpeg_decoders() -> set[str]:
         m = _FFMPEG_DECODER_LINE_RE.match(ln)
         if m:
             out.add(m.group(1).strip().lower())
-    return out
-
-
-def _mpv_av1_decode_paths() -> list[str]:
-    p = _run(["mpv", "--hwdec=help"], timeout=2.5)
-    txt = "\n".join([p.stdout or "", p.stderr or ""])
-    out: list[str] = []
-    for ln in txt.splitlines():
-        line = ln.strip().lower()
-        if "(av1-" not in line:
-            continue
-        # Example: "vaapi (av1-vaapi)"
-        method = line.split(" ", 1)[0].strip()
-        if method and method not in out:
-            out.append(method)
     return out
 
 
@@ -557,24 +545,6 @@ def _av1_allowed(arch: str, av1_paths: list[str], *, model: str | None = None) -
     return bool(av1_paths)
 
 
-def _runtime_av1_decode_paths(
-    *,
-    topology: dict[str, Any],
-    vainfo: dict[str, Any],
-    decoders: set[str],
-) -> list[str]:
-    out: list[str] = []
-    if bool(topology.get("has_nvidia_runtime")) and "av1_cuvid" in decoders:
-        mpv_av1 = _mpv_av1_decode_paths()
-        if "nvdec" in mpv_av1 or not mpv_av1:
-            out.append("nvdec")
-    if bool(vainfo.get("usable")) and bool(vainfo.get("av1")):
-        out.append("vaapi")
-    if "libdav1d" in decoders:
-        out.append("libdav1d")
-    return out
-
-
 def _cache_key() -> tuple[Any, ...]:
     return (
         _configured_drm_connector(),
@@ -603,6 +573,8 @@ def _select_vainfo_render_node(
             rn = str(dev.get("render_node") or "").strip()
             if rn and str(dev.get("vendor") or "").strip().lower() == gpu_vendor:
                 return rn
+        if any(dev.get("render_node") for dev in gpu_devices):
+            return ""
     for dev in gpu_devices:
         rn = str(dev.get("render_node") or "").strip()
         if rn and str(dev.get("vendor") or "").strip().lower() not in ("virtual", ""):
@@ -610,7 +582,7 @@ def _select_vainfo_render_node(
     return render_nodes[0] if render_nodes else ""
 
 
-def _build_profile() -> dict[str, Any]:
+def _build_profile(*, startup: bool = False) -> dict[str, Any]:
     arch = (platform.machine() or "").strip() or "unknown"
     topology = host_topology.probe_gpu_topology()
     gpu_vendor = str(topology.get("gpu_vendor") or "").strip().lower()
@@ -684,12 +656,22 @@ def _build_profile() -> dict[str, Any]:
         vainfo=vainfo,
         has_dri=has_dri,
     )
-    av1_paths = _runtime_av1_decode_paths(
-        topology=topology,
-        vainfo=vainfo,
-        decoders=decoders,
-    )
-    av1_hwdec = any(p in _AV1_HWDEC_METHODS for p in av1_paths)
+    hardware = gpu_decode.describe(arch, topology, render_node, startup=startup)
+    # A successful decode is stronger evidence than a missing or broken
+    # vainfo utility. Keep the legacy decode profile consistent with it.
+    if hardware["status"] in {"verified", "partial"}:
+        accel = "cuda" if hardware["backend"] == "nvdec" else "vaapi"
+        if accel not in hwaccels:
+            hwaccels.append(accel)
+    av1_hwdec = hardware["codecs"].get("av1")
+    if av1_hwdec is None and (
+        hardware["status"] in {"pending", "unavailable"}
+        or os.getenv("RELAYTV_MPV_HWDEC", "").strip().lower() == "no"
+    ):
+        av1_hwdec = False
+    av1_paths = [hardware["backend"]] if av1_hwdec else []
+    if "libdav1d" in decoders:
+        av1_paths.append("libdav1d")
     model = _host_model()
     pi_gen = _pi_generation(model)
     profile = {
@@ -705,8 +687,9 @@ def _build_profile() -> dict[str, Any]:
         "display_cap_height": display_cap_height,
         "display_cap_source": display_cap_source,
         "decode_profile": _decode_profile(arch, has_dri, hwaccels, gpu_vendor=gpu_vendor),
+        "hardware_decode": hardware,
         "av1_decode_paths": av1_paths,
-        "av1_hwdec": bool(av1_hwdec),
+        "av1_hwdec": av1_hwdec,
         "av1_allowed": _av1_allowed(arch, av1_paths, model=model),
         "pi_generation": pi_gen,
         "pi_hevc_verified": (
@@ -720,10 +703,15 @@ def _build_profile() -> dict[str, Any]:
         "vaapi_driver": str(vainfo.get("driver") or ""),
         "vaapi_hevc_10bit": bool(vainfo.get("hevc_10bit")),
     }
+    if profile["pi_hevc_verified"]:
+        profile["hardware_decode"] = {
+            "backend": "drm", "status": "verified", "cached": False,
+            "codecs": {"hevc": True, "hevc10": True},
+        }
     return profile
 
 
-def _get_or_refresh(*, force_refresh: bool) -> dict[str, Any]:
+def _get_or_refresh(*, force_refresh: bool, startup: bool = False) -> dict[str, Any]:
     global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE, _REFRESH_IN_PROGRESS, _REFRESH_GENERATION
     ttl = _cache_ttl_sec()
     key = _cache_key()
@@ -753,7 +741,7 @@ def _get_or_refresh(*, force_refresh: bool) -> dict[str, Any]:
     computed = False
     try:
         build_key = _cache_key()
-        profile = _build_profile()
+        profile = _build_profile(startup=True) if startup else _build_profile()
         computed = True
     finally:
         with _REFRESH_COND:
@@ -775,9 +763,16 @@ def get_profile(*, force_refresh: bool = False) -> dict[str, Any]:
     return _get_or_refresh(force_refresh=force_refresh)
 
 
+def verified_mpv_options() -> list[str]:
+    """Read the published profile without running discovery under player locks."""
+    with _CACHE_LOCK:
+        info = (_CACHE_PROFILE or {}).get("hardware_decode") or {}
+    return gpu_decode.mpv_options(info)
+
+
 def warm_profile() -> None:
     try:
-        get_profile(force_refresh=True)
+        _get_or_refresh(force_refresh=True, startup=True)
     except Exception:
         pass
 
@@ -859,6 +854,57 @@ def _pi_hevc_direct_ok(
     )
 
 
+# ``hardware_decode.status`` values that come from a completed decode probe, so
+# an explicit ``False`` codec entry means "this codec decodes in software here".
+_HWDEC_PROBED_STATUSES = frozenset({"verified", "partial", "failed"})
+
+
+def hwdec_codec_key(codec: object, bit_depth: object = 0, stream_profile: object = "") -> str:
+    """Map a stream codec to its ``hardware_decode.codecs`` key ("" when not tracked)."""
+    c = str(codec or "").strip().lower()
+    if c in {"h264", "avc", "avc1"}:
+        return "h264"
+    if c in {"hevc", "h265"}:
+        depth = _safe_int(bit_depth)
+        sp = str(stream_profile or "").strip().lower().replace(" ", "")
+        # The probe covers Main and Main 10 (4:2:0) only; 12-bit and range
+        # extensions (Rext, 4:2:2, 4:4:4) stay on the heuristic policy.
+        ext_tags = ("rext", "range", "4:2:2", "4:4:4", "422", "444", "12")
+        if depth > 10 or any(tag in sp for tag in ext_tags):
+            return ""
+        return "hevc10" if depth > 8 or "main10" in sp else "hevc"
+    if c in {"vp9", "vp09"}:
+        return "vp9"
+    if c in {"av1", "av01"}:
+        return "av1"
+    return ""
+
+
+def verified_hwdec_support(profile: dict[str, Any] | None, codec_key: str) -> bool | None:
+    """Return the probed desktop hardware-decode result for ``codec_key``.
+
+    ``None`` means unknown: no probe result, the codec was not probed, or the
+    profile is a Pi / ARM / software one whose policy stays heuristic.
+    """
+    vp = profile if isinstance(profile, dict) else {}
+    hw = vp.get("hardware_decode")
+    if not codec_key or not isinstance(hw, dict):
+        return None
+    if str(hw.get("status") or "").strip().lower() not in _HWDEC_PROBED_STATUSES:
+        return None
+    decode_profile = str(vp.get("decode_profile") or "").strip().lower()
+    arch = str(vp.get("arch") or "").strip().lower()
+    if (
+        decode_profile in {"software", "arm_safe", "rpi_v4l2m2m", ""}
+        or vp.get("pi_generation") is not None
+        or arch.startswith(("arm", "aarch64"))
+    ):
+        return None
+    codecs = hw.get("codecs")
+    value = codecs.get(codec_key) if isinstance(codecs, dict) else None
+    return value if isinstance(value, bool) else None
+
+
 def codec_requires_transcode(
     *,
     video_codec: object = "",
@@ -906,7 +952,12 @@ def codec_requires_transcode(
 
     if codec in {"av1", "av01"} and not av1_allowed:
         return True, "av1_not_allowed"
-    if codec in {"av1", "av01"} and height > 1080 and vp.get("av1_hwdec") is False:
+    if (
+        codec in {"av1", "av01"}
+        and height > 1080
+        and vp.get("av1_hwdec") is False
+        and verified_hwdec_support(vp, "av1") is not True
+    ):
         return True, "av1_software_high_res"
     if display_cap_height > 0 and height > 0 and height > display_cap_height:
         return True, "exceeds_display_cap"
@@ -954,6 +1005,21 @@ def codec_requires_transcode(
                 return True, "software_decode_10bit"
         if bitrate > 25_000_000:
             return True, "software_decode_high_bitrate"
+
+    # Desktop GPU profiles: a completed decode probe overrides the codec
+    # heuristics. Software decode stays fine up to 1080p; above that a codec the
+    # GPU verifiably cannot decode is transcoded instead of burning the CPU.
+    hw_key = hwdec_codec_key(codec, bit_depth, stream_profile)
+    hw_ok = verified_hwdec_support(vp, hw_key)
+    if not hw_key and codec in {"hevc", "h265"}:
+        # 12-bit / range extensions: a passing Main or Main 10 probe proves
+        # nothing, but a failing one still means software decode.
+        base = verified_hwdec_support(vp, "hevc10" if bit_depth > 8 else "hevc")
+        hw_ok = False if base is False else None
+    if hw_ok is False and height > 1080:
+        return True, "hwdec_unsupported_high_res"
+    if hw_ok is True and hw_key == "hevc10":
+        return False, "direct_ok"
 
     if codec in {"hevc", "h265"} and bit_depth > 8:
         hevc_10bit_ok = (

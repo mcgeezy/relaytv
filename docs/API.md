@@ -839,6 +839,16 @@ native Qt control surface.
   - compact fast playback-state endpoint for the web UI
 - `GET /runtime/capabilities`
   - backend/runtime capability snapshot
+  - `video_profile.hardware_decode` reports the tested `backend`, `status`,
+    `cached` flag and `codecs` map. A missing codec is untested. A true value
+    means mpv used hardware for the local sample. A false value means the
+    sample did not verify hardware decoding.
+  - `verified` and `partial` mean all or some tested samples passed. Other
+    states are `failed`, `pending`, `disabled` (manual selection) and
+    `unavailable`. VA-API reports its selected `render_node`. The live
+    decoder is reported separately in `hwdec_current`. The top-level
+    `av1_hwdec` flag stays boolean. Inside `video_profile`, a manual decoder
+    choice or incomplete probe can leave `av1_hwdec` unknown (`null`).
 - `GET /tv/status`
   - HDMI-CEC / TV control status
 - `GET /devices`

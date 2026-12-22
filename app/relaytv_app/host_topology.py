@@ -291,26 +291,29 @@ def probe_gpu_topology(
     except Exception:
         pass
 
-    has_nvidia_runtime = False
+    # /proc can reveal the host driver even in a container without NVIDIA
+    # passthrough. Require a controller and at least one exposed GPU.
     try:
-        has_nvidia_runtime = bool(
-            (dev_root / "nvidiactl").exists()
-            or (dev_root / "nvidia0").exists()
-            or proc_nvidia.is_file()
+        has_nvidia_runtime = (dev_root / "nvidiactl").exists() and any(
+            dev_root.glob("nvidia[0-9]*")
         )
-    except Exception:
+    except OSError:
         has_nvidia_runtime = False
 
     vendors = {d["vendor"] for d in gpu_devices if d.get("vendor")}
-    is_virtual_only = bool(vendors) and vendors == {"virtual"}
+    is_virtual_only = vendors == {"virtual"} and not has_nvidia_runtime
 
     # Only rank NVIDIA above Intel/AMD when NVIDIA container/driver runtime
     # nodes are actually exposed inside this environment; otherwise a hybrid
     # iGPU+dGPU host without NVIDIA CDI still uses its Intel/AMD render node.
-    candidate_vendors = {v for v in vendors if v != "nvidia"}
+    visible_vaapi = {
+        d["vendor"] for d in gpu_devices
+        if d.get("render_node") and d.get("vendor") in {"intel", "amd"}
+    }
+    candidate_vendors = visible_vaapi or {v for v in vendors if v != "nvidia"}
     if has_nvidia_runtime:
         candidate_vendors.add("nvidia")
-    elif "nvidia" in vendors and not (candidate_vendors - {"virtual"}):
+    elif not (candidate_vendors - {"virtual"}) and ("nvidia" in vendors or proc_nvidia.is_file()):
         candidate_vendors.add("nvidia")
     if candidate_vendors:
         gpu_vendor = min(candidate_vendors, key=lambda v: _VENDOR_PRIORITY.get(v, 99))

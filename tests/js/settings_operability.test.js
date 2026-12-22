@@ -567,7 +567,9 @@ test('instant search, progressive disclosure, audio refresh, room devices shortc
   assert.equal(h.el('setTvTakeoverEnabled').disabled, false);
 
   // Hardware & IPTV summary populated from /runtime/capabilities and /iptv/sources
-  assert.equal(h.el('setHardwareDiag').children.length, 5);
+  assert.equal(h.el('setHardwareDiag').children.length, 6);
+  assert.match(h.el('setHardwareDiag').textContent, /VA-API · Not verified/);
+  assert.match(h.el('setHardwareDiag').textContent, /Hardware \(VA-API\)/);
   assert.match(h.el('setIptvSummary').textContent, /1 playlist\(s\) · 42 channels/);
 
   // Instant search reveals matching group across tabs and restores tab state when cleared

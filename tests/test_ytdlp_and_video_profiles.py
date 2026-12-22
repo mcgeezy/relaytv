@@ -275,7 +275,9 @@ def test_repo_installer_generates_nvidia_passthrough_when_supported() -> None:
     assert "NVIDIA_VISIBLE_DEVICES=all" in text
     assert "NVIDIA_DRIVER_CAPABILITIES=compute,video,graphics,utility" in text
     assert "NVIDIA decoder passthrough disabled" in text
-    assert "Docker NVIDIA toolkit" in text
+    assert "NVIDIA Container Toolkit for Docker" in text
+    assert "nvidia-smi" in text
+    assert "enable NVIDIA CDI" in text
     assert "Container Toolkit" in install_doc
 
 
