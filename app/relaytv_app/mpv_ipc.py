@@ -487,10 +487,11 @@ class _CoalescedRead:
 
 
 class _LaneGate:
-    """Independent concurrency cap and short stall breaker for one lane (read or cmd)."""
+    """Independent concurrency cap and (for reads) short stall breaker."""
 
     def __init__(self) -> None:
         self.in_flight = 0
+        self.active_epoch = 0
         self.stall_clock_mono = 0.0
         self.open_until_mono = 0.0
         self.consecutive_stalls = 0
@@ -510,8 +511,17 @@ class _EndpointGeneration:
         self.read_lane = _LaneGate()
         self.cmd_lane = _LaneGate()
         self.fresh_epoch = 0
+        self.completed_write_epoch = 0
         self.active_read: _CoalescedRead | None = None
         self.retired = False
+
+    @property
+    def read_in_flight(self) -> int:
+        return self.read_lane.in_flight
+
+    @property
+    def total_in_flight(self) -> int:
+        return self.read_lane.in_flight + self.cmd_lane.in_flight
 
     def lane(self, is_readonly: bool) -> _LaneGate:
         return self.read_lane if is_readonly else self.cmd_lane
@@ -543,11 +553,15 @@ class _EndpointGeneration:
                 lane.half_open_probe_active = False
             if not is_readonly:
                 self.fresh_epoch += 1
+                if ok:
+                    self.completed_write_epoch += 1
             now = time.monotonic()
             if missing:
                 self.retired = True
                 self.read_lane.reset_breaker()
-                self.cmd_lane.reset_breaker()
+            elif not is_readonly:
+                if ok:
+                    lane.stall_clock_mono = now
             elif ok:
                 lane.stall_clock_mono = now
                 lane.reset_breaker()
@@ -572,7 +586,7 @@ _ENDPOINT_SWITCH_SEQ = 0
 _GLOBAL_FENCE_EPOCH = 0
 
 
-def _bump_global_fence_epoch(*, bump_all_gens: bool = False) -> int:
+def _bump_global_fence_epoch(*, bump_all_gens: bool = False, write_completed: bool = False) -> int:
     global _GLOBAL_FENCE_EPOCH
     gens: list[_EndpointGeneration] = []
     with _IPC_ENDPOINT_GATES_LOCK:
@@ -583,6 +597,8 @@ def _bump_global_fence_epoch(*, bump_all_gens: bool = False) -> int:
     for g in gens:
         with g.cond:
             g.fresh_epoch += 1
+            if write_completed:
+                g.completed_write_epoch += 1
     return val
 
 
@@ -682,14 +698,26 @@ def _acquire_ipc_slot(
                 1,
                 int(_IPC_MAX_READ_IN_FLIGHT if is_readonly else _IPC_MAX_CMD_IN_FLIGHT),
             )
+            waited = False
             while not gen.retired:
+                if (
+                    is_readonly
+                    and lane.in_flight > 0
+                    and lane.active_epoch < gen.completed_write_epoch
+                ):
+                    use_full_budget = True
                 now = time.monotonic()
-                if now < lane.open_until_mono:
+                remaining = call_deadline - now
+                if waited and remaining < 0.005:
+                    raise HTTPException(
+                        status_code=409, detail="mpv IPC not available: mpv IPC timed out"
+                    )
+                if is_readonly and now < lane.open_until_mono:
                     raise HTTPException(
                         status_code=409,
                         detail="mpv IPC not available: endpoint temporarily unresponsive",
                     )
-                if lane.consecutive_stalls > 0:
+                if is_readonly and lane.consecutive_stalls > 0:
                     if lane.half_open_probe_active or lane.in_flight > 0:
                         raise HTTPException(
                             status_code=409,
@@ -697,11 +725,10 @@ def _acquire_ipc_slot(
                         )
                     lane.half_open_probe_active = True
                     lane.in_flight = 1
+                    lane.active_epoch = gen.completed_write_epoch
                     lane.stall_clock_mono = now
-                    if not is_readonly:
-                        gen.fresh_epoch += 1
                     eff = min(
-                        max(0.01, call_deadline - now),
+                        max(0.01, remaining),
                         max(0.01, float(_IPC_HALF_OPEN_MAX_TIMEOUT_SEC)),
                     )
                     return gen, True, lane.consecutive_stalls, eff
@@ -710,15 +737,17 @@ def _acquire_ipc_slot(
                     if lane.in_flight == 0:
                         lane.stall_clock_mono = now
                     lane.in_flight += 1
-                    if not is_readonly:
+                    if is_readonly:
+                        lane.active_epoch = gen.completed_write_epoch
+                    else:
                         gen.fresh_epoch += 1
-                    return gen, False, lane.consecutive_stalls, max(0.01, call_deadline - now)
+                    return gen, False, lane.consecutive_stalls, max(0.01, remaining)
 
-                remaining = call_deadline - now
                 if remaining <= 0:
                     raise HTTPException(
                         status_code=409, detail="mpv IPC not available: mpv IPC timed out"
                     )
+                waited = True
                 if use_full_budget:
                     gen.cond.wait(timeout=remaining)
                 else:
@@ -769,9 +798,20 @@ def _send_ipc_frames(
             req_timeout if attempt == 0 else min(req_timeout, max(0.01, rem_overall))
         )
         on_line, finalize = make_parser()
-        gen, is_probe, stall_epoch, eff_timeout = _acquire_ipc_slot(
-            ipc_path, is_readonly=is_readonly, timeout=attempt_timeout
-        )
+        try:
+            gen, is_probe, stall_epoch, eff_timeout = _acquire_ipc_slot(
+                ipc_path, is_readonly=is_readonly, timeout=attempt_timeout
+            )
+        except HTTPException as exc:
+            if attempt > 0 and attempt + 1 < max_attempts and _stat_ipc_signature(ipc_path) is None:
+                last_exc = FileNotFoundError(errno.ENOENT, exc.detail)
+                if retry_backoff > 0:
+                    sleep_for = min(retry_backoff, max(0.0, overall_deadline - time.monotonic()))
+                    if sleep_for <= 0:
+                        break
+                    time.sleep(sleep_for)
+                continue
+            raise
         deadline = time.monotonic() + eff_timeout
         sent_bytes = False
         lease_ok = False
@@ -1025,7 +1065,7 @@ def execute_mpv_command(
         return result
     finally:
         if is_write:
-            _bump_global_fence_epoch(bump_all_gens=True)
+            _bump_global_fence_epoch(bump_all_gens=True, write_completed=True)
 
 
 def seek_absolute_with_retry(
@@ -1180,7 +1220,7 @@ def get_property(
 ):
     key = str(prop or "").strip()
     ttl_sec = cache_ttl_sec()
-    if not prefer_host and not live_ipc_required:
+    if not prefer_host and not live_ipc_required and ttl_sec > 0:
         cached = cache_get(prop, ttl_sec)
         if cached is not None:
             return project_property(key, cached)

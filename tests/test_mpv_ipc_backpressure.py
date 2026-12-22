@@ -584,7 +584,8 @@ def test_independent_cmd_lane_healthy_150ms_budgets_and_socket_ctor_error(
         with pytest.raises(HTTPException):
             mpv_ipc.mpv_ipc_request(sock_path, {"command": ["get_property", "time-pos"]})
 
-        # If writes ALSO stall, cmd_lane bounds concurrent writes to 1 socket + breaker (no runaway).
+        # If writes stall concurrently, cmd_lane serializes to 1 socket within timeout;
+        # after a timed-out loadfile, queued and follow-up writes still run (no cmd breaker).
         srv.set_mode("stall")
         before_cmd_stall = srv.accepted_count
         cmd_codes = [0] * 6
@@ -595,24 +596,114 @@ def test_independent_cmd_lane_healthy_150ms_budgets_and_socket_ctor_error(
                 mpv_ipc.mpv_ipc_request,
                 sock_path,
                 {"command": ["seek", float(i), "relative"]},
-                timeout=0.08,
+                timeout=0.07,
                 attempts=2,
             )
             and cmd_codes.__setitem__(i, 409),
         )
         assert cmd_codes == [409] * 6
         assert srv.accepted_count == before_cmd_stall + 1
-        with pytest.raises(HTTPException):
-            mpv_ipc.mpv_ipc_request(sock_path, {"command": ["set_property", "pause", False]})
-        assert srv.accepted_count == before_cmd_stall + 1
+
+        # P8: slow loadfile times out (0.08s), but queued pause (0.6s) and immediate follow-up
+        # pause are serialized rather than rejected by any command breaker.
+        p8_out: dict[str, str] = {}
+
+        def _p8_cmd(label: str, cmd: list[Any], to: float) -> None:
+            try:
+                mpv_ipc.mpv_ipc_request(sock_path, {"command": cmd}, timeout=to, attempts=1)
+                p8_out[label] = "ok"
+            except HTTPException as exc:
+                p8_out[label] = f"409:{exc.detail}"
+
+        t_lf = threading.Thread(
+            target=_p8_cmd, args=("loadfile", ["loadfile", "x"], 0.08), daemon=True
+        )
+        t_lf.start()
+        time.sleep(0.015)
+        t_qp = threading.Thread(
+            target=_p8_cmd, args=("queued_pause", ["set_property", "pause", True], 0.6), daemon=True
+        )
+        t_qp.start()
+        time.sleep(0.03)
+        srv.set_mode("healthy")  # Healthy once loadfile finishes timing out at 0.08s.
+        t_lf.join(timeout=1.0)
+        t_qp.join(timeout=1.0)
+        _p8_cmd("pause_after_stall", ["set_property", "pause", False], 0.6)
+        assert p8_out["loadfile"].startswith("409:")
+        assert p8_out["queued_pause"] == "ok"
+        assert p8_out["pause_after_stall"] == "ok"
     finally:
         srv.close()
 
-    # 3. Healthy 150ms request (> 50ms _IPC_SLOT_WAIT_SEC) does NOT drop a second write or fresh=True read.
+    # 3. Healthy 150ms request (> 50ms _IPC_SLOT_WAIT_SEC) does NOT drop a second write,
+    #    a fresh=True read, OR a post-write (new-epoch) read while an older poll is active (P5/P5b).
     slow_sock = qt_control_ipc.control_socket_path(str(tmp_path / "mpv-150ms"))
     slow_srv = _SwitchableUnixIpcServer(slow_sock, mode="healthy")
-    slow_srv.reply_delay_sec = 0.15
+    slow_srv.reply_delay_sec = 0.06
     try:
+        # P5 & P5b: 2-prop poll takes ~120ms (> 50ms); write finishes on cmd_lane at ~60ms;
+        # post-write get_property AND raw mpv_ipc_request read wait out older poll and see True.
+        p5_poll_done = threading.Event()
+
+        def _p5_poll() -> None:
+            mpv_ipc.mpv_ipc_request_many(
+                slow_sock,
+                [
+                    {"command": ["get_property", "pause"]},
+                    {"command": ["get_property", "time-pos"]},
+                ],
+                timeout=1.0,
+                attempts=1,
+            )
+            p5_poll_done.set()
+
+        tp = threading.Thread(target=_p5_poll, daemon=True)
+        tp.start()
+        assert slow_srv.first_accepted.wait(timeout=1.0)
+        time.sleep(0.01)
+        mpv_ipc.mpv_ipc_request(
+            slow_sock, {"command": ["set_property", "pause", True]}, timeout=1.0, attempts=1
+        )
+        slow_srv.values["pause"] = True
+        p5_cache = mpv_ipc.MpvPropertyCache()
+        p5_cache.update({"pause": False})
+        p5_val = mpv_ipc.get_property(
+            "pause",
+            ipc_path=slow_sock,
+            prefer_host=False,
+            live_ipc_required=False,
+            cache_ttl_sec=lambda: 0.0,
+            cache_stale_sec=lambda: 5.0,
+            cache_get=p5_cache.get,
+            cache_update=p5_cache.update,
+            host_property=lambda _n: None,
+            runtime_supports_property=lambda _n: False,
+            command_fn=lambda cmd: mpv_ipc.mpv_ipc_request(
+                slow_sock, {"command": cmd}, timeout=1.0, attempts=1
+            ),
+            project_property=lambda _k, v: v,
+        )
+        assert p5_val is True
+        tp.join(timeout=1.5)
+
+        slow_srv.first_accepted.clear()
+        slow_srv.values["pause"] = False
+        tp2 = threading.Thread(target=_p5_poll, daemon=True)
+        tp2.start()
+        assert slow_srv.first_accepted.wait(timeout=1.0)
+        time.sleep(0.01)
+        mpv_ipc.mpv_ipc_request(
+            slow_sock, {"command": ["set_property", "pause", True]}, timeout=1.0, attempts=1
+        )
+        slow_srv.values["pause"] = True
+        p5b_raw = mpv_ipc.mpv_ipc_request(
+            slow_sock, {"command": ["get_property", "pause"]}, timeout=1.0, attempts=1
+        )
+        assert p5b_raw["data"] is True
+        tp2.join(timeout=1.5)
+
+        slow_srv.first_accepted.clear()
+        slow_srv.reply_delay_sec = 0.15
         write_acks: list[dict] = [{}, {}]
         _run_parallel(
             2,
@@ -657,7 +748,7 @@ def test_independent_cmd_lane_healthy_150ms_budgets_and_socket_ctor_error(
             target=lambda: read_outs.__setitem__(0, _live_many(False)), daemon=True
         )
         t_r1.start()
-        assert slow_srv.first_accepted.wait(timeout=1.0)
+        time.sleep(0.02)
         read_outs[1] = _live_many(True)
         t_r1.join(timeout=1.5)
         assert read_outs[0]["time-pos"] == 42.5 and read_outs[1]["time-pos"] == 42.5
