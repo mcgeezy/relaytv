@@ -67,3 +67,31 @@ test('whole-sheet selection sends only the displayed snapshot', () => {
   f.status.queue.push({url: 'https://example.com/b', queue_id: 'b'});
   assert.deepEqual(request.body.queue_ids, ['a']);
 });
+
+test('room management rows cannot send and the queue still opens in send mode', () => {
+  const {context} = fixture();
+  const sent = [];
+  const makeElement = tag => ({
+    tag, children: [], events: {}, classList: {add() {}},
+    addEventListener(type, fn) { this.events[type] = fn; },
+    appendChild(child) { this.children.push(child); },
+  });
+  context.document.createElement = makeElement;
+  context.$ = id => id === 'peersBackdrop' ? {classList:{add(){}, remove(){}}} : null;
+  context._t = (_key, _vars, fallback) => fallback;
+  context.peerMeta = () => ({text:''});
+  context.nothingToSend = () => false;
+  context.sendToPeer = peer => sent.push(peer.id);
+  vm.runInContext(extract('deviceRow'), context);
+  const peer = {id:'bedroom', name:'Bedroom', online:true};
+  context.open({manage:true});
+  const [device, forget] = context.deviceRow(peer).children;
+  assert.equal(device.tag, 'div');
+  assert.equal(device.events.click, undefined);
+  assert.equal(forget.tag, 'button');
+  context.open();
+  const [send] = context.deviceRow(peer).children;
+  assert.equal(send.tag, 'button');
+  send.events.click();
+  assert.deepEqual(sent, ['bedroom']);
+});

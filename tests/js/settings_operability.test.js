@@ -145,12 +145,15 @@ function createSettingsHarness(initialServerSettings = {}) {
   // Wire key controls to their parent .settingsGroup for tab/search/focus routing
   const groupMembership = {
     setRemoteGroup: ['setUiLocale', 'setApiTokenWrap', 'setApiTokenInput', 'setApiTokenSaveBtn', 'setApiTokenClearBtn', 'setApiTokenStatus'],
-    setPlaybackGroup: ['setDeviceName', 'setOpenPeersBtn', 'setAudioDev', 'setAudioRefreshBtn', 'setQuality', 'setAudioLang', 'setAudioLangCustom', 'setSubs', 'setSubsCustom', 'setHardwareDiagWrap', 'setHardwareDiag'],
+    setHardwareDiagWrap: ['setHardwareDiag'],
+    setSyncGroup: ['setJfSyncDiag'],
+    setPlaybackGroup: ['setDeviceName', 'setOpenPeersBtn', 'setAudioDev', 'setAudioRefreshBtn', 'setQuality', 'setAudioLang', 'setAudioLangCustom', 'setSubs', 'setSubsCustom'],
     setIdleGroup: ['setDeviceLocale', 'setClockFormat', 'setIdleDashboardEnabled', 'setIdleNotificationsEnabled', 'setIdleQrSection', 'setIdleQrEnabled', 'setIdleQrSize', 'setIdleWeatherSection', 'setWeatherDays', 'setWeatherCity', 'setWeatherFindBtn', 'setWeatherCandidates', 'setWeatherLocationMeta'],
     setTvControlGroup: ['setCecEnabled', 'setCecChildOptions', 'setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'],
-    setJfGroup: ['setJfEnabled', 'setJfConfigBody', 'setJfServerUrl', 'setJfUsername', 'setJfPassword', 'setJfClearPassword', 'setJfPasswordState', 'setJfUserId', 'setJfSharedCastEnabled', 'setJfApiKey', 'setJfClearApiKey', 'setJfApiKeyState', 'setJfCastWatchAttribution', 'setJfCastWatchAttributionRow', 'setJfAudioLangPreset', 'setJfAudioLang', 'setJfSubLangPreset', 'setJfSubLang', 'setJfPlaybackMode', 'setJfApplyBtn', 'setJfApplyResult', 'setJfSyncDiag'],
+    setJfGroup: ['setJfEnabled', 'setJfConfigBody', 'setJfServerUrl', 'setJfUsername', 'setJfPassword', 'setJfClearPassword', 'setJfPasswordState', 'setJfUserId', 'setJfSharedCastEnabled', 'setJfApiKey', 'setJfClearApiKey', 'setJfApiKeyState', 'setJfCastWatchAttribution', 'setJfCastWatchAttributionRow', 'setJfAudioLangPreset', 'setJfAudioLang', 'setJfSubLangPreset', 'setJfSubLang', 'setJfPlaybackMode', 'setJfApplyBtn', 'setJfApplyResult'],
     setPlexGroup: ['setPlexEnabled', 'setPlexConfigBody', 'setPlexServer', 'setPlexPlaybackMode', 'setPlexMaxBitrate', 'setPlexApplyBtn', 'setPlexLinkBtn', 'setPlexPollBtn', 'setPlexCancelBtn', 'setPlexUnlinkBtn', 'setPlexTestBtn', 'setPlexApplyResult'],
     setSeerrGroup: ['setSeerrEnabled', 'setSeerrConfigBody', 'setSeerrServerUrl', 'setSeerrApiKey', 'setSeerrClearApiKey', 'setSeerrApiKeyState', 'setSeerrRequestMode', 'setSeerrRequestUser', 'setSeerrApplyBtn'],
+    setBrowseServersGroup: ['setBrowseAddServerBtn'],
     setYoutubeGroup: ['setYtdlpAutoUpdate', 'setYtUseInvidious', 'setYtInvidiousRow', 'setYtInvidiousBase', 'setYtCookiesFile', 'setYtCookiesUploadBtn', 'setYtCookiesClearBtn', 'setYtCookiesState'],
     setIptvGroup: ['setIptvEnabled', 'setIptvManageSourcesBtn', 'setIptvSummary'],
     setUploadsGroup: ['setUploadMaxSize', 'setUploadRetentionHours'],
@@ -158,7 +161,8 @@ function createSettingsHarness(initialServerSettings = {}) {
   for (const [gid, childIds] of Object.entries(groupMembership)) {
     const g = elements.get(gid);
     if (!g) continue;
-    g._summaryEl = {textContent: gid};
+    g._summaryEl = makeNode('summary');
+    g._summaryEl.textContent = gid;
     g._rows = [];
     for (const cid of childIds) {
       const child = elements.get(cid);
@@ -392,7 +396,7 @@ function createSettingsHarness(initialServerSettings = {}) {
   vm.runInContext(APP_JS.slice(0, iifeEnd), context);
   context.fetch = win.fetch;
 
-  const settingsSliceStart = APP_JS.indexOf('function openSettings()');
+  const settingsSliceStart = APP_JS.indexOf('function openSettings(');
   const settingsSliceEnd = APP_JS.indexOf('// Consume the', settingsSliceStart);
   vm.runInContext(APP_JS.slice(settingsSliceStart, settingsSliceEnd), context);
   context.bindSettingsUi();
@@ -405,12 +409,13 @@ function createSettingsHarness(initialServerSettings = {}) {
     alerts,
     localStore,
     setGeocode: (q, results) => geocodeResponses.set(q, results),
+    setJellyfin: next => { jfStatus = {...jfStatus, ...next}; },
     setHealth: (next) => { healthBody = {...healthBody, ...next}; },
     getServerSettings: () => serverSettings,
   };
 }
 
-test('baseline dirty tracking clears on revert and guards accidental close with 2-tap confirm', async () => {
+test('baseline dirty tracking clears on revert and requires explicit discard, even on browser Back', async () => {
   const h = createSettingsHarness();
   h.context.openSettings();
   await h.context.loadSettingsUi();
@@ -438,37 +443,44 @@ test('baseline dirty tracking clears on revert and guards accidental close with 
   assert.equal(h.el('settingsCancelBtn').textContent, 'Cancel');
   assert.equal(h.el('settingsCancelBtn').classList.contains('danger'), false);
 
-  // Re-dirty and verify second close tap confirms discard and closes
+  // Repeated dismissal cannot discard a draft. Only the discard button can.
   h.el('setDeviceName').value = 'Patio TV';
   h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setDeviceName')});
   h.context.closeSettings();
   assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
-  h.context.closeSettings();
+  h.context.closeSettings({fromNav:true});
+  assert.equal(h.context.__settingsDirty, true);
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
+  h.el('settingsCancelBtn').onclick();
   assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), true);
   assert.equal(h.context.__settingsDirty, false);
 });
 
-test('scoped Save & Test Jellyfin refreshes status and secret state while preserving unsaved edits in other tabs', async () => {
+test('scoped Save Jellyfin refreshes status and secret state while preserving unsaved edits in other tabs', async () => {
   const h = createSettingsHarness({
     jellyfin_server_url: 'http://10.0.55.2:8096',
   });
   h.context.openSettings();
   await h.context.loadSettingsUi();
 
-  // User makes unsaved edits in TV & Idle and Streams & Storage
+  h.el('setDeviceName').value = 'Draft room';
+  h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setDeviceName')});
   h.el('setWeatherDays').value = '3';
   h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setWeatherDays')});
   h.el('setUploadRetentionHours').value = '48';
   h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setUploadRetentionHours')});
   assert.equal(h.context.__settingsDirty, true);
 
-  // User enters a new Jellyfin API key and clicks Save & Test Jellyfin
+  // User enters a new Jellyfin API key and clicks Save Jellyfin
   h.el('setJfApiKey').value = 'new-shared-cast-key';
   h.el('settingsBackdrop').dispatchEvent('input', {target: h.el('setJfApiKey')});
   await h.el('setJfApplyBtn').onclick();
 
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].jellyfin_api_key, 'new-shared-cast-key');
+
+  assert.equal('device_name' in h.posts[0], false);
+  assert.equal(h.el('setDeviceName').value, 'Draft room');
 
   // Jellyfin status & secret flag refreshed even though __settingsDirty was true!
   assert.equal(h.el('setJfApiKey').value, '');
@@ -479,10 +491,62 @@ test('scoped Save & Test Jellyfin refreshes status and secret state while preser
   assert.equal(h.el('setWeatherDays').value, '3');
   assert.equal(h.el('setUploadRetentionHours').value, '48');
   assert.equal(h.context.__settingsDirty, true);
-  assert.equal(h.el('settingsDirtyStatus').textContent, '2 unsaved changes');
+  assert.equal(h.el('settingsDirtyStatus').textContent, '3 unsaved changes');
 });
 
-test('Save (stay open) vs Save & Close computes smart apply_now and avoids polluting empty Jellyfin URL', async () => {
+test('a failed personal login is visible even when Jellyfin casting is ready', async () => {
+  const h = createSettingsHarness({jellyfin_username:'Alex'});
+  h.setJellyfin({last_auth_ok:false, authenticated:false, cast_target_ready:true, cast_target_scope:'shared'});
+  await h.context.loadSettingsUi();
+  assert.equal(h.el('setJfStatus').textContent, 'Shared Cast');
+  assert.equal(h.el('setJfLoginWarning').classList.contains('hidden'), false);
+  assert.match(h.el('setJfClientStatus').textContent, /failed/i);
+  h.setJellyfin({authenticated:true, last_auth_ok:true});
+  await h.context.loadSettingsUi();
+  assert.equal(h.el('setJfLoginWarning').classList.contains('hidden'), true);
+  assert.match(h.el('setJfClientStatus').textContent, /Alex/);
+});
+
+test('a provider refresh retains unrelated edits made while the response is in flight', async () => {
+  const h = createSettingsHarness();
+  await h.context.loadSettingsUi();
+  const fetch = h.context.fetch;
+  let release, started;
+  const pending = new Promise(resolve => { release = resolve; });
+  const requested = new Promise(resolve => { started = resolve; });
+  h.context.fetch = async (url, opts) => {
+    if (url === '/settings') {
+      started();
+      await pending;
+    }
+    return fetch(url, opts);
+  };
+  const refresh = h.context.loadSettingsUi({preserveDirty:true, resetIds:['setJfEnabled']});
+  await requested;
+  h.el('setDeviceName').value = 'Changed while waiting';
+  h.el('settingsBackdrop').dispatchEvent('input', {target:h.el('setDeviceName')});
+  release();
+  await refresh;
+  assert.equal(h.el('setDeviceName').value, 'Changed while waiting');
+  assert.equal(h.context.__settingsDirty, true);
+});
+
+test('dashboard controls collapse independently of desktop notifications', async () => {
+  const h = createSettingsHarness({idle_dashboard_enabled:true, idle_notifications_enabled:true});
+  await h.context.loadSettingsUi();
+  h.el('setIdleDashboardEnabled').checked = false;
+  h.el('settingsBackdrop').dispatchEvent('change', {target:h.el('setIdleDashboardEnabled')});
+  assert.equal(h.el('setIdleNotificationsEnabled').checked, true);
+  assert.equal(h.el('setIdleNotificationsEnabled').disabled, false);
+  for (const id of ['setIdleQrSection','setIdleWeatherSection']) {
+    assert.equal(h.el(id).classList.contains('hidden'), true);
+  }
+  h.el('setIdleDashboardEnabled').checked = true;
+  h.el('settingsBackdrop').dispatchEvent('change', {target:h.el('setIdleDashboardEnabled')});
+  assert.equal(h.el('setIdleWeatherSection').classList.contains('hidden'), false);
+});
+
+test('Save all & close computes smart apply_now and avoids polluting empty Jellyfin URL', async () => {
   const h = createSettingsHarness({jellyfin_enabled: false, jellyfin_server_url: ''});
   h.context.openSettings();
   await h.context.loadSettingsUi();
@@ -491,18 +555,19 @@ test('Save (stay open) vs Save & Close computes smart apply_now and avoids pollu
   assert.equal(h.el('setJfServerUrl').value, '');
   assert.equal(h.el('setJfServerUrl').getAttribute('placeholder'), 'http://10.0.55.10:8096');
 
-  // Non-restart change via Save (stay open) sends apply_now: false and keeps modal open
+  // Non-restart change sends apply_now: false and closes the modal
   h.el('setClockFormat').value = '24h';
   h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setClockFormat')});
-  await h.el('settingsApplyStayBtn').onclick();
+  await h.el('settingsSaveBtn').onclick();
 
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].clock_format, '24h');
   assert.equal(h.posts[0].jellyfin_server_url, '');
   assert.equal(h.posts[0].apply_now, false);
-  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), true);
   assert.equal(h.context.__settingsDirty, false);
-  assert.equal(h.el('settingsDirtyStatus').textContent, 'Saved.');
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
 
   // Stream-restart change (quality cap) via Save & Close sends apply_now: true and closes modal
   h.el('setQuality').value = '720';
@@ -572,12 +637,13 @@ test('instant search, progressive disclosure, audio refresh, room devices shortc
   assert.match(h.el('setHardwareDiag').textContent, /Hardware \(VA-API\)/);
   assert.match(h.el('setIptvSummary').textContent, /1 playlist\(s\) · 42 channels/);
 
-  // Instant search reveals matching group across tabs and restores tab state when cleared
+  // Search lists matching sections without moving the active editor. Browser smoke covers field links.
   h.context._selectSettingsTab('device');
   assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), true);
-  h.el('settingsSearchInput').value = 'setYtInvidiousBase';
+  h.el('settingsSearchInput').value = 'Youtube';
   h.el('settingsSearchInput').dispatchEvent('input');
-  assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), false);
+  assert.equal(h.el('settingsResults').children[0].textContent, 'setYoutubeGroup');
+  assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), true);
   h.el('settingsSearchClearBtn').onclick();
   assert.equal(h.el('setYoutubeGroup').classList.contains('hidden'), true);
 
@@ -599,14 +665,21 @@ test('instant search, progressive disclosure, audio refresh, room devices shortc
   await h.el('setApiTokenClearBtn').onclick();
   assert.equal(h.localStore.has('relaytv_api_token'), false);
 
-  // Room devices shortcut force-closes Settings and opens window.relaytvPeers
+  // Room devices suspends the form and restores the draft on return
   h.el('settingsBackdrop').classList.remove('hidden');
+  h.el('setDeviceName').value = 'Den';
+  h.el('settingsBackdrop').dispatchEvent('input', {target:h.el('setDeviceName')});
   h.el('setOpenPeersBtn').onclick();
   assert.equal(h.win.relaytvPeers.opened, 1);
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), true);
+  assert.equal(h.context.resumeSettings(h.el('setOpenPeersBtn')), true);
+  assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), false);
+  assert.equal(h.context.__settingsDirty, true);
+  assert.equal(h.el('setDeviceName').value, 'Den');
 });
 
-test('IPTV Manage playlists button closes Settings and opens IPTV Sources directly', async () => {
-  const closeCalls = [];
+test('IPTV Manage playlists suspends Settings until the child closes', async () => {
+  const visits = [];
   const elements = new Map();
   for (const id of ['iptvShell', 'iptvBrowsePanel', 'iptvDiscoverPanel', 'iptvSourcesPanel', 'iptvStatus', 'setIptvManageSourcesBtn', 'iptvOpenBtn']) {
     const classes = new Set(id === 'iptvShell' || id === 'iptvDiscoverPanel' || id === 'iptvSourcesPanel' ? ['hidden'] : []);
@@ -646,7 +719,7 @@ test('IPTV Manage playlists button closes Settings and opens IPTV Sources direct
     Promise,
     URLSearchParams,
     console,
-    window: {addEventListener() {}},
+    window: {addEventListener() {}, confirm: () => false, __relaytvAppManagesBoot: true},
     document: {
       activeElement: null,
       body: {classList: {toggle() {}}},
@@ -657,7 +730,8 @@ test('IPTV Manage playlists button closes Settings and opens IPTV Sources direct
       createDocumentFragment: () => ({appendChild() {}}),
     },
     _uiPushLayer() {},
-    closeSettings: (opts) => closeCalls.push({...opts}),
+    suspendSettings: btn => visits.push(['open',btn.id]),
+    resumeSettings: btn => visits.push(['close',btn.id]),
     fetch: async (url) => ({
       ok: true,
       status: 200,
@@ -667,8 +741,35 @@ test('IPTV Manage playlists button closes Settings and opens IPTV Sources direct
   vm.runInContext(IPTV_JS, ctx);
   elements.get('setIptvManageSourcesBtn').dispatchEvent('click');
   await new Promise((r) => setImmediate(r));
+  assert.deepEqual(visits, [], 'declining enable leaves Settings visible');
+  assert.equal(elements.get('setIptvManageSourcesBtn').disabled, false);
+  ctx.window.confirm = () => true;
+  ctx.__settingsBaseline = {setIptvEnabled:false, setDeviceName:'Old room'};
+  ctx._recomputeSettingsDirty = () => {};
 
-  assert.deepEqual(closeCalls, [{fromNav: true, force: true}]);
+  elements.get('setIptvManageSourcesBtn').dispatchEvent('click');
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(ctx.__settingsBaseline, {setIptvEnabled:true, setDeviceName:'Old room'});
+  assert.deepEqual(visits, [['open','setIptvManageSourcesBtn']]);
   assert.equal(elements.get('iptvShell').classList.contains('hidden'), false);
   assert.equal(elements.get('iptvSourcesPanel').classList.contains('hidden'), false);
+  ctx.window.relaytvIptv.close({fromNav:true});
+  assert.deepEqual(visits[1], ['close','setIptvManageSourcesBtn']);
+});
+
+test('testing a saved Seerr server never sends the draft settings', async () => {
+  const h = createSettingsHarness({seerr_enabled:true, seerr_server_url:'https://saved.example', seerr_api_key_configured:true});
+  await h.context.loadSettingsUi();
+  h.el('setSeerrServerUrl').value = 'https://draft.example';
+  h.el('setSeerrApiKey').value = 'draft';
+  const requests = [];
+  h.context.fetch = async (url, opts) => {
+    requests.push([url, opts.method, opts.body]);
+    return {ok:true, json:async () => ({identity:{username:'Example'}})};
+  };
+  await h.el('setSeerrTestBtn').onclick();
+  assert.deepEqual(requests, [['/integrations/seerr/test','POST',undefined]]);
+  assert.match(h.el('setSeerrApplyResult').textContent, /Example/);
+  assert.equal(h.el('setSeerrApiKey').value, 'draft');
 });
