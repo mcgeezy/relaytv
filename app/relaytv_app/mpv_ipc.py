@@ -556,7 +556,9 @@ class _EndpointGeneration:
                     lane.consecutive_stalls = stall_epoch + 1
                 base_cd = max(0.01, float(_IPC_BREAKER_BASE_COOLDOWN_SEC))
                 max_cd = max(base_cd, float(_IPC_BREAKER_MAX_COOLDOWN_SEC))
-                cooldown = min(max_cd, base_cd * (2 ** max(0, lane.consecutive_stalls - 1)))
+                # Bound the exponent before converting to float during prolonged outages.
+                exponent = min(16, max(0, lane.consecutive_stalls - 1))
+                cooldown = min(max_cd, base_cd * (2 ** exponent))
                 lane.open_until_mono = max(lane.open_until_mono, now + cooldown)
             elif peer_refused and not self.retired:
                 lane.reset_breaker()

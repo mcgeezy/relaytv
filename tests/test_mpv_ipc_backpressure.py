@@ -18,6 +18,15 @@ from fastapi import HTTPException
 from relaytv_app import mpv_ipc, qt_control_ipc
 
 
+def test_prolonged_read_outage_keeps_backoff_bounded():
+    gen = mpv_ipc._EndpointGeneration(None)
+    start = time.monotonic()
+    for epoch in range(1100):
+        gen.release_slot(is_readonly=True, is_probe=True, stall_epoch=epoch, ok=False, stalled=True)
+    assert start + mpv_ipc._IPC_BREAKER_MAX_COOLDOWN_SEC <= gen.read_lane.open_until_mono
+    assert gen.read_lane.open_until_mono <= time.monotonic() + mpv_ipc._IPC_BREAKER_MAX_COOLDOWN_SEC
+
+
 class _SwitchableUnixIpcServer:
     """Real AF_UNIX listener that either stalls accepted sockets or replies to JSON IPC."""
 
