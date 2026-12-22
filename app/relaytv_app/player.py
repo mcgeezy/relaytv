@@ -9790,9 +9790,12 @@ def _current_runtime_position() -> float | None:
 
 def _current_runtime_paused() -> bool:
     try:
-        return bool(mpv_get("pause"))
+        paused = mpv_get("pause")
     except Exception:
+        paused = None
+    if paused is None:
         return str(getattr(state, "SESSION_STATE", "") or "").strip().lower() == "paused"
+    return bool(paused)
 
 
 def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | None = None) -> bool:

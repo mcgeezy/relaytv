@@ -431,11 +431,15 @@ def _hung_payload(tmp_path: Path) -> dict[str, object]:
         harness.close()
 
 
-@pytest.mark.parametrize("reuse", [True, False])
+@pytest.mark.parametrize("reuse, paused", [(True, False), (True, True), (False, False)])
 def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reuse: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reuse: bool, paused: bool
 ) -> None:
     hung = _hung_payload(tmp_path)
+    if paused:
+        # The child stalled before answering the first pause probe.
+        hung["mpv_runtime_paused"] = None
+    session = "paused" if paused else "playing"
     calls: list[dict[str, object]] = []
     now = {
         "history_id": "hist-hung",
@@ -453,7 +457,7 @@ def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
     monkeypatch.setattr(player, "_QT_SHELL_DISPLAY_READY_MONOTONIC", 0.0, raising=False)
     monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
     monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_THREAD_STARTED", True, raising=False)
-    monkeypatch.setattr(player.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(player.state, "SESSION_STATE", session, raising=False)
     monkeypatch.setattr(player.state, "NOW_PLAYING", dict(now), raising=False)
     monkeypatch.setattr(player.state, "persist_session", lambda: None)
     monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
@@ -463,22 +467,9 @@ def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
     monkeypatch.setattr(player, "playback_transitioning", lambda: False)
     monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
     monkeypatch.setattr(player, "playback_any_intent_loading", lambda: False)
-    monkeypatch.setattr(player, "_is_playing", lambda: True)
     monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
-    monkeypatch.setattr(
-        player,
-        "qt_shell_runtime_telemetry",
-        lambda **_: {"freshness": "fresh", "alive": True, "source": "qt_runtime"},
-    )
-    monkeypatch.setattr(player, "_qt_shell_runtime_snapshot", lambda max_age_sec=3.0: dict(hung))
-
-    def _dead_ipc(*_a, **_k):
-        raise RuntimeError("mpv_ipc_unavailable")
-
-    monkeypatch.setattr(player, "mpv_get_many", _dead_ipc)
-    monkeypatch.setattr(
-        player, "mpv_get", lambda prop: hung.get(f"mpv_runtime_{prop.replace('-', '_')}")
-    )
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (hung, 0.0, "ok"))
+    monkeypatch.setattr(player, "IPC_PATH", str(tmp_path / "mpv.sock"))
 
     # The gap is not an end: no auto-next while the item is recovered.
     assert player.native_qt_playback_explicitly_ended() is False
@@ -505,7 +496,7 @@ def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
     assert controls[0]["action"] == "load_stream"
     assert controls[0]["stream"] == now["stream"]
     assert controls[0]["start_pos"] == 734.5
-    assert controls[0]["pause"] is False
+    assert controls[0]["pause"] is paused
     if reuse:
         assert not calls and player._MPV_PROCESS_START_OPTION_ACTIVE
     else:
@@ -514,7 +505,7 @@ def test_supervisor_resumes_hang_killed_playback_in_place_without_auto_next(
     assert supervisor["last_reason"] == "active_mpv_ipc_hung"
     assert player.state.NOW_PLAYING["mode"] == "supervisor_recover"
     assert player.state.NOW_PLAYING["history_id"] == "hist-hung"
-    assert player.state.SESSION_STATE == "playing"
+    assert player.state.SESSION_STATE == session
 
 
 def test_hang_after_seamless_load_never_recovers_previous_item_position(
