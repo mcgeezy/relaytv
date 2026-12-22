@@ -375,6 +375,8 @@ def normalize_track_list(raw: object) -> list[dict[str, object]] | None:
                 item[key] = val
         if "selected" in row:
             item["selected"] = bool(row.get("selected"))
+        if kind == "video" and row.get("albumart"):
+            item["albumart"] = True
         if "default" in row:
             item["default"] = bool(row.get("default"))
         if item:
@@ -418,7 +420,9 @@ class TrackListCache:
         eff_refresh = max(
             1.0, float(self.refresh_sec if refresh_sec is None else refresh_sec)
         )
-        should_refresh = self.tracks is None or self.ts <= 0.0
+        # mpv can report an empty list before the first frame. Recheck on
+        # the next sample so short videos also get a display inhibitor.
+        should_refresh = not self.tracks or self.ts <= 0.0
         if not should_refresh and path_norm != self.path:
             should_refresh = True
         if not should_refresh and aid is not None and aid != self.aid:

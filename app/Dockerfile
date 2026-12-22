@@ -88,7 +88,7 @@ RUN set -eux; \
       fi; \
     fi; \
     if [ "${RELAYTV_INSTALL_QT}" = "1" ]; then \
-      qt_pkgs="libnss3 libnspr4 libxcomposite1 libxdamage1 libxkbcommon0 libxkbcommon-x11-0 libxkbfile1 libxrandr2 libatk-bridge2.0-0 libasound2 libx11-xcb1 libxcb-cursor0 libxcb-glx0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0"; \
+      qt_pkgs="python3-jeepney python3-pywayland libnss3 libnspr4 libxcomposite1 libxdamage1 libxkbcommon0 libxkbcommon-x11-0 libxkbfile1 libxrandr2 libatk-bridge2.0-0 libasound2 libx11-xcb1 libxcb-cursor0 libxcb-glx0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xfixes0"; \
       if pkg_is_installable qt6-wayland; then \
         qt_pkgs="$qt_pkgs qt6-wayland"; \
       fi; \
@@ -157,8 +157,6 @@ RUN set -eux; \
       fi; \
     fi
 
-ENV PYTHONPATH=/usr/lib/python3/dist-packages
-
 # Lean default image: native Qt runtime only. Optional bundles are enabled via
 # build args for X11 overlay fallback, headless/VNC, yt-dlp Node helpers,
 # browser-backed idle, and extra ops/debug tools.
@@ -177,6 +175,10 @@ RUN set -eux; \
     if [ "${RELAYTV_INSTALL_QT}" = "1" ]; then \
       pip install --no-cache-dir 'PySide6>=6.7'; \
     fi
+
+# Allow Debian's desktop bindings without shadowing pip's matching cffi and
+# _cffi_backend with the version pulled in by python3-pywayland.
+RUN echo /usr/lib/python3/dist-packages > "$(python3 -c 'import site; print(site.getsitepackages()[0])')/debian-desktop.pth"
 
 WORKDIR /app
 COPY app/relaytv_app /app/relaytv_app

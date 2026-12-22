@@ -1718,11 +1718,20 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     log: list[str] = []
 
     qt_widgets = MagicMock()
+    qt_core = MagicMock()
+    helper = qt_core.QProcess.return_value
+    helper.state.return_value = helper.ProcessState.NotRunning
+
+    def heartbeat():
+        qt_core.QTimer.return_value.timeout.connect.call_args.args[0]()
+        helper.start.assert_called_once()
+        helper.state.return_value = helper.ProcessState.Running
+        return 0
 
     def _qapplication(*_a):
         locale.setlocale(locale.LC_NUMERIC, "C.UTF-8")  # as Qt adopts the user's locale
         app = MagicMock()
-        app.exec.return_value = 0
+        app.exec.side_effect = heartbeat
         return app
 
     qt_widgets.QApplication.side_effect = _qapplication
@@ -1738,7 +1747,11 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
             log.append("terminate")
 
         def runtime_snapshot(self) -> dict:
-            return {}
+            return {
+                "mpv_runtime_playback_started": True,
+                "mpv_runtime_paused": False,
+                "mpv_runtime_track_list": [{"type": "video", "selected": True}],
+            }
 
     widgets = MagicMock()
     widgets._LibMpvVideoWidget.return_value.release_render_context.side_effect = (
@@ -1746,7 +1759,7 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     )
     for name, module in {
         "PySide6": MagicMock(),
-        "PySide6.QtCore": MagicMock(),
+        "PySide6.QtCore": qt_core,
         "PySide6.QtGui": MagicMock(),
         "PySide6.QtWidgets": qt_widgets,
         "relaytv_app.qt_shell_widgets": widgets,
@@ -1768,6 +1781,7 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     finally:
         locale.setlocale(locale.LC_NUMERIC, previous)
 
+    helper.kill.assert_called_once()
     assert log == ["start LC_NUMERIC=C", "release", "terminate"]
 
 

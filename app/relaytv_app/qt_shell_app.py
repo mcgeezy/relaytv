@@ -46,6 +46,7 @@ except Exception:
 
 from . import i18n
 from .debug import get_logger
+from .display_inhibit import DisplayInhibitor
 from .qt_control_ipc import QtControlSocketServer, control_socket_path
 from .qt_shell_engine import (
     LibMpvEngine,
@@ -1878,6 +1879,7 @@ def main(argv: list[str] | None = None) -> int:
         from PySide6.QtCore import (
             QFileSystemWatcher,
             QObject,
+            QProcess,
             QSocketNotifier,
             QTimer,
             Qt,
@@ -2350,11 +2352,20 @@ def main(argv: list[str] | None = None) -> int:
                 _eprint("Failed to start embedded mpv:", e)
                 return 3
 
+    inhibitor = None
+    if not headless_qpa:
+        helper = QProcess(app)
+        helper.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)
+        inhibitor = DisplayInhibitor(helper)
+
     control_socket_server: QtControlSocketServer | None = None
     control_socket_bridge = None
 
     def _shutdown(*_a):
-        nonlocal libmpv_player, subprocess_engine, control_socket_server
+        nonlocal libmpv_player, subprocess_engine, control_socket_server, inhibitor
+        if inhibitor is not None:
+            inhibitor.release()
+            inhibitor = None
         try:
             if control_socket_server is not None:
                 control_socket_server.stop()
@@ -2398,7 +2409,7 @@ def main(argv: list[str] | None = None) -> int:
         return runtime_controller.handle_control_file()
 
     def _write_runtime_status() -> None:
-        if not runtime_status_file:
+        if not runtime_status_file and inhibitor is None:
             return
         payload = _build_runtime_status_payload(
             runtime_control_file=runtime_control_file,
@@ -2409,7 +2420,10 @@ def main(argv: list[str] | None = None) -> int:
             libmpv_player=libmpv_player,
             subprocess_engine=subprocess_engine,
         )
-        _atomic_write_json(runtime_status_file, payload)
+        if inhibitor is not None:
+            inhibitor.update(payload)
+        if runtime_status_file:
+            _atomic_write_json(runtime_status_file, payload)
 
     def _tick() -> None:
         if subprocess_engine is not None and subprocess_engine.exited():
