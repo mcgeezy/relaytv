@@ -236,6 +236,9 @@ stream URLs or request headers.
   - supply either an HTTP/HTTPS `location` or pasted M3U `content`
 - `PATCH /iptv/sources/{source_id}` and `DELETE /iptv/sources/{source_id}`
 - `POST /iptv/sources/{source_id}/refresh`
+  - A refresh superseded by an edit returns `ok: false` and `stale: true`.
+    `rescheduled` reports whether the updated source was queued for another
+    refresh. Older responses cannot overwrite the edited source's catalog or validators.
 - `GET /iptv/channels`
   - filters: `source_id`, `q`, `group`, `visibility`, `favorites`, `added_only`,
     `availability`, `include_unavailable`, `sort`, `offset`, `limit`
@@ -283,7 +286,13 @@ Primary play-family endpoints:
   - immediate play, clears queue
 - `POST /play_temporary`
   - body: `{"url", "resume"?, "resume_mode"?, "timeout_sec"?, "volume_override"?}`
+  - The interruption preserves queue edits. A newer explicit selection takes
+    priority over any pending restore. If playback changes during capture,
+    this request can return `409`.
 - `POST /play_temporary/cancel`
+  - Cancel or timeout restores the interrupted item when `resume` is true.
+    With no prior item or with `resume` disabled, the temporary clip stops.
+    A nested clip does not extend the parent clip's timeout.
 - `POST /play_at`
   - body: `{"url", "start_at": epoch_seconds}`
 
@@ -585,16 +594,20 @@ Automatic playlist detection for `/smart`, `/play_now`, and the enqueue aliases:
   - preferred body: `{"queue_id": string, "to_queue_id": string}`; legacy
     `{"from_index": int, "to_index": int}` remains supported
 - `POST /queue/dedupe`
+  - Jellyfin items from different servers or media versions remain distinct.
 - `POST /clear`
   - clears the queue and cancels pending playlist additions/starts
 
 History endpoints:
 
 - `GET /history`
+  - Use the returned `history_id` for both actions below. Index-only
+    requests remain supported. An ID takes precedence over any supplied
+    index and a removed entry returns `409`. Refresh the list on conflict.
 - `POST /history/play`
-  - body: `{"index": int}`
+  - Send `{"history_id": "…"}` or the legacy `{"index": 0}`.
 - `POST /history/requeue`
-  - body: `{"index": int}`
+  - Send `{"history_id": "…"}` or the legacy `{"index": 0}`.
   - queues the item using the server-stored URL; use this instead of
     `POST /enqueue` with a history payload URL, since public history
     URLs are display-safe copies with credentials stripped
@@ -783,6 +796,11 @@ Overlay responses include:
 - `overlay_subscribers`
 - `notifications_deliverable`
 - `delivery_mode`
+- `delivery_outcome` reports `delivered` for a handoff to the runtime or a
+  connected client, `accepted` for a toast held until a surface connects,
+  or `unavailable` when neither path was available. Handoff does not confirm
+  that a user saw the toast. During startup RelayTV retains up to eight
+  recent toasts for at most 15 seconds. Disabling notifications clears them.
 - `native_qt_idle_deprecated`
 - `native_qt_idle_status`
 - `native_qt_idle_override_enabled`
@@ -995,6 +1013,10 @@ duplicates).
   proxy paths are limited to item Primary/Backdrop images and optional image tags;
   credentials are sent only in upstream headers. Redirects, non-image responses,
   and images larger than 16 MiB are rejected.
+  The catalog UI adds `&optional=true` to handle upstream Jellyfin or Emby
+  image responses of `404` or `500` as missing artwork. The proxy returns
+  `204` with `X-RelayTV-Artwork: unavailable` and the client tries another
+  image or a placeholder. Other callers retain the original error responses.
 - `GET /browse/stream/{server_id}?path=...&exp=...&sig=...`: loopback-only (`403`
   off loopback), HMAC-signed media stream proxy for custom Plex servers
 - `POST /browse/action`: execute `play_now`, `resume`, `play_next`, or `play_last` on a unified `item_id`
