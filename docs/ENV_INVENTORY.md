@@ -58,10 +58,10 @@ from the environment and which settings child processes consume.
 | Variable | Referenced in | Runtime writers | Classification |
 | --- | --- | --- | --- |
 | `INVIDIOUS_BASE` | `config.py`<br>`resolver.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
-| `MPV_ARGS` | `player.py`<br>`qt_shell_app.py` | - | child process input |
+| `MPV_ARGS` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input, entrypoint input |
 | `MPV_AUDIO_DEVICE` | `config.py`<br>`player.py`<br>`routes/settings.py`<br>`settings_registry.py` | - | static env |
 | `MPV_DEBUG` | `player.py`<br>`qt_shell_app.py` | - | child process input |
-| `MPV_EXTRA_ARGS` | `player.py` | - | static env |
+| `MPV_EXTRA_ARGS` | `container_entrypoint.py`<br>`player.py` | - | entrypoint input |
 | `MPV_IPC_PATH` | `player.py`<br>`qt_shell_app.py`<br>`routes/capabilities.py` | - | child process input |
 | `MPV_LOG_FILE` | `mpv_ipc.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_ACCESS_LOG` | `debug.py` | - | static env |
@@ -187,7 +187,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_MDNS_SERVICE_TYPE` | `discovery_mdns.py` | - | static env |
 | `RELAYTV_MODE` | `container_entrypoint.py`<br>`player.py`<br>`routes/capabilities.py` | `container_entrypoint.py` | entrypoint input |
 | `RELAYTV_MPV_AUTO_TUNE` | `player.py` | - | static env |
-| `RELAYTV_MPV_HWDEC` | `player.py`<br>`qt_shell_engine.py` | - | static env |
+| `RELAYTV_MPV_HWDEC` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_engine.py` | - | entrypoint input |
 | `RELAYTV_MPV_IPC_RETRIES` | `mpv_ipc.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC` | `mpv_ipc.py` | - | static env |
 | `RELAYTV_MPV_POLL_CACHE_SEC` | `mpv_ipc.py` | - | static env |
@@ -209,7 +209,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_OVERLAY_TOAST_IMAGES` | `routes/overlay.py` | - | static env |
 | `RELAYTV_OVERLAY_URL` | `overlay_app.py` | - | child process input |
 | `RELAYTV_PEERS_FILE` | `peers.py` | - | static env |
-| `RELAYTV_PI_GENERATION` | `video_profile.py` | - | static env |
+| `RELAYTV_PI_GENERATION` | `container_entrypoint.py`<br>`video_profile.py` | - | entrypoint input |
 | `RELAYTV_PLAYBACK_END_MARGIN_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_IDLE_CONFIRM_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_NOTIFY_DISPLAY_SEC` | `routes/overlay.py` | - | static env |
@@ -231,7 +231,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_QT_CURSOR_REFRESH_MS` | `qt_shell_app.py` | - | child process input |
 | `RELAYTV_QT_EXTERNAL_HEALTH_GRACE_SEC` | `player.py` | - | static env |
 | `RELAYTV_QT_EXTERNAL_HEALTH_TIMEOUT_SEC` | `player.py` | - | static env |
-| `RELAYTV_QT_EXTERNAL_MPV_ARGS` | `player.py` | - | static env |
+| `RELAYTV_QT_EXTERNAL_MPV_ARGS` | `container_entrypoint.py`<br>`player.py` | - | entrypoint input |
 | `RELAYTV_QT_EXTERNAL_RENDERER_ORDER` | `player.py` | - | static env |
 | `RELAYTV_QT_EXTERNAL_WAYLAND_PROFILE` | `player.py` | - | static env |
 | `RELAYTV_QT_LIBMPV` | `qt_shell_app.py` | - | child process input |

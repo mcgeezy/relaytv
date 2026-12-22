@@ -393,6 +393,21 @@ leaving the display cap unset and disabling the conservative format policy.
 The runtime permits AV1 on 64-bit Pi 5 when mpv reports an AV1 decoder;
 `RELAYTV_VIDEO_PROFILE_ALLOW_AV1` remains an explicit override.
 
+On 64-bit Pi 4, the image includes Raspberry Pi OS FFmpeg libraries for the
+V4L2 Request API. When the `rpi-hevc-dec` device is available, the container
+tests HEVC Main and Main 10 with short local clips at startup. Both must decode
+in hardware before RelayTV uses the Pi libraries. If a test fails or times out,
+the player keeps Debian FFmpeg. The host packages stay unchanged. Keep mpv's
+default `auto-safe` setting for normal use. Setting `RELAYTV_MPV_HWDEC=no` in
+the container environment disables the probe and hardware decoding.
+
+Check `video_profile.pi_hevc_verified` in `GET /runtime/capabilities` after
+startup. When true, Jellyfin Auto can direct-play SDR HEVC Main (8-bit) and
+Main 10 (10-bit) up to 1920×1080, 30 fps and 25 Mbps. This exception requires
+stream metadata and respects the display cap and subtitle burn-in rules.
+Check `hwdec_current` during playback for the decoder actually in use.
+Pi 5 and other ARM64 machines retain their existing playback policies.
+
 Set `RELAYTV_PI_GENERATION=3|4|5` to override model detection. For this setting
 and `RELAYTV_ARM_FAST_PROFILE`, `RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT`,
 `RELAYTV_ARM_DEFAULT_QUALITY`, and `RELAYTV_DISPLAY_CAP_HEIGHT`, precedence is:

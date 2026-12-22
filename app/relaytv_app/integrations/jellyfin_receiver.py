@@ -2448,6 +2448,9 @@ def _project_item_media_source(
                 "video_height",
                 "video_bit_depth",
                 "video_fps",
+                "video_range",
+                "video_range_type",
+                "dv_profile",
                 "video_bitrate",
             ):
                 if key in ms:

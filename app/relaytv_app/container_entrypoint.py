@@ -156,6 +156,65 @@ def _has_dri() -> bool:
     return Path("/dev/dri").exists()
 
 
+_PI_FFMPEG = Path("/opt/relaytv-pi-ffmpeg")
+
+
+def _activate_pi_ffmpeg(env: dict[str, str]) -> None:
+    """Test the optional libraries once before starting the server or any players."""
+    env.pop("_RELAYTV_PI_HEVC_VERIFIED", None)
+    if not _PI_FFMPEG.is_dir() or _host_profile(env) != "raspi":
+        return
+    if host_topology.pi_generation(_host_model(), override=env.get("RELAYTV_PI_GENERATION")) != 4:
+        return
+    hwdec = env.get("RELAYTV_MPV_HWDEC", "").strip() or "auto-safe"
+    if hwdec not in {"auto-safe", "auto", "drm", "drm-copy"}:
+        return
+    for key in (
+        "MPV_ARGS",
+        "MPV_EXTRA_ARGS",
+        "RELAYTV_QT_SHELL_MPV_ARGS",
+        "RELAYTV_QT_EXTERNAL_MPV_ARGS",
+    ):
+        if "hwdec" in env.get(key, ""):
+            return
+    if "rpi-hevc-dec" not in host_topology.probe_gpu_topology()["v4l2_decoders"]:
+        return
+
+    # A visible decoder and a compiled DRM backend alone don't demonstrate
+    # Request API support. Require actual hardware output for both profiles.
+    candidate = env.copy()
+    for key, directory in (("LD_LIBRARY_PATH", "lib"), ("PATH", "bin")):
+        prefix = str(_PI_FFMPEG / directory)
+        candidate[key] = prefix + (os.pathsep + env[key] if env.get(key) else "")
+    for depth in (8, 10):
+        try:
+            probe = subprocess.run(
+                [
+                    "mpv",
+                    "--no-config",
+                    "--vo=null",
+                    "--no-audio",
+                    "--untimed",
+                    "--hwdec=drm-copy",
+                    "--term-playing-msg=decoder=${hwdec-current}",
+                    str(_PI_FFMPEG / f"{depth}.hevc"),
+                ],
+                env=candidate,
+                capture_output=True,
+                timeout=4,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            _eprint(f"Pi HEVC {depth}-bit probe failed, keeping system FFmpeg")
+            return
+        if b"decoder=drm-copy" not in probe.stdout.splitlines():
+            _eprint(f"Pi HEVC {depth}-bit hardware decode unavailable, keeping system FFmpeg")
+            return
+    env.update(candidate)
+    env["_RELAYTV_PI_HEVC_VERIFIED"] = "1"
+    _eprint("Pi HEVC Main and Main 10 hardware decoding verified")
+
+
 def _normalize_runtime_defaults(env: dict[str, str]) -> None:
     """Fill app-policy defaults that do not need installer-generated .env rows."""
     mode = (env.get("RELAYTV_MODE") or "").strip().lower()
@@ -1267,6 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
         # is where pruning used to live, never runs with the toggle off.
         _prune_persisted_ytdlp(env)
         _normalize_runtime_defaults(env)
+        _activate_pi_ffmpeg(env)
         env = refresh_display_credentials(env)
         _sync_legacy_brand_assets()
         # Network yt-dlp auto-updates run asynchronously after uvicorn starts
