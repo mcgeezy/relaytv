@@ -434,6 +434,39 @@ If `~/.Xauthority` is deleted after install, container recreation fails with
 `bind source path does not exist`. Rerun the installer to regenerate the
 override without the stale mount.
 
+## Desktop GPU decoding
+
+The installer maps devices and groups into the container. It leaves host
+drivers and Docker configuration under your control.
+
+| GPU | Host requirements | Decoder tested in the amd64 image |
+| --- | --- | --- |
+| Intel | Working i915 or xe driver and a render node under `/dev/dri` | VA-API with the image's Intel drivers |
+| AMD | Working amdgpu driver and a render node under `/dev/dri` | VA-API with Mesa |
+| NVIDIA | Working `nvidia-smi` and Docker GPU passthrough as described below | NVDEC |
+
+At startup, RelayTV plays tiny local H.264, HEVC Main, HEVC Main 10, VP9
+and AV1 samples through mpv without opening a window, playing audio or
+contacting a media server. A successful check confirms hardware decoding
+for that sample. Higher resolutions, frame rates and other profiles may
+still require software decoding. Results are cached in the state directory.
+Restart after changing drivers. A different GPU, driver or image invalidates
+the previous result. Rerun the installer if device mappings changed.
+
+When at least one sample passes, RelayTV prefers the detected decoder and
+keeps mpv's software fallback. For streams above 1080p, Jellyfin Auto can
+request transcoding for a codec that failed verification. Automatic YouTube
+selection prefers other high-resolution formats when VP9 or AV1 fails.
+Manual format and playback choices still take precedence. Setting
+`RELAYTV_MPV_HWDEC` or supplying mpv decoder options bypasses automatic
+selection. Use `RELAYTV_MPV_HWDEC=no` to force software decoding.
+
+Check the hardware diagnostics in Settings or run `./scripts/doctor.sh`.
+Compare the verified codecs with the active decoder during playback. If
+verification fails, check render group permissions and the container's
+`vainfo` output for Intel or AMD. For NVIDIA, check that the container can
+access the GPU and the driver video libraries.
+
 ## Verify Generated Runtime Env
 
 ```bash

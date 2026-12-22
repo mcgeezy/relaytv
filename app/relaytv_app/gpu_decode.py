@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Startup-only desktop GPU verification and automatic mpv options."""
+
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import platform
+import shlex
+from typing import Any
+
+# Published once before the workers start. A profile refresh may discard stale
+# evidence, but must never launch a decode job on behalf of an HTTP request.
+_result: tuple[str, dict[str, Any]] | None = None
+
+
+def _manual_selection() -> bool:
+    if os.getenv("RELAYTV_MPV_HWDEC", "").strip():
+        return True
+    for key in (
+        "MPV_ARGS",
+        "MPV_EXTRA_ARGS",
+        "RELAYTV_QT_SHELL_MPV_ARGS",
+        "RELAYTV_QT_EXTERNAL_MPV_ARGS",
+    ):
+        try:
+            tokens = shlex.split(os.getenv(key, ""))
+        except ValueError:
+            return True
+        if any(
+            t.startswith(("--hwdec", "--no-hwdec", "--vaapi-device", "--cuda-decode-device"))
+            for t in tokens
+        ):
+            return True
+    return False
+
+
+def _driver_identity(backend: str) -> list:
+    lib = Path("/usr/lib/x86_64-linux-gnu")
+    files = [Path("/usr/bin/mpv"), *lib.glob("libavcodec.so.*"), *lib.glob("libmpv.so.*")]
+    identity = []
+    if backend == "nvdec":
+        files += [lib / "libnvcuvid.so.1", lib / "libcuda.so.1"]
+        root = Path("/proc/driver/nvidia")
+        for path in [root / "version", *sorted(root.glob("gpus/*/information"))]:
+            try:
+                identity.append(path.read_text(errors="replace"))
+            except OSError:
+                pass
+    else:
+        files.extend((lib / "dri").glob("*_drv_video.so"))
+    for path in sorted(files):
+        try:
+            info = path.stat()
+            identity.append((str(path), info.st_size, info.st_mtime_ns))
+        except OSError:
+            pass
+    return identity
+
+
+def _fingerprint(topology: dict, backend: str, node: str) -> str:
+    # Only the digest is saved. Include the actual driver and image build so
+    # changing the host stack or replacing a local build invalidates the cache.
+    data = [
+        backend,
+        node,
+        topology.get("gpu_devices"),
+        platform.release(),
+        _driver_identity(backend),
+        os.getenv("RELAYTV_IMAGE_REVISION"),
+        os.getenv("RELAYTV_IMAGE_VERSION"),
+        os.getenv("RELAYTV_IMAGE_CREATED"),
+        os.getenv("LIBVA_DRIVER_NAME"),
+        os.getenv("NVIDIA_VISIBLE_DEVICES"),
+        os.getenv("CUDA_VISIBLE_DEVICES"),
+    ]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def describe(arch: str, topology: dict, node: str, *, startup: bool = False) -> dict:
+    global _result
+    info = {"backend": "", "codecs": {}, "cached": False, "status": "unavailable"}
+    if arch.lower() not in {"x86_64", "amd64"} or topology.get("is_virtual_only"):
+        return info
+    vendor = topology.get("gpu_vendor")
+    if vendor == "nvidia" and topology.get("has_nvidia_runtime"):
+        backend, node = "nvdec", ""
+    elif vendor in {"intel", "amd"} and node:
+        backend = "vaapi"
+    else:
+        return info
+    info["backend"] = backend
+    if _manual_selection():
+        return {**info, "status": "disabled"}
+    key = _fingerprint(topology, backend, node)
+    if startup:
+        from . import gpu_probe, state
+
+        try:
+            result = gpu_probe.verify(
+                backend=backend,
+                render_node=node,
+                fingerprint=key,
+                cache_dir=Path(state.STATE_DIR),
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("GPU verification failed for %s", backend)
+            result = info
+        _result = (key, result)
+    snapshot = _result
+    if snapshot is None or snapshot[0] != key:
+        return {**info, "status": "pending"}
+    return {**snapshot[1], "render_node": node} if node else snapshot[1]
+
+
+def mpv_options(info: dict) -> list[str]:
+    backend = info.get("backend")
+    if backend not in {"vaapi", "nvdec"} or info.get("status") not in {"verified", "partial"}:
+        return []
+    if _manual_selection():
+        return []
+    codecs = info["codecs"]
+    # mpv has one allowlist entry for both HEVC profiles. Keep software
+    # fallback enabled for unsupported profiles and stream-specific failures.
+    enabled = [
+        c
+        for c in ("h264", "hevc", "vp9", "av1")
+        if codecs.get(c) or (c == "hevc" and codecs.get("hevc10"))
+    ]
+    if not enabled:
+        return []
+    # Preserve mpv's default eligibility for codecs outside the probe matrix.
+    enabled.extend(("vc1", "vp8", "prores"))
+    args = [f"--hwdec={backend},{backend}-copy", "--hwdec-codecs=" + ",".join(enabled)]
+    if backend == "vaapi" and info.get("render_node"):
+        args.append("--vaapi-device=" + info["render_node"])
+    return args

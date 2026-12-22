@@ -71,7 +71,7 @@ checks, and open product work.
   event-driven `libmpv` OpenGL frame callback, persistent cursor hiding, and
   WebEngine overlay watchdog paired with `qt_shell_engine.py`'s pure-Python
   `LibMpvEngine`, `SubprocessMpvEngine` with idle option staging, safe default
-  `hwdec` (`auto-safe`), and canonical runtime telemetry snapshots
+  `hwdec` (`auto-safe` unless verified or explicitly configured), and canonical runtime telemetry snapshots
   including live `hwdec-current`, `request_id`-deduped `QtRuntimeController`,
   and live mpv log rotation), X11 click-through GTK/Qt WebEngine
   notification/idle overlay fallback coordinated through
@@ -80,7 +80,8 @@ checks, and open product work.
 - `app/relaytv_app/host_topology.py`, `app/relaytv_app/video_profile.py`,
   `app/relaytv_app/ytdlp_format_policy.py`, and `app/relaytv_app/ytdlp_update.py`:
   pure-stdlib sysfs host/Pi/GPU/V4L2 topology and hotplug fingerprinting shared
-  with `container_entrypoint.py` (`host_topology.py`), single-flight cached
+  with `container_entrypoint.py` (`host_topology.py`), startup-only local
+  decode checks and mpv selection (`gpu_probe.py`, `gpu_decode.py`), single-flight cached
   runtime-verified GPU/VAAPI (`vainfo`)/V4L2/`libdav1d` decode and EDID DRM
   display capability profiles (`video_profile.py`), provider- and profile-aware
   `yt-dlp` format selection and non-HW-AV1 fallback policy

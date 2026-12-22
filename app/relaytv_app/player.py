@@ -1217,7 +1217,12 @@ def _start_qt_shell(
 
     with QT_SHELL_LOCK:
         _stop_qt_shell()
-        QT_SHELL_PROC = subprocess.Popen(args, env=refresh_display_credentials(os.environ))
+        launch_env = dict(refresh_display_credentials(os.environ))
+        gpu_args = video_profile.verified_mpv_options()
+        if gpu_args:
+            base = launch_env.get("RELAYTV_QT_SHELL_MPV_ARGS", "").strip() or launch_env.get("MPV_ARGS", "")
+            launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(gpu_args)).strip()
+        QT_SHELL_PROC = subprocess.Popen(args, env=launch_env)
         _record_startup_audio_volume_state(audio_dev, startup_volume)
     return False
 
@@ -3300,8 +3305,8 @@ def _build_mpv_args(
     settings = getattr(state, "get_settings", lambda: {})()
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
     extra = mpv_options.filter_protected_extra_args(_split_env_args("MPV_ARGS"))
-    # Keep auto-tune opt-in so default playback args do not force decode
-    # profile/hwdec choices unless explicitly requested by environment policy.
+    extra.extend(video_profile.verified_mpv_options())
+    # Additional profile tuning remains opt-in.
     tune_enabled = _env_bool("RELAYTV_MPV_AUTO_TUNE", False)
     try:
         runtime_profile = dict(video_profile.get_profile() or {}) if tune_enabled else {}

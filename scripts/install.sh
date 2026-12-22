@@ -1927,6 +1927,20 @@ say "  RELAYTV_RENDER_GID: ${RENDER_GID_DETECTED:-<unset>}"
 say "  RELAYTV_HOST_ARCH: ${HOST_ARCH}"
 say "  RELAYTV_HOST_PROFILE: ${HOST_PROFILE}"
 say "  RELAYTV_PI_VIDEO_DEVICES_ENABLED: ${PI_VIDEO_DEVICES_ENABLED_VAL}"
+for render_path in /sys/class/drm/renderD*; do
+  [ -r "$render_path/device/vendor" ] || continue
+  case "$(cat "$render_path/device/vendor")" in
+    0x8086) va_vendor="Intel" ;;
+    0x1002) va_vendor="AMD" ;;
+    *) continue ;;
+  esac
+  render_device="/dev/dri/${render_path##*/}"
+  if [ -e "$render_device" ]; then
+    say "  $va_vendor VA-API candidate: $render_device (verified at container startup)"
+  else
+    say "  WARN: $va_vendor render device $render_device missing. Check the host DRM driver and device permissions."
+  fi
+done
 say "  NVIDIA device detected: ${NVIDIA_DEVICE_DETECTED}"
 say "  NVIDIA Docker toolkit available: ${NVIDIA_DOCKER_TOOLKIT_AVAILABLE}"
 say "  NVIDIA CDI available: ${NVIDIA_CDI_AVAILABLE}"
@@ -1947,8 +1961,12 @@ if [ "$CEC_NODES_MISSING" = "1" ]; then
   say "  WARN: RELAYTV_CEC_ENABLED=1 but no CEC device node was found."
 fi
 if [ "$DRI_NODE_MISSING" = "1" ] && [ "$MODE" != "headless" ]; then
-  say "  WARN: /dev/dri (GPU/KMS) not found; playback will use software rendering."
-  say "        On Raspberry Pi enable KMS (dtoverlay=vc4-kms-v3d in config.txt), or re-run with --mode headless."
+  say "  WARN: /dev/dri (GPU/KMS) not found. DRM display and VA-API are unavailable."
+  if [ "$HOST_PROFILE" = "raspi" ]; then
+    say "        On Raspberry Pi enable KMS (dtoverlay=vc4-kms-v3d in config.txt), or re-run with --mode headless."
+  else
+    say "        Check the host graphics driver, then rerun the installer to refresh device mappings."
+  fi
 fi
 if [ "$SND_NODE_MISSING" = "1" ]; then
   say "  WARN: /dev/snd not found; container audio output will be unavailable."
@@ -1957,6 +1975,7 @@ if [ "$HEADLESS_REMOTE_ENABLED_VAL" = "1" ] && ! compose_supports_local_build; t
   say "  WARN: RELAYTV_HEADLESS_REMOTE_ENABLED=1 requires an image built with RELAYTV_INSTALL_HEADLESS=1 (published GHCR images omit Xvfb/x11vnc)."
 fi
 if [ "$NVIDIA_DEVICE_DETECTED" = "1" ] && [ "$NVIDIA_PASSTHROUGH_ENABLED" != "1" ]; then
-  say "  WARN: NVIDIA decoder passthrough disabled; NVIDIA playback acceleration will not be used unless both an NVIDIA device and Docker NVIDIA toolkit or CDI support are detected."
+  say "  WARN: NVIDIA decoder passthrough disabled. Verify the host driver with nvidia-smi."
+  say "        Configure NVIDIA Container Toolkit for Docker or enable NVIDIA CDI, then rerun this installer."
 fi
 say "  MPV_AUDIO_DEVICE: ${AUDIO_DEVICE_VAL:-<auto>}"

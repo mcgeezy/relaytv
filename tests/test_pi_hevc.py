@@ -53,7 +53,11 @@ def test_pi_startup_decodes_both_profiles_before_switching(pi_env, tmp_path, mon
     assert pi_env["PATH"] == f"{tmp_path}/bin:{tmp_path}"
     monkeypatch.setenv("_RELAYTV_PI_HEVC_VERIFIED", pi_env["_RELAYTV_PI_HEVC_VERIFIED"])
     monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
-    assert video_profile._build_profile()["pi_hevc_verified"]
+    profile = video_profile._build_profile()
+    assert profile["pi_hevc_verified"]
+    assert profile["hardware_decode"] == {
+        "backend": "drm", "status": "verified", "codecs": {"hevc": True, "hevc10": True}, "cached": False
+    }
     monkeypatch.delenv("_RELAYTV_PI_HEVC_VERIFIED")
     assert not video_profile._build_profile()["pi_hevc_verified"]
 

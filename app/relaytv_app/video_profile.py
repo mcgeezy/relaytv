@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from . import devices, host_topology
+from . import devices, gpu_decode, host_topology
 from .config import env_bool as _env_bool
 
 _CACHE_LOCK = threading.Lock()
@@ -33,7 +33,6 @@ _FB_SYSFS_CANDIDATES: tuple[str, ...] = (
 )
 
 _FFMPEG_DECODER_LINE_RE = re.compile(r"^\s*[VAS\.][A-Z\.]{5}\s+([A-Za-z0-9_]+)\b")
-_AV1_HWDEC_METHODS = frozenset({"vaapi", "nvdec", "cuda", "vulkan", "v4l2m2m", "drm"})
 
 
 def _cache_ttl_sec() -> float:
@@ -267,21 +266,6 @@ def _ffmpeg_decoders() -> set[str]:
         m = _FFMPEG_DECODER_LINE_RE.match(ln)
         if m:
             out.add(m.group(1).strip().lower())
-    return out
-
-
-def _mpv_av1_decode_paths() -> list[str]:
-    p = _run(["mpv", "--hwdec=help"], timeout=2.5)
-    txt = "\n".join([p.stdout or "", p.stderr or ""])
-    out: list[str] = []
-    for ln in txt.splitlines():
-        line = ln.strip().lower()
-        if "(av1-" not in line:
-            continue
-        # Example: "vaapi (av1-vaapi)"
-        method = line.split(" ", 1)[0].strip()
-        if method and method not in out:
-            out.append(method)
     return out
 
 
@@ -557,24 +541,6 @@ def _av1_allowed(arch: str, av1_paths: list[str], *, model: str | None = None) -
     return bool(av1_paths)
 
 
-def _runtime_av1_decode_paths(
-    *,
-    topology: dict[str, Any],
-    vainfo: dict[str, Any],
-    decoders: set[str],
-) -> list[str]:
-    out: list[str] = []
-    if bool(topology.get("has_nvidia_runtime")) and "av1_cuvid" in decoders:
-        mpv_av1 = _mpv_av1_decode_paths()
-        if "nvdec" in mpv_av1 or not mpv_av1:
-            out.append("nvdec")
-    if bool(vainfo.get("usable")) and bool(vainfo.get("av1")):
-        out.append("vaapi")
-    if "libdav1d" in decoders:
-        out.append("libdav1d")
-    return out
-
-
 def _cache_key() -> tuple[Any, ...]:
     return (
         _configured_drm_connector(),
@@ -610,7 +576,7 @@ def _select_vainfo_render_node(
     return render_nodes[0] if render_nodes else ""
 
 
-def _build_profile() -> dict[str, Any]:
+def _build_profile(*, startup: bool = False) -> dict[str, Any]:
     arch = (platform.machine() or "").strip() or "unknown"
     topology = host_topology.probe_gpu_topology()
     gpu_vendor = str(topology.get("gpu_vendor") or "").strip().lower()
@@ -684,12 +650,17 @@ def _build_profile() -> dict[str, Any]:
         vainfo=vainfo,
         has_dri=has_dri,
     )
-    av1_paths = _runtime_av1_decode_paths(
-        topology=topology,
-        vainfo=vainfo,
-        decoders=decoders,
-    )
-    av1_hwdec = any(p in _AV1_HWDEC_METHODS for p in av1_paths)
+    hardware = gpu_decode.describe(arch, topology, render_node, startup=startup)
+    # A successful decode is stronger evidence than a missing or broken
+    # vainfo utility. Keep the legacy decode profile consistent with it.
+    if hardware["status"] in {"verified", "partial"}:
+        accel = "cuda" if hardware["backend"] == "nvdec" else "vaapi"
+        if accel not in hwaccels:
+            hwaccels.append(accel)
+    av1_hwdec = hardware["codecs"].get("av1") is True
+    av1_paths = [hardware["backend"]] if av1_hwdec else []
+    if "libdav1d" in decoders:
+        av1_paths.append("libdav1d")
     model = _host_model()
     pi_gen = _pi_generation(model)
     profile = {
@@ -705,6 +676,7 @@ def _build_profile() -> dict[str, Any]:
         "display_cap_height": display_cap_height,
         "display_cap_source": display_cap_source,
         "decode_profile": _decode_profile(arch, has_dri, hwaccels, gpu_vendor=gpu_vendor),
+        "hardware_decode": hardware,
         "av1_decode_paths": av1_paths,
         "av1_hwdec": bool(av1_hwdec),
         "av1_allowed": _av1_allowed(arch, av1_paths, model=model),
@@ -720,10 +692,15 @@ def _build_profile() -> dict[str, Any]:
         "vaapi_driver": str(vainfo.get("driver") or ""),
         "vaapi_hevc_10bit": bool(vainfo.get("hevc_10bit")),
     }
+    if profile["pi_hevc_verified"]:
+        profile["hardware_decode"] = {
+            "backend": "drm", "status": "verified", "cached": False,
+            "codecs": {"hevc": True, "hevc10": True},
+        }
     return profile
 
 
-def _get_or_refresh(*, force_refresh: bool) -> dict[str, Any]:
+def _get_or_refresh(*, force_refresh: bool, startup: bool = False) -> dict[str, Any]:
     global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE, _REFRESH_IN_PROGRESS, _REFRESH_GENERATION
     ttl = _cache_ttl_sec()
     key = _cache_key()
@@ -753,7 +730,7 @@ def _get_or_refresh(*, force_refresh: bool) -> dict[str, Any]:
     computed = False
     try:
         build_key = _cache_key()
-        profile = _build_profile()
+        profile = _build_profile(startup=True) if startup else _build_profile()
         computed = True
     finally:
         with _REFRESH_COND:
@@ -775,9 +752,16 @@ def get_profile(*, force_refresh: bool = False) -> dict[str, Any]:
     return _get_or_refresh(force_refresh=force_refresh)
 
 
+def verified_mpv_options() -> list[str]:
+    """Read the published profile without running discovery under player locks."""
+    with _CACHE_LOCK:
+        info = (_CACHE_PROFILE or {}).get("hardware_decode") or {}
+    return gpu_decode.mpv_options(info)
+
+
 def warm_profile() -> None:
     try:
-        get_profile(force_refresh=True)
+        _get_or_refresh(force_refresh=True, startup=True)
     except Exception:
         pass
 

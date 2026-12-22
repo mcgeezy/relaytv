@@ -188,6 +188,7 @@ def test_probe_gpu_topology_vendors_virtual_nvidia_and_v4l2(tmp_path: Path) -> N
     assert nv_without["has_nvidia_runtime"] is False
 
     _write(nv_dev / "nvidiactl", "")
+    _write(nv_dev / "nvidia1", "")
     nv_with = host_topology.probe_gpu_topology(
         drm_root=nv_drm,
         v4l2_root=tmp_path / "nv" / "v4l2",
@@ -425,8 +426,9 @@ def test_video_profile_amd_radeon_with_av1_and_hevc10(
     assert profile["gpu_vendor"] == "amd"
     assert profile["vaapi_driver"] == "radeonsi"
     assert profile["vaapi_hevc_10bit"] is True
-    assert profile["av1_decode_paths"] == ["vaapi", "libdav1d"]
-    assert profile["av1_hwdec"] is True
+    # An advertised VAProfileAV1Profile0 alone cannot establish hardware decode.
+    assert profile["av1_decode_paths"] == ["libdav1d"]
+    assert profile["av1_hwdec"] is False
     assert "qsv" not in profile["hwaccels"]
     assert "vaapi" in profile["hwaccels"]
 
@@ -1024,11 +1026,14 @@ def test_hybrid_intel_nvidia_without_cdi_and_virtio_secondary_render_node(
     _write(drm_root / "card1" / "device" / "device", "0x1d10")
     _write(drm_root / "card1" / "device" / "uevent", "DRIVER=nouveau\n")
 
+    # A host driver and control node can leak through without a usable device.
+    _write(tmp_path / "host_nvidia_proc", "NVRM version")
+    _write(dev_root / "nvidiactl", "")
     topo = host_topology.probe_gpu_topology(
         drm_root=drm_root,
         v4l2_root=tmp_path / "v4l2",
         dev_root=dev_root,
-        proc_nvidia=tmp_path / "no_nvidia_proc",
+        proc_nvidia=tmp_path / "host_nvidia_proc",
     )
     assert topo["has_nvidia_runtime"] is False
     assert topo["gpu_vendor"] == "intel"
