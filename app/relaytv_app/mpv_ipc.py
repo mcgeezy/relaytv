@@ -402,7 +402,6 @@ _IPC_BREAKER_BASE_COOLDOWN_SEC = 0.25
 _IPC_BREAKER_MAX_COOLDOWN_SEC = 1.0
 _IPC_HALF_OPEN_MAX_TIMEOUT_SEC = 0.5
 _IPC_COALESCE_WAIT_SEC = 0.15
-_IPC_MAX_SAMPLED_KEYS_PER_ENDPOINT = 64
 
 
 def _next_ipc_request_id() -> int:
@@ -444,7 +443,7 @@ def _is_readonly_ipc_payload(payload: Any) -> bool:
 def _normalize_ipc_endpoint_key(ipc_path: str) -> str:
     raw = str(ipc_path or "").strip()
     if not raw:
-        return "<default>"
+        return ""
     try:
         return os.path.abspath(raw)
     except Exception:
@@ -461,145 +460,97 @@ def _stat_ipc_signature(ipc_path: str) -> tuple[int, int, int] | None:
     return (int(st.st_dev), int(st.st_ino), int(st.st_ctime_ns))
 
 
-def _is_stall_ipc_exception(exc: BaseException, *, deadline: float) -> bool:
-    if isinstance(exc, (TimeoutError, socket.timeout)):
-        return True
-    if isinstance(exc, OSError):
-        err = getattr(exc, "errno", None)
-        if err in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT):
-            return True
-    return time.monotonic() >= deadline
+class _CoalescedRead:
+    def __init__(self, epoch: int, props: tuple[str, ...]) -> None:
+        self.epoch = epoch
+        self.prop_index = {p: idx for idx, p in enumerate(props)}
+        self.done = threading.Event()
+        self.resps: list[dict] | None = None
+        self.error: BaseException | None = None
 
 
 class _EndpointGeneration:
-    """Per-socket-generation concurrency cap and short stall circuit breaker."""
+    """Per-(endpoint, socket-generation) concurrency cap, breaker, and read fence."""
 
-    def __init__(self, sig: tuple[int, int, int]) -> None:
+    def __init__(self, sig: tuple[int, int, int] | None) -> None:
         self.sig = sig
         self.cond = threading.Condition(threading.Lock())
-        self.total_in_flight: int = 0
-        self.read_in_flight: int = 0
-        self.ok_seq: int = 0
-        self.stall_clock_mono: float = 0.0
-        self.open_until_mono: float = 0.0
-        self.consecutive_stalls: int = 0
-        self.half_open_probe_active: bool = False
-        self.retired: bool = False
+        self.total_in_flight = 0
+        self.read_in_flight = 0
+        self.stall_clock_mono = 0.0
+        self.open_until_mono = 0.0
+        self.consecutive_stalls = 0
+        self.half_open_probe_active = False
+        self.fresh_epoch = 0
+        self.active_read: _CoalescedRead | None = None
+        self.retired = False
 
-
-class _IpcSlotLease:
-    """RAII lease for one in-flight socket attempt on a specific generation."""
-
-    def __init__(
+    def release_slot(
         self,
-        gen: _EndpointGeneration,
         *,
         is_readonly: bool,
         is_probe: bool,
-        acquired_stall_epoch: int,
-        effective_timeout: float,
-    ) -> None:
-        self.gen = gen
-        self.is_readonly = is_readonly
-        self.is_probe = is_probe
-        self.acquired_stall_epoch = acquired_stall_epoch
-        self.effective_timeout = effective_timeout
-        self._released = False
-
-    def release(
-        self,
-        *,
+        stall_epoch: int,
         ok: bool,
         stalled: bool,
         missing: bool = False,
         peer_refused: bool = False,
     ) -> None:
-        if self._released:
-            return
-        self._released = True
-        gen = self.gen
-        with gen.cond:
-            gen.total_in_flight = max(0, gen.total_in_flight - 1)
-            if self.is_readonly:
-                gen.read_in_flight = max(0, gen.read_in_flight - 1)
-            if self.is_probe:
-                gen.half_open_probe_active = False
+        with self.cond:
+            self.total_in_flight = max(0, self.total_in_flight - 1)
+            if is_readonly:
+                self.read_in_flight = max(0, self.read_in_flight - 1)
+            if is_probe:
+                self.half_open_probe_active = False
             now = time.monotonic()
             if missing:
-                gen.retired = True
-                gen.open_until_mono = 0.0
-                gen.consecutive_stalls = 0
+                self.retired = True
+                self.open_until_mono = 0.0
+                self.consecutive_stalls = 0
             elif ok:
-                gen.ok_seq += 1
-                gen.stall_clock_mono = now
-                gen.consecutive_stalls = 0
-                gen.open_until_mono = 0.0
-            elif stalled and not gen.retired:
-                if gen.consecutive_stalls <= self.acquired_stall_epoch:
-                    gen.consecutive_stalls = self.acquired_stall_epoch + 1
+                self.stall_clock_mono = now
+                self.consecutive_stalls = 0
+                self.open_until_mono = 0.0
+            elif stalled and not self.retired:
+                if self.consecutive_stalls <= stall_epoch:
+                    self.consecutive_stalls = stall_epoch + 1
                 base_cd = max(0.01, float(_IPC_BREAKER_BASE_COOLDOWN_SEC))
                 max_cd = max(base_cd, float(_IPC_BREAKER_MAX_COOLDOWN_SEC))
-                cooldown = min(
-                    max_cd,
-                    base_cd * (2 ** max(0, gen.consecutive_stalls - 1)),
-                )
-                gen.open_until_mono = max(gen.open_until_mono, now + cooldown)
-            elif peer_refused and not gen.retired:
-                # Listener process exited; clear stall breaker so upcoming rebind is unblocked.
-                gen.consecutive_stalls = 0
-                gen.open_until_mono = 0.0
-            gen.cond.notify_all()
+                cooldown = min(max_cd, base_cd * (2 ** max(0, self.consecutive_stalls - 1)))
+                self.open_until_mono = max(self.open_until_mono, now + cooldown)
+            elif peer_refused and not self.retired:
+                self.consecutive_stalls = 0
+                self.open_until_mono = 0.0
+            self.cond.notify_all()
 
 
 _IPC_ENDPOINT_GATES_LOCK = threading.Lock()
 _IPC_ENDPOINT_GATES: OrderedDict[str, _EndpointGeneration] = OrderedDict()
 
-_FRESH_IPC_SAMPLED_LOCK = threading.Lock()
-_FRESH_IPC_SAMPLED_TS: OrderedDict[
-    str, tuple[tuple[int, int, int] | None, dict[str, float]]
-] = OrderedDict()
 
-
-def _evict_overflow_endpoint_gates_locked(max_entries: int) -> None:
-    if len(_IPC_ENDPOINT_GATES) < max_entries:
+def _retire_generation(gen: _EndpointGeneration | None) -> None:
+    if gen is None:
         return
-    idle_keys = [
-        k for k, g in _IPC_ENDPOINT_GATES.items() if g.total_in_flight <= 0
-    ]
-    for k in idle_keys:
-        if len(_IPC_ENDPOINT_GATES) < max_entries:
-            break
-        old = _IPC_ENDPOINT_GATES.pop(k, None)
-        if old is not None:
-            with old.cond:
-                old.retired = True
-                old.cond.notify_all()
-    while len(_IPC_ENDPOINT_GATES) >= max_entries:
-        _, old = _IPC_ENDPOINT_GATES.popitem(last=False)
-        with old.cond:
-            old.retired = True
-            old.cond.notify_all()
+    with gen.cond:
+        gen.retired = True
+        gen.open_until_mono = 0.0
+        gen.consecutive_stalls = 0
+        gen.cond.notify_all()
 
 
 def _retire_ipc_endpoint(ipc_path: str) -> None:
     key = _normalize_ipc_endpoint_key(ipc_path)
-    with _IPC_ENDPOINT_GATES_LOCK:
-        old = _IPC_ENDPOINT_GATES.pop(key, None)
-    if old is not None:
-        with old.cond:
-            old.retired = True
-            old.open_until_mono = 0.0
-            old.consecutive_stalls = 0
-            old.cond.notify_all()
-    with _FRESH_IPC_SAMPLED_LOCK:
-        _FRESH_IPC_SAMPLED_TS.pop(key, None)
+    if key:
+        with _IPC_ENDPOINT_GATES_LOCK:
+            old = _IPC_ENDPOINT_GATES.pop(key, None)
+        _retire_generation(old)
 
 
 def _get_or_rotate_ipc_generation(
-    ipc_path: str, sig: tuple[int, int, int]
+    ipc_path: str, sig: tuple[int, int, int] | None
 ) -> _EndpointGeneration:
     key = _normalize_ipc_endpoint_key(ipc_path)
-    retired_gen: _EndpointGeneration | None = None
+    retired: list[_EndpointGeneration] = []
     with _IPC_ENDPOINT_GATES_LOCK:
         cur = _IPC_ENDPOINT_GATES.get(key)
         if cur is not None and not cur.retired and cur.sig == sig:
@@ -607,47 +558,55 @@ def _get_or_rotate_ipc_generation(
             return cur
         if cur is not None:
             _IPC_ENDPOINT_GATES.pop(key, None)
-            retired_gen = cur
+            retired.append(cur)
         max_entries = max(4, int(_IPC_MAX_ENDPOINTS))
-        _evict_overflow_endpoint_gates_locked(max_entries)
+        if len(_IPC_ENDPOINT_GATES) >= max_entries:
+            for k in [
+                k
+                for k, g in _IPC_ENDPOINT_GATES.items()
+                if g.total_in_flight <= 0 and g.active_read is None
+            ]:
+                if len(_IPC_ENDPOINT_GATES) < max_entries:
+                    break
+                retired.append(_IPC_ENDPOINT_GATES.pop(k))
+            while len(_IPC_ENDPOINT_GATES) >= max_entries:
+                retired.append(_IPC_ENDPOINT_GATES.popitem(last=False)[1])
         fresh = _EndpointGeneration(sig)
         _IPC_ENDPOINT_GATES[key] = fresh
-    if retired_gen is not None:
-        with retired_gen.cond:
-            retired_gen.retired = True
-            retired_gen.cond.notify_all()
-        with _FRESH_IPC_SAMPLED_LOCK:
-            _FRESH_IPC_SAMPLED_TS.pop(key, None)
+    for old in retired:
+        _retire_generation(old)
     return fresh
 
 
+def reset_ipc_backpressure_state() -> None:
+    """Clear endpoint breaker/coalescing state (test helper)."""
+    with _IPC_ENDPOINT_GATES_LOCK:
+        gates = list(_IPC_ENDPOINT_GATES.values())
+        _IPC_ENDPOINT_GATES.clear()
+    for g in gates:
+        _retire_generation(g)
+
+
 def _acquire_ipc_slot(
-    ipc_path: str,
-    *,
-    is_readonly: bool,
-    timeout: float,
-) -> _IpcSlotLease:
+    ipc_path: str, *, is_readonly: bool, timeout: float
+) -> tuple[_EndpointGeneration, bool, int, float]:
     if not ipc_path:
         raise HTTPException(
             status_code=409, detail="mpv IPC socket not available (is it playing?)"
         )
-    req_timeout = max(0.01, float(timeout))
-    call_deadline = time.monotonic() + req_timeout
+    call_deadline = time.monotonic() + max(0.01, float(timeout))
     slot_stall_window = max(0.005, float(_IPC_SLOT_WAIT_SEC))
 
-    for _rotation in range(3):
+    for _ in range(3):
         sig = _stat_ipc_signature(ipc_path)
         if sig is None:
             _retire_ipc_endpoint(ipc_path)
             raise HTTPException(
-                status_code=409,
-                detail="mpv IPC socket not available (is it playing?)",
+                status_code=409, detail="mpv IPC socket not available (is it playing?)"
             )
         gen = _get_or_rotate_ipc_generation(ipc_path, sig)
         with gen.cond:
-            while True:
-                if gen.retired:
-                    break
+            while not gen.retired:
                 now = time.monotonic()
                 if now < gen.open_until_mono:
                     raise HTTPException(
@@ -665,262 +624,101 @@ def _acquire_ipc_slot(
                     if is_readonly:
                         gen.read_in_flight = 1
                     gen.stall_clock_mono = now
-                    probe_timeout = min(
+                    eff = min(
                         max(0.01, call_deadline - now),
                         max(0.01, float(_IPC_HALF_OPEN_MAX_TIMEOUT_SEC)),
                     )
-                    return _IpcSlotLease(
-                        gen,
-                        is_readonly=is_readonly,
-                        is_probe=True,
-                        acquired_stall_epoch=gen.consecutive_stalls,
-                        effective_timeout=probe_timeout,
-                    )
+                    return gen, True, gen.consecutive_stalls, eff
 
                 max_total = max(1, int(_IPC_MAX_TOTAL_IN_FLIGHT))
                 max_read = min(max_total, max(1, int(_IPC_MAX_READ_IN_FLIGHT)))
-                can_acquire = (gen.total_in_flight < max_total) and (
-                    (not is_readonly) or (gen.read_in_flight < max_read)
-                )
-                if can_acquire:
+                if gen.total_in_flight < max_total and (
+                    not is_readonly or gen.read_in_flight < max_read
+                ):
                     if gen.total_in_flight == 0:
                         gen.stall_clock_mono = now
                     gen.total_in_flight += 1
                     if is_readonly:
                         gen.read_in_flight += 1
-                    return _IpcSlotLease(
-                        gen,
-                        is_readonly=is_readonly,
-                        is_probe=False,
-                        acquired_stall_epoch=gen.consecutive_stalls,
-                        effective_timeout=max(0.01, call_deadline - now),
-                    )
+                    return gen, False, gen.consecutive_stalls, max(0.01, call_deadline - now)
 
-                unanswered_elapsed = max(0.0, now - gen.stall_clock_mono)
-                if unanswered_elapsed >= slot_stall_window:
+                unanswered = max(0.0, now - gen.stall_clock_mono)
+                if unanswered >= slot_stall_window:
                     raise HTTPException(
                         status_code=409,
                         detail="mpv IPC not available: endpoint busy without progress",
                     )
-                remaining_call = call_deadline - now
-                if remaining_call <= 0:
+                remaining = call_deadline - now
+                if remaining <= 0:
                     raise HTTPException(
-                        status_code=409,
-                        detail="mpv IPC not available: mpv IPC timed out",
+                        status_code=409, detail="mpv IPC not available: mpv IPC timed out"
                     )
-                wait_sec = min(
-                    remaining_call,
-                    max(0.001, slot_stall_window - unanswered_elapsed),
-                )
-                gen.cond.wait(timeout=wait_sec)
+                gen.cond.wait(timeout=min(remaining, max(0.001, slot_stall_window - unanswered)))
 
     raise HTTPException(
         status_code=409, detail="mpv IPC not available: socket generation unstable"
     )
 
 
-def _record_fresh_ipc_sampled_keys(
-    ipc_path: str, props: list[str], *, now: float | None = None
-) -> None:
-    if not props:
-        return
-    key = _normalize_ipc_endpoint_key(ipc_path)
-    sig = _stat_ipc_signature(ipc_path)
-    ts = time.time() if now is None else float(now)
-    max_endpoints = max(4, int(_IPC_MAX_ENDPOINTS))
-    max_keys = max(16, int(_IPC_MAX_SAMPLED_KEYS_PER_ENDPOINT))
-    with _FRESH_IPC_SAMPLED_LOCK:
-        existing = _FRESH_IPC_SAMPLED_TS.get(key)
-        if existing is not None and existing[0] == sig:
-            prop_ts = dict(existing[1])
-            _FRESH_IPC_SAMPLED_TS.move_to_end(key)
-        else:
-            if key not in _FRESH_IPC_SAMPLED_TS:
-                while len(_FRESH_IPC_SAMPLED_TS) >= max_endpoints:
-                    _FRESH_IPC_SAMPLED_TS.popitem(last=False)
-            prop_ts = {}
-        for p in props:
-            name = str(p or "").strip()
-            if name:
-                prop_ts[name] = ts
-        if len(prop_ts) > max_keys:
-            oldest = sorted(prop_ts.items(), key=lambda kv: kv[1])[
-                : len(prop_ts) - max_keys
-            ]
-            for old_key, _ in oldest:
-                prop_ts.pop(old_key, None)
-        _FRESH_IPC_SAMPLED_TS[key] = (sig, prop_ts)
-
-
-def _is_fresh_ipc_sampled_key(
+def _send_ipc_frames(
     ipc_path: str,
-    prop: str,
+    encoded_data: bytes,
     *,
-    max_age_sec: float,
-    now: float | None = None,
-) -> bool:
-    if max_age_sec <= 0:
-        return False
-    name = str(prop or "").strip()
-    if not name:
-        return False
-    key = _normalize_ipc_endpoint_key(ipc_path)
-    sig = _stat_ipc_signature(ipc_path)
-    ts = time.time() if now is None else float(now)
-    with _FRESH_IPC_SAMPLED_LOCK:
-        entry = _FRESH_IPC_SAMPLED_TS.get(key)
-        if entry is None:
-            return False
-        stored_sig, prop_ts = entry
-        if stored_sig != sig:
-            return False
-        sampled_at = prop_ts.get(name)
-    if sampled_at is None:
-        return False
-    return (ts - float(sampled_at)) <= max_age_sec
-
-
-class _InFlightBatchRead:
-    def __init__(self, props: tuple[str, ...]) -> None:
-        self.props = props
-        self.prop_index = {p: idx for idx, p in enumerate(props)}
-        self.done = threading.Event()
-        self.resps: list[dict] | None = None
-        self.error: BaseException | None = None
-
-
-class _InFlightSingleRead:
-    def __init__(self, prop: str) -> None:
-        self.prop = prop
-        self.done = threading.Event()
-        self.resp: dict | None = None
-        self.error: BaseException | None = None
-
-
-_INFLIGHT_READS_LOCK = threading.Lock()
-_INFLIGHT_BATCH_READS: dict[str, _InFlightBatchRead] = {}
-_INFLIGHT_SINGLE_READS: dict[str, _InFlightSingleRead] = {}
-
-
-def reset_ipc_backpressure_state() -> None:
-    """Clear endpoint breaker gates and fresh-sample bookkeeping (test helper)."""
-    with _IPC_ENDPOINT_GATES_LOCK:
-        gates = list(_IPC_ENDPOINT_GATES.values())
-        _IPC_ENDPOINT_GATES.clear()
-    for g in gates:
-        with g.cond:
-            g.retired = True
-            g.cond.notify_all()
-    with _FRESH_IPC_SAMPLED_LOCK:
-        _FRESH_IPC_SAMPLED_TS.clear()
-
-
-def mpv_ipc_request(
-    ipc_path: str,
-    payload: dict,
-    *,
-    timeout: float = 1.0,
-    attempts: int | None = None,
-    backoff: float | None = None,
-) -> dict:
-    """Send one JSON IPC command to mpv and return parsed JSON response.
-
-    Missing socket / connection failures translate to HTTP 409 so UI polling
-    and remote commands can handle "mpv not ready" gracefully.
-    """
+    is_readonly: bool,
+    timeout: float,
+    attempts: int | None,
+    backoff: float | None,
+    make_parser: Callable[[], tuple[Callable[[bytes], bool], Callable[[], tuple[Any, bool]]]],
+) -> Any:
     if not ipc_path or _stat_ipc_signature(ipc_path) is None:
         _retire_ipc_endpoint(ipc_path)
         raise HTTPException(
             status_code=409, detail="mpv IPC socket not available (is it playing?)"
         )
-
-    is_readonly = _is_readonly_ipc_payload(payload)
-    outgoing, req_id = _prepare_ipc_payload(payload)
-    expected_ids = {req_id}
-    data = (json.dumps(outgoing) + "\n").encode("utf-8")
     max_attempts = max(1, int(mpv_ipc_retry_count() if attempts is None else attempts))
     retry_backoff = min(
-        1.0,
-        mpv_ipc_retry_backoff_sec() if backoff is None else max(0.0, float(backoff)),
+        1.0, mpv_ipc_retry_backoff_sec() if backoff is None else max(0.0, float(backoff))
     )
     req_timeout = max(0.01, float(timeout))
     overall_deadline = (
-        time.monotonic()
-        + req_timeout
-        + min(0.5, retry_backoff * max(0, max_attempts - 1))
+        time.monotonic() + req_timeout + min(0.5, retry_backoff * max(0, max_attempts - 1))
     )
     last_exc: Exception | None = None
-    result: dict | None = None
     for attempt in range(max_attempts):
-        remaining_overall = overall_deadline - time.monotonic()
-        if attempt > 0 and remaining_overall <= 0:
+        rem_overall = overall_deadline - time.monotonic()
+        if attempt > 0 and rem_overall <= 0:
             break
         attempt_timeout = (
-            req_timeout if attempt == 0 else min(req_timeout, max(0.01, remaining_overall))
+            req_timeout if attempt == 0 else min(req_timeout, max(0.01, rem_overall))
         )
-        lease = _acquire_ipc_slot(
-            ipc_path,
-            is_readonly=is_readonly,
-            timeout=attempt_timeout,
+        gen, is_probe, stall_epoch, eff_timeout = _acquire_ipc_slot(
+            ipc_path, is_readonly=is_readonly, timeout=attempt_timeout
         )
-        deadline = time.monotonic() + lease.effective_timeout
+        deadline = time.monotonic() + eff_timeout
         sent_bytes = False
         lease_ok = False
         lease_stalled = False
         lease_missing = False
         lease_refused = False
+        on_line, finalize = make_parser()
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(max(0.01, deadline - time.monotonic()))
                 s.connect(ipc_path)
                 sent_bytes = True
-                s.sendall(data)
+                s.sendall(encoded_data)
                 buf = b""
-                result = None
+                done = False
                 eof = False
-                while result is None:
-                    while b"\n" in buf:
+                while not done:
+                    while b"\n" in buf and not done:
                         raw_line, buf = buf.split(b"\n", 1)
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        text = line.decode("utf-8", "replace")
-                        try:
-                            parsed = json.loads(text)
-                        except Exception:
-                            result = {"raw": text}
-                            break
-                        if _is_ipc_event_message(parsed, expected_ids):
-                            continue
-                        if (
-                            isinstance(parsed, dict)
-                            and "request_id" in parsed
-                            and parsed["request_id"] is not None
-                            and parsed["request_id"] != req_id
-                        ):
-                            continue
-                        result = parsed if isinstance(parsed, dict) else {"raw": text}
-                        break
-                    if result is not None:
+                        done = on_line(raw_line)
+                    if done:
                         break
                     if eof:
-                        trailing = buf.strip()
-                        if trailing:
-                            text = trailing.decode("utf-8", "replace")
-                            try:
-                                parsed = json.loads(text)
-                            except Exception:
-                                result = {"raw": text}
-                            else:
-                                if not _is_ipc_event_message(parsed, expected_ids) and not (
-                                    isinstance(parsed, dict)
-                                    and "request_id" in parsed
-                                    and parsed["request_id"] is not None
-                                    and parsed["request_id"] != req_id
-                                ):
-                                    result = (
-                                        parsed if isinstance(parsed, dict) else {"raw": text}
-                                    )
+                        if buf.strip():
+                            on_line(buf)
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -931,9 +729,8 @@ def mpv_ipc_request(
                         eof = True
                         continue
                     buf += chunk
-            lease_ok = result is not None
-            last_exc = None
-            break
+            out, lease_ok = finalize()
+            return out
         except (OSError, ConnectionError, TimeoutError, socket.timeout) as exc:
             last_exc = exc
             err = getattr(exc, "errno", None)
@@ -941,16 +738,19 @@ def mpv_ipc_request(
                 lease_missing = True
             elif err == errno.ECONNREFUSED:
                 lease_refused = True
-            elif _is_stall_ipc_exception(exc, deadline=deadline):
+            elif (
+                isinstance(exc, (TimeoutError, socket.timeout))
+                or err in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ETIMEDOUT)
+                or time.monotonic() >= deadline
+            ):
                 lease_stalled = True
-            # Never retry timeouts/stalls, and never retry non-read commands once
-            # sendall has started because mpv may have already applied them.
-            if lease_stalled or (sent_bytes and not is_readonly):
-                break
-            if attempt + 1 >= max_attempts:
+            if lease_stalled or (sent_bytes and not is_readonly) or attempt + 1 >= max_attempts:
                 break
         finally:
-            lease.release(
+            gen.release_slot(
+                is_readonly=is_readonly,
+                is_probe=is_probe,
+                stall_epoch=stall_epoch,
                 ok=lease_ok,
                 stalled=lease_stalled,
                 missing=lease_missing,
@@ -961,10 +761,59 @@ def mpv_ipc_request(
             if sleep_for <= 0:
                 break
             time.sleep(sleep_for)
-    if last_exc is not None:
-        raise HTTPException(status_code=409, detail=f"mpv IPC not available: {last_exc}")
+    assert last_exc is not None
+    raise HTTPException(status_code=409, detail=f"mpv IPC not available: {last_exc}")
 
-    return result if result is not None else {}
+
+def mpv_ipc_request(
+    ipc_path: str,
+    payload: dict,
+    *,
+    timeout: float = 1.0,
+    attempts: int | None = None,
+    backoff: float | None = None,
+) -> dict:
+    """Send one JSON IPC command to mpv and return parsed JSON response."""
+    outgoing, req_id = _prepare_ipc_payload(payload)
+    expected_ids = {req_id}
+    data = (json.dumps(outgoing) + "\n").encode("utf-8")
+
+    def _make_parser():
+        result: dict | None = None
+
+        def _on_line(raw_line: bytes) -> bool:
+            nonlocal result
+            line = raw_line.strip()
+            if not line:
+                return False
+            text = line.decode("utf-8", "replace")
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                result = {"raw": text}
+                return True
+            if _is_ipc_event_message(parsed, expected_ids):
+                return False
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("request_id") is not None
+                and parsed["request_id"] != req_id
+            ):
+                return False
+            result = parsed if isinstance(parsed, dict) else {"raw": text}
+            return True
+
+        return _on_line, lambda: (result if result is not None else {}, result is not None)
+
+    return _send_ipc_frames(
+        ipc_path,
+        data,
+        is_readonly=_is_readonly_ipc_payload(payload),
+        timeout=timeout,
+        attempts=attempts,
+        backoff=backoff,
+        make_parser=_make_parser,
+    )
 
 
 def mpv_ipc_request_many(
@@ -978,162 +827,72 @@ def mpv_ipc_request_many(
     """Send multiple IPC requests over a single UNIX socket connection."""
     if not payloads:
         return []
-    if not ipc_path or _stat_ipc_signature(ipc_path) is None:
-        _retire_ipc_endpoint(ipc_path)
-        raise HTTPException(
-            status_code=409, detail="mpv IPC socket not available (is it playing?)"
-        )
-
-    is_readonly = all(_is_readonly_ipc_payload(p) for p in payloads)
     prepared = [_prepare_ipc_payload(p) for p in payloads]
     encoded_batch = b"".join((json.dumps(p) + "\n").encode("utf-8") for p, _ in prepared)
-    max_attempts = max(1, int(mpv_ipc_retry_count() if attempts is None else attempts))
-    retry_backoff = min(
-        1.0,
-        mpv_ipc_retry_backoff_sec() if backoff is None else max(0.0, float(backoff)),
-    )
-    req_timeout = max(0.01, float(timeout))
-    overall_deadline = (
-        time.monotonic()
-        + req_timeout
-        + min(0.5, retry_backoff * max(0, max_attempts - 1))
-    )
-    last_exc: Exception | None = None
-    for attempt in range(max_attempts):
-        remaining_overall = overall_deadline - time.monotonic()
-        if attempt > 0 and remaining_overall <= 0:
-            break
-        attempt_timeout = (
-            req_timeout if attempt == 0 else min(req_timeout, max(0.01, remaining_overall))
-        )
-        lease = _acquire_ipc_slot(
-            ipc_path,
-            is_readonly=is_readonly,
-            timeout=attempt_timeout,
-        )
-        deadline = time.monotonic() + lease.effective_timeout
-        sent_bytes = False
-        lease_ok = False
-        lease_stalled = False
-        lease_missing = False
-        lease_refused = False
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            s.settimeout(max(0.01, deadline - time.monotonic()))
-            s.connect(ipc_path)
-            sent_bytes = True
-            s.sendall(encoded_batch)
 
-            pending_by_id: dict[Any, deque[int]] = {}
-            for idx, (_, req_id) in enumerate(prepared):
-                pending_by_id.setdefault(req_id, deque()).append(idx)
-            expected_ids = set(pending_by_id.keys())
-            results: list[dict | None] = [None] * len(prepared)
-            received = 0
+    def _make_parser():
+        pending_by_id: dict[Any, deque[int]] = {}
+        for idx, (_, req_id) in enumerate(prepared):
+            pending_by_id.setdefault(req_id, deque()).append(idx)
+        expected_ids = set(pending_by_id.keys())
+        results: list[dict | None] = [None] * len(prepared)
+        received = 0
 
-            def _assign_next_unmatched(entry: dict) -> None:
-                nonlocal received
-                for idx, current in enumerate(results):
-                    if current is None:
-                        results[idx] = entry
-                        req_id_for_idx = prepared[idx][1]
-                        queue = pending_by_id.get(req_id_for_idx)
-                        if queue:
-                            try:
-                                queue.remove(idx)
-                            except ValueError:
-                                pass
-                        received += 1
-                        return
-
-            def _handle_line(raw_line: bytes) -> None:
-                nonlocal received
-                line = raw_line.strip()
-                if not line:
-                    return
-                try:
-                    parsed = json.loads(line.decode("utf-8", "replace"))
-                except Exception:
-                    _assign_next_unmatched({"error": "parse_error"})
-                    return
-                if _is_ipc_event_message(parsed, expected_ids):
-                    return
-                if (
-                    isinstance(parsed, dict)
-                    and "request_id" in parsed
-                    and parsed["request_id"] is not None
-                ):
-                    rid = parsed["request_id"]
-                    queue = pending_by_id.get(rid)
+        def _assign_next_unmatched(entry: dict) -> None:
+            nonlocal received
+            for idx, current in enumerate(results):
+                if current is None:
+                    results[idx] = entry
+                    queue = pending_by_id.get(prepared[idx][1])
                     if queue:
-                        idx = queue.popleft()
-                        results[idx] = parsed
-                        received += 1
+                        try:
+                            queue.remove(idx)
+                        except ValueError:
+                            pass
+                    received += 1
                     return
-                _assign_next_unmatched(
-                    parsed if isinstance(parsed, dict) else {"error": "parse_error"}
-                )
 
-            buf = b""
-            eof = False
-            while received < len(prepared):
-                while b"\n" in buf and received < len(prepared):
-                    raw_line, buf = buf.split(b"\n", 1)
-                    _handle_line(raw_line)
-                if received >= len(prepared):
-                    break
-                if eof:
-                    if buf.strip():
-                        _handle_line(buf)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("mpv IPC timed out")
-                s.settimeout(remaining)
-                chunk = s.recv(4096)
-                if not chunk:
-                    eof = True
-                    continue
-                buf += chunk
+        def _on_line(raw_line: bytes) -> bool:
+            nonlocal received
+            line = raw_line.strip()
+            if not line:
+                return False
+            try:
+                parsed = json.loads(line.decode("utf-8", "replace"))
+            except Exception:
+                _assign_next_unmatched({"error": "parse_error"})
+                return received >= len(prepared)
+            if _is_ipc_event_message(parsed, expected_ids):
+                return False
+            if isinstance(parsed, dict) and parsed.get("request_id") is not None:
+                queue = pending_by_id.get(parsed["request_id"])
+                if queue:
+                    results[queue.popleft()] = parsed
+                    received += 1
+                return received >= len(prepared)
+            _assign_next_unmatched(
+                parsed if isinstance(parsed, dict) else {"error": "parse_error"}
+            )
+            return received >= len(prepared)
 
-            lease_ok = received > 0
+        def _finalize() -> tuple[list[dict], bool]:
             if received == 0:
-                return []
+                return [], False
             return [
                 r if r is not None else {"error": "missing_response"} for r in results
-            ]
-        except (OSError, ConnectionError, TimeoutError, socket.timeout) as exc:
-            last_exc = exc
-            err = getattr(exc, "errno", None)
-            if err == errno.ENOENT:
-                lease_missing = True
-            elif err == errno.ECONNREFUSED:
-                lease_refused = True
-            elif _is_stall_ipc_exception(exc, deadline=deadline):
-                lease_stalled = True
-            if lease_stalled or (sent_bytes and not is_readonly):
-                break
-            if attempt + 1 >= max_attempts:
-                break
-        finally:
-            try:
-                s.close()
-            except Exception:
-                pass
-            lease.release(
-                ok=lease_ok,
-                stalled=lease_stalled,
-                missing=lease_missing,
-                peer_refused=lease_refused,
-            )
-        if retry_backoff > 0:
-            sleep_for = min(retry_backoff, max(0.0, overall_deadline - time.monotonic()))
-            if sleep_for <= 0:
-                break
-            time.sleep(sleep_for)
-    if last_exc is not None:
-        raise HTTPException(status_code=409, detail=f"mpv IPC not available: {last_exc}")
-    return []
+            ], True
+
+        return _on_line, _finalize
+
+    return _send_ipc_frames(
+        ipc_path,
+        encoded_batch,
+        is_readonly=all(_is_readonly_ipc_payload(p) for p in payloads),
+        timeout=timeout,
+        attempts=attempts,
+        backoff=backoff,
+        make_parser=_make_parser,
+    )
 
 
 def execute_mpv_command(
@@ -1221,63 +980,81 @@ def seek_absolute_with_retry(
     return False
 
 
-def _execute_coalesced_single_get(
-    prop: str,
-    key: str,
-    command_fn: Callable[[list], dict],
-) -> dict:
-    coalesce_wait = max(0.01, float(_IPC_COALESCE_WAIT_SEC))
-    batch_flight: _InFlightBatchRead | None = None
-    single_flight: _InFlightSingleRead | None = None
-    is_leader = False
+def _coalesced_read(
+    ipc_path: str,
+    props: tuple[str, ...],
+    *,
+    fresh: bool,
+    timeout_sec: float,
+    cache_ok: list[bool],
+    fetch_fn: Callable[[], list[dict]],
+) -> list[dict]:
+    """Run or join an exact/subset read on (endpoint, socket-generation) with epoch fence."""
+    raw_path = str(ipc_path or "").strip()
+    if not raw_path or not props:
+        cache_ok[0] = True
+        return fetch_fn()
 
-    with _INFLIGHT_READS_LOCK:
-        if key and len(_INFLIGHT_BATCH_READS) == 1:
-            candidate = next(iter(_INFLIGHT_BATCH_READS.values()))
-            if key in candidate.prop_index:
-                batch_flight = candidate
-        if batch_flight is None and key:
-            existing = _INFLIGHT_SINGLE_READS.get(key)
-            if existing is not None:
-                single_flight = existing
-            else:
-                single_flight = _InFlightSingleRead(key)
-                _INFLIGHT_SINGLE_READS[key] = single_flight
-                is_leader = True
+    gen = _get_or_rotate_ipc_generation(raw_path, _stat_ipc_signature(raw_path))
+    join_flight: _CoalescedRead | None = None
+    own_flight: _CoalescedRead | None = None
+    with gen.cond:
+        if fresh:
+            gen.fresh_epoch += 1
+            epoch = gen.fresh_epoch
+        else:
+            epoch = gen.fresh_epoch
+            cur = gen.active_read
+            if (
+                cur is not None
+                and cur.epoch == epoch
+                and all(p in cur.prop_index for p in props)
+            ):
+                join_flight = cur
+        if join_flight is None and (
+            gen.active_read is None or gen.active_read.epoch < epoch
+        ):
+            own_flight = _CoalescedRead(epoch, props)
+            gen.active_read = own_flight
 
-    if batch_flight is not None:
-        if not batch_flight.done.wait(timeout=coalesce_wait):
-            raise TimeoutError("mpv IPC batch read still busy")
-        if batch_flight.error is not None:
-            raise batch_flight.error
-        resps = batch_flight.resps or []
-        idx = batch_flight.prop_index.get(key, -1)
-        if 0 <= idx < len(resps) and isinstance(resps[idx], dict):
-            return resps[idx]
-        return {"error": "unavailable"}
-
-    if single_flight is None:
-        return command_fn(["get_property", prop])
-
-    if not is_leader:
-        if not single_flight.done.wait(timeout=coalesce_wait):
-            raise TimeoutError("mpv IPC property read still busy")
-        if single_flight.error is not None:
-            raise single_flight.error
-        return single_flight.resp if isinstance(single_flight.resp, dict) else {}
+    if join_flight is not None:
+        cache_ok[0] = False
+        wait_sec = min(
+            max(0.01, float(timeout_sec)), max(0.01, float(_IPC_COALESCE_WAIT_SEC))
+        )
+        if not join_flight.done.wait(timeout=wait_sec):
+            raise TimeoutError("mpv IPC coalesced read timed out")
+        if join_flight.error is not None:
+            raise join_flight.error
+        raw_resps = join_flight.resps or []
+        if not raw_resps:
+            return []
+        return [
+            raw_resps[join_flight.prop_index[p]]
+            if join_flight.prop_index[p] < len(raw_resps)
+            else {"error": "missing_response"}
+            for p in props
+        ]
 
     try:
-        resp = command_fn(["get_property", prop])
-        single_flight.resp = resp
-        return resp
+        resps = fetch_fn()
+        if own_flight is not None:
+            own_flight.resps = resps
+        return resps
     except BaseException as exc:
-        single_flight.error = exc
+        if own_flight is not None:
+            own_flight.error = exc
         raise
     finally:
-        with _INFLIGHT_READS_LOCK:
-            if _INFLIGHT_SINGLE_READS.get(key) is single_flight:
-                _INFLIGHT_SINGLE_READS.pop(key, None)
-        single_flight.done.set()
+        cur_sig = _stat_ipc_signature(raw_path)
+        with gen.cond:
+            if own_flight is not None and gen.active_read is own_flight:
+                gen.active_read = None
+            cache_ok[0] = (
+                (not gen.retired) and (gen.fresh_epoch == epoch) and (cur_sig == gen.sig)
+            )
+        if own_flight is not None:
+            own_flight.done.set()
 
 
 def get_property(
@@ -1285,6 +1062,7 @@ def get_property(
     *,
     prefer_host: bool,
     live_ipc_required: bool,
+    ipc_path: str = "",
     cache_ttl_sec: Callable[[], float],
     cache_stale_sec: Callable[[], float],
     cache_get: Callable[[str, float], Any],
@@ -1324,171 +1102,39 @@ def get_property(
         cached = cache_get(prop, stale_sec)
         if cached is not None:
             return project_property(key, cached)
-    if not cross_item_host and ttl_sec > 0:
-        cached_fresh = cache_get(prop, ttl_sec)
-        if cached_fresh is not None:
-            return project_property(key, cached_fresh)
+
+    cache_ok = [True]
+
+    def _fallback():
+        hv = host_property(prop)
+        if hv is not None:
+            if key and cache_ok[0]:
+                cache_update({key: hv})
+            return project_property(key, hv)
+        if not cross_item_host:
+            st = cache_get(prop, stale_sec)
+            if st is not None:
+                return project_property(key, st)
+        return project_property(key, host_property(prop))
+
     try:
-        r = _execute_coalesced_single_get(prop, key, command_fn)
+        resps = _coalesced_read(
+            ipc_path,
+            (key,) if key else (),
+            fresh=False,
+            timeout_sec=mpv_poll_ipc_timeout_sec(),
+            cache_ok=cache_ok,
+            fetch_fn=lambda: [command_fn(["get_property", prop])],
+        )
+        r = resps[0] if resps and isinstance(resps[0], dict) else {}
     except Exception:
-        host_val = host_property(prop)
-        if host_val is not None:
-            if key:
-                cache_update({key: host_val})
-            return project_property(key, host_val)
-        if not cross_item_host:
-            cached = cache_get(prop, stale_sec)
-            if cached is not None:
-                return project_property(key, cached)
-        return project_property(key, host_property(prop))
-    if not isinstance(r, dict) or r.get("error") != "success":
-        host_val = host_property(prop)
-        if host_val is not None:
-            if key:
-                cache_update({key: host_val})
-            return project_property(key, host_val)
-        if not cross_item_host:
-            cached = cache_get(prop, stale_sec)
-            if cached is not None:
-                return project_property(key, cached)
-        return project_property(key, host_property(prop))
-    if "data" in r:
+        return _fallback()
+    if isinstance(r, dict) and r.get("error") == "success" and "data" in r:
         val = r.get("data")
-        if key:
+        if key and cache_ok[0]:
             cache_update({key: val})
         return project_property(key, val)
-    host_val = host_property(prop)
-    if host_val is not None:
-        if key:
-            cache_update({key: host_val})
-        return project_property(key, host_val)
-    if not cross_item_host:
-        cached = cache_get(prop, stale_sec)
-        if cached is not None:
-            return project_property(key, cached)
-    return project_property(key, host_property(prop))
-
-
-def _execute_coalesced_batch_get(
-    endpoint_key: str,
-    props: list[str],
-    *,
-    fresh: bool,
-    timeout_sec: float,
-    ipc_request_many: Callable[..., list[dict]],
-) -> list[dict]:
-    unique_props = list(dict.fromkeys(props))
-    if not unique_props:
-        return []
-    if fresh:
-        fresh_flight: _InFlightBatchRead | None = None
-        with _INFLIGHT_READS_LOCK:
-            if endpoint_key not in _INFLIGHT_BATCH_READS:
-                fresh_flight = _InFlightBatchRead(tuple(unique_props))
-                _INFLIGHT_BATCH_READS[endpoint_key] = fresh_flight
-        try:
-            payloads = [{"command": ["get_property", p]} for p in unique_props]
-            raw_resps = ipc_request_many(payloads, timeout=timeout_sec)
-            if fresh_flight is not None:
-                fresh_flight.resps = raw_resps
-        except BaseException as exc:
-            if fresh_flight is not None:
-                fresh_flight.error = exc
-            raise
-        finally:
-            if fresh_flight is not None:
-                with _INFLIGHT_READS_LOCK:
-                    if _INFLIGHT_BATCH_READS.get(endpoint_key) is fresh_flight:
-                        _INFLIGHT_BATCH_READS.pop(endpoint_key, None)
-                fresh_flight.done.set()
-        if not raw_resps:
-            return []
-        by_prop = {
-            p: (raw_resps[idx] if idx < len(raw_resps) else {"error": "missing_response"})
-            for idx, p in enumerate(unique_props)
-        }
-        return [by_prop[p] for p in props]
-
-    coalesce_wait = min(
-        max(0.01, float(timeout_sec)),
-        max(0.01, float(_IPC_COALESCE_WAIT_SEC)),
-    )
-    resolved: dict[str, dict] = {}
-    remaining = list(unique_props)
-
-    for _round in range(2):
-        if not remaining:
-            break
-        leader_flight: _InFlightBatchRead | None = None
-        active_flight: _InFlightBatchRead | None = None
-        with _INFLIGHT_READS_LOCK:
-            cur = _INFLIGHT_BATCH_READS.get(endpoint_key)
-            if cur is not None:
-                active_flight = cur
-            else:
-                leader_flight = _InFlightBatchRead(tuple(remaining))
-                _INFLIGHT_BATCH_READS[endpoint_key] = leader_flight
-
-        if leader_flight is not None:
-            try:
-                payloads = [{"command": ["get_property", p]} for p in remaining]
-                resps = ipc_request_many(payloads, timeout=timeout_sec)
-                leader_flight.resps = resps
-            except BaseException as exc:
-                leader_flight.error = exc
-                raise
-            finally:
-                with _INFLIGHT_READS_LOCK:
-                    if _INFLIGHT_BATCH_READS.get(endpoint_key) is leader_flight:
-                        _INFLIGHT_BATCH_READS.pop(endpoint_key, None)
-                leader_flight.done.set()
-
-            if not resps:
-                if not resolved:
-                    return []
-                for p in remaining:
-                    resolved[p] = {"error": "missing_response"}
-            else:
-                for idx, p in enumerate(remaining):
-                    resolved[p] = (
-                        resps[idx] if idx < len(resps) else {"error": "missing_response"}
-                    )
-            remaining = []
-            break
-
-        assert active_flight is not None
-        if not active_flight.done.wait(timeout=coalesce_wait):
-            raise TimeoutError("mpv IPC batch read still busy")
-        if active_flight.error is not None:
-            raise active_flight.error
-        active_resps = active_flight.resps or []
-        if not active_resps and all(p in active_flight.prop_index for p in remaining):
-            if not resolved:
-                return []
-        next_remaining: list[str] = []
-        for p in remaining:
-            idx = active_flight.prop_index.get(p, -1)
-            if idx >= 0:
-                resolved[p] = (
-                    active_resps[idx]
-                    if idx < len(active_resps)
-                    else {"error": "missing_response"}
-                )
-            else:
-                next_remaining.append(p)
-        remaining = next_remaining
-
-    if remaining:
-        payloads = [{"command": ["get_property", p]} for p in remaining]
-        resps = ipc_request_many(payloads, timeout=timeout_sec)
-        if not resps and not resolved:
-            return []
-        for idx, p in enumerate(remaining):
-            resolved[p] = (
-                resps[idx] if idx < len(resps) else {"error": "missing_response"}
-            )
-
-    return [resolved.get(p, {"error": "missing_response"}) for p in props]
+    return _fallback()
 
 
 def get_properties_many(
@@ -1535,6 +1181,11 @@ def get_properties_many(
     fresh_host: dict[str, Any] = {}
     if prefer_host:
         host_path = host.get("path")
+        if host_path is None and "path" not in host:
+            try:
+                host_path = (host_properties(["path"]) or {}).get("path")
+            except Exception:
+                host_path = None
         host_path_text = host_path.strip() if isinstance(host_path, str) else ""
         cached_path = get_cached_path()
         cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
@@ -1542,8 +1193,11 @@ def get_properties_many(
             host_path_text and cached_path_text and host_path_text != cached_path_text
         )
         fresh_host = {k: v for k, v in host.items() if v is not None}
-        if cross_item_host and fresh_host:
-            cache_update(fresh_host)
+        if cross_item_host:
+            if host_path_text:
+                fresh_host = dict(fresh_host, path=host_path)
+            if fresh_host:
+                cache_update(fresh_host)
 
     if (
         not fresh
@@ -1552,9 +1206,7 @@ def get_properties_many(
         and all(runtime_supports_property(p) for p in normalized)
     ):
         stale = cache_get_many(
-            normalized,
-            max_age_sec=cache_stale_sec(),
-            project_playback=True,
+            normalized, max_age_sec=cache_stale_sec(), project_playback=True
         )
         out: dict[str, Any] = dict(host)
         for p in normalized:
@@ -1567,53 +1219,58 @@ def get_properties_many(
                 cache_update(fresh_host)
             return project_properties(out)
 
-    if not fresh and not cross_item_host:
+    if not fresh and not prefer_host and (not live_ipc_required):
         cache_ttl = cache_ttl_sec()
         if cache_ttl > 0:
             cached = cache_get_many(
                 normalized, max_age_sec=cache_ttl, project_playback=True
             )
-            if len(cached) == len(set(normalized)):
-                if not prefer_host and not live_ipc_required:
-                    return project_properties(cached)
-                if all(
-                    (cached.get(p) is not None)
-                    or (prefer_host and host.get(p) is not None)
-                    or _is_fresh_ipc_sampled_key(
-                        ipc_path, p, max_age_sec=cache_ttl
-                    )
-                    for p in normalized
-                ):
-                    if prefer_host:
-                        merged_cached = dict(cached)
-                        for p in normalized:
-                            if host.get(p) is not None:
-                                merged_cached[p] = host.get(p)
-                        return project_properties(merged_cached)
-                    return project_properties(cached)
+            if len(cached) == len(normalized):
+                return project_properties(cached)
 
-    endpoint_key = _normalize_ipc_endpoint_key(ipc_path)
+    unique_props = tuple(dict.fromkeys(normalized))
+    timeout_sec = poll_ipc_timeout_sec()
+    cache_ok = [True]
     try:
-        resps = _execute_coalesced_batch_get(
-            endpoint_key,
-            normalized,
+        unique_resps = _coalesced_read(
+            ipc_path,
+            unique_props,
             fresh=fresh,
-            timeout_sec=poll_ipc_timeout_sec(),
-            ipc_request_many=ipc_request_many,
+            timeout_sec=timeout_sec,
+            cache_ok=cache_ok,
+            fetch_fn=lambda: ipc_request_many(
+                [{"command": ["get_property", p]} for p in unique_props],
+                timeout=timeout_sec,
+            ),
         )
     except Exception:
-        fallback_host = host if prefer_host else host_properties(normalized)
+        fallback_host = host_properties(normalized) if not prefer_host else host
         if any(v is not None for v in fallback_host.values()):
-            cache_update(fallback_host)
+            if cache_ok[0]:
+                cache_update(fallback_host)
             return project_properties(fallback_host)
         if fresh:
             return {}
         stale = cache_get_many(
-            normalized,
-            max_age_sec=cache_stale_sec(),
-            project_playback=True,
+            normalized, max_age_sec=cache_stale_sec(), project_playback=True
         )
+        if cross_item_host and stale:
+            stale = {k: v for k, v in stale.items() if k not in MPV_MEDIA_PROP_KEYS}
         return project_properties(stale) if stale else {}
+
+    if unique_resps:
+        by_prop = {
+            p: (
+                unique_resps[i]
+                if i < len(unique_resps)
+                else {"error": "missing_response"}
+            )
+            for i, p in enumerate(unique_props)
+        }
+        resps = [by_prop[p] for p in normalized]
+    else:
+        resps = []
+
     out = {}
     success_count = 0
     for p, r in zip(normalized, resps):
@@ -1625,22 +1282,23 @@ def get_properties_many(
     for p in normalized:
         if p not in out:
             out[p] = None
-    if resps:
-        _record_fresh_ipc_sampled_keys(ipc_path, normalized)
     if prefer_host:
         for p in normalized:
             if host.get(p) is not None and (not fresh_live_ipc or out.get(p) is None):
                 out[p] = host.get(p)
-        cache_update(out)
+        if cache_ok[0]:
+            cache_update(out)
         return project_properties(out)
     host = host_properties(normalized)
     if success_count <= 0:
         if any(v is not None for v in host.values()):
-            cache_update(host)
+            if cache_ok[0]:
+                cache_update(host)
             return project_properties(host)
     else:
         for p in normalized:
             if out.get(p) is None and host.get(p) is not None:
                 out[p] = host.get(p)
-    cache_update(out)
+    if cache_ok[0]:
+        cache_update(out)
     return project_properties(out)
