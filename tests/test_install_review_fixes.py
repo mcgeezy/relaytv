@@ -519,6 +519,10 @@ def test_drm_qt_installer_switch_update_and_rollback(
     assert updated["RELAYTV_DRM_CONNECTOR"] == "HDMI-A-1"
 
     status.write_text("connected\n")
+    if rollback == "auto":
+        assert DRM_QT_ENV.items() <= install("--mode", "auto").items()
+        return
+
     classic = install("--mode", rollback)
     if rollback == "headless":
         assert classic["RELAYTV_MODE"] == "headless"
@@ -531,6 +535,13 @@ def test_drm_qt_installer_switch_update_and_rollback(
     assert not any(key.startswith("RELAYTV_QT_") for key in classic)
     assert "RELAYTV_SPLASH" not in classic
     assert "RELAYTV_X11_OVERLAY" not in classic
+
+    if rollback == "drm":
+        # A connected TV must not undo an explicit classic rollback on update.
+        saved = install()
+        assert saved["RELAYTV_MODE"] == "drm"
+        assert saved["RELAYTV_PLAYER_BACKEND"] == "mpv"
+        assert DRM_QT_ENV.items() <= install(RELAYTV_INSTALL_MODE="auto").items()
 
 
 @pytest.mark.parametrize("previous", [{}, OLD_DISPLAY_ENV], ids=["clean", "switch"])

@@ -2174,8 +2174,7 @@ def test_host_installer_preserves_headless_offline_drm_and_raspi_wayland_qpa_on_
     assert "QT_QPA_PLATFORM=wayland\n" in (raspi_dir / ".env").read_text(encoding="utf-8")
 
     # 4. Logged-out / greeter SSH rerun on a desktop host with connected HDMI (DRM_CONNECTED=1)
-    #    must preserve saved wayland/x11 instead of clobbering to drm, while a fresh install
-    #    with no saved RELAYTV_MODE still selects drm.
+    #    preserves a saved desktop. A fresh console install selects Qt on DRM.
     def prepare_drm_connected_no_session_installer(work_dir: Path) -> Path:
         installer = _copy_host_installer(work_dir)
         text = installer.read_text(encoding="utf-8").replace(
@@ -2228,7 +2227,12 @@ def test_host_installer_preserves_headless_offline_drm_and_raspi_wayland_qpa_on_
         check=False,
     )
     assert fresh_drm_res.returncode == 0, fresh_drm_res.stderr
-    assert "RELAYTV_MODE=drm\n" in (fresh_drm_dir / ".env").read_text(encoding="utf-8")
+    fresh_env = (fresh_drm_dir / ".env").read_text(encoding="utf-8").splitlines()
+    assert "RELAYTV_MODE=drm-qt" in fresh_env
+    assert "RELAYTV_PLAYER_BACKEND=qt" in fresh_env
+    assert "RELAYTV_VIDEO_MODE=drm" in fresh_env
+    assert "QT_QPA_PLATFORM=eglfs" in fresh_env
+    assert "RELAYTV_QT_RUNTIME_MODE=embed" in fresh_env
 
 
 def test_bootstrap_review_regressions(tmp_path: Path) -> None:
