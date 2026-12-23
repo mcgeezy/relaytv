@@ -3,6 +3,7 @@
 
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -100,7 +101,6 @@ def test_pi_hls_pairs_video_and_audio(hls_master, monkeypatch, cap, explicit, ex
 
 def test_embedded_hls_cap_changes_without_restarting(hls_master, monkeypatch, tmp_path):
     import ctypes.util
-    import time
 
     from relaytv_app.qt_shell_engine import LibMpvEngine
 
@@ -153,10 +153,20 @@ def test_subprocess_hls_first_load_uses_current_cap(hls_master, monkeypatch, tmp
         log_file=str(tmp_path / "mpv.log"),
         extra_args=[*args, "--vo=null", "--ao=null", "--no-config"],
         machine="aarch64",
+        spawn_settle_sec=0,
     )
     try:
         engine.load_stream(str(hls_master), options={"pi_hls_height": 480}, pause=True)
-        assert engine.ipc_request(["get_property", "height"])["data"] == 360
-        assert engine.ipc_request(["get_property", "aid"])["data"] == 1
+        # mpv starts listening before FFmpeg finishes opening the playlist.
+        # Check the first available tracks, even when they are the wrong ones.
+        deadline = time.monotonic() + 3
+        while True:
+            props = engine.get_props(["height", "aid"])
+            if props.get("height") is not None and props.get("aid") is not None:
+                break
+            assert time.monotonic() < deadline, props
+            time.sleep(0.03)
+        assert props["height"] == 360
+        assert props["aid"] == 1
     finally:
         engine.terminate()
