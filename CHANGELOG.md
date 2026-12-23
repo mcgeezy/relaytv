@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.15.0](https://github.com/mcgeezy/relaytv/compare/v0.14.1...v0.15.0) (2026-12-22)
+
+
+### Features
+
+* keep the screen awake during video playback ([#225](https://github.com/mcgeezy/relaytv/issues/225)) ([1af5ec4](https://github.com/mcgeezy/relaytv/commit/1af5ec40511c643e3d73ab010e8e2aa7f6494feb))
+* reorganize remote settings and preserve edits across navigation ([#230](https://github.com/mcgeezy/relaytv/issues/230)) ([247eccd](https://github.com/mcgeezy/relaytv/commit/247eccdd26d5638c1dbe628ffd2ae761f16c63e1))
+* verify GPU decoding at startup and use it for playback and stream selection ([#229](https://github.com/mcgeezy/relaytv/issues/229)) ([36bed4f](https://github.com/mcgeezy/relaytv/commit/36bed4f793a1ed993b15390a0d7f67ec0fdca4b3))
+* verify Pi 4 HEVC hardware decoding before Jellyfin direct play ([#227](https://github.com/mcgeezy/relaytv/issues/227)) ([cf78640](https://github.com/mcgeezy/relaytv/commit/cf78640149190ed5265620417a5e811bd408032f))
+
+
+### Bug Fixes
+
+* enforce upload quotas before spooling and reclaim expired media on low disk space ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* improve installer portability, headless display checks and host log filtering ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* keep desktop input and focus available under idle notifications ([#224](https://github.com/mcgeezy/relaytv/issues/224)) ([2708245](https://github.com/mcgeezy/relaytv/commit/2708245f49549c3dd787a907e1b2894a249cb6f9))
+* keep explicit Jellyfin tracks and subtitle preferences consistent across settings saves and item changes ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* keep Jellyfin status responsive and recover stalled mpv playback ([#228](https://github.com/mcgeezy/relaytv/issues/228)) ([5c4f11d](https://github.com/mcgeezy/relaytv/commit/5c4f11d3e84f6ba30cb9f0b29c5a4b87fda5aa63))
+* keep media server retries tied to the original session and bound discovery and IPTV work ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* preserve playback and queue edits, protect catalog refreshes and deliver startup notifications ([#226](https://github.com/mcgeezy/relaytv/issues/226)) ([b333ce2](https://github.com/mcgeezy/relaytv/commit/b333ce2726ea7b70067c6e27f8a0f6fe6ce02ceb))
+* preserve playback and resume state across overlapping requests, stops and restarts ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* prevent lost settings updates and recover incomplete web UI loads ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* stabilize Qt shutdown, overlays, live updates and native media artwork ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+* tighten request validation, peer identity checks, media URL handling and log redaction ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+
+
+### Documentation
+
+* record the repository review findings and remediation plan ([0fa5284](https://github.com/mcgeezy/relaytv/commit/0fa5284c04157e94723733ed1ba08bd7df6beda6))
+
 ## [0.14.1](https://github.com/mcgeezy/relaytv/compare/v0.14.0...v0.14.1) (2026-12-07)
 
 
