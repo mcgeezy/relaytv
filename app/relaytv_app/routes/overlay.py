@@ -14,7 +14,19 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from .. import api_auth, config, i18n, playback_service, player, public_media, state, url_boundary, video_profile, x11_overlay
+from .. import (
+    api_auth,
+    config,
+    drm_thumbnail,
+    i18n,
+    playback_service,
+    player,
+    public_media,
+    state,
+    url_boundary,
+    video_profile,
+    x11_overlay,
+)
 from ..debug import debug_log
 from ..realtime import OVERLAY_CHANNEL, realtime_hub
 from ..thumb_cache import attach_local_thumbnail, ensure_cached_sync, local_rel_path, thumb_id
@@ -222,6 +234,54 @@ def _overlay_debug_bg_css() -> str:
     return raw
 
 
+def _drm_plain_text(value: str | None, limit: int) -> str:
+    # Labels can contain media URLs. Leave literal braces and backslashes
+    # intact here: Lua applies escape-ass to each rendered line.
+    text = (value or "").strip()[:limit]
+    text = re.sub(r"(?i)(?:[a-z][a-z0-9+.-]{0,31}://|\bdata:|//)\S+", "[link]", text)
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", " ", text).strip()[:limit]
+
+
+def _push_drm_toast(
+    *,
+    title: str | None,
+    text: str,
+    duration: float,
+    level: str,
+    icon: str | None,
+    position: str,
+    image_url: str | None,
+) -> dict | None:
+    """Send only plain copy and an optional locally prepared bitmap to mpv."""
+    locale = i18n.resolve_device_locale(_tv_locale_settings())
+    clean_title = _drm_plain_text(title, 128)
+    clean_text = _drm_plain_text(text, 400)
+    if not clean_title and not clean_text and image_url:
+        clean_text = _drm_plain_text(i18n.t("tv.toast.image_fallback", locale=locale), 400)
+    if not clean_title and not clean_text:
+        return None
+    if not re.fullmatch(r"(top|bottom)-(left|center|right)", position):
+        position = "top-left"
+    level = (level or "info").lower()
+    payload = {
+        "title": clean_title,
+        "text": clean_text,
+        "duration_ms": int(min(30.0, max(0.25, float(duration))) * 1000),
+        "level": level if level in ("info", "success", "warn", "warning", "error") else "info",
+        "icon": icon if re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", icon or "") else None,
+        "position": position,
+        "locale": locale,
+        "dir": "rtl" if i18n.is_rtl(locale) else "ltr",
+    }
+    if image_url and _routes_seam("_overlay_allow_images", _overlay_allow_images)():
+        bitmap = drm_thumbnail.prepare_bitmap(image_url)
+        if bitmap:
+            payload["bitmap"] = bitmap
+    if not player.send_drm_toast(payload):
+        return None
+    return payload
+
+
 def _push_overlay_toast(
     *,
     text: str,
@@ -238,9 +298,52 @@ def _push_overlay_toast(
     media_item: object = None,
 ) -> str:
     """Deliver a toast through the active notification runtime."""
+    if player.drm_notification_mode():
+        if not player.drm_notification_ready():
+            return "unavailable"
+        sent = _push_drm_toast(
+            title=title,
+            text=text,
+            duration=duration,
+            level=level,
+            icon=icon,
+            image_url=image_url,
+            position=position,
+        )
+        return "mpv_osd" if sent else "unavailable"
     image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(
         image_url, media_item=media_item
     )
+    return _push_desktop_toast(
+        title=title,
+        text=text,
+        duration=duration,
+        level=level,
+        icon=icon,
+        image_url=image_url,
+        link_url=link_url,
+        link_text=link_text,
+        position=position,
+        style=style,
+        allow_native_qt=allow_native_qt,
+    )
+
+
+def _push_desktop_toast(
+    *,
+    title: str | None,
+    text: str,
+    duration: float,
+    level: str,
+    icon: str | None,
+    image_url: str | None,
+    link_url: str | None,
+    link_text: str | None,
+    position: str,
+    style: dict | None,
+    allow_native_qt: bool,
+) -> str:
+    """Deliver desktop-ready artwork without reselecting the player runtime."""
     clean_title = str(title or "").strip() or None
     tv_locale = i18n.resolve_device_locale(_tv_locale_settings())
     tv_dir = "rtl" if i18n.is_rtl(tv_locale) else "ltr"
@@ -410,6 +513,10 @@ def _push_queue_added_toast_async(item: object, fallback_label: str) -> None:
 
 
 def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
+    # DRM uses an existing playback or splash process. Never start another
+    # surface or wait for a desktop subscriber to make it available.
+    if player.drm_notification_mode():
+        return
     notifications_enabled_fn = _routes_seam(
         "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
     )
@@ -548,26 +655,15 @@ def overlay(req: OverlayReq):
     if not text and title:
         text = title
         title = None
-    if not text and req.image_url:
-        text = f"[image] {req.image_url}"
-    if not text:
+    if not req.image_url and not any(
+        re.search(r"[^\s\x00-\x1f\x7f-\x9f]", value) for value in (text, title or "")
+    ):
         raise HTTPException(status_code=400, detail="text or image_url is required")
-    duration_ms = max(250, int(float(req.duration) * 1000.0))
     _routes_seam("_ensure_notification_surface", _ensure_notification_surface)(
         wait_for_subscriber=True
     )
-    # In visual runtimes we use overlay toasts only.
-    # In headless runtime, notifications are unavailable.
-    x11_overlay_mode = _routes_seam("_x11_mode_notifications", _x11_mode_notifications)()
-    qt_overlay_mode = _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)()
     caps = _routes_seam("_notification_capabilities", _notification_capabilities)()
     strategy = str(caps.get("notification_strategy") or _notification_strategy())
-    overlay_only_mode = True
-    if _overlay_osd_debug_enabled():
-        debug_log(
-            "osd",
-            f"/overlay text_len={len(text)} x11_overlay_mode={x11_overlay_mode} qt_overlay_mode={qt_overlay_mode} strategy={strategy} overlay_only_mode={overlay_only_mode} duration_ms={duration_ms} position={req.position!r}",
-        )
     if strategy == "headless":
         raise HTTPException(
             status_code=503,
@@ -577,6 +673,66 @@ def overlay(req: OverlayReq):
                 "message": "notifications unavailable in headless runtime",
             },
         )
+    if strategy == "mpv_osd":
+        ready = caps.get("notifications_deliverable")
+        sent = ready and _push_drm_toast(
+            title=title,
+            text=text,
+            duration=req.duration,
+            level=req.level,
+            icon=req.icon,
+            position=req.position,
+            image_url=req.image_url,
+        )
+        if not sent:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "notifications_unavailable",
+                    "reason": "mpv_osd_delivery_failed" if ready else caps["notifications_reason"],
+                    "message": "notifications unavailable on the DRM player",
+                },
+            )
+        # As with native Qt, delivered means handed off to the runtime.
+        # "accepted" is reserved for toasts held for an overlay subscriber.
+        delivery_mode, toast_outcome = "mpv_osd", "delivered"
+        duration_ms, position, style = sent["duration_ms"], sent["position"], {}
+    else:
+        duration_ms = max(250, int(float(req.duration) * 1000.0))
+        position, style = req.position, req.style or {}
+        if not text:
+            text = i18n.tv_t("tv.toast.image_fallback", settings_payload=_tv_locale_settings())
+        delivery_mode, toast_outcome = _deliver_desktop_toast(req, title, text)
+    if _overlay_osd_debug_enabled():
+        x11_overlay_mode = _routes_seam("_x11_mode_notifications", _x11_mode_notifications)()
+        qt_overlay_mode = _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)()
+        debug_log(
+            "osd",
+            f"/overlay text_len={len(text)} x11_overlay_mode={x11_overlay_mode} qt_overlay_mode={qt_overlay_mode} strategy={strategy} duration_ms={duration_ms} position={position!r}",
+        )
+    return {
+        "ok": True,
+        "duration_ms": duration_ms,
+        "position": position,
+        "style": style,
+        "visual_runtime_mode": str(caps.get("visual_runtime_mode") or _visual_runtime_mode()),
+        "notification_strategy": strategy,
+        "notifications_available": bool(caps.get("notifications_available")),
+        "notifications_reason": str(caps.get("notifications_reason") or ""),
+        "overlay_subscribers": int(caps.get("overlay_subscribers") or 0),
+        "notifications_deliverable": bool(caps.get("notifications_deliverable")),
+        "native_qt_idle_deprecated": bool(caps.get("native_qt_idle_deprecated")),
+        "native_qt_idle_status": str(caps.get("native_qt_idle_status") or ""),
+        "native_qt_idle_override_enabled": bool(caps.get("native_qt_idle_override_enabled")),
+        "native_qt_toasts_deprecated": bool(caps.get("native_qt_toasts_deprecated")),
+        "native_qt_toasts_status": str(caps.get("native_qt_toasts_status") or ""),
+        "native_qt_toasts_override_enabled": bool(caps.get("native_qt_toasts_override_enabled")),
+        "delivery_mode": delivery_mode,
+        "delivery_outcome": toast_outcome,
+    }
+
+
+def _deliver_desktop_toast(req: OverlayReq, title: str | None, text: str) -> tuple[str, str]:
     delivery_mode = "overlay"
     image_url = _routes_seam("_native_qt_toast_image_url", _native_qt_toast_image_url)(
         req.image_url
@@ -584,7 +740,6 @@ def overlay(req: OverlayReq):
     native_qt_toast = _routes_seam(
         "_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast
     )(image_url)
-    push_toast_fn = _routes_seam("_push_overlay_toast", _push_overlay_toast)
     toast_result = "unavailable"
     try:
         if native_qt_toast:
@@ -613,7 +768,7 @@ def overlay(req: OverlayReq):
                 except Exception:
                     pass
             else:
-                toast_result = push_toast_fn(
+                toast_result = _push_desktop_toast(
                     title=title,
                     text=text,
                     duration=float(req.duration),
@@ -628,7 +783,7 @@ def overlay(req: OverlayReq):
                 )
                 delivery_mode = "overlay_fallback"
         else:
-            toast_result = push_toast_fn(
+            toast_result = _push_desktop_toast(
                 title=title,
                 text=text,
                 duration=float(req.duration),
@@ -639,10 +794,11 @@ def overlay(req: OverlayReq):
                 link_text=req.link_text,
                 position=req.position,
                 style=req.style,
+                allow_native_qt=False,
             )
     except Exception:
         try:
-            toast_result = push_toast_fn(
+            toast_result = _push_desktop_toast(
                 title=title,
                 text=text,
                 duration=float(req.duration),
@@ -661,26 +817,7 @@ def overlay(req: OverlayReq):
     toast_outcome = "delivered"
     if delivery_mode != "native_qt" and toast_result in ("accepted", "unavailable"):
         toast_outcome = toast_result
-    return {
-        "ok": True,
-        "duration_ms": duration_ms,
-        "position": req.position,
-        "style": req.style or {},
-        "visual_runtime_mode": str(caps.get("visual_runtime_mode") or _visual_runtime_mode()),
-        "notification_strategy": strategy,
-        "notifications_available": bool(caps.get("notifications_available")),
-        "notifications_reason": str(caps.get("notifications_reason") or ""),
-        "overlay_subscribers": int(caps.get("overlay_subscribers") or 0),
-        "notifications_deliverable": bool(caps.get("notifications_deliverable")),
-        "native_qt_idle_deprecated": bool(caps.get("native_qt_idle_deprecated")),
-        "native_qt_idle_status": str(caps.get("native_qt_idle_status") or ""),
-        "native_qt_idle_override_enabled": bool(caps.get("native_qt_idle_override_enabled")),
-        "native_qt_toasts_deprecated": bool(caps.get("native_qt_toasts_deprecated")),
-        "native_qt_toasts_status": str(caps.get("native_qt_toasts_status") or ""),
-        "native_qt_toasts_override_enabled": bool(caps.get("native_qt_toasts_override_enabled")),
-        "delivery_mode": delivery_mode,
-        "delivery_outcome": toast_outcome,
-    }
+    return delivery_mode, toast_outcome
 
 
 @router.post("/toast")

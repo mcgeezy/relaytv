@@ -21,6 +21,7 @@ import shlex
 import subprocess
 import json
 import signal
+import stat
 import threading
 import tempfile
 import time
@@ -730,8 +731,13 @@ class _PlaybackSuperseded(Exception):
 PlaybackSupersededError = _PlaybackSuperseded
 
 IPC_PATH = os.getenv("MPV_IPC_PATH", "/tmp/mpv.sock")
+_DRM_NOTIFY_SCRIPT = os.path.join(
+    os.path.dirname(__file__), "static", "overlay", "relaytv_notify.lua"
+)
+_DRM_TOAST_FIELDS = ("title", "text", "duration_ms", "level", "icon", "position", "dir", "locale")
 SPLASH_PROC: subprocess.Popen | None = None
 SPLASH_LOCK = threading.Lock()
+_SPLASH_IPC_DIR: tempfile.TemporaryDirectory | None = None
 IDLE_BROWSER_PROC: subprocess.Popen | None = None
 QT_SHELL_PROC: subprocess.Popen | None = None
 QT_SHELL_LOCK = threading.RLock()
@@ -900,6 +906,103 @@ def _splash_video_mode() -> str:
         .strip()
         .lower()
     )
+
+
+def _notification_process() -> subprocess.Popen | None:
+    # Snapshot references before the nonblocking child-exit check. Never query
+    # mpv properties (including pause) or wait for a process lock from status.
+    for proc in (MPV_PROC, SPLASH_PROC):
+        if proc is not None and proc.poll() is None:
+            return proc
+    return None
+
+
+def _drm_mode_for_process(proc: subprocess.Popen | None) -> bool:
+    runtime = os.getenv("RELAYTV_MODE", "").strip().lower()
+    if runtime in ("headless", "headless-remote") or _qt_shell_backend_enabled():
+        return False
+    mode = _splash_video_mode()
+    if mode == "headless":
+        return False
+    if proc is not None:
+        # Both auto and explicit DRM launches can fall back to desktop mpv.
+        return "--gpu-context=drm" in getattr(proc, "args", ())
+    return mode == "drm" or (mode == "auto" and runtime == "drm")
+
+
+def drm_notification_mode() -> bool:
+    """Whether notifications belong to classic DRM mpv, even while idle."""
+    return _drm_mode_for_process(_notification_process())
+
+
+def _drm_notification_target() -> tuple[subprocess.Popen, str] | None:
+    proc = _notification_process()
+    if proc is None or not _drm_mode_for_process(proc):
+        return None
+    if proc is MPV_PROC:
+        if state.SESSION_STATE not in ("playing", "paused"):
+            return None
+        path = IPC_PATH
+    else:
+        directory = _SPLASH_IPC_DIR
+        if (
+            proc is not SPLASH_PROC
+            or directory is None
+            or not splash_enabled()
+            or not _idle_dashboard_enabled()
+            or not _idle_notifications_enabled()
+        ):
+            return None
+        path = os.path.join(directory.name, "mpv.sock")
+    if (
+        f"--script={_DRM_NOTIFY_SCRIPT}" not in proc.args
+        or f"--input-ipc-server={path}" not in proc.args
+    ):
+        return None
+    try:
+        if stat.S_ISSOCK(os.stat(path).st_mode):
+            return proc, path
+    except OSError:
+        pass
+    return None
+
+
+def drm_notification_ready() -> bool:
+    """Cheap readiness hint. Only delivery connects to the socket."""
+    return _drm_notification_target() is not None
+
+
+def send_drm_toast(payload: dict) -> bool:
+    """Send one targeted message to the current DRM player without retrying."""
+    target = _drm_notification_target()
+    if target is None:
+        return False
+    proc, path = target
+    toast = {key: payload[key] for key in _DRM_TOAST_FIELDS if key in payload}
+    bitmap = payload.get("bitmap")
+    if isinstance(bitmap, dict):
+        filename = bitmap.get("path")
+        w, h = bitmap.get("w"), bitmap.get("h")
+        if (
+            isinstance(filename, str)
+            and os.path.isabs(filename)
+            and not filename.startswith("//")
+            and type(w) is int and w > 0
+            and type(h) is int and h > 0
+        ):
+            toast["bitmap"] = {"path": filename, "w": w, "h": h}
+    try:
+        message = json.dumps(toast, ensure_ascii=False, allow_nan=False)
+        result = mpv_ipc.mpv_ipc_request(
+            path,
+            {"command": ["script-message-to", "relaytv_notify", "toast", message]},
+            timeout=0.25,
+            attempts=1,
+            expected_pid=proc.pid,
+        )
+    except (HTTPException, OSError, TypeError, ValueError):
+        return False
+    return result.get("error") == "success" and _drm_notification_target() == target
 
 
 def _idle_browser_process_running() -> bool:
@@ -1663,7 +1766,7 @@ def _ensure_private_log_file(path: str) -> None:
         pass
 
 
-def _build_splash_args(image_path: str, mode: str) -> list[str]:
+def _build_splash_args(image_path: str, mode: str, *, ipc_path: str | None = None) -> list[str]:
     settings = getattr(state, "get_settings", lambda: {})()
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
     extra = _split_env_args("RELAYTV_SPLASH_ARGS")
@@ -1686,7 +1789,16 @@ def _build_splash_args(image_path: str, mode: str) -> list[str]:
         _ensure_private_log_file("/tmp/mpv-splash.log")
         args.append("--log-file=/tmp/mpv-splash.log")
     if mode == "drm":
+        from . import mpv_options
+
+        extra = mpv_options.filter_protected_extra_args(
+            extra, protected=frozenset({"--input-ipc-server"})
+        )
         args += ["--vo=gpu", "--gpu-context=drm"]
+        if not _has_opt(args + extra, "--load-scripts"):
+            args.append("--load-scripts=no")
+        if ipc_path:
+            args += [f"--input-ipc-server={ipc_path}", f"--script={_DRM_NOTIFY_SCRIPT}"]
         conn = normalize_drm_connector(
             settings.get("drm_connector")
             or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
@@ -1706,6 +1818,14 @@ def _build_splash_args(image_path: str, mode: str) -> list[str]:
     return _first_wins_dedupe(args)
 
 
+def _cleanup_splash_ipc() -> None:
+    """Retire the private endpoint under SPLASH_LOCK, independent of playback."""
+    global _SPLASH_IPC_DIR
+    directory, _SPLASH_IPC_DIR = _SPLASH_IPC_DIR, None
+    if directory is not None:
+        directory.cleanup()
+
+
 def start_splash_screen() -> None:
     """Start idle background.
 
@@ -1713,7 +1833,7 @@ def start_splash_screen() -> None:
     Playback startup explicitly stops idle first
     to avoid DRM master contention.
     """
-    global SPLASH_PROC
+    global SPLASH_PROC, _SPLASH_IPC_DIR
 
     if not splash_enabled():
         return
@@ -1752,6 +1872,14 @@ def start_splash_screen() -> None:
     with SPLASH_LOCK:
         if _splash_process_running():
             return
+        _cleanup_splash_ipc()
+        # Idle reconciliation can arrive after start_mpv stopped the old
+        # splash. Do not take DRM master back mid-launch or during playback.
+        playback = MPV_PROC
+        if (MPV_LOCK.locked() and not MPV_LOCK.owned_by_current_thread()) or (
+            playback is not None and playback.poll() is None
+        ):
+            return
 
         try_modes: list[str]
         if mode in ("x11", "drm"):
@@ -1762,20 +1890,31 @@ def start_splash_screen() -> None:
                 try_modes.append("x11")
 
         for m in try_modes:
+            ipc_path = None
+            if m == "drm":
+                try:
+                    _SPLASH_IPC_DIR = tempfile.TemporaryDirectory(
+                        prefix="relaytv-splash-", ignore_cleanup_errors=True
+                    )
+                    ipc_path = os.path.join(_SPLASH_IPC_DIR.name, "mpv.sock")
+                except OSError:
+                    logger.warning("splash_ipc_unavailable")
             try:
                 SPLASH_PROC = subprocess.Popen(
-                    _build_splash_args(image_path, m),
+                    _build_splash_args(image_path, m, ipc_path=ipc_path),
                     env=refresh_display_credentials(os.environ),
                 )
             except Exception as e:
                 logger.warning("splash_start_failed mode=%s error=%s", m, e)
                 SPLASH_PROC = None
+                _cleanup_splash_ipc()
                 continue
 
             try:
                 SPLASH_PROC.wait(timeout=0.6)
                 # Exited quickly -> try next mode
                 SPLASH_PROC = None
+                _cleanup_splash_ipc()
                 continue
             except subprocess.TimeoutExpired:
                 return
@@ -1785,6 +1924,7 @@ def stop_splash_screen() -> None:
     global SPLASH_PROC
     _stop_idle_browser()
     with SPLASH_LOCK:
+        _cleanup_splash_ipc()
         if not _splash_process_running():
             SPLASH_PROC = None
             return
@@ -3037,6 +3177,21 @@ def _persist_runtime_volume_before_stop() -> None:
         pass
 
 
+def _terminate_mpv_process(proc: subprocess.Popen | None, *, timeout: float = 3.0) -> None:
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+
 def stop_mpv(*, restart_splash: bool = True):
     """Tear down the mpv process.
 
@@ -3061,18 +3216,7 @@ def stop_mpv(*, restart_splash: bool = True):
     _clear_active_audio_volume_state()
     _mpv_cache_clear_media_state()
     _set_mpv_process_start_option_active(False)
-    if MPV_PROC and MPV_PROC.poll() is None:
-        try:
-            MPV_PROC.terminate()
-            MPV_PROC.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            MPV_PROC.kill()
-            try:
-                MPV_PROC.wait(timeout=1)
-            except Exception:
-                pass
-        except Exception:
-            pass
+    _terminate_mpv_process(MPV_PROC)
     MPV_PROC = None
     _cleanup_ipc_socket()
 
@@ -3492,6 +3636,7 @@ def _build_mpv_args(
         mpv_args += [
             "--vo=gpu",
             "--gpu-context=drm",
+            f"--script={_DRM_NOTIFY_SCRIPT}",
         ]
         conn = normalize_drm_connector(
             settings.get("drm_connector")
@@ -6102,6 +6247,8 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
     label = str(now_item.get("title") or now_item.get("url") or "").strip()
     if not history_id:
         return
+    watched_proc = MPV_PROC
+    watched_intent = current_playback_intent()
 
     def _same_playback() -> bool:
         current = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
@@ -6109,6 +6256,8 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             isinstance(current, dict)
             and str(current.get("history_id") or "") == history_id
             and current.get("started") == started_marker
+            and MPV_PROC is watched_proc
+            and playback_intent_current(watched_intent)
         )
 
     def _recovering() -> bool:
@@ -6136,18 +6285,30 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             if label
             else _player_tv_t("tv.toast.cant_start_stream")
         )
-        try:
-            mpv_command(["stop"])
-        except Exception:
-            pass
+        # A seamless load can reuse this child while stop waits for the
+        # command lane. Serialize the check and send with loadfile.
+        with MPV_LOCK:
+            if not _same_playback() or state.SESSION_STATE == "paused":
+                return
+            try:
+                mpv_command(["stop"])
+            except Exception:
+                pass
         close_postlive_relay_for_item(
             now_item,
             reason="playback start timeout",
         )
+        # A successor can take over while stop is in flight. Never mark it
+        # idle or schedule recovery against its process.
+        if not _same_playback():
+            return
         try:
             from . import playback_service
 
-            playback_service.natural_end()
+            if watched_proc is not None and _drm_mode_for_process(watched_proc):
+                playback_service.natural_end(drm_owner=(watched_proc, watched_intent))
+            else:
+                playback_service.natural_end()
         except Exception as exc:
             logger.warning("playback_start_timeout_recover_failed error=%s", exc)
 
@@ -8278,21 +8439,89 @@ def note_playback_failure_if_no_progress(now: dict | None) -> str:
     return reason
 
 
-def _handle_playback_idle_no_queue() -> None:
+def _schedule_natural_idle_ensure(ensure: Callable[[], None]) -> None:
+    """Coalesce idle recovery and let worker shutdown cancel the pending callback."""
+    global _NATURAL_IDLE_ENSURE_TIMER
+    try:
+        delay_sec = float(os.getenv("RELAYTV_NATURAL_IDLE_ENSURE_DELAY_SEC", "1.0"))
+    except Exception:
+        delay_sec = 1.0
+    delay_sec = max(0.2, min(5.0, delay_sec))
+
+    def _ensure_idle_after_natural_end() -> None:
+        global _NATURAL_IDLE_ENSURE_TIMER
+        with _NATURAL_IDLE_TIMER_LOCK:
+            if _NATURAL_IDLE_ENSURE_TIMER is not timer:
+                return
+        try:
+            ensure()
+        except Exception:
+            logger.warning("natural_idle_ensure_failed")
+        finally:
+            with _NATURAL_IDLE_TIMER_LOCK:
+                if _NATURAL_IDLE_ENSURE_TIMER is timer:
+                    _NATURAL_IDLE_ENSURE_TIMER = None
+
+    with _NATURAL_IDLE_TIMER_LOCK:
+        _cancel_natural_idle_ensure_timer()
+        timer = threading.Timer(delay_sec, _ensure_idle_after_natural_end)
+        timer.daemon = True
+        _NATURAL_IDLE_ENSURE_TIMER = timer
+        timer.start()
+
+
+def _restore_drm_splash(proc: subprocess.Popen, intent: int) -> None:
+    """Recover only the ended child. A seamless load can reuse the same PID."""
+    timer = threading.current_thread()
+
+    def _current() -> bool:
+        with _NATURAL_IDLE_TIMER_LOCK:
+            if _NATURAL_IDLE_ENSURE_TIMER is not timer:
+                return False
+        return MPV_PROC is proc and playback_intent_current(intent)
+
+    # Keep the one timer cancellable while another control owns the lock.
+    # No later autoplay tick retries a session already marked idle.
+    while not MPV_LOCK.acquire(timeout=0.1):
+        if not _current():
+            return
+    try:
+        if (
+            not _current()
+            or not _session_already_idle_without_queue()
+            or playback_transitioning()
+            or playback_any_intent_loading()
+            or playback_any_intent_active()
+            or _qt_shell_backend_enabled()
+            or not splash_enabled()
+            or not _idle_dashboard_enabled()
+        ):
+            return
+        # A stopped player can stay alive. After the timer's grace period,
+        # retire only that child with bounded waits, never a global stop.
+        _terminate_mpv_process(proc, timeout=0.5)
+        if proc.poll() is not None and _current():
+            start_splash_screen()
+    finally:
+        MPV_LOCK.release()
+
+
+def _handle_playback_idle_no_queue(*, drm_owner: tuple[object, int] | None = None) -> bool:
     """Transition app/UI state when playback has ended and queue is empty."""
-    global _NATURAL_IDLE_RESET_UNTIL, _NATURAL_IDLE_ENSURE_TIMER
+    global _NATURAL_IDLE_RESET_UNTIL
+    ended_proc = MPV_PROC
+    ended_intent = drm_owner[1] if drm_owner else current_playback_intent()
+    if drm_owner and (ended_proc is not drm_owner[0] or not playback_intent_current(ended_intent)):
+        return False
+    drm = drm_owner is not None or (
+        ended_proc is not None and _drm_mode_for_process(ended_proc)
+    )
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     close_postlive_relay_for_item(now, reason="playback ended")
     note_playback_failure_if_no_progress(now)
     update_history_progress(now, completed=_natural_end_item_completed(now), force=True)
     _emit_jellyfin_stopped_from_now(now)
     _emit_plex_timeline_from_now(now, "stopped")
-    # Only clear now-playing when not in a user-closed resumable session.
-    if getattr(state, "SESSION_STATE", "idle") != "closed":
-        state.set_now_playing(None)
-        state.set_session_state("idle")
-        state.set_session_position(None)
-
     # Keep a short hold so status/orphan repair treats the idle Qt runtime as
     # intentional while the overlay dashboard reclaims the screen.
     try:
@@ -8300,6 +8529,32 @@ def _handle_playback_idle_no_queue() -> None:
     except Exception:
         settle_sec = 10.0
     settle_sec = max(1.0, min(30.0, settle_sec))
+    if drm:
+        from . import playback_service
+
+        # History and integrations can block long enough for a successor to
+        # publish. Commit under the original owner, then persist outside locks.
+        with MPV_LOCK:
+            if (
+                MPV_PROC is not ended_proc
+                or state.SESSION_STATE in ("closed", "paused")
+                or not playback_service.commit_drm_idle(ended_intent)
+            ):
+                return False
+            _NATURAL_IDLE_RESET_UNTIL = time.time() + settle_sec
+            if ended_proc is not None and ended_proc.poll() is None:
+                _schedule_natural_idle_ensure(lambda: _restore_drm_splash(ended_proc, ended_intent))
+            else:
+                start_splash_screen()
+        state.persist_session()
+        return True
+
+    # Only clear now-playing when not in a user-closed resumable session.
+    if getattr(state, "SESSION_STATE", "idle") != "closed":
+        state.set_now_playing(None)
+        state.set_session_state("idle")
+        state.set_session_position(None)
+
     _NATURAL_IDLE_RESET_UNTIL = time.time() + settle_sec
     if _qt_shell_backend_enabled():
         if not _idle_qt_shell_enabled():
@@ -8311,37 +8566,12 @@ def _handle_playback_idle_no_queue() -> None:
                 reconcile_idle_surfaces(allow_stop_idle_shell=False)
             except Exception:
                 pass
-            return
-        _cancel_natural_idle_ensure_timer()
-        try:
-            delay_sec = float(os.getenv("RELAYTV_NATURAL_IDLE_ENSURE_DELAY_SEC", "1.0"))
-        except Exception:
-            delay_sec = 1.0
-        delay_sec = max(0.2, min(5.0, delay_sec))
-
-        timer_ref: list[threading.Timer] = []
-
-        def _ensure_idle_after_natural_end() -> None:
-            global _NATURAL_IDLE_ENSURE_TIMER
-            with _NATURAL_IDLE_TIMER_LOCK:
-                if not timer_ref or _NATURAL_IDLE_ENSURE_TIMER is not timer_ref[0]:
-                    return
-                _NATURAL_IDLE_ENSURE_TIMER = None
-            try:
-                ensure_qt_shell_idle()
-            except Exception:
-                pass
-
-        # Do not tear down the Qt shell on natural EOF. Leaving the idle player
-        # surface alive avoids exposing the desktop before the overlay paints.
-        with _NATURAL_IDLE_TIMER_LOCK:
-            timer = threading.Timer(delay_sec, _ensure_idle_after_natural_end)
-            timer.daemon = True
-            timer_ref.append(timer)
-            _NATURAL_IDLE_ENSURE_TIMER = timer
-            timer.start()
+            return True
+        # Leave the idle Qt player visible until its overlay paints.
+        _schedule_natural_idle_ensure(ensure_qt_shell_idle)
     else:
         start_splash_screen()
+    return True
 
 
 def _session_already_idle_without_queue() -> bool:
@@ -8718,6 +8948,10 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
         # If user intentionally closed the session, do not auto-advance.
         if getattr(state, "SESSION_STATE", "idle") == "closed":
             continue
+        # EOF belongs to the playback we sample. A seamless load may reuse
+        # the process before the transition checks below finish.
+        observed_proc = MPV_PROC
+        observed_intent = current_playback_intent()
         if not _playback_runtime_idle_or_ended():
             continue
         if playback_transitioning():
@@ -8726,7 +8960,10 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
         # queue or go idle) is playback_service policy.
         from . import playback_service
 
-        playback_service.natural_end()
+        if _drm_mode_for_process(observed_proc):
+            playback_service.natural_end(drm_owner=(observed_proc, observed_intent))
+        else:
+            playback_service.natural_end()
 
 
 _AUTOPLAY_THREAD_STARTED = False
