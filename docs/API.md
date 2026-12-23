@@ -845,6 +845,8 @@ curl -X POST http://127.0.0.1:8787/notify -H 'Content-Type: application/json' \
   leave room for fewer than four notifications. The newest ones stay visible.
   Uncached URLs cause no network request. Missing or disabled artwork falls
   back to an icon.
+- “Added to queue” notifications wait up to two seconds for a thumbnail
+  already being cached. The queue request returns without waiting for artwork.
 
 ### Advanced X11 overlay runtime endpoints
 

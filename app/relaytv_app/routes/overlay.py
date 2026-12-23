@@ -23,6 +23,7 @@ from .. import (
     player,
     public_media,
     state,
+    thumb_cache,
     url_boundary,
     video_profile,
     x11_overlay,
@@ -472,6 +473,27 @@ def _queue_toast_metadata_ready(item: object, fallback_label: str) -> bool:
     )
 
 
+_DRM_QUEUE_THUMB_WAIT_SEC = 2.0
+
+
+def _drm_queue_artwork(item: dict, thumb: str) -> str:
+    """Give a pending thumbnail and any replacement one shared wait budget."""
+    tid = drm_thumbnail.cache_id(thumb)
+    if not tid:
+        return thumb
+    deadline = time.monotonic() + _DRM_QUEUE_THUMB_WAIT_SEC
+    thumb_cache.wait_for_pending_thumbnail(tid, _DRM_QUEUE_THUMB_WAIT_SEC)
+    # Metadata enrichment can replace the initial image while we wait.
+    # History can also supply a local path whose file has been evicted.
+    current = str(item.get("thumbnail") or "").strip()
+    if current and current != thumb and not os.path.isfile(thumb_cache.local_abs_path(tid)):
+        new_id = drm_thumbnail.cache_id(current)
+        if new_id and new_id != tid:
+            thumb_cache.wait_for_pending_thumbnail(new_id, max(0.0, deadline - time.monotonic()))
+            return current
+    return thumb
+
+
 def _push_queue_added_toast(item: object, fallback_label: str) -> None:
     wait_deadline = time.time() + _queue_toast_metadata_wait_sec(item)
     while time.time() < wait_deadline:
@@ -481,6 +503,17 @@ def _push_queue_added_toast(item: object, fallback_label: str) -> None:
     if not _queue_toast_metadata_ready(item, fallback_label):
         return
     queue_label, thumb = _queue_toast_payload(item, fallback_label)
+    # A lightweight item can have a title and remote artwork URL before
+    # the cache worker publishes its JPEG. Wait here on the queue toast
+    # thread only. Public notifications and playback must never block on it.
+    if (
+        thumb
+        and isinstance(item, dict)
+        and player.drm_notification_mode()
+        and player.drm_notification_ready()
+        and _routes_seam("_overlay_allow_images", _overlay_allow_images)()
+    ):
+        thumb = _drm_queue_artwork(item, thumb)
     toast_fn = _routes_seam("_push_overlay_toast", _push_overlay_toast)
     display_sec_fn = _routes_seam(
         "_playback_notification_display_sec", _playback_notification_display_sec
@@ -508,8 +541,9 @@ def _push_queue_added_toast_async(item: object, fallback_label: str) -> None:
 
     try:
         threading.Thread(target=_run, daemon=True, name="relaytv-queue-toast").start()
-    except Exception:
-        _run()
+    except RuntimeError:
+        # Optional notifications must not move cache waits onto the request thread.
+        return
 
 
 def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:

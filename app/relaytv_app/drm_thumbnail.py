@@ -75,25 +75,29 @@ def _publish(pixels: bytes) -> dict | None:
         return {"path": str(path), "w": _WIDTH, "h": _HEIGHT}
 
 
+def cache_id(image_url: str) -> str | None:
+    """Resolve a cache key without ever fetching the supplied URL."""
+    match = re.fullmatch(r"/thumbs/([0-9a-f]{20})\.jpg", image_url)
+    if match:
+        return match[1]
+    # urlsplit caches its inputs. Never retain arbitrary data URLs there.
+    if len(image_url) > 8192 or not image_url[:8].lower().startswith(("http://", "https://")):
+        return None
+    parsed = url_boundary.parse_url(image_url)
+    if not parsed or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    return thumb_cache.thumb_id(image_url)
+
+
 def _artwork(image_url: str) -> bytes | None:
     if image_url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
         if len(image_url) > 4 * ((_MAX_BYTES + 2) // 3) + 32:
             return None
         return base64.b64decode(image_url.split(",", 1)[1], validate=True)
 
-    # Only read normalized cache names. URL inputs are cache keys, never
-    # filenames or network requests. Don't hold up playback for a slow CDN.
-    match = re.fullmatch(r"/thumbs/([0-9a-f]{20})\.jpg", image_url)
-    if match:
-        tid = match[1]
-    else:
-        # urlsplit caches its inputs. Never retain arbitrary data URLs there.
-        if len(image_url) > 8192 or not image_url[:8].lower().startswith(("http://", "https://")):
-            return None
-        parsed = url_boundary.parse_url(image_url)
-        if not parsed or parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            return None
-        tid = thumb_cache.thumb_id(image_url)
+    tid = cache_id(image_url)
+    if not tid:
+        return None
     path = thumb_cache.local_abs_path(tid)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         if stat.S_ISREG(os.fstat(f.fileno()).st_mode):

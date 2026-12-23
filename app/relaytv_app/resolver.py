@@ -2413,6 +2413,7 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
     channel = str(item.get("channel") or "").strip()
 
     if prov == "youtube" or is_youtube_url(u):
+        artwork = item
         info = ytdlp_info(u)
         if isinstance(info, dict):
             for k in ("channel", "uploader", "uploader_id"):
@@ -2424,8 +2425,10 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
                     break
             th = info.get("thumbnail")
             if isinstance(th, str) and th.strip() and th.strip() != thumb:
-                item["thumbnail"] = th.strip()
-                thumb = th.strip()
+                # Queue notifications can read this item concurrently. Register
+                # the replacement with the cache before exposing its URL.
+                artwork = {**item, "thumbnail": th.strip()}
+                artwork.pop("thumbnail_local", None)
                 changed = True
             if _apply_live_metadata(item, info):
                 changed = True
@@ -2447,7 +2450,12 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
                 ):
                     item["duration_sec"] = int(raw_dur)
                     changed = True
-        attach_local_thumbnail(item)
+        attach_local_thumbnail(artwork)
+        if artwork is not item:
+            item.pop("thumbnail_local", None)
+            item["thumbnail"] = artwork["thumbnail"]
+            if artwork.get("thumbnail_local"):
+                item["thumbnail_local"] = artwork["thumbnail_local"]
         if "_metadata_lightweight" in item:
             item.pop("_metadata_lightweight", None)
             changed = True

@@ -1005,3 +1005,36 @@ def test_ytdlp_info_superseded_owner_keeps_running_for_uncancelled_waiter(
     t_waiter.join(timeout=2.0)
     assert isinstance(owner_out.get("exc"), resolver.ResolverCancelledError)
     assert waiter_out.get("res") == {"title": "Shared Info"}
+
+
+def test_youtube_enrichment_registers_artwork_before_publishing_url(monkeypatch):
+    old = "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
+    new = "https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg"
+    item = {
+        "url": "https://www.youtube.com/watch?v=abcdefghijk",
+        "title": "Night sky",
+        "provider": "youtube",
+        "thumbnail": old,
+        "thumbnail_local": "/thumbs/01234567890123456789.jpg",
+        "_metadata_lightweight": True,
+    }
+    entered, release = threading.Event(), threading.Event()
+
+    def register(candidate):
+        assert candidate["thumbnail"] == new
+        entered.set()
+        assert release.wait(3)
+        candidate.pop("thumbnail_local", None)
+
+    monkeypatch.setattr(resolver, "ytdlp_info", lambda url: {"thumbnail": new})
+    monkeypatch.setattr(resolver, "attach_local_thumbnail", register)
+    thread = threading.Thread(target=resolver.enrich_item_metadata, args=(item,))
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert item["thumbnail"] == old
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive()
+    assert item["thumbnail"] == new and "thumbnail_local" not in item

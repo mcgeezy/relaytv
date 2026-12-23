@@ -651,3 +651,24 @@ def test_legacy_history_entries_acquire_stable_ids_on_load(monkeypatch) -> None:
     assert first["history_id"] and first["history_id"] != second["history_id"]
     saved = state._persistable_history_item(first)
     assert state._load_persisted_history_item(saved)["history_id"] == first["history_id"]
+
+
+def test_queue_toast_thread_failure_does_not_wait_on_request_thread(monkeypatch):
+    from importlib import import_module
+
+    overlay = import_module("relaytv_app.routes.overlay")
+    client, *_ = _client_with_queue_patches(monkeypatch)
+    monkeypatch.setattr(routes, "_push_queue_added_toast_async", overlay._push_queue_added_toast_async)
+    called = []
+    monkeypatch.setattr(routes, "_push_queue_added_toast", lambda *args: called.append(args))
+    start = threading.Thread.start
+
+    def fail_toast_only(thread):
+        if thread.name == "relaytv-queue-toast":
+            raise RuntimeError("cannot start toast")
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_toast_only)
+    response = client.post("/queue/add", json={"url": "https://example.com/movie.mp4"})
+    assert response.status_code == 200 and response.json()["queue_length"] == 1
+    assert not called

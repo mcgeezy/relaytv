@@ -3,16 +3,22 @@
 
 import json
 import os
+import shutil
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+from pathlib import Path
+from queue import Queue
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from relaytv_app import drm_thumbnail, player, routes, state, video_profile
+from relaytv_app import drm_thumbnail, player, resolver, routes, state, thumb_cache, video_profile
 from relaytv_app.config import runtime_config
+from relaytv_app.drm_thumbnail import prepare_bitmap
 from relaytv_app.main import create_app
 from relaytv_app.realtime import realtime_hub
 
@@ -265,6 +271,229 @@ def test_ipc_refusal_is_503_without_desktop_retry(drm):
     assert response.status_code == 503
     assert response.json()["detail"]["reason"] == "mpv_osd_delivery_failed"
     assert routes._push_overlay_toast(text="Hello") == "unavailable"
+
+
+_VIDEO = "https://www.youtube.com/watch?v=abcdefghijk"
+_POSTER = "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"
+
+
+@pytest.fixture
+def pending_artwork(drm, monkeypatch, tmp_path):
+    """Use the normal lightweight YouTube resolver, cache worker and DRM sender offline."""
+    client, settings = drm
+    settings["youtube_use_invidious"] = False
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [])
+    monkeypatch.setattr(resolver, "youtube_oembed_info", lambda url: {"title": "Night sky"})
+    monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
+    monkeypatch.setattr(state, "NOW_PLAYING", None)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0)
+    monkeypatch.setattr(state, "persist_queue", lambda: None)
+    monkeypatch.setattr(player, "prefetch_queue_item_stream", lambda item: None)
+    monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: None)
+    monkeypatch.setattr(routes.playback_service, "play_now", _unexpected)
+    thumb_cache.stop_worker()
+    monkeypatch.setattr(thumb_cache, "_Q", Queue())
+    monkeypatch.setattr(thumb_cache, "_INFLIGHT", set())
+    monkeypatch.setattr(thumb_cache, "_FAILED_AT", {})
+    monkeypatch.setattr(thumb_cache, "_SRC_BY_ID", {})
+    monkeypatch.setattr(thumb_cache, "_ALLOW_PRIVATE_BY_ID", {})
+    monkeypatch.setattr(thumb_cache, "_LAST_PRUNE_TS", 0.0)
+    monkeypatch.setattr(thumb_cache, "THUMB_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(drm_thumbnail, "prepare_bitmap", prepare_bitmap)
+    monkeypatch.setattr(drm_thumbnail, "_DIRECTORY", SimpleNamespace(name=str(tmp_path)))
+    monkeypatch.setattr(drm_thumbnail, "_FILES", set())
+    monkeypatch.setattr(drm_thumbnail, "_schedule_or_release", lambda: True)
+    if not shutil.which("ffmpeg"):
+        # Still exercise the cache read and bitmap publication on Python-only CI.
+        pixels = bytes(drm_thumbnail._WIDTH * drm_thumbnail._HEIGHT * 4)
+        monkeypatch.setattr(drm_thumbnail, "_convert", lambda data: pixels)
+
+    started, release, waiting_or_sent, done = Event(), Event(), Event(), Event()
+    finished = Event()
+    downloads, commands, waits, timeouts = [], [], [], []
+    original_wait = thumb_cache._THUMB_FINISHED.wait
+    original_release = thumb_cache._release_thumb
+    original_toast = routes._push_queue_added_toast
+
+    def download(url, path):
+        downloads.append(url)
+        started.set()
+        if not release.wait(10):
+            return False
+        shutil.copyfile(Path(player.__file__).parent / "static/brand/banner.png", path)
+        return True
+
+    def finish(tid, *, failed):
+        original_release(tid, failed=failed)
+        finished.set()
+
+    def wait(timeout=None):
+        timeouts.append(timeout)
+        waiting_or_sent.set()
+        notified = original_wait(timeout)
+        waits.append(notified)
+        return notified
+
+    def ipc(path, request, **kwargs):
+        commands.append(request["command"])
+        waiting_or_sent.set()
+        return {"error": "success"}
+
+    def toast(*args):
+        try:
+            return original_toast(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(thumb_cache, "_download_to", download)
+    monkeypatch.setattr(thumb_cache, "_release_thumb", finish)
+    monkeypatch.setattr(thumb_cache._THUMB_FINISHED, "wait", wait)
+    monkeypatch.setattr(player.mpv_ipc, "mpv_ipc_request", ipc)
+    monkeypatch.setattr(routes, "_push_queue_added_toast", toast)
+    try:
+        yield SimpleNamespace(
+            client=client,
+            started=started,
+            release=release,
+            finished=finished,
+            waiting_or_sent=waiting_or_sent,
+            done=done,
+            commands=commands,
+            waits=waits,
+            timeouts=timeouts,
+            downloads=downloads,
+            cache_file=Path(thumb_cache.local_abs_path(thumb_cache.thumb_id(_POSTER))),
+        )
+    finally:
+        release.set()
+        thumb_cache.stop_worker(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "endpoint, outcome",
+    [
+        ("/queue/add", "success"),
+        ("/smart", "success"),
+        ("/history/requeue", "success"),
+        ("/queue/add", "failure"),
+        ("/queue/add", "timeout"),
+        ("/queue/add", "disabled"),
+    ],
+)
+def test_queue_toast_pending_artwork(monkeypatch, pending_artwork, endpoint, outcome):
+    art = pending_artwork
+    request_body = {"url": _VIDEO}
+    if endpoint == "/history/requeue":
+        # History still advertises the local path after the cache file was evicted.
+        local = thumb_cache.local_rel_path(thumb_cache.thumb_id(_POSTER))
+        stored = {"url": _VIDEO, "thumbnail": _POSTER, "thumbnail_local": local}
+        monkeypatch.setattr(state, "HISTORY", [stored])
+        request_body = {"index": 0}
+    if outcome == "timeout":
+        overlay = import_module("relaytv_app.routes.overlay")
+        monkeypatch.setattr(overlay, "_DRM_QUEUE_THUMB_WAIT_SEC", 0.05)
+    elif outcome == "failure":
+        monkeypatch.setattr(thumb_cache, "_commit_file", lambda *args: False)
+    elif outcome == "disabled":
+        monkeypatch.setenv("RELAYTV_OVERLAY_TOAST_IMAGES", "0")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        request = pool.submit(art.client.post, endpoint, json=request_body)
+        try:
+            assert art.started.wait(5)
+            assert art.waiting_or_sent.wait(5)
+            response = request.result(timeout=1)
+            assert response.status_code == 200
+            body = response.json()
+            assert body["status"] == "queued"
+            assert body["item"]["title"] == "Night sky"
+            assert body["item"]["thumbnail"] == _POSTER
+            if endpoint == "/history/requeue":
+                assert state.QUEUE[0]["thumbnail_local"] == local
+            assert not art.cache_file.exists()
+            if outcome in ("timeout", "disabled"):
+                assert art.done.wait(1)
+            else:
+                assert not art.commands, "sent the toast before the pending thumbnail landed"
+        finally:
+            art.release.set()
+    assert art.done.wait(5)
+    assert art.finished.wait(5)
+    assert art.cache_file.is_file() == (outcome != "failure")
+    assert art.downloads == [_POSTER]
+    assert art.waits == {"disabled": [], "timeout": [False]}.get(outcome, [True])
+    _assert_queue_toast(art.commands, expect_bitmap=outcome == "success")
+
+
+def _assert_queue_toast(commands, *, expect_bitmap):
+    (command,) = commands
+    assert command[:3] == ["script-message-to", "relaytv_notify", "toast"]
+    (encoded,) = command[3:]
+    assert "://" not in encoded and "image_url" not in encoded
+    payload = json.loads(encoded)
+    assert payload["text"] == "Added to queue: Night sky"
+    if expect_bitmap:
+        bitmap = payload["bitmap"]
+        assert Path(bitmap["path"]).stat().st_size == bitmap["w"] * bitmap["h"] * 4
+    else:
+        assert "bitmap" not in payload
+
+
+def test_queue_toast_follows_replacement_artwork_within_original_budget(
+    monkeypatch, pending_artwork
+):
+    art = pending_artwork
+    replacement = "https://example.test/replacement.jpg?token=private"
+    monkeypatch.setattr(resolver, "ytdlp_info", lambda url: {"thumbnail": replacement})
+    fail_first = Event()
+    download = thumb_cache._download_to
+
+    def fail_initial_download(url, path):
+        if url != _POSTER:
+            return download(url, path)
+        art.downloads.append(url)
+        art.started.set()
+        fail_first.wait(10)
+        return False
+
+    monkeypatch.setattr(thumb_cache, "_download_to", fail_initial_download)
+    try:
+        response = art.client.post("/queue/add", json={"url": _VIDEO})
+        assert response.status_code == 200
+        assert art.started.wait(5) and art.waiting_or_sent.wait(5)
+        assert not art.commands
+        art.started.clear()
+        art.waiting_or_sent.clear()
+        # Enrichment claims a different URL while the first download is blocked.
+        assert resolver.enrich_item_metadata(state.QUEUE[0])
+        assert thumb_cache.thumb_id(replacement) in thumb_cache._INFLIGHT
+        # Consume a measurable part of the budget. Events control the interleaving.
+        time.sleep(0.05)
+        fail_first.set()
+        assert art.started.wait(5) and art.waiting_or_sent.wait(5)
+        assert not art.commands, "the initial failure discarded pending replacement artwork"
+        first, second = art.timeouts
+        assert 0 < second <= first - 0.04 and first <= 2.0
+    finally:
+        fail_first.set()
+        art.release.set()
+    assert art.done.wait(5)
+    assert art.downloads == [_POSTER, replacement]
+    assert not art.cache_file.exists()
+    assert Path(thumb_cache.local_abs_path(thumb_cache.thumb_id(replacement))).is_file()
+    _assert_queue_toast(art.commands, expect_bitmap=True)
+
+
+def test_public_notify_does_not_wait_for_pending_artwork(pending_artwork):
+    art = pending_artwork
+    thumb_cache.attach_local_thumbnail({"thumbnail": _POSTER})
+    assert art.started.wait(5)
+    response = art.client.post("/notify", json={"text": "Door", "image_url": _POSTER})
+    assert response.status_code == 200
+    assert not art.waits
+    assert art.downloads == [_POSTER]
+    (command,) = art.commands
+    assert "bitmap" not in json.loads(command[3]) and _POSTER not in command[3]
 
 
 def test_idle_drm_capabilities_and_delivery_follow_splash_settings(monkeypatch, drm, tmp_path):
