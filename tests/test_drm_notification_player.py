@@ -12,15 +12,18 @@ import subprocess
 from subprocess import Popen
 import sys
 import threading
+from unittest.mock import Mock
 
 import pytest
 
-from relaytv_app import playback_service, player, state
+from relaytv_app import device_identity, playback_service, player, state
+from relaytv_app.drm_idle_qr import payload as real_qr_payload
 
 
 class _Process:
     def __init__(self, args, **kwargs):
         self.args = args
+        self.idle_qr = kwargs.get("env", {}).get("RELAYTV_MPV_IDLE_QR")
         self.pid = os.getpid()  # The test process owns the listening socket.
         self.returncode = None
 
@@ -50,6 +53,8 @@ def runtime(monkeypatch, tmp_path):
     monkeypatch.setenv("RELAYTV_MODE", "")
     monkeypatch.setenv("RELAYTV_SPLASH_ARGS", "")
     monkeypatch.setenv("MPV_ARGS", "")
+    monkeypatch.setenv("RELAYTV_MPV_IDLE_QR", "stale")
+    monkeypatch.setattr(player.drm_idle_qr, "payload", lambda: {"size": 168, "rows": ["01", "10"]})
     monkeypatch.setattr(player, "IPC_PATH", str(tmp_path / "play.sock"))
     for name in ("MPV_PROC", "SPLASH_PROC", "_SPLASH_IPC_DIR", "IDLE_BROWSER_PROC"):
         monkeypatch.setattr(player, name, None)
@@ -87,10 +92,14 @@ def _listen(path):
         yield server
 
 
-@contextmanager
 def _in_flight(server, payload):
+    return _ipc_in_flight(server, player.send_drm_toast, payload)
+
+
+@contextmanager
+def _ipc_in_flight(server, send, *args):
     with ThreadPoolExecutor(1) as pool:
-        sent = pool.submit(player.send_drm_toast, payload)
+        sent = pool.submit(send, *args)
         conn, _ = server.accept()
         with conn:
             conn.settimeout(1)
@@ -138,6 +147,7 @@ def test_actual_desktop_fallback_wins_over_requested_mode(runtime, mode, monkeyp
     seen = []
 
     def no_video(**kwargs):
+        assert player.MPV_PROC.idle_qr is None
         seen.append(player.drm_notification_mode())
         return False
 
@@ -145,6 +155,7 @@ def test_actual_desktop_fallback_wins_over_requested_mode(runtime, mode, monkeyp
     player.start_mpv("movie.mp4")
     assert seen == [True]
     assert not player.drm_notification_mode()
+    assert player.MPV_PROC.idle_qr is None
     assert not any(a.startswith("--script=") for a in player.MPV_PROC.args)
 
 
@@ -313,6 +324,133 @@ def test_explicit_splash_script_override_keeps_private_ipc(monkeypatch):
     assert [a for a in args if a.startswith("--input-ipc-server=")] == [
         f"--input-ipc-server={player._SPLASH_IPC_DIR.name}/mpv.sock"
     ]
+
+
+def test_idle_qr_updates_in_place_independently_of_toasts(runtime, monkeypatch):
+    runtime["idle_notifications_enabled"] = False
+    qr = player.drm_idle_qr.payload()
+    player.start_splash_screen()
+    splash = player.SPLASH_PROC
+    assert json.loads(splash.idle_qr) == qr
+    assert os.environ["RELAYTV_MPV_IDLE_QR"] == "stale"
+    ipc = Mock(wraps=player.mpv_ipc.mpv_ipc_request)
+    monkeypatch.setattr(player.mpv_ipc, "mpv_ipc_request", ipc)
+    with _listen(_splash_path()) as server:
+        for update in (dict(qr, size=200), {}):
+            monkeypatch.setattr(player.drm_idle_qr, "payload", lambda: update)
+            with _ipc_in_flight(server, player.refresh_drm_idle_qr) as (conn, request, sent):
+                assert player.SPLASH_LOCK.locked()
+                assert ipc.call_args.kwargs == {
+                    "timeout": 0.25,
+                    "attempts": 1,
+                    "expected_pid": splash.pid,
+                }
+                *prefix, message = request["command"]
+                assert prefix == ["script-message-to", "relaytv_notify", "idle-qr"]
+                assert json.loads(message) == update
+                conn.sendall(b'{"error":"success"}\n')
+                assert sent.result(timeout=1) is None
+        assert player.SPLASH_PROC is splash and splash.poll() is None
+        runtime["idle_notifications_enabled"] = True
+        with _in_flight(server, {"text": "hello"}) as (conn, request, sent):
+            assert request["command"][:3] == ["script-message-to", "relaytv_notify", "toast"]
+            conn.sendall(b'{"error":"success"}\n')
+            assert sent.result(timeout=1)
+
+
+@pytest.mark.parametrize("case", ["desktop", "no_ipc", "qr_failure"])
+def test_idle_qr_is_optional_and_private(runtime, monkeypatch, case):
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+
+    if case == "desktop":
+        runtime["video_mode"] = "x11"
+    elif case == "no_ipc":
+        monkeypatch.setattr(player.tempfile, "TemporaryDirectory", unavailable)
+    else:
+        monkeypatch.setattr(player.drm_idle_qr, "payload", unavailable)
+    player.start_splash_screen()
+    assert player.SPLASH_PROC.idle_qr is None
+    assert player.SPLASH_PROC.poll() is None
+
+
+def test_idle_qr_refresh_reports_failure_and_skips_playback(monkeypatch):
+    monkeypatch.setattr(player.drm_idle_qr, "payload", lambda: {})
+    player.start_splash_screen()
+    splash = player.SPLASH_PROC
+    assert json.loads(splash.idle_qr) == {}
+    with pytest.raises(player.HTTPException):  # No listener yet.
+        player.refresh_drm_idle_qr()
+    monkeypatch.setattr(player.mpv_ipc, "mpv_ipc_request", lambda *a, **kw: {"error": "failed"})
+    with pytest.raises(RuntimeError):
+        player.refresh_drm_idle_qr()
+    assert player.SPLASH_PROC is splash and splash.poll() is None
+    _play()
+    assert player.refresh_drm_idle_qr() is None
+    player.stop_splash_screen()
+    assert player.refresh_drm_idle_qr() is None
+    assert player.SPLASH_PROC is None
+
+
+@pytest.fixture
+def qr_network(monkeypatch):
+    monkeypatch.setattr(player.drm_idle_qr, "payload", real_qr_payload)
+    monkeypatch.delenv("RELAYTV_MDNS_HOST", raising=False)
+    for key, value in (("_CACHED_IPV4", ""), ("_CACHED_IPV4_TS", 0), ("_CACHED_IPV4_KEY", None)):
+        monkeypatch.setattr(device_identity, key, value)
+    lookup = Mock(return_value="127.0.0.1")
+    monkeypatch.setattr(device_identity, "_resolve_local_ipv4", lookup)
+    send = Mock(return_value={"error": "success"})
+    monkeypatch.setattr(player.mpv_ipc, "mpv_ipc_request", send)
+    player.start_splash_screen()
+    assert json.loads(player.SPLASH_PROC.idle_qr) == {}
+    return lookup, send
+
+
+def test_idle_qr_tracks_address_changes_without_duplicate_messages(qr_network, monkeypatch):
+    lookup, send = qr_network
+    lookup.assert_not_called()
+    splash = player.SPLASH_PROC
+    player._session_tracker_tick()
+    lookup.assert_called_once()
+    send.assert_not_called()
+
+    for address in ("192.168.1.23", "192.168.1.42", "127.0.0.1"):
+        lookup.return_value = address
+        monkeypatch.setattr(device_identity, "_CACHED_IPV4_TS", float("-inf"))
+        player._session_tracker_tick()
+        player._session_tracker_tick()
+        send.assert_called_once()
+        assert send.call_args.kwargs["expected_pid"] == splash.pid
+        assert send.call_args.args[1]["command"][-1] == json.dumps(real_qr_payload())
+        assert bool(real_qr_payload()) == (address != "127.0.0.1")
+        send.reset_mock()
+
+
+def test_slow_qr_lookup_does_not_block_or_update_a_new_splash(qr_network):
+    lookup, send = qr_network
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed():
+        entered.set()
+        assert release.wait(4)
+        return "192.168.1.23"
+
+    lookup.side_effect = delayed
+    previous = player.SPLASH_PROC
+    with ThreadPoolExecutor(2) as pool:
+        tick = pool.submit(player._session_tracker_tick)
+        try:
+            assert entered.wait(2)
+            pool.submit(player.stop_splash_screen).result(timeout=1)
+            player.start_splash_screen()
+            assert player.SPLASH_PROC is not previous
+        finally:
+            release.set()
+        tick.result(timeout=2)
+    send.assert_not_called()
+    player._session_tracker_tick()
+    send.assert_called_once()
 
 
 @pytest.fixture

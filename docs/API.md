@@ -838,6 +838,15 @@ curl -X POST http://127.0.0.1:8787/notify -H 'Content-Type: application/json' \
   `bottom-` with `left`, `center` or `right`. Duration is limited to 0.25–30
   seconds. The renderer uses the TV locale and its own styling. CSS and
   interactive links are ignored.
+- The idle splash can keep a QR code for the phone remote in the bottom
+  right. Set `idle_qr_enabled` and `idle_qr_size` (96–280, default 168)
+  in `/settings`. Changes apply while idle. The code uses the advertised
+  IP address and server port to open `/ui` without embedding credentials.
+  It is hidden if no usable address is available or playback starts.
+- The QR code has its own space and uses no notification slot.
+  Bottom-right notifications stack above it. On very small displays the
+  code temporarily hides if even one compact notification cannot fit.
+  Turning off `idle_notifications_enabled` leaves the QR setting intact.
 - For artwork, send a RelayTV `/thumbs/<id>.jpg` path, the exact HTTP(S) URL
   of an already cached thumbnail (up to 8,192 characters), or a base64 JPEG
   or PNG data URL up to 2 MiB decoded. The renderer centers and crops

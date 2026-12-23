@@ -8,8 +8,16 @@
 -- JSON fields: title, text, duration_ms, level, icon, position, dir, locale and
 -- an optional bitmap={path,w,h} naming a premultiplied BGRA file of at most
 -- 512x288, drawn large below the text. The sender owns that file and rounds its
--- corners; this script only reads it. Visible geometry, never
--- text, is published in the user-data/relaytv_notify property.
+-- corners; this script only reads it.
+--
+--   script-message-to relaytv_notify idle-qr <JSON>
+--
+-- Shows a lasting QR code in the bottom-right corner: size, and rows as a square
+-- list of "0101" strings that include the quiet zone. {} removes it. The splash
+-- player gets its first one from the RELAYTV_MPV_IDLE_QR environment variable.
+--
+-- Visible geometry, never text or QR content, is published in the
+-- user-data/relaytv_notify property.
 --
 -- Metrics mirror x11_overlay.html, so both renderers look alike on a TV.
 
@@ -23,6 +31,8 @@ local MAX_MESSAGE_BYTES = 65536
 local MAX_CODEPOINTS = 400
 local MAX_BITMAP_W, MAX_BITMAP_H = 512, 288
 local MIN_MS, MAX_MS, DEFAULT_MS = 250, 30000, 5000
+local MIN_QR_SIZE, MAX_QR_SIZE = 96, 280
+local MIN_QR_MODULES, MAX_QR_MODULES = 9, 57
 local STATE_PROPERTY = "user-data/relaytv_notify"
 
 local POSITIONS = {
@@ -38,9 +48,13 @@ local position = "top-left"
 local screen_w, screen_h = 0, 0
 local received = 0 -- messages handled, including rejected ones
 local visible = {}
+local qr -- {size, rows} as last accepted
+local badge -- on-screen geometry of the QR card, nil while hidden
 
 local canvas = mp.create_osd_overlay("ass-events")
 canvas.z = 1000
+local qr_canvas = mp.create_osd_overlay("ass-events")
+qr_canvas.z = 1001 -- above the soft shadow of a neighbouring toast
 local ruler = mp.create_osd_overlay("ass-events")
 ruler.hidden = true
 ruler.compute_bounds = true
@@ -437,7 +451,8 @@ local function metrics()
         stack_gap = px(14), edge_x = px(56), edge_y = px(44), pad_x = px(16), pad_y = px(14),
         end_pad = px(12), radius = px(26), gap = px(22), tile = px(84), tile_radius = px(18),
         media_w = media_w, media_h = math.floor((media_w - 2 * px(16)) * 9 / 16 + 0.5),
-        media_gap = px(14), media_radius = px(16), icon = px(72), title = px(31), single = px(29), body = px(25), text_gap = px(3),
+        media_gap = px(14), media_radius = px(16), icon = px(72),
+        title = px(31), single = px(29), body = px(25), text_gap = px(3), qr_pad = px(9),
     }
 end
 
@@ -449,15 +464,82 @@ end
 
 local function publish()
     mp.set_property_native(STATE_PROPERTY,
-        {received = received, count = #toasts, visible = visible})
+        {received = received, count = #toasts, visible = visible, qr = badge and
+            {x = badge.x, y = badge.y, w = badge.w, h = badge.h}})
+end
+
+-- QR card -------------------------------------------------------------------
+
+-- Returns a boolean for "understood" and the code to show, if any.
+local function parse_qr(json)
+    if type(json) ~= "string" or #json > MAX_MESSAGE_BYTES or not json:find("^%s*{") then
+        return false
+    end
+    local data = utils.parse_json(json)
+    if type(data) ~= "table" then return false end
+    if next(data) == nil then return true end
+    local size, rows = data.size, data.rows
+    if type(size) ~= "number" or not (size >= MIN_QR_SIZE and size <= MAX_QR_SIZE)
+        or type(rows) ~= "table" or #rows < MIN_QR_MODULES or #rows > MAX_QR_MODULES then
+        return false
+    end
+    for _, row in ipairs(rows) do
+        if type(row) ~= "string" or #row ~= #rows or row:find("[^01]") then return false end
+    end
+    return true, {size = size, rows = rows}
+end
+
+-- Whole pixels per module keep the code sharp; under two it would not scan.
+local function qr_layout(m)
+    local n = #qr.rows
+    local room = math.min(screen_w - 2 * m.edge_x, screen_h - 2 * m.edge_y) - 2 * m.qr_pad
+    local pitch = math.min(math.max(2, math.floor(qr.size * m.scale / n)), math.floor(room / n))
+    if pitch < 2 then return nil end
+    local side_px = n * pitch + 2 * m.qr_pad
+    return {x = screen_w - m.edge_x - side_px, y = screen_h - m.edge_y - side_px,
+        w = side_px, h = side_px, pitch = pitch}
+end
+
+local function draw_qr(m)
+    local p, s, b = pen(0, 0, 1), m.scale, badge
+    local x, y, inner = b.x + m.qr_pad, b.y + m.qr_pad, b.w - 2 * m.qr_pad
+    local modules = {}
+    for r, row in ipairs(qr.rows) do
+        local top = y + (r - 1) * b.pitch
+        for from, to in row:gmatch("()1+()") do
+            local left, right = x + (from - 1) * b.pitch, x + (to - 1) * b.pitch
+            modules[#modules + 1] = string.format("m %d %d l %d %d %d %d %d %d",
+                left, top, right, top, right, top + b.pitch, left, top + b.pitch)
+        end
+    end
+    return table.concat({
+        shape(p.rrect(b.x, b.y + 6 * s, b.w, b.h, 18 * s), "02070F",
+            {alpha = 0x70, blur = 10 * s}),
+        shape(p.rrect(b.x, b.y, b.w, b.h, 18 * s), "0A2144",
+            {alpha = 0x0C, border = 1.5 * s, border_color = ACCENTS.info, border_alpha = 0x68}),
+        shape(p.rrect(b.x + b.w * 0.22, b.y - s, b.w * 0.3, 2 * s, s), "BAE6FD",
+            {alpha = 0x20, blur = 1.5 * s}),
+        -- The rounding stays well inside the four-module quiet zone.
+        shape(p.rrect(x, y, inner, inner, math.min(10 * s, 2 * b.pitch)), "FFFFFF"),
+        shape(table.concat(modules, " "), "04101F"),
+    }, "\n")
 end
 
 -- Size the stack, newest first. When height runs out a picture first shrinks to
 -- as little as half, then gives way to a compact toast, and only then are the
 -- oldest toasts left out. Returns how many fit; dropping the others is up to the
 -- caller, since losing a bitmap can still make room for them.
+--
+-- Where the column would reach the QR card, the stack ends above it. If not even
+-- the newest toast fits there, the card makes way until the stack has gone.
 local function arrange(m)
-    local used, limit, kept = 0, screen_h - 2 * m.edge_y, #toasts
+    local bottom = screen_h - m.edge_y
+    if badge then
+        local reach = position:find("right$") and screen_w
+            or position:find("center$") and (screen_w + m.max_w) / 2 or m.edge_x + m.max_w
+        if reach > badge.x - m.stack_gap then bottom = badge.y - m.stack_gap end
+    end
+    local used, limit, kept = 0, bottom - m.edge_y, #toasts
     for i, toast in ipairs(toasts) do
         local left = limit - used
         toast.media_h = 0
@@ -468,6 +550,10 @@ local function arrange(m)
         end
         if toast.media_h == 0 then layout(toast, m, false) end
         toast.h = toast.head_h + (toast.media_h > 0 and m.media_gap + toast.media_h or 0)
+        if i == 1 and toast.h > left and badge then
+            badge = nil
+            return arrange(m)
+        end
         if i > 1 and toast.h > left then
             kept = i - 1
             break
@@ -475,7 +561,7 @@ local function arrange(m)
         used = used + toast.h + m.stack_gap
     end
 
-    local y = position:find("^bottom") and screen_h - m.edge_y - used + m.stack_gap or m.edge_y
+    local y = position:find("^bottom") and bottom - used + m.stack_gap or m.edge_y
     for i = 1, kept do
         local toast = toasts[i]
         toast.x, toast.y = m.edge_x, y
@@ -489,28 +575,42 @@ local function arrange(m)
     return kept
 end
 
+local function render_toasts(m)
+    local kept, placed
+    repeat -- each retry has lost a bitmap, so this ends
+        kept, placed = arrange(m), true
+        for i = 1, kept do placed = place_bitmap(toasts[i], m) and placed end
+    until placed
+    while #toasts > kept do discard(#toasts) end
+    local out = {}
+    for i, toast in ipairs(toasts) do
+        draw(out, toast, m)
+        visible[i] = {x = toast.x, y = toast.y, w = toast.w, h = toast.h, level = toast.level,
+            bitmap = toast.placed ~= nil, picture = toast.picture,
+            title_lines = #toast.title_lines, body_lines = #toast.body_lines}
+    end
+    canvas.res_x, canvas.res_y = screen_w, screen_h
+    canvas.data = table.concat(out, "\n")
+    canvas:update()
+end
+
 local function render()
-    visible = {}
-    if #toasts == 0 or screen_w <= 0 or screen_h <= 0 then
-        -- Without a video output yet, toasts stay queued until one appears.
-        canvas:remove()
-    else
-        local m, out = metrics(), {}
-        local kept, placed
-        repeat -- each retry has lost a bitmap, so this ends
-            kept, placed = arrange(m), true
-            for i = 1, kept do placed = place_bitmap(toasts[i], m) and placed end
-        until placed
-        while #toasts > kept do discard(#toasts) end
-        for i, toast in ipairs(toasts) do
-            draw(out, toast, m)
-            visible[i] = {x = toast.x, y = toast.y, w = toast.w, h = toast.h, level = toast.level,
-                bitmap = toast.placed ~= nil, picture = toast.picture,
-                title_lines = #toast.title_lines, body_lines = #toast.body_lines}
+    visible, badge = {}, nil
+    -- Without a video output yet, toasts stay queued until one appears.
+    local ready = screen_w > 0 and screen_h > 0
+    local m = ready and metrics()
+    if ready and qr then badge = qr_layout(m) end
+    if ready and #toasts > 0 then render_toasts(m) else canvas:remove() end
+    if badge then
+        qr_canvas.res_x, qr_canvas.res_y = screen_w, screen_h
+        local data = draw_qr(m)
+        if data ~= qr_canvas.data then
+            qr_canvas.data = data
+            qr_canvas:update()
         end
-        canvas.res_x, canvas.res_y = screen_w, screen_h
-        canvas.data = table.concat(out, "\n")
-        canvas:update()
+    elseif qr_canvas.data ~= "" then
+        qr_canvas.data = ""
+        qr_canvas:remove()
     end
     publish()
 end
@@ -593,12 +693,25 @@ local function on_toast(json)
     render()
 end
 
-local handle_toast = guarded(on_toast)
-mp.register_script_message("toast", function(json)
-    handle_toast(json)
-    received = received + 1
-    publish()
-end)
+local function on_qr(json)
+    local understood, code = parse_qr(json)
+    if not understood then
+        msg.warn("ignoring malformed idle QR payload")
+        return
+    end
+    qr = code
+    render()
+end
+
+for name, handler in pairs({toast = guarded(on_toast), ["idle-qr"] = guarded(on_qr)}) do
+    mp.register_script_message(name, function(json)
+        handler(json)
+        received = received + 1
+        publish()
+    end)
+end
+local initial_qr = os.getenv("RELAYTV_MPV_IDLE_QR")
+if initial_qr then guarded(on_qr)(initial_qr) end
 mp.observe_property("osd-dimensions", "native", guarded(function(_, dims)
     local w, h = dims and dims.w or 0, dims and dims.h or 0
     if w == screen_w and h == screen_h then return end

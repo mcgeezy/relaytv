@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 
 
 class Mpv:
-    def __init__(self, root: Path, width: int, height: int, *options: str):
+    def __init__(self, root: Path, width: int, height: int, *options: str, idle_qr=None):
         self.root = root
         self.size = width
         self.log = root / "mpv.log"
@@ -39,6 +39,9 @@ class Mpv:
         self._output = (root / "output.txt").open("wb")
         env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
         env["TMPDIR"] = str(root)
+        env.pop("RELAYTV_MPV_IDLE_QR", None)
+        if idle_qr is not None:
+            env["RELAYTV_MPV_IDLE_QR"] = json.dumps(idle_qr)
         self.process = subprocess.Popen(
             [
                 "xvfb-run", "-a", "-s", f"-screen 0 {width}x{height}x24",
@@ -95,10 +98,15 @@ class Mpv:
     def tail(self):
         return self.log.read_text(errors="replace")[-3000:] if self.log.exists() else "no log"
 
-    def send(self, payload):
+    def send(self, payload, message="toast"):
         raw = payload if isinstance(payload, str) else json.dumps(payload)
-        reply = self.command("script-message-to", "relaytv_notify", "toast", raw)
+        reply = self.command("script-message-to", "relaytv_notify", message, raw)
         assert reply["error"] == "success"
+
+    def show_qr(self, payload):
+        """Replace the idle QR code and return its visible card, if any."""
+        self.deliver(payload, message="idle-qr")
+        return self.state("qr")
 
     def toast(self, **fields):
         """Send a toast and return the visible stack, newest first."""
@@ -106,11 +114,11 @@ class Mpv:
         self.deliver(fields)
         return self.state("visible") or []
 
-    def deliver(self, *payloads):
+    def deliver(self, *payloads, message="toast"):
         """Send messages and wait until the script has handled every one."""
         target = self.state("received") + len(payloads)
         for payload in payloads:
-            self.send(payload)
+            self.send(payload, message)
         self.wait(lambda: self.state("received") == target)
 
     def expired(self, remaining=0):
@@ -211,6 +219,8 @@ def player(tmp_path_factory):
 @pytest.fixture
 def mpv(player):
     player.reset()
+    if player.state("qr"):
+        player.show_qr({})
     yield player
     assert player.process.poll() is None, player.tail()
     log = player.log.read_text(errors="replace")
@@ -548,3 +558,132 @@ def test_malformed_payload_is_ignored(mpv, raw):
 def test_severity(mpv, level, icon, shown):
     (box,) = mpv.toast(title="Severity", level=level, icon=icon)
     assert box["level"] == shown
+
+
+def qr_code(modules, size=168):
+    """A dense stand-in for a QR code, with its four-module quiet zone."""
+    quiet = range(4, modules - 4)
+    return {"size": size, "rows": [
+        "".join(
+            str(int(x in quiet and y in quiet and (x in (4, modules - 5) or (x * y + x + y) % 3 == 0)))
+            for x in range(modules))
+        for y in range(modules)
+    ]}
+
+
+def assert_scannable(image, card, code, pad=7):
+    """Every pixel of every module has the right colour, so nothing is blurred."""
+    rows = code["rows"]
+    pitch, rest = divmod(card["w"] - 2 * pad, len(rows))
+    assert pitch >= 2 and rest == 0
+    for r, row in enumerate(rows):
+        for c, module in enumerate(row):
+            if all(min(i, len(rows) - 1 - i) < 2 for i in (r, c)):
+                continue  # the panel's rounded corners, inside the quiet zone
+            corner = card["x"] + pad + c * pitch, card["y"] + pad + r * pitch
+            for x, y in ((0, 0), (pitch - 1, 0), (0, pitch - 1), (pitch - 1, pitch - 1)):
+                pixel = image.pixel(corner[0] + x, corner[1] + y)
+                assert max(pixel) < 60 if module == "1" else min(pixel) > 250, (r, c, pixel)
+    return pitch
+
+
+def separated(first, second, gap=STACK_GAP):
+    return (first["x"] + first["w"] + gap <= second["x"] or second["x"] + second["w"] + gap <= first["x"]
+            or first["y"] + first["h"] + gap <= second["y"] or second["y"] + second["h"] + gap <= first["y"])
+
+
+def test_qr_from_the_environment_outlasts_toasts(tmp_path):
+    code = qr_code(41)
+    splash = Mpv(tmp_path, 1920, 1080, idle_qr=code).start()
+    try:
+        card = splash.wait(lambda: splash.state("qr"))
+        before = splash.screenshot()
+        assert (card["x"] + card["w"], card["y"] + card["h"]) == (1920 - 56, 1080 - 44)
+        assert assert_scannable(before, card, code, pad=9) == 168 // 41
+        assert splash.state("count") == 0
+
+        (box,) = splash.toast(title="Doorbell", position="bottom-right", duration_ms=1000)
+        assert splash.state("qr") == card and separated(box, card, 14)
+        assert_scannable(splash.screenshot(), card, code, pad=9)
+        splash.expired()
+        assert splash.screenshot().changed_box(before) is None
+
+        text = json.dumps(splash.get("user-data"))
+        assert set(card) == {"x", "y", "w", "h"} and code["rows"][5] not in text
+    finally:
+        splash.close()
+
+
+@pytest.mark.parametrize(("modules", "size"), [(29, 96), (41, 168), (57, 96), (57, 280)])
+def test_qr_is_crisp_replaceable_and_removable(mpv, modules, size):
+    blank = mpv.screenshot()
+    old = mpv.show_qr(qr_code(33, 200))
+    code = qr_code(modules, size)
+    card = mpv.show_qr(code)
+    assert card != old
+    assert_on_screen([card])
+    shot = mpv.screenshot()
+    assert_scannable(shot, card, code)
+    left, top, _, _ = shot.changed_box(blank)
+    assert left >= card["x"] - SHADOW and top >= card["y"] - SHADOW
+    assert mpv.show_qr({}) is None
+    assert mpv.screenshot().changed_box(blank) is None
+
+
+@pytest.mark.parametrize("size", [168, 280])
+@pytest.mark.parametrize("position", ["top-right", "bottom-right", "bottom-center", "bottom-left"])
+def test_toasts_and_qr_never_overlap(mpv, bitmap, position, size):
+    code = qr_code(41, size)
+    plain = mpv.toast(title="Without", position=position)
+    card = mpv.show_qr(code)
+    mpv.toast(title="Picture", text="word " * 60, position=position, bitmap=bitmap)
+    stack = mpv.toast(title="Newest", text="word " * 60, position=position)
+    # A large code leaves a column of its own only room for the newer two here.
+    crowded = size == 280 and position.endswith("right")
+    assert len(stack) == (2 if crowded else 3) and mpv.state("qr") == card
+    assert_on_screen(stack)
+    assert all(separated(box, card) for box in stack)
+    assert_scannable(mpv.screenshot(), card, code)
+
+    mpv.reset()
+    mpv.show_qr({})
+    assert mpv.toast(title="Without", position=position) == plain
+
+
+@pytest.mark.parametrize(("height", "shares"), [(480, True), (260, False)])
+def test_qr_on_small_displays(tmp_path, height, shares):
+    code = qr_code(41)
+    small = Mpv(tmp_path, 640, height, idle_qr=code).start()
+    try:
+        card = small.wait(lambda: small.state("qr"))
+        assert_on_screen([card], 640, height)
+        before = small.screenshot()
+        assert_scannable(before, card, code)
+        for position in ("bottom-right", "top-right", "bottom-center"):
+            (box,) = small.toast(title="Doorbell", position=position)
+            assert_on_screen([box], 640, height)
+            # With no room for both, the notification wins for as long as it lasts.
+            assert small.state("qr") == (card if shares else None)
+            assert not shares or separated(box, card)
+            small.reset()
+        assert small.state("qr") == card
+        assert small.screenshot().changed_box(before) is None
+    finally:
+        small.close()
+
+
+GOOD = qr_code(29)
+
+
+@pytest.mark.parametrize("payload", [
+    "", "nope", "[]", "null", "7", {"size": 168}, {"rows": GOOD["rows"]}, {**GOOD, "size": 95},
+    {**GOOD, "size": 281}, {**GOOD, "size": "168"}, {**GOOD, "rows": []}, {**GOOD, "rows": "0101"},
+    {**GOOD, "rows": GOOD["rows"][1:]}, {**GOOD, "rows": [*GOOD["rows"][1:], 5]},
+    {**GOOD, "rows": [*GOOD["rows"][1:], "0" * 28 + "}"]}, qr_code(58), " " * 70000 + "{}",
+])
+def test_malformed_qr_leaves_everything_as_it_was(mpv, payload):
+    card = mpv.show_qr(GOOD)
+    mpv.toast(title="Unrelated")
+    before = mpv.screenshot()
+    assert mpv.show_qr(payload) == card and mpv.state("count") == 1
+    assert mpv.screenshot().changed_box(before) is None

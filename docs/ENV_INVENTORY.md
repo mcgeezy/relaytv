@@ -188,6 +188,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_MODE` | `container_entrypoint.py`<br>`player.py`<br>`routes/capabilities.py` | `container_entrypoint.py` | entrypoint input |
 | `RELAYTV_MPV_AUTO_TUNE` | `player.py` | - | static env |
 | `RELAYTV_MPV_HWDEC` | `container_entrypoint.py`<br>`gpu_decode.py`<br>`player.py`<br>`qt_shell_engine.py`<br>`video_profile.py` | - | entrypoint input |
+| `RELAYTV_MPV_IDLE_QR` | `player.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRIES` | `mpv_ipc.py` | - | static env |
 | `RELAYTV_MPV_IPC_RETRY_BACKOFF_SEC` | `mpv_ipc.py` | - | static env |
 | `RELAYTV_MPV_POLL_CACHE_SEC` | `mpv_ipc.py` | - | static env |

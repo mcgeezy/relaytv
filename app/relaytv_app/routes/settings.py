@@ -968,6 +968,13 @@ def _update_settings_locked(req: SettingsReq):
             live_applied.extend(k for k in idle_keys if k not in live_applied)
         except Exception:
             live_apply_failed.extend(k for k in idle_keys if k not in live_apply_failed)
+    qr_keys = sorted(requested_keys.intersection({"idle_qr_enabled", "idle_qr_size"}))
+    if qr_keys:
+        try:
+            player.refresh_drm_idle_qr()
+            live_applied.extend(qr_keys)
+        except Exception:
+            live_apply_failed.extend(qr_keys)
     if (
         "cec_enabled" in requested_keys
         and "cec_enabled" not in live_apply_failed

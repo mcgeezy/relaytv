@@ -37,7 +37,9 @@ from fastapi import HTTPException
 
 from . import (
     cec_controller,
+    device_identity,
     devices,
+    drm_idle_qr,
     media_identity,
     mpv_ipc,
     postlive_relay,
@@ -1818,6 +1820,62 @@ def _build_splash_args(image_path: str, mode: str, *, ipc_path: str | None = Non
     return _first_wins_dedupe(args)
 
 
+_IDLE_QR_ENV = "RELAYTV_MPV_IDLE_QR"
+_SPLASH_QR_MESSAGE = "{}"
+
+
+def _mpv_launch_env(*, idle_qr: bool = False) -> dict[str, str]:
+    # Pass the matrix only to the splash. Loading it at script startup avoids
+    # racing the IPC listener and leaves the playback environment unchanged.
+    env = dict(refresh_display_credentials(os.environ))
+    env.pop(_IDLE_QR_ENV, None)
+    if idle_qr:
+        try:
+            env[_IDLE_QR_ENV] = json.dumps(drm_idle_qr.payload())
+        except Exception:
+            logger.warning("splash_qr_unavailable")
+    return env
+
+
+def refresh_drm_idle_qr(*, periodic: bool = False) -> None:
+    """Apply QR settings to the current splash without resetting its toasts."""
+    global _SPLASH_QR_MESSAGE
+    observed = SPLASH_PROC
+    if observed is None or _SPLASH_IPC_DIR is None:
+        return
+    if periodic and state.get_settings().get("idle_qr_enabled") is not False:
+        # Warm discovery's 15-second cache outside all playback locks. A slow
+        # DNS fallback must not hold up stop_splash_screen or refresh a successor.
+        device_identity.local_ipv4()
+    with SPLASH_LOCK:
+        if SPLASH_PROC is not observed:
+            return
+        proc, directory = SPLASH_PROC, _SPLASH_IPC_DIR
+        if proc is None or directory is None or proc.poll() is not None:
+            return
+        path = os.path.join(directory.name, "mpv.sock")
+        if (
+            _notification_process() is not proc
+            or not _drm_mode_for_process(proc)
+            or f"--input-ipc-server={path}" not in proc.args
+            or f"--script={_DRM_NOTIFY_SCRIPT}" not in proc.args
+        ):
+            return
+        message = json.dumps(drm_idle_qr.payload())
+        if periodic and message == _SPLASH_QR_MESSAGE:
+            return
+        result = mpv_ipc.mpv_ipc_request(
+            path,
+            {"command": ["script-message-to", "relaytv_notify", "idle-qr", message]},
+            timeout=0.25,
+            attempts=1,
+            expected_pid=proc.pid,
+        )
+        if result.get("error") != "success":
+            raise RuntimeError("DRM splash QR update failed")
+        _SPLASH_QR_MESSAGE = message
+
+
 def _cleanup_splash_ipc() -> None:
     """Retire the private endpoint under SPLASH_LOCK, independent of playback."""
     global _SPLASH_IPC_DIR
@@ -1833,7 +1891,7 @@ def start_splash_screen() -> None:
     Playback startup explicitly stops idle first
     to avoid DRM master contention.
     """
-    global SPLASH_PROC, _SPLASH_IPC_DIR
+    global SPLASH_PROC, _SPLASH_IPC_DIR, _SPLASH_QR_MESSAGE
 
     if not splash_enabled():
         return
@@ -1900,9 +1958,11 @@ def start_splash_screen() -> None:
                 except OSError:
                     logger.warning("splash_ipc_unavailable")
             try:
+                env = _mpv_launch_env(idle_qr=ipc_path is not None)
+                _SPLASH_QR_MESSAGE = env.get(_IDLE_QR_ENV, "{}")
                 SPLASH_PROC = subprocess.Popen(
                     _build_splash_args(image_path, m, ipc_path=ipc_path),
-                    env=refresh_display_credentials(os.environ),
+                    env=env,
                 )
             except Exception as e:
                 logger.warning("splash_start_failed mode=%s error=%s", m, e)
@@ -4570,7 +4630,7 @@ def start_mpv(
         )
         if debug:
             logger.info("starting_mpv mode=%s args=%s", mode_to_use, _redacted_mpv_args(args))
-        return subprocess.Popen(args, env=refresh_display_credentials(os.environ))
+        return subprocess.Popen(args, env=_mpv_launch_env())
 
     if mode == "x11":
         MPV_PROC = _spawn("x11")
@@ -9645,8 +9705,9 @@ def natural_idle_reset_holding() -> bool:
 
 
 def _session_tracker_tick() -> None:
-    """Persist one playback-state sample."""
+    """Persist a playback sample, or refresh the remote address while idle."""
     if not _is_playing():
+        refresh_drm_idle_qr(periodic=True)
         return
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
