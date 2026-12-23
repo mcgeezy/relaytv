@@ -191,7 +191,7 @@ def test_idle_notifications_respect_preference(shell, session):
     assert routes._x11_overlay_push.called is allowed
 
 
-def test_dashboard_off_blanks_final_frame_and_reenable_reserves_qr(tmp_path):
+def test_dashboard_off_keeps_overlay_transparent_and_reenable_reserves_qr(tmp_path):
     """Run the real overlay in Chromium with only loopback requests stubbed."""
     import shutil
     import subprocess
@@ -225,7 +225,7 @@ const assert = require('node:assert/strict');
     await page.goto('http://127.0.0.1/x11/overlay');
     await page.waitForFunction(() => !document.body.classList.contains('playing'));
     const background = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    assert.equal(await background(), 'rgb(0, 0, 0)');
+    assert.equal(await background(), 'rgba(0, 0, 0, 0)');
     await page.evaluate(() => {
       stopNowPlayingPoll();
       applyOverlayPlaybackState({state:'idle', idle_dashboard_enabled:true});
@@ -234,6 +234,7 @@ const assert = require('node:assert/strict');
     await page.waitForFunction(() => document.querySelector('.idleFrame').contentDocument?.getElementById('idleQrWrap'));
     await page.waitForFunction(() => document.getElementById('toasts').getBoundingClientRect().bottom < 742);
     assert.equal(await page.locator('.toast').count(), 1);
+    assert.equal(await background(), 'rgba(0, 0, 0, 0)');
     await page.evaluate(() => applyOverlayPlaybackState({state:'playing', playing:true}));
     assert.equal(await background(), 'rgba(0, 0, 0, 0)');
     assert.ok(await page.evaluate(() => document.getElementById('toasts').getBoundingClientRect().bottom > 1000));

@@ -905,7 +905,6 @@ def x11_overlay_page(request: Request = None):  # type: ignore[assignment]
     html = html.replace("__PLAYBACK_NOTIFY_FADE_MS__", str(fade_ms))
     html = html.replace("__PLAYBACK_NOTIFY_DISPLAY_SEC__", str(display_sec))
     html = html.replace("__OVERLAY_DEBUG_BG__", _overlay_debug_bg_css())
-    html = html.replace("__DRM_QT__", "true" if drm_qt.enabled() else "false")
     allow_images = _routes_seam("_overlay_allow_images", _overlay_allow_images)()
     html = html.replace("__OVERLAY_ALLOW_IMAGES__", "true" if allow_images else "false")
     overlay_token = (

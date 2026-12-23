@@ -1910,6 +1910,7 @@ class _DrmQtRenderWatchdog:
     def __init__(self, player: _QtLibMpvPlayer, widget) -> None:
         self.player = player
         self.widget = widget
+        self._had_video = False
         self._last_frame = None
         self._since = 0.0
         self._position = 0.0
@@ -1921,6 +1922,13 @@ class _DrmQtRenderWatchdog:
             return "Qt OpenGL widget is invalid"
         if not self.player.render_context_ready():
             return "libmpv render context unavailable"
+        # A stopped libmpv VO sends no further frames. Repaint the backing
+        # framebuffer once so hiding the dashboard cannot reveal the last video.
+        if "mpv_runtime_current_vo" in snapshot:
+            active = bool(snapshot["mpv_runtime_current_vo"])
+            if self._had_video and not active:
+                self.widget.update()
+            self._had_video = active
         snapshot["mpv_runtime_rendered_frames"] = self.player.rendered_frames
         position = _optional_float(snapshot.get("mpv_runtime_time_pos"))
         if not playing_video(snapshot) or position is None:

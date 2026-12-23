@@ -301,6 +301,17 @@ def test_render_progress_requires_successful_frame_update(monkeypatch):
     assert player.rendered_frames == 1
 
 
+def test_watchdog_repaints_once_when_video_output_disappears(qt):
+    watchdog = shell._DrmQtRenderWatchdog(qt.player, qt.video)
+    for output in ("", "libmpv", "libmpv"):
+        assert not watchdog.check({"mpv_runtime_current_vo": output})
+    assert not watchdog.check({})
+    qt.video.update.assert_not_called()
+    assert not watchdog.check({"mpv_runtime_current_vo": ""})
+    assert not watchdog.check({"mpv_runtime_current_vo": ""})
+    qt.video.update.assert_called_once_with()
+
+
 def test_watchdog_retries_stalled_video_and_ignores_nonvideo(qt, monkeypatch):
     clock = SimpleNamespace(now=0)
     monkeypatch.setattr(shell, "time", SimpleNamespace(monotonic=lambda: clock.now))
