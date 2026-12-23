@@ -28,6 +28,8 @@ def _clean_caches():
 
 @pytest.fixture
 def thumb_env(tmp_path, monkeypatch):
+    # No worker from another test may consume this fixture's private queue.
+    thumb_cache.stop_worker()
     monkeypatch.setattr(thumb_cache, "THUMB_DIR", str(tmp_path), raising=False)
     monkeypatch.setattr(thumb_cache, "start_worker", lambda: None)
     # Drain into a list instead of running the real worker.
@@ -119,11 +121,19 @@ def test_a_failed_thumbnail_commit_enters_backoff(thumb_env, monkeypatch) -> Non
     monkeypatch.setattr(thumb_cache, "_prune_thumb_dir", lambda *args, **kwargs: None)
     assert thumb_cache._claim_thumb(tid) is True
 
-    worker = threading.Thread(target=thumb_cache._worker, daemon=True)
+    stop = threading.Event()
+    worker = threading.Thread(target=thumb_cache._worker, kwargs={"stop_event": stop}, daemon=True)
     worker.start()
-    thumb_env.put((url, tid))
-    thumb_env.join()
-
+    try:
+        thumb_env.put((url, tid))
+        thumb_env.join()
+    finally:
+        # The worker consults the module's current queue on every poll.
+        # Retire it before monkeypatch restores the next test's cache.
+        stop.set()
+        thumb_env.put(None)
+        worker.join(timeout=2)
+    assert not worker.is_alive()
     assert tid in thumb_cache._FAILED_AT
     assert thumb_cache._claim_thumb(tid) is False
 
