@@ -51,8 +51,8 @@ Options:
   --no-cec
       Do not enable HDMI-CEC passthrough.
   --mode auto|wayland|x11|drm|drm-qt|headless
-      Select the display mode. Experimental drm-qt uses Qt EGLFS/KMS.
-      Use --mode drm to return to classic DRM playback.
+      Auto selects drm-qt (Qt EGLFS/KMS) on a connected console display.
+      Use --mode drm for classic mpv playback.
   --no-pull
       Skip docker compose pull.
   --no-start

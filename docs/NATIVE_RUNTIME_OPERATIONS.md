@@ -2,7 +2,7 @@
 
 ## Scope
 
-This runbook is the first-line operator workflow for native Qt on desktop hosts.
+This runbook is the first-line operator workflow for native Qt on desktop and DRM/KMS hosts.
 
 Primary docs:
 

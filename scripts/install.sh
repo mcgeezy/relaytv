@@ -21,8 +21,8 @@ Options:
       Prefer ambient shell vars (DISPLAY/XDG_SESSION_TYPE/etc.) before host
       session discovery.
   --mode auto|wayland|x11|drm|drm-qt|headless
-      Override auto-detected runtime mode. Experimental drm-qt uses Qt EGLFS/KMS
-      with embedded libmpv. Use --mode drm to return to classic DRM playback.
+      Auto selects drm-qt (Qt EGLFS/KMS with embedded libmpv) on a connected
+      console display. Use --mode drm for classic mpv playback.
   --runtime-profile native-qt|auto
       Choose runtime policy profile:
       - native-qt: retained product profile
@@ -724,7 +724,7 @@ MODE=""
 if [ "$INSTALL_MODE" != "auto" ]; then
   MODE="$INSTALL_MODE"
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [[ "$SAVED_RELAYTV_MODE" = headless || "$SAVED_RELAYTV_MODE" = drm-qt ]]; then
-  # Keep explicit opt-ins on flagless updates. --mode auto always redetects.
+  # Keep these saved modes on flagless updates. --mode auto always redetects.
   MODE="$SAVED_RELAYTV_MODE"
 elif [ "$XDG_SESSION_TYPE_VAL" = "wayland" ] || [ -n "$WAYLAND_DISPLAY_VAL" ]; then
   MODE="wayland"
@@ -733,11 +733,11 @@ elif [ "$XDG_SESSION_TYPE_VAL" = "x11" ] || [ -n "$DISPLAY_VAL" ]; then
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && { [ "$SAVED_RELAYTV_MODE" = "wayland" ] || [ "$SAVED_RELAYTV_MODE" = "x11" ]; }; then
   MODE="$SAVED_RELAYTV_MODE"
   SAVED_MODE_FALLBACK_USED="1"
-elif [ "$DRM_CONNECTED" = "1" ]; then
-  MODE="drm"
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = "drm" ]; then
+  # Preserve classic DRM across console updates, including when the TV is off.
   MODE="drm"
-  SAVED_MODE_FALLBACK_USED="1"
+elif [ "$DRM_CONNECTED" = "1" ]; then
+  MODE="drm-qt"
 fi
 
 if [ -z "$MODE" ]; then
