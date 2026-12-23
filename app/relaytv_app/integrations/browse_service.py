@@ -3221,7 +3221,8 @@ def _extract_jf_video_detail(
             ),
             None,
         )
-        if isinstance(matched, dict) and matched.get("video_codec"):
+        # The selected version can report dimensions and FPS without a codec.
+        if isinstance(matched, dict):
             src_detail = matched
     out: dict[str, Any] = {}
     for key in (
@@ -3275,9 +3276,9 @@ def _resolve_custom_jf_playback_url(
         elif not isinstance(detail, dict) or not detail:
             prefer_transcode = True
             reason = "auto_no_detail"
-        elif video_meta.get("video_codec"):
+        elif video_meta.get("video_codec") or video_profile.is_pi4(profile):
             prefer_transcode, reason = jellyfin_service.auto_prefers_transcode(
-                item_detail=video_meta, profile=profile,
+                item_detail=video_meta, profile=profile, settings=settings_snap,
             )
             if not prefer_transcode and isinstance(detail, dict):
                 sub_tc, sub_reason = jellyfin_service._subtitle_requires_transcode(detail, sidx)
@@ -3340,6 +3341,9 @@ def _resolve_custom_jf_playback_url(
                 pass
         if cap_height > 0:
             pb_body["MaxHeight"] = cap_height
+        if video_profile.is_pi4(profile):
+            pb_body["MaxFramerate"] = video_profile.PI4_MAX_FPS
+            pb_body["EnableVideoStreamCopy"] = False
         if target_bitrate > 0:
             pb_body["MaxStreamingBitrate"] = target_bitrate
         return _custom_jf_post_json(endpoint, pb_body, token=token, timeout=5.0)
@@ -3404,6 +3408,8 @@ def _resolve_custom_jf_playback_url(
         rel_url, audio_stream_index=aidx, subtitle_stream_index=sidx
     )
     rel_url = jellyfin_service.apply_media_source_param(rel_url, media_source_id=out_mid)
+    if video_profile.is_pi4(profile):
+        rel_url = jellyfin_service.apply_pi4_transcode_limits(rel_url, max_height=cap_height)
     return {
         "url": rel_url,
         "mode": "transcode",

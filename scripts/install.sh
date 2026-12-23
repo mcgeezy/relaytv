@@ -260,8 +260,33 @@ CEC_ENABLED_VAL="${RELAYTV_CEC_ENABLED:-auto}"
 CEC_RUNTIME_VAL="${RELAYTV_CEC:-}"
 CEC_MONITOR_VAL="${RELAYTV_CEC_MONITOR:-}"
 
-# bcm2835-codec V4L2 decode/encode nodes (Pi 4 and earlier) and rpivid HEVC / DMA nodes (Pi 4 & Pi 5)
-PI_VIDEO_DECODE_NODES="/dev/video10 /dev/video11 /dev/video12 /dev/video13 /dev/video19 /dev/media0 /dev/dma_heap"
+# bcm2835-codec V4L2 nodes (Pi 4 and earlier) and the DMA heap (Pi 4 and Pi 5).
+PI_VIDEO_DECODE_NODES="/dev/video10 /dev/video11 /dev/video12 /dev/video13 /dev/dma_heap"
+
+detect_pi_hevc_nodes() {
+  local video media video_name media_name driver_name
+  local video_class_available="0"
+  for video in /sys/class/video4linux/video*; do
+    video_name="${video##*/}"
+    [[ "$video_name" =~ ^video[0-9]+$ ]] && [ -d "$video" ] || continue
+    video_class_available="1"
+    IFS= read -r driver_name 2>/dev/null < "$video/name" || continue
+    [ "$driver_name" = "rpi-hevc-dec" ] || continue
+    printf '/dev/%s\n' "$video_name"
+    [ -e "/dev/$video_name" ] || continue
+    # The decoder and its media controller share the same platform device.
+    for media in "$video"/device/media*; do
+      media_name="${media##*/}"
+      [[ "$media_name" =~ ^media[0-9]+$ ]] && [ -d "$media" ] || continue
+      printf '/dev/%s\n' "$media_name"
+    done
+  done
+  # Keep the historical pair when there is no V4L2 topology to inspect.
+  # On hosts with sysfs data, media0 may belong to the ISP.
+  if [ "$video_class_available" = "0" ] && [ -e /dev/video19 ]; then
+    printf '%s\n' /dev/video19 /dev/media0
+  fi
+}
 
 # These playback and operator knobs live in .env. Preserve their original dotenv
 # lines (including quoting) or scalar values unless explicitly overridden in the
@@ -432,6 +457,14 @@ if [ -n "$pi_generation_override" ]; then
       exit 2
       ;;
   esac
+fi
+
+if [ "$HOST_PROFILE" = "raspi" ] || [ "$PI_VIDEO_DEVICES_ENABLED_VAL" = "1" ]; then
+  while IFS= read -r node; do
+    if [[ " $PI_VIDEO_DECODE_NODES " != *" $node "* ]]; then
+      PI_VIDEO_DECODE_NODES+=" $node"
+    fi
+  done < <(detect_pi_hevc_nodes)
 fi
 
 detect_pi_video_default() {

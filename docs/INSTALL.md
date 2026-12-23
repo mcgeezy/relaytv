@@ -409,7 +409,15 @@ If you explicitly want to inherit the current shell environment:
 
 ## Raspberry Pi Notes
 
-On Raspberry Pi hosts, the installer also generates `docker-compose.override.yml` for available V4L2/HEVC devices (`/dev/video10-13`, `/dev/video19`, `/dev/media0`) and `/dev/dma_heap` so the normal startup command stays the same:
+On Raspberry Pi hosts, the installer generates `docker-compose.override.yml`
+for available V4L2 devices and `/dev/dma_heap`. It looks up `rpi-hevc-dec`
+in sysfs and maps its video node and matching media controller. Device numbers
+vary, and `/dev/media0` can belong to the camera ISP. The legacy
+`/dev/video19` and `/dev/media0` mapping is a fallback when no V4L2 topology
+is visible and `/dev/video19` exists. Rerun the installer if the devices
+change or an older install mapped the wrong controller.
+
+The normal startup command stays the same.
 
 ```bash
 docker compose pull && docker compose up -d
@@ -428,6 +436,16 @@ leaving the display cap unset and disabling the conservative format policy.
 The runtime permits AV1 on 64-bit Pi 5 when mpv reports an AV1 decoder;
 `RELAYTV_VIDEO_PROFILE_ALLOW_AV1` remains an explicit override.
 
+Pi 4 Auto prefers H.264 up to 1920×1080 at 30 fps across yt-dlp providers.
+It can pair separate video and audio streams, even with
+`RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT=1`. Lower quality and display caps
+still apply. Formats with incomplete metadata can be selected if no known
+compatible format is available. If every format exceeds the limits, Auto
+reports the selection failure. Manual selectors and provider-specific
+format overrides let operators choose other formats. Keep
+`RELAYTV_ARM_FAST_PROFILE=1` for bilinear scaling of lower-resolution video
+on the Pi 4’s 1080p display.
+
 On 64-bit Pi 4, the image includes Raspberry Pi OS FFmpeg libraries for the
 V4L2 Request API. When the `rpi-hevc-dec` device is available, the container
 tests HEVC Main and Main 10 with short local clips at startup. Both must decode
@@ -440,6 +458,9 @@ Check `video_profile.pi_hevc_verified` in `GET /runtime/capabilities` after
 startup. When true, Jellyfin Auto can direct-play SDR HEVC Main (8-bit) and
 Main 10 (10-bit) up to 1920×1080, 30 fps and 25 Mbps. This exception requires
 stream metadata and respects the display cap and subtitle burn-in rules.
+For incompatible streams, Jellyfin Auto requests an H.264 transcode up to
+1080p30 on both primary and additional servers. Lower display or manual
+quality limits still apply. Explicit direct playback bypasses this decision.
 Check `hwdec_current` during playback for the decoder actually in use.
 Pi 5 and other ARM64 machines retain their existing playback policies.
 

@@ -243,3 +243,17 @@ const assert = require('node:assert/strict');
 """
     transport = Path(overlay.__file__).parents[1] / "static/ui/realtime_transport.js"
     subprocess.run(["node", "-e", script, str(page), str(transport)], check=True, timeout=20)
+
+
+@pytest.mark.parametrize(
+    "age,alive,expected", [(0.1, True, "1920x1080"), (5, True, ""), (0.1, False, "")]
+)
+def test_active_mode_uses_live_qt_screen_not_console(shell, monkeypatch, age, alive, expected):
+    profile = {"display_active_mode": "3840x2160", "display_preferred_mode": "3840x2160"}
+    monkeypatch.setattr(player.video_profile, "get_profile", lambda: profile)
+    heartbeat = {"alive": alive, "qt_screen_mode": "1920x1080"}
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (heartbeat, age, "ok"))
+    actual = shell.get("/runtime/capabilities").json()["video_profile"]
+    assert actual["display_active_mode"] == expected
+    assert actual["display_preferred_mode"] == "3840x2160"
+    assert profile["display_active_mode"] == "3840x2160"

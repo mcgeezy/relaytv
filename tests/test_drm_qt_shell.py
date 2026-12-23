@@ -343,3 +343,18 @@ def test_watchdog_retries_stalled_video_and_ignores_nonvideo(qt, monkeypatch):
     track.update(type="audio", selected=True)
     assert not sample(40)
     assert not sample(50)
+
+
+def test_drm_qt_reports_physical_screen_dimensions(qt):
+    screen = qt.ui.QMainWindow.return_value.screen.return_value
+    screen.size.return_value.width.return_value = 960
+    screen.size.return_value.height.return_value = 540
+    screen.devicePixelRatio.return_value = 2
+
+    def run():
+        qt.core.QTimer.return_value.timeout.connect.call_args.args[0]()
+        return 0
+
+    qt.app.exec.side_effect = run
+    assert shell.main([]) == 0
+    assert any(call.args[1].get("qt_screen_mode") == "1920x1080" for call in qt.status.call_args_list)

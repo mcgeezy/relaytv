@@ -734,6 +734,8 @@ class PlexCatalogService:
         )
         codec = str(media.get("videoCodec") or video_stream.get("codec") or "").strip().lower()
         height = _integer(media.get("height") or video_stream.get("height"))
+        # Plex reports e.g. 59.94 on the stream and "60p" on the media.
+        fps = video_stream.get("frameRate") or media.get("videoFrameRate") or media.get("frameRate")
         bit_depth = _integer(video_stream.get("bitDepth") or media.get("bitDepth"))
         bitrate_kbps = _integer(media.get("bitrate") or video_stream.get("bitrate"))
         video_profile_name = str(video_stream.get("profile") or media.get("videoProfile") or "").strip()
@@ -748,6 +750,8 @@ class PlexCatalogService:
         transcode, _reason = video_profile.codec_requires_transcode(
             video_codec=codec,
             video_height=height,
+            video_width=media.get("width") or video_stream.get("width"),
+            video_fps=str(fps or "").strip().lower().removesuffix("p"),
             video_bit_depth=bit_depth,
             bitrate_bps=bitrate_kbps * 1000,
             video_profile_name=video_profile_name,

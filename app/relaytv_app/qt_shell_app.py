@@ -1948,6 +1948,15 @@ class _DrmQtRenderWatchdog:
         return ""
 
 
+def _screen_mode(window) -> str:
+    screen = window.screen()
+    if screen is None:
+        return ""
+    size = screen.size()
+    ratio = screen.devicePixelRatio()
+    return f"{round(size.width() * ratio)}x{round(size.height() * ratio)}"
+
+
 def main(argv: list[str] | None = None) -> int:
     if __name__ == "__main__":
         sys.modules.setdefault("relaytv_app.qt_shell_app", sys.modules[__name__])
@@ -2524,6 +2533,7 @@ def main(argv: list[str] | None = None) -> int:
             libmpv_player=libmpv_player,
             subprocess_engine=subprocess_engine,
         )
+        payload["qt_screen_mode"] = _screen_mode(win) if drm_qt else ""
         if render_watchdog is not None and (error := render_watchdog.check(payload)):
             _eprint(f"qt-shell drm-qt: {error}")
             app.exit(3)

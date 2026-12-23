@@ -377,6 +377,8 @@ def compute_load_stream_property_updates(
     updates: list[tuple[str, object]] = []
     next_sub_off = bool(sub_forced_off)
 
+    if "pi_hls_height" in options:
+        updates.append(("user-data/relaytv-pi-height", str(options["pi_hls_height"])))
     if "user_agent" in options and options["user_agent"] is not None:
         updates.append(("user-agent", str(options["user_agent"])))
     if "referrer" in options and options["referrer"] is not None:

@@ -1316,7 +1316,11 @@ def resolve_streams_ytdlp(url: str):
         if isinstance(profile, dict) and profile.get("av1_allowed") is not None
         else False
     )
-    if is_youtube_url(u) and not av1_allowed and fmt:
+    # A Pi 4 auto selector already contains its safe fallbacks. Retrying
+    # with best, b or no -f would admit the very rendition it excluded.
+    if ytdlp_format_policy.pi4_auto_profile(settings, provider=provider, profile=profile) or (
+        is_youtube_url(u) and not av1_allowed and fmt
+    ):
         candidates = [fmt]
     if is_youtube_url(u) and ytdlp_format_policy.youtube_progressive_startup_enabled(profile):
         candidates = ytdlp_format_policy.youtube_progressive_startup_candidates(

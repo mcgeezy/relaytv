@@ -210,7 +210,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_OVERLAY_TOAST_IMAGES` | `routes/overlay.py` | - | static env |
 | `RELAYTV_OVERLAY_URL` | `overlay_app.py` | - | child process input |
 | `RELAYTV_PEERS_FILE` | `peers.py` | - | static env |
-| `RELAYTV_PI_GENERATION` | `container_entrypoint.py`<br>`drm_qt.py`<br>`video_profile.py` | - | entrypoint input |
+| `RELAYTV_PI_GENERATION` | `container_entrypoint.py`<br>`drm_qt.py`<br>`player.py`<br>`video_profile.py` | - | entrypoint input |
 | `RELAYTV_PLAYBACK_END_MARGIN_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_IDLE_CONFIRM_SEC` | `player.py` | - | static env |
 | `RELAYTV_PLAYBACK_NOTIFY_DISPLAY_SEC` | `routes/overlay.py` | - | static env |

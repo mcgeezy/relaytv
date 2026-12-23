@@ -2091,12 +2091,14 @@ def _extract_video_stream_fields(streams: object) -> dict[str, object]:
             video_width = _safe_int(stream.get("Width"))
             video_height = _safe_int(stream.get("Height"))
             video_bit_depth = _safe_int(stream.get("BitDepth"))
-            try:
-                rf = stream.get("RealFrameRate")
-                if rf is not None:
-                    video_fps = float(rf)
-            except Exception:
-                video_fps = None
+            for field in ("RealFrameRate", "AverageFrameRate"):
+                try:
+                    rate = float(stream.get(field) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if rate > 0:
+                    video_fps = rate
+                    break
             video_bitrate = _safe_int(stream.get("BitRate"))
             video_range = str(stream.get("VideoRange") or "").strip()
             video_range_type = str(stream.get("VideoRangeType") or "").strip()
@@ -2600,6 +2602,7 @@ def resolve_playback_url(
     audio_stream_index: str = "",
     subtitle_stream_index: str = "",
     max_height: int | None = None,
+    max_framerate: int | None = None,
     max_streaming_bitrate: int | None = None,
     user_id_override: str = "",
 ) -> dict[str, object]:
@@ -2653,6 +2656,9 @@ def resolve_playback_url(
             pass
     if h > 0:
         payload["MaxHeight"] = h
+    if prefer_transcode and max_framerate:
+        payload["MaxFramerate"] = max_framerate
+        payload["EnableVideoStreamCopy"] = False
     if bps > 0:
         payload["MaxStreamingBitrate"] = bps
 
