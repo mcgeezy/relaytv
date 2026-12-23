@@ -2592,21 +2592,20 @@ def test_restart_current_applies_video_mode_preserves_paused_state_and_protects_
         lambda prop, val: mpv_set_calls.append((prop, val)) or True,
     )
 
-    try:
-        restarted = player.restart_current(apply_mode="drm")
-        assert isinstance(restarted, dict)
-        assert gap_checks and gap_checks[0][0] is True, (
-            "playback_transitioning() was False when stop_mpv ran"
-        )
-        assert gap_checks[0][1] > 5.0, (
-            "auto-next was not suppressed before stop_mpv ran"
-        )
-        assert spawned_modes == ["drm"], (
-            f"expected apply_mode='drm' to override settings video_mode='x11', got {spawned_modes}"
-        )
-        assert ("pause", True) in mpv_set_calls
-        assert mpv_set_calls[-1] == ("pause", True)
-        assert state.SESSION_STATE == "paused"
-        assert state.get_pause_reason() == "tv_standby"
-    finally:
-        monkeypatch.setattr(player, "MPV_PROC", None, raising=False)
+    # Register the original process before restart_current publishes the fake.
+    monkeypatch.setattr(player, "MPV_PROC", None)
+    restarted = player.restart_current(apply_mode="drm")
+    assert isinstance(restarted, dict)
+    assert gap_checks and gap_checks[0][0] is True, (
+        "playback_transitioning() was False when stop_mpv ran"
+    )
+    assert gap_checks[0][1] > 5.0, (
+        "auto-next was not suppressed before stop_mpv ran"
+    )
+    assert spawned_modes == ["drm"], (
+        f"expected apply_mode='drm' to override settings video_mode='x11', got {spawned_modes}"
+    )
+    assert ("pause", True) in mpv_set_calls
+    assert mpv_set_calls[-1] == ("pause", True)
+    assert state.SESSION_STATE == "paused"
+    assert state.get_pause_reason() == "tv_standby"
