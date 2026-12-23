@@ -46,7 +46,9 @@ def test_bitmap_expiry_preserves_newer_toasts(monkeypatch):
     monkeypatch.setattr(drm, "_DIRECTORY", None)
     monkeypatch.setattr(drm, "_MAX_FILES", 2)
     monkeypatch.setattr(drm.threading.Timer, "start", lambda t: timers.append(t))
-    first = Path(drm._publish(b"first")["path"])
+    bitmap = drm._publish(b"first")
+    assert (bitmap["w"], bitmap["h"]) == (512, 288)
+    first = Path(bitmap["path"])
     second = Path(drm._publish(b"second")["path"])
     assert first.parent.stat().st_mode & 0o077 == 0
     assert drm._publish(b"overflow") is None
@@ -82,10 +84,67 @@ def test_bitmap_real_ffmpeg_premultiplied_bgra():
         ]
     )
     pixels = drm._convert(png)
-    assert len(pixels) == 96 * 96 * 4
-    blue, green, red, alpha = pixels[:4]
+    assert len(pixels) == 512 * 288 * 4
+    assert pixels[:4] == pixels[-4:] == bytes(4)
+    center = (144 * 512 + 256) * 4
+    blue, green, red, alpha = pixels[center:center + 4]
     assert blue == green == 0
-    assert 126 <= red == alpha <= 128
+    assert 126 <= alpha <= 128 and abs(red - alpha) <= 1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+def test_transparent_png_color_does_not_bleed_into_scaled_edges():
+    def convert(hidden):
+        # Change only the RGB channels of the fully transparent half.
+        row = bytes([255, 0, 0, 255]) * 8 + bytes([*hidden, 0]) * 8
+        png = subprocess.check_output([
+            "ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+            "-s", "16x9", "-i", "pipe:0", "-frames:v", "1", "-threads", "1",
+            "-f", "image2pipe", "-c:v", "png", "pipe:1",
+        ], input=row * 9)
+        return drm._convert(png)
+
+    pixels = convert((0, 0, 255))
+    assert pixels == convert((0, 255, 0))
+    middle = pixels[144 * 512 * 4:145 * 512 * 4]
+    assert any(0 < a < 255 for a in middle[3::4])
+    assert middle[-4:] == bytes(4)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+@pytest.mark.parametrize(
+    ("size", "box"),
+    [("160x160", "0:35:160:90"), ("320x90", "80:0:160:90")],
+)
+def test_bitmap_covers_widescreen_and_rounds_corners(monkeypatch, size, box):
+    # Only the central 16:9 region is blue. A stretch or off-center crop
+    # includes red at an edge. White side markers expose a square crop.
+    source = (
+        f"color=red:size={size},drawbox={box}:blue:t=fill,"
+        "drawbox=iw/2-68:ih/2-8:12:16:white:t=fill,"
+        "drawbox=iw/2+56:ih/2-8:12:16:white:t=fill"
+    )
+    jpeg = subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", source,
+        "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
+    ])
+    monkeypatch.setattr(drm, "_publish", lambda pixels: pixels)
+    pixels = drm.prepare_bitmap("data:image/jpeg;base64," + base64.b64encode(jpeg).decode())
+    assert len(pixels) == 512 * 288 * 4
+
+    def pixel(x, y):
+        start = (512 * y + x) * 4
+        return pixels[start:start + 4]
+
+    for x, y in ((256, 12), (256, 275), (12, 144), (499, 144)):
+        blue, green, red, alpha = pixel(x, y)
+        assert alpha == 255 and blue > 190 and red < 50
+    for x in (58, 453):
+        assert min(pixel(x, 144)) > 220
+    for x in (0, 511):
+        for y in (0, 287):
+            assert pixel(x, y) == bytes(4)
+    assert any(0 < pixel(x, 0)[3] < 255 for x in range(16))
 
 
 def test_unsupported_or_oversized_images_never_enter_url_cache(monkeypatch):

@@ -20,6 +20,7 @@ SCRIPT = Path(__file__).parents[1] / "app/relaytv_app/static/overlay/relaytv_not
 WIDTH, HEIGHT = 1280, 720
 # Overlay metrics at its lowest scale, 0.75, which applies below 1440x810.
 EDGE_X, EDGE_Y, STACK_GAP, MIN_WIDTH, MAX_WIDTH = 42, 33, 11, 315, 465
+COMPACT_HEIGHT, MEDIA_WIDTH, MEDIA_GAP, PAD_X, PICTURE = 85, 405, 11, 12, (381, 214)
 SHADOW = 48
 MAGENTA = (255, 0, 255)
 
@@ -44,7 +45,8 @@ class Mpv:
                 "mpv", "--no-config", "--load-scripts=no", "--vo=gpu", "--gpu-context=x11egl",
                 "--ao=null", "--osc=no", "--osd-level=0", "--no-border", "--pause",
                 "--keep-open=yes", "--idle=yes", f"--geometry={width}x{height}+0+0",
-                "--screenshot-png-filter=0", "--screenshot-high-bit-depth=no",
+                # mpv 0.41 redraws in a busy loop when Xvfb reports no refresh rate.
+                "--override-display-fps=60", "--screenshot-png-filter=0", "--screenshot-high-bit-depth=no",
                 f"--input-ipc-server={self.path}", f"--log-file={self.log}",
                 f"--script={SCRIPT}", *options, f"av://lavfi:color=c=gray:s={width}x{height}:d=60",
             ],
@@ -121,10 +123,15 @@ class Mpv:
         return Image(target.read_bytes())
 
     def reset(self):
-        if self.state("count"):
-            # Four short toasts evict everything else, then expire on their own.
+        # Four short toasts evict everything else, then expire on their own. On a
+        # stalled machine some may expire before the last arrives, so try again.
+        deadline = time.monotonic() + 10
+        while self.state("count"):
+            assert time.monotonic() < deadline, self.tail()
             self.deliver(*[{"title": "reset", "duration_ms": 1}] * 4)
-            self.expired()
+            retry = time.monotonic() + 0.6
+            while self.state("count") and time.monotonic() < retry:
+                time.sleep(0.03)
 
     def alive(self):
         self.process.poll()  # reap the group leader
@@ -215,15 +222,35 @@ def bitmap(tmp_path):
     folder = tmp_path / "relaytv-drm-test"
     folder.mkdir()
     path = folder / "thumb.bgra"
-    path.write_bytes(bytes((255, 0, 255, 255)) * 96 * 96)
-    return {"path": str(path), "w": 96, "h": 96}
+    # Magenta, with a green mark that would move if stride or scale were wrong.
+    magenta, green = bytes((255, 0, 255, 255)), bytes((0, 255, 0, 255))
+    path.write_bytes((green * 64 + magenta * 448) * 36 + magenta * 512 * 252)
+    return {"path": str(path), "w": 512, "h": 288}
 
 
-def bitmap_pixels(image, box):
-    return [
-        x for x in range(box["x"], box["x"] + box["w"])
-        if image.pixel(x, box["y"] + box["h"] // 2) == MAGENTA
-    ]
+def painted_picture(image):
+    """Bounding box of the magenta artwork, or None when none is on screen."""
+    color = bytes(MAGENTA) + (b"\xff" if image.channels == 4 else b"")
+    rows = [y for y, row in enumerate(image.rows) if color in row]
+    if not rows:
+        return None
+    left = min(image.rows[y].find(color) for y in rows) // image.channels
+    right = max(image.rows[y].rfind(color) for y in rows) // image.channels
+    return {"x": left, "y": rows[0], "w": right - left + 1, "h": rows[-1] - rows[0] + 1}
+
+
+def assert_painted(image, picture):
+    painted = painted_picture(image)
+    assert painted and all(abs(painted[k] - picture[k]) <= 2 for k in picture), (painted, picture)
+    mark = image.pixel(picture["x"] + picture["w"] // 16, picture["y"] + picture["h"] // 16)
+    assert mark[1] > 200 and max(mark[0], mark[2]) < 60
+
+
+def assert_on_screen(stack, width=WIDTH, height=HEIGHT):
+    for box in stack:
+        for area in filter(None, (box, box.get("picture"))):
+            assert area["x"] >= EDGE_X and area["x"] + area["w"] <= width - EDGE_X
+            assert area["y"] >= EDGE_Y and area["y"] + area["h"] <= height - EDGE_Y
 
 
 @pytest.mark.parametrize("position", [
@@ -247,13 +274,17 @@ def test_position_is_drawn_where_it_is_reported(mpv, position):
     assert y + box["h"] - 2 <= bottom <= y + box["h"] + SHADOW
 
 
-def test_layout_scales_with_the_display(tmp_path):
+def test_layout_scales_with_the_display(tmp_path, bitmap):
     big = Mpv(tmp_path, 2560, 1440).start()
     try:
         (box,) = big.toast(title="Hi", position="top-left")
         scale = 2560 / 1920
         assert (box["x"], box["y"]) == (round(56 * scale), round(44 * scale))
         assert abs(box["w"] - 420 * scale) <= 1 and abs(box["h"] - 112 * scale) <= 2
+        (box, _) = big.toast(title="Hi", bitmap=bitmap)
+        assert abs(box["w"] - 540 * scale) <= 1 and abs(box["picture"]["w"] - 508 * scale) <= 2
+        assert abs(box["picture"]["h"] - 286 * scale) <= 2
+        assert_painted(big.screenshot(), box["picture"])
     finally:
         big.close()
 
@@ -349,22 +380,45 @@ def test_published_state_never_contains_text(mpv):
     assert "Secret" not in json.dumps(mpv.get("user-data"))
 
 
-def test_rtl_mirrors_the_layout(mpv, bitmap):
-    copy = {"title": "YouTube: تمت الإضافة", "text": "فيديو جديد", "bitmap": bitmap}
-    (ltr,) = mpv.toast(**copy, dir="ltr")
-    pixels = bitmap_pixels(mpv.screenshot(), ltr)
-    assert len(pixels) > 40 and max(pixels) < ltr["x"] + ltr["w"] / 3
-    mpv.reset()
-    (rtl,) = mpv.toast(**copy, dir="rtl", locale="ar")
-    pixels = bitmap_pixels(mpv.screenshot(), rtl)
-    assert len(pixels) > 40 and min(pixels) > rtl["x"] + rtl["w"] * 2 / 3
+@pytest.mark.parametrize("position", ["top-left", "bottom-right", "bottom-center"])
+@pytest.mark.parametrize("direction", ["ltr", "rtl"])
+def test_picture_fills_the_width_below_the_text(mpv, bitmap, position, direction):
+    copy = {"title": "YouTube: تمت الإضافة", "text": "فيديو جديد " * 20, "dir": direction,
+            "position": position}
+    (box,) = mpv.toast(**copy, bitmap=bitmap)
+    shot = mpv.screenshot()
+    picture = box["picture"]
+    assert (box["w"], box["h"]) == (MEDIA_WIDTH, COMPACT_HEIGHT + MEDIA_GAP + PICTURE[1])
+    assert all(abs(picture[k] - size) <= 1 for k, size in zip("wh", PICTURE))
+    assert (picture["x"], picture["y"]) == (
+        box["x"] + PAD_X, box["y"] + COMPACT_HEIGHT)
+    assert_on_screen([box])
+    assert_painted(shot, picture)
+
+    # The icon tile leads the header row and the copy takes the rest of it.
+    def light(left, right):
+        return sum(
+            min(shot.pixel(x, y)) > 170
+            for y in range(box["y"] + 8, picture["y"] - 4) for x in range(left, right))
+
+    tile, middle = 80, box["x"] + box["w"] // 2
+    near = light(box["x"] + 85, middle) if direction == "ltr" else light(
+        middle, box["x"] + box["w"] - 85)
+    gutter = (box["x"] + tile, box["x"] + tile + 8) if direction == "ltr" else (
+        box["x"] + box["w"] - tile - 8, box["x"] + box["w"] - tile)
+    assert near > 50 and light(*gutter) == 0
+
+
+def test_toast_without_a_picture_stays_compact(mpv):
+    (box,) = mpv.toast(title="Added to Queue", text="Big Buck Bunny")
+    assert box["h"] == COMPACT_HEIGHT and "picture" not in box
 
 
 def test_bitmap_is_shown_and_removed_with_its_toast(mpv, bitmap):
     blank = mpv.screenshot()
     (box,) = mpv.toast(title="Thumb", bitmap=bitmap, duration_ms=1500)
     assert box["bitmap"] is True
-    assert bitmap_pixels(mpv.screenshot(), box)
+    assert_painted(mpv.screenshot(), box["picture"])
     mpv.expired()
     assert mpv.screenshot().changed_box(blank) is None
     assert Path(bitmap["path"]).exists()
@@ -372,40 +426,88 @@ def test_bitmap_is_shown_and_removed_with_its_toast(mpv, bitmap):
 
 def test_restacked_bitmap_moves_and_expires_without_an_orphan(mpv, bitmap):
     blank = mpv.screenshot()
-    (first,) = mpv.toast(title="First", bitmap=bitmap, position="top-left", duration_ms=5000)
-    assert bitmap_pixels(mpv.screenshot(), first)
+    (first,) = mpv.toast(title="First", bitmap=bitmap, position="top-left", duration_ms=3000)
+    assert_painted(mpv.screenshot(), first["picture"])
 
     newest, moved = mpv.toast(title="Second", position="bottom-right")
     shot = mpv.screenshot()
     assert moved["bitmap"] is True and newest["bitmap"] is False
-    assert bitmap_pixels(shot, moved) and not bitmap_pixels(shot, newest)
+    assert_painted(shot, moved["picture"])
     assert shot.changed_box(blank)[0] > WIDTH / 2, "bitmap left behind at the old position"
 
     mpv.expired(remaining=1)
-    assert not any(MAGENTA == shot.pixel(x, y) for shot in [mpv.screenshot()]
-                   for y in range(HEIGHT) for x in range(0, WIDTH, 8))
+    assert painted_picture(mpv.screenshot()) is None
 
 
-def test_evicted_bitmaps_leave_no_residue(mpv, bitmap):
+@pytest.mark.parametrize("position", ["top-left", "bottom-right"])
+def test_pictures_yield_space_before_older_toasts_are_dropped(mpv, bitmap, position):
     blank = mpv.screenshot()
-    for _ in range(7):
-        stack = mpv.toast(title="Toast", bitmap=bitmap)
-    assert [toast["bitmap"] for toast in stack] == [True] * 4
+    long = {"bitmap": bitmap, "position": position}
+    for level in ("info", "success", "warn"):
+        stack = mpv.toast(title="Picture", level=level, **long)
+    # Two full pictures fill the height; a third toast cannot fit at all.
+    assert [(box["level"], box["bitmap"]) for box in stack] == [("warn", True), ("success", True)]
+    assert_on_screen(stack)
+
+    for _ in range(2):
+        stack = mpv.toast(title="Text", position=position, duration_ms=1500)
+    assert [box["bitmap"] for box in stack] == [False, False, True, False]
+    assert stack[3]["h"] == COMPACT_HEIGHT
+    assert_on_screen(stack)
+    for upper, lower in zip(stack, stack[1:]):
+        assert lower["y"] == upper["y"] + upper["h"] + STACK_GAP
+    assert_painted(mpv.screenshot(), stack[2]["picture"])  # and no picture elsewhere
+
+    mpv.expired(remaining=2)
+    assert [box["bitmap"] for box in mpv.state("visible")] == [True, True]
     mpv.reset()
     assert mpv.screenshot().changed_box(blank) is None
 
 
-def test_expired_bitmap_file_falls_back_to_the_icon(mpv, bitmap):
+@pytest.mark.parametrize(("height", "picture_height"), [(300, 138), (240, None)])
+def test_short_displays_shrink_or_drop_the_picture(tmp_path, bitmap, height, picture_height):
+    short = Mpv(tmp_path, WIDTH, height).start()
+    try:
+        (box,) = short.toast(title="Hi", bitmap=bitmap, position="bottom-left")
+        shot = short.screenshot()
+        assert_on_screen([box], height=height)
+        if picture_height:
+            picture = box["picture"]
+            assert picture["h"] == picture_height
+            assert abs(picture["w"] - picture_height * 16 / 9) <= 1
+            assert abs(2 * picture["x"] + picture["w"] - 2 * box["x"] - box["w"]) <= 1
+            assert_painted(shot, picture)
+        else:
+            assert box["h"] == COMPACT_HEIGHT and painted_picture(shot) is None
+    finally:
+        short.close()
+
+
+def test_expired_bitmap_file_falls_back_to_a_compact_toast(mpv, bitmap):
     mpv.toast(title="First", bitmap=bitmap)
     Path(bitmap["path"]).unlink()
     # A second toast pushes the first one down, which needs the file again.
-    newest, oldest = mpv.toast(title="Second")
-    assert oldest["bitmap"] is False
-    assert not bitmap_pixels(mpv.screenshot(), newest)
+    _, oldest = mpv.toast(title="Second")
+    assert oldest["bitmap"] is False and oldest["h"] == COMPACT_HEIGHT
+    assert painted_picture(mpv.screenshot()) is None
+
+
+def test_lost_picture_does_not_evict_an_older_toast_that_fits(mpv, bitmap):
+    lost = Path(bitmap["path"]).with_name("lost.bgra")
+    shutil.copyfile(bitmap["path"], lost)
+    mpv.toast(title="Oldest", level="error")
+    mpv.toast(title="Lost picture", level="warn", bitmap={**bitmap, "path": str(lost)})
+    lost.unlink()
+    # Two full pictures would leave no room for the oldest toast, but one does.
+    stack = mpv.toast(title="Newest", bitmap=bitmap)
+    assert [(box["level"], box["bitmap"]) for box in stack] == [
+        ("info", True), ("warn", False), ("error", False)]
+    assert_on_screen(stack)
+    assert_painted(mpv.screenshot(), stack[0]["picture"])
 
 
 @pytest.mark.parametrize("change", [
-    {"w": 97}, {"h": 4096}, {"w": 0}, {"w": 95.5}, {"w": "96"}, {"path": 5},
+    {"w": 511}, {"w": 513}, {"w": 288, "h": 512}, {"w": 0}, {"w": 511.5}, {"w": "512"}, {"path": 5},
     {"path": "&4096"}, {"path": "@0"}, {"path": "/dev/zero"},
     {"path": "/tmp/relaytv-drm-missing/none.bgra"},
 ])

@@ -6,8 +6,9 @@
 --   script-message-to relaytv_notify toast <JSON>
 --
 -- JSON fields: title, text, duration_ms, level, icon, position, dir, locale and
--- an optional bitmap={path,w,h} naming a premultiplied BGRA file. The sender
--- owns that file; this script only reads it. Visible geometry, never
+-- an optional bitmap={path,w,h} naming a premultiplied BGRA file of at most
+-- 512x288, drawn large below the text. The sender owns that file and rounds its
+-- corners; this script only reads it. Visible geometry, never
 -- text, is published in the user-data/relaytv_notify property.
 --
 -- Metrics mirror x11_overlay.html, so both renderers look alike on a TV.
@@ -20,7 +21,7 @@ local MAX_TOASTS = 4
 local BITMAP_ID_BASE = 60 -- overlay-add ids 60..63 are reserved for toasts
 local MAX_MESSAGE_BYTES = 65536
 local MAX_CODEPOINTS = 400
-local MAX_BITMAP_SIDE = 256
+local MAX_BITMAP_W, MAX_BITMAP_H = 512, 288
 local MIN_MS, MAX_MS, DEFAULT_MS = 250, 30000, 5000
 local STATE_PROPERTY = "user-data/relaytv_notify"
 
@@ -296,8 +297,8 @@ end
 
 -- Bitmaps -------------------------------------------------------------------
 
-local function side(value)
-    return type(value) == "number" and value >= 1 and value <= MAX_BITMAP_SIDE
+local function side(value, limit)
+    return type(value) == "number" and value >= 1 and value <= limit
         and value == math.floor(value)
 end
 
@@ -305,7 +306,8 @@ end
 -- reads "@n" and "&n" as a descriptor and a raw memory address, hence the
 -- insistence on the sender's own absolute path shape.
 local function bitmap_usable(b)
-    if type(b) ~= "table" or type(b.path) ~= "string" or not side(b.w) or not side(b.h) then
+    if type(b) ~= "table" or type(b.path) ~= "string"
+        or not side(b.w, MAX_BITMAP_W) or not side(b.h, MAX_BITMAP_H) then
         return false
     end
     if not b.path:find("^/.*relaytv%-drm%-[^/]+/[^/]+%.bgra$") or b.path:find("/../", 1, true) then
@@ -318,19 +320,23 @@ end
 local function remove_bitmap(toast)
     if toast.placed then
         mp.command_native({name = "overlay-remove", id = toast.slot})
-        toast.placed = nil
+        toast.placed, toast.picture = nil, nil
     end
 end
 
--- Returns whether the bitmap is on screen; the caller draws the icon otherwise.
-local function place_bitmap(toast, x, y, size)
-    local b = toast.bitmap
-    if not b then return false end
-    local fit = size / math.max(b.w, b.h)
+-- Fit the bitmap into its frame. Returns false after dropping an unusable one,
+-- in which case the toast needs a new, compact layout.
+local function place_bitmap(toast, m)
+    if toast.media_h == 0 then
+        remove_bitmap(toast)
+        return true
+    end
+    local b, frame_w = toast.bitmap, toast.w - 2 * m.pad_x
+    local fit = math.min(frame_w / b.w, toast.media_h / b.h)
     local dw = math.max(1, math.floor(b.w * fit + 0.5))
     local dh = math.max(1, math.floor(b.h * fit + 0.5))
-    x = math.floor(x + (size - dw) / 2)
-    y = math.floor(y + (size - dh) / 2)
+    local x = toast.x + m.pad_x + math.floor((frame_w - dw) / 2)
+    local y = toast.y + toast.h - m.pad_y - toast.media_h + math.floor((toast.media_h - dh) / 2)
     local key = table.concat({x, y, dw, dh}, ":")
     if toast.placed == key then return true end
     -- Success is (nil, nil) on some mpv versions, so only err is meaningful.
@@ -347,17 +353,19 @@ local function place_bitmap(toast, x, y, size)
         toast.bitmap = nil
         return false
     end
-    toast.placed = key
+    toast.placed, toast.picture = key, {x = x, y = y, w = dw, h = dh}
     return true
 end
 
 -- Layout --------------------------------------------------------------------
 
-local function layout(toast, m)
-    local key = table.concat({screen_w, screen_h, m.max_w}, ":")
+-- Measure the header row, which is the whole toast unless a picture follows.
+local function layout(toast, m, with_media)
+    local max_w = with_media and m.media_w or m.max_w
+    local key = table.concat({screen_w, screen_h, max_w, tostring(with_media)}, ":")
     if toast.layout == key then return end
     toast.layout = key
-    local room = m.max_w - 2 * m.pad_x - m.tile - m.gap - m.end_pad
+    local room = max_w - 2 * m.pad_x - m.tile - m.gap - m.end_pad
     toast.title_font = {size = toast.body ~= "" and m.title or m.single, bold = true}
     toast.body_font = {size = m.body, bold = false}
     toast.title_lines = wrap(toast.title, toast.body ~= "" and 1 or 2, room, toast.title_font, toast.rtl)
@@ -369,14 +377,16 @@ local function layout(toast, m)
     for _, line in ipairs(toast.body_lines) do
         text_w = math.max(text_w, measure(line, toast.body_font, toast.rtl))
     end
-    toast.w = math.floor(math.max(m.min_w, math.min(m.max_w, m.max_w - room + math.ceil(text_w))))
+    toast.w = with_media and max_w
+        or math.floor(math.max(m.min_w, math.min(max_w, max_w - room + math.ceil(text_w))))
     toast.text_h = #toast.title_lines * toast.title_font.size
         + #toast.body_lines * toast.body_font.size
         + (#toast.body_lines > 0 and m.text_gap or 0)
-    toast.h = math.floor(math.max(m.min_h, 2 * m.pad_y + math.max(m.tile, toast.text_h)))
+    toast.head_h = math.floor(math.max(m.min_h, 2 * m.pad_y + math.max(m.tile, toast.text_h)))
 end
 
-local function draw(out, toast, x, y, m)
+local function draw(out, toast, m)
+    local x, y = toast.x, toast.y
     local accent, p = ACCENTS[toast.level], pen(0, 0, 1)
     local s = m.scale
     out[#out + 1] = shape(p.rrect(x, y + 8 * s, toast.w, toast.h, m.radius), "02070F",
@@ -387,22 +397,23 @@ local function draw(out, toast, x, y, m)
         {alpha = 0x20, blur = 1.5 * s})
 
     local tile_x = toast.rtl and x + toast.w - m.pad_x - m.tile or x + m.pad_x
-    local tile_y = y + math.floor((toast.h - m.tile) / 2)
+    local tile_y = y + math.floor((toast.head_h - m.tile) / 2)
     out[#out + 1] = shape(p.rrect(tile_x, tile_y, m.tile, m.tile, m.tile_radius), "071A36",
         {border = s, border_color = "60BDFF", border_alpha = 0xA8})
-    -- This inset keeps square bitmap corners inside the tile's rounding.
-    local inset = math.ceil(6 * s)
-    if not place_bitmap(toast, tile_x + inset, tile_y + inset, m.tile - 2 * inset) then
-        local pad = (m.tile - m.icon) / 2
-        draw_icon(out, toast.icon, toast.level, tile_x + pad, tile_y + pad, m.icon, accent)
+    local pad = (m.tile - m.icon) / 2
+    draw_icon(out, toast.icon, toast.level, tile_x + pad, tile_y + pad, m.icon, accent)
+    if toast.media_h > 0 then
+        out[#out + 1] = shape(p.rrect(x + m.pad_x, y + toast.h - m.pad_y - toast.media_h,
+            toast.w - 2 * m.pad_x, toast.media_h, m.media_radius), "061226",
+            {border = s, border_color = "60BDFF", border_alpha = 0xB8})
     end
 
     local text_x = toast.rtl and tile_x - m.gap or tile_x + m.tile + m.gap
-    local text_y = y + (toast.h - toast.text_h) / 2
+    local text_y = y + (toast.head_h - toast.text_h) / 2
     -- One unbreakable cluster can outgrow any line, and stacked marks any height.
     local clip = string.format("\\clip(%d,%d,%d,%d)",
         toast.rtl and x + m.end_pad or text_x - 2, y + 2,
-        toast.rtl and text_x + 2 or x + toast.w - m.end_pad, y + toast.h - 2)
+        toast.rtl and text_x + 2 or x + toast.w - m.end_pad, y + toast.head_h - 2)
     local function line(value, font, color)
         out[#out + 1] = string.format("{\\an%d\\pos(%.1f,%.1f)%s\\1c%s\\1a&H00&}%s",
             toast.rtl and 6 or 4, text_x, text_y + font.size / 2, clip, bgr(color),
@@ -418,13 +429,15 @@ local function metrics()
     local s = math.min(4, math.max(0.75, math.min(screen_w / 1920, screen_h / 1080)))
     local function px(v) return math.floor(v * s + 0.5) end
     local widest = position:find("center$") and 540 or 620
+    local media_w = math.floor(math.min(px(540), screen_w * 0.8))
     -- ASS font sizes are line heights: about 1.2 times the CSS pixel sizes.
     return {
         scale = s, max_w = math.floor(math.min(px(widest), screen_w * 0.8)),
         min_w = math.floor(math.min(px(420), screen_w * 0.76)), min_h = px(112),
         stack_gap = px(14), edge_x = px(56), edge_y = px(44), pad_x = px(16), pad_y = px(14),
         end_pad = px(12), radius = px(26), gap = px(22), tile = px(84), tile_radius = px(18),
-        icon = px(72), title = px(31), single = px(29), body = px(25), text_gap = px(3),
+        media_w = media_w, media_h = math.floor((media_w - 2 * px(16)) * 9 / 16 + 0.5),
+        media_gap = px(14), media_radius = px(16), icon = px(72), title = px(31), single = px(29), body = px(25), text_gap = px(3),
     }
 end
 
@@ -439,6 +452,43 @@ local function publish()
         {received = received, count = #toasts, visible = visible})
 end
 
+-- Size the stack, newest first. When height runs out a picture first shrinks to
+-- as little as half, then gives way to a compact toast, and only then are the
+-- oldest toasts left out. Returns how many fit; dropping the others is up to the
+-- caller, since losing a bitmap can still make room for them.
+local function arrange(m)
+    local used, limit, kept = 0, screen_h - 2 * m.edge_y, #toasts
+    for i, toast in ipairs(toasts) do
+        local left = limit - used
+        toast.media_h = 0
+        if toast.bitmap then
+            layout(toast, m, true)
+            local fits = math.min(m.media_h, left - toast.head_h - m.media_gap)
+            if fits >= m.media_h / 2 then toast.media_h = fits end
+        end
+        if toast.media_h == 0 then layout(toast, m, false) end
+        toast.h = toast.head_h + (toast.media_h > 0 and m.media_gap + toast.media_h or 0)
+        if i > 1 and toast.h > left then
+            kept = i - 1
+            break
+        end
+        used = used + toast.h + m.stack_gap
+    end
+
+    local y = position:find("^bottom") and screen_h - m.edge_y - used + m.stack_gap or m.edge_y
+    for i = 1, kept do
+        local toast = toasts[i]
+        toast.x, toast.y = m.edge_x, y
+        if position:find("center$") then
+            toast.x = math.floor((screen_w - toast.w) / 2)
+        elseif position:find("right$") then
+            toast.x = screen_w - m.edge_x - toast.w
+        end
+        y = y + toast.h + m.stack_gap
+    end
+    return kept
+end
+
 local function render()
     visible = {}
     if #toasts == 0 or screen_w <= 0 or screen_h <= 0 then
@@ -446,29 +496,17 @@ local function render()
         canvas:remove()
     else
         local m, out = metrics(), {}
-        local total = -m.stack_gap
+        local kept, placed
+        repeat -- each retry has lost a bitmap, so this ends
+            kept, placed = arrange(m), true
+            for i = 1, kept do placed = place_bitmap(toasts[i], m) and placed end
+        until placed
+        while #toasts > kept do discard(#toasts) end
         for i, toast in ipairs(toasts) do
-            layout(toast, m)
-            total = total + toast.h + m.stack_gap
-            if i > 1 and total > screen_h - 2 * m.edge_y then
-                total = total - toast.h - m.stack_gap
-                while #toasts >= i do discard(#toasts) end
-                break
-            end
-        end
-        local y = position:find("^bottom") and screen_h - m.edge_y - total or m.edge_y
-        for i, toast in ipairs(toasts) do
-            local x = m.edge_x
-            if position:find("center$") then
-                x = math.floor((screen_w - toast.w) / 2)
-            elseif position:find("right$") then
-                x = screen_w - m.edge_x - toast.w
-            end
-            draw(out, toast, x, y, m)
-            visible[i] = {x = x, y = y, w = toast.w, h = toast.h, level = toast.level,
-                bitmap = toast.placed ~= nil, title_lines = #toast.title_lines,
-                body_lines = #toast.body_lines}
-            y = y + toast.h + m.stack_gap
+            draw(out, toast, m)
+            visible[i] = {x = toast.x, y = toast.y, w = toast.w, h = toast.h, level = toast.level,
+                bitmap = toast.placed ~= nil, picture = toast.picture,
+                title_lines = #toast.title_lines, body_lines = #toast.body_lines}
         end
         canvas.res_x, canvas.res_y = screen_w, screen_h
         canvas.data = table.concat(out, "\n")

@@ -840,7 +840,9 @@ curl -X POST http://127.0.0.1:8787/notify -H 'Content-Type: application/json' \
   interactive links are ignored.
 - For artwork, send a RelayTV `/thumbs/<id>.jpg` path, the exact HTTP(S) URL
   of an already cached thumbnail (up to 8,192 characters), or a base64 JPEG
-  or PNG data URL up to 2 MiB decoded. The renderer uses a square crop.
+  or PNG data URL up to 2 MiB decoded. The renderer centers and crops
+  the image to 16:9 below the text, like the web overlay. Large cards can
+  leave room for fewer than four notifications. The newest ones stay visible.
   Uncached URLs cause no network request. Missing or disabled artwork falls
   back to an icon.
 

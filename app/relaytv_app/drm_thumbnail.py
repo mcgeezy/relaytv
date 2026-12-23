@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 import re
 import stat
@@ -14,14 +15,15 @@ from pathlib import Path
 
 from . import thumb_cache, url_boundary
 
-_SIZE = 96
+_WIDTH, _HEIGHT = 512, 288
+_RADIUS = 16
 _MAX_BYTES = 2 * 1024 * 1024
 _CONVERTERS = threading.BoundedSemaphore(2)
 _FILE_LOCK = threading.Lock()
 # mpv consumes script messages asynchronously and can reread a bitmap on resize.
 # Keep files beyond the 30s toast limit, including the final file in a quiet room.
 _LIFETIME = 45
-_MAX_FILES = 64
+_MAX_FILES = 32  # 18 MiB maximum for 512x288 BGRA bitmaps.
 _FILES: set[Path] = set()
 _DIRECTORY: tempfile.TemporaryDirectory | None = None
 
@@ -70,7 +72,7 @@ def _publish(pixels: bytes) -> dict | None:
             if len(_FILES) == 1 and not _schedule_or_release():
                 return None
             f.write(pixels)
-        return {"path": str(path), "w": _SIZE, "h": _SIZE}
+        return {"path": str(path), "w": _WIDTH, "h": _HEIGHT}
 
 
 def _artwork(image_url: str) -> bytes | None:
@@ -107,27 +109,44 @@ def _convert(data: bytes) -> bytes | None:
     else:
         return None
 
+    # Match the web overlay's object-fit: cover. Crop before scaling so
+    # unusually tall or wide input cannot generate a large intermediate image.
+    filters = (
+        "crop='max(1,min(iw,ih*16/9))':'max(1,min(ih,iw*9/16))':exact=1,"
+    )
+    if codec == "png":
+        # Scale premultiplied channels so hidden RGB cannot bleed into
+        # translucent edges. mpv also expects premultiplied BGRA.
+        filters += "format=gbrap,premultiply=inplace=1,"
+    filters += f"scale={_WIDTH}:{_HEIGHT}:flags=bilinear"
     # Force a single raster decoder and pipe-only input, even for cached files.
     result = subprocess.run(
         [
             "ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe",
             "-f", "image2pipe", "-c:v", codec, "-threads", "1", "-max_pixels", "16777216",
             "-i", "pipe:0", "-frames:v", "1", "-filter_threads", "1",
-            "-vf", f"crop='min(iw,ih)':'min(iw,ih)',scale={_SIZE}:{_SIZE}",
+            "-vf", filters,
             "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
         ],
         input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.0,
     )
-    if result.returncode or len(result.stdout) != _SIZE * _SIZE * 4:
+    if result.returncode or len(result.stdout) != _WIDTH * _HEIGHT * 4:
         return None
-    if codec == "mjpeg":
-        return result.stdout
     pixels = bytearray(result.stdout)
-    for i in range(3, len(pixels), 4):
-        alpha = pixels[i]
-        if alpha < 255:
-            for channel in range(i - 3, i):
-                pixels[channel] = (pixels[channel] * alpha + 127) // 255
+
+    # mpv draws bitmaps independently of the ASS card. Round the bitmap
+    # itself, fading all four premultiplied channels along the edge.
+    for y in range(_RADIUS):
+        for x in range(_RADIUS):
+            distance = math.hypot(_RADIUS - x - 0.5, _RADIUS - y - 0.5)
+            coverage = max(0, _RADIUS + 0.5 - distance)
+            if coverage >= 1:
+                continue
+            for row in (y, _HEIGHT - 1 - y):
+                for col in (x, _WIDTH - 1 - x):
+                    offset = (row * _WIDTH + col) * 4
+                    for channel in range(offset, offset + 4):
+                        pixels[channel] = round(pixels[channel] * coverage)
     return bytes(pixels)
 
 
