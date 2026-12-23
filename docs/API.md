@@ -818,6 +818,14 @@ Notification/runtime introspection:
 
 ### DRM/KMS notifications
 
+For the experimental `drm-qt` mode, `/runtime/capabilities` reports
+`drm_qt=true`, `visual_runtime_mode=qt_shell` and
+`notification_strategy=overlay`. The web overlay receives notifications.
+Reasons for unavailable delivery include `qt_shell_unavailable` and
+`idle_notifications_disabled`. The settings API exposes `video_mode=drm`
+and rejects conflicting video modes while preserving the saved preference
+for a later desktop install.
+
 When mpv drives the display directly, RelayTV reports `visual_runtime_mode=drm`
 and `notification_strategy=mpv_osd`. The `notifications_deliverable` flag
 checks for an eligible player and socket without contacting mpv. No WebSocket
@@ -1004,7 +1012,8 @@ native Qt control surface.
       through to the underlying app and leave keyboard focus unchanged by
       default. If the overlay is unavailable the desktop stays accessible
     - disabling both idle dashboard and idle notifications stops idle visual
-      surfaces and returns control to the desktop/session background
+      surfaces and returns control to the desktop/session background. In
+      `drm-qt` the shell retains the display and shows black
 
 Upload settings shape:
 

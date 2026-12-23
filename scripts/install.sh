@@ -10,7 +10,7 @@ warn_deprecated() { printf "WARN: %s\n" "$*" >&2; }
 usage() {
   cat <<'EOF'
 Usage:
-  ./scripts/install.sh [--clean-autodetect] [--use-shell-env] [--mode auto|wayland|x11|drm|headless] [--runtime-profile native-qt|auto]
+  ./scripts/install.sh [--clean-autodetect] [--use-shell-env] [--mode auto|wayland|x11|drm|drm-qt|headless] [--runtime-profile native-qt|auto]
   ./scripts/install.sh [--native-qt]
 
 Options:
@@ -20,8 +20,9 @@ Options:
   --use-shell-env
       Prefer ambient shell vars (DISPLAY/XDG_SESSION_TYPE/etc.) before host
       session discovery.
-  --mode auto|wayland|x11|drm|headless
-      Override auto-detected runtime mode.
+  --mode auto|wayland|x11|drm|drm-qt|headless
+      Override auto-detected runtime mode. Experimental drm-qt uses Qt EGLFS/KMS
+      with embedded libmpv. Use --mode drm to return to classic DRM playback.
   --runtime-profile native-qt|auto
       Choose runtime policy profile:
       - native-qt: retained product profile
@@ -32,7 +33,7 @@ Options:
 Environment:
   RELAYTV_INSTALL_CLEAN_AUTODETECT=1|0
       Controls default autodetect mode when no flag is provided.
-  RELAYTV_INSTALL_MODE=auto|wayland|x11|drm|headless
+  RELAYTV_INSTALL_MODE=auto|wayland|x11|drm|drm-qt|headless
       Default mode override when --mode is not provided.
   RELAYTV_INSTALL_RUNTIME_PROFILE=native-qt|auto
       Default runtime profile override when no profile flag is provided.
@@ -123,7 +124,7 @@ done
 
 INSTALL_MODE="$(printf "%s" "$INSTALL_MODE" | tr '[:upper:]' '[:lower:]')"
 case "$INSTALL_MODE" in
-  auto|wayland|x11|drm|headless) ;;
+  auto|wayland|x11|drm|drm-qt|headless) ;;
   *)
     say "ERROR: Invalid install mode: $INSTALL_MODE" >&2
     usage >&2
@@ -722,8 +723,9 @@ SAVED_MODE_FALLBACK_USED="0"
 MODE=""
 if [ "$INSTALL_MODE" != "auto" ]; then
   MODE="$INSTALL_MODE"
-elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = "headless" ]; then
-  MODE="headless"
+elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [[ "$SAVED_RELAYTV_MODE" = headless || "$SAVED_RELAYTV_MODE" = drm-qt ]]; then
+  # Keep explicit opt-ins on flagless updates. --mode auto always redetects.
+  MODE="$SAVED_RELAYTV_MODE"
 elif [ "$XDG_SESSION_TYPE_VAL" = "wayland" ] || [ -n "$WAYLAND_DISPLAY_VAL" ]; then
   MODE="wayland"
 elif [ "$XDG_SESSION_TYPE_VAL" = "x11" ] || [ -n "$DISPLAY_VAL" ]; then
@@ -745,8 +747,12 @@ if [ -z "$MODE" ]; then
   exit 3
 fi
 
-if [ "$MODE" = "drm" ] && [ "$DRM_CONNECTED" != "1" ]; then
-  if [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = "drm" ]; then
+is_drm_mode() {
+  [[ "$MODE" = drm || "$MODE" = drm-qt ]]
+}
+
+if is_drm_mode && [ "$DRM_CONNECTED" != "1" ]; then
+  if [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = "$MODE" ]; then
     SAVED_MODE_FALLBACK_USED="1"
   else
     say "ERROR: DRM/KMS mode requested, but no connected DRM output was detected." >&2
@@ -756,8 +762,8 @@ if [ "$MODE" = "drm" ] && [ "$DRM_CONNECTED" != "1" ]; then
 fi
 
 if [ "$SAVED_MODE_FALLBACK_USED" = "1" ]; then
-  if [ "$MODE" = "drm" ]; then
-    say "WARN: No active display session or connected DRM output detected; preserving saved RELAYTV_MODE=drm from .env."
+  if is_drm_mode; then
+    say "WARN: No connected DRM output detected; preserving saved RELAYTV_MODE=${MODE} from .env."
   else
     say "WARN: No active graphical session detected; preserving saved RELAYTV_MODE=${MODE} from .env."
   fi
@@ -791,10 +797,10 @@ if [ "$SAVED_MODE_FALLBACK_USED" = "1" ]; then
 fi
 
 # Explicit non-desktop modes must not inherit host desktop sockets or displays.
-if [ "$MODE" = "headless" ] || [ "$MODE" = "drm" ]; then
+if [ "$MODE" = "headless" ] || is_drm_mode; then
   DISPLAY_VAL=""
   WAYLAND_DISPLAY_VAL=""
-  if [ "$MODE" = "drm" ]; then
+  if is_drm_mode; then
     XDG_SESSION_TYPE_VAL="tty"
   else
     XDG_SESSION_TYPE_VAL=""
@@ -834,6 +840,34 @@ uses_standard_release_image() {
     [[ "$ref_without_digest" = "ghcr.io/mcgeezy/relaytv:main" ]] ||
     [[ "$ref_without_digest" =~ ^ghcr\.io/mcgeezy/relaytv:v?[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
 }
+
+# EGLFS owns the display. A previous desktop or remote profile must not
+# select a different platform, player, or overlay when switching modes.
+if [ "$MODE" = "drm-qt" ]; then
+  QT_QPA_PLATFORM_VAL="eglfs"
+  VIDEO_MODE_VAL="drm"
+  PLAYER_BACKEND_VAL="qt"
+  QT_RUNTIME_MODE_VAL="embed"
+  QT_SHELL_MODULE_VAL="relaytv_app.qt_shell_app"
+  HEADLESS_REMOTE_ENABLED_VAL="0"
+  X11_OVERLAY_VAL="0"
+  INSTALL_QT_BUNDLE_VAL="1"
+  INSTALL_X11_OVERLAY_BUNDLE_VAL="0"
+  INSTALL_HEADLESS_BUNDLE_VAL="0"
+elif [ "$SAVED_RELAYTV_MODE" = "drm-qt" ]; then
+  # Do not carry generated overrides into a subsequent desktop or DRM install.
+  if [[ ! -v RELAYTV_HEADLESS_REMOTE_ENABLED && "$HEADLESS_REMOTE_ENABLED_VAL" = 0 ]]; then
+    HEADLESS_REMOTE_ENABLED_VAL=""
+  fi
+  if [ "$QT_RUNTIME_MODE_SAVED_LINE" = "RELAYTV_QT_RUNTIME_MODE=embed" ]; then
+    QT_RUNTIME_MODE_VAL=""
+    QT_RUNTIME_MODE_SAVED_LINE=""
+  fi
+  if [ "$X11_OVERLAY_SAVED_LINE" = "RELAYTV_X11_OVERLAY=0" ]; then
+    X11_OVERLAY_VAL=""
+    X11_OVERLAY_SAVED_LINE=""
+  fi
+fi
 
 if [ -z "$QT_QPA_PLATFORM_VAL" ] && [ "$MODE" = "$SAVED_RELAYTV_MODE" ] && [ -n "$SAVED_QT_QPA_PLATFORM" ]; then
   case "$MODE:$SAVED_QT_QPA_PLATFORM" in
@@ -940,7 +974,7 @@ needs_stable_xauthority_bind() {
   # X11 and explicit Xwayland bridge mode need a stable cookie file visible
   # inside the container. Mutter session-scoped runtime cookies are handled
   # through the mounted /run/user parent instead.
-  [ "$MODE" != "headless" ] && [ "$MODE" != "drm" ] \
+  [ "$MODE" != "headless" ] && ! is_drm_mode \
     && { [ "$MODE" = "x11" ] || [[ "${QT_QPA_PLATFORM_VAL}" == xcb* ]] || [ "${QT_QPA_PLATFORM_VAL}" = "x11" ]; } \
     && [ -n "${TARGET_HOME:-}" ] && [ -f "${TARGET_HOME}/.Xauthority" ]
 }
@@ -1006,7 +1040,7 @@ if [ -z "$VIDEO_MODE_VAL" ]; then
   esac
 fi
 
-if [ -z "$DRM_CONNECTOR_VAL" ] && [ "$MODE" = "drm" ]; then
+if [ -z "$DRM_CONNECTOR_VAL" ] && is_drm_mode; then
   DRM_CONNECTOR_VAL="${DRM_CONNECTOR_DETECTED:-$SAVED_DRM_CONNECTOR}"
 fi
 
@@ -1363,7 +1397,7 @@ EOF
     fi
     group_block+="      - \"${gid}\""$'\n'
   done < <(detect_host_device_group_ids "$pi_enabled" "$cec_enabled" | sort -n -u)
-  if [ "$MODE" = "headless" ] || [ "$MODE" = "drm" ]; then
+  if [ "$MODE" = "headless" ] || is_drm_mode; then
     environment_block+="      DISPLAY: \"\""$'\n'
     environment_block+="      WAYLAND_DISPLAY: \"\""$'\n'
     if [ "$MODE" = "headless" ]; then
@@ -1591,7 +1625,25 @@ emit_section() {
   printf '%s' "$body"
 }
 
+# Only manage these otherwise operator-owned settings for the EGLFS profile.
+# Remove the generated values on rollback, retaining any edits made since.
+DRM_QT_ENV=(
+  QT_QPA_EGLFS_INTEGRATION=eglfs_kms
+  RELAYTV_QT_LIBMPV=1
+  RELAYTV_QT_OVERLAY_ENABLED=1
+  RELAYTV_QT_OVERLAY_TOPLEVEL=0
+  RELAYTV_QT_NATIVE_TOASTS=0
+  RELAYTV_QT_NATIVE_IDLE=0
+)
+
 installer_owned_env_key() {
+  local setting
+  for setting in "${DRM_QT_ENV[@]}"; do
+    if [[ "$MODE" = drm-qt && "$1" = "${setting%%=*}" ]] ||
+       [[ "$SAVED_RELAYTV_MODE" = drm-qt && "$2" = "$setting" ]]; then
+      return 0
+    fi
+  done
   case "$1" in
     PUID|PGID|DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|WAYLAND_DISPLAY|QT_QPA_PLATFORM|MPV_AUDIO_DEVICE|\
     RELAYTV_CEC|RELAYTV_CEC_ENABLED|RELAYTV_CEC_MONITOR|RELAYTV_DRM_CONNECTOR|\
@@ -1649,11 +1701,16 @@ if needs_stable_xauthority_bind; then
 fi
 RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_MODE" "${MODE}")
 RUNTIME_ENV_BLOCK+=$'\n'
+if [ "$MODE" = "drm-qt" ]; then
+  for setting in "${DRM_QT_ENV[@]}"; do
+    RUNTIME_ENV_BLOCK+="$setting"$'\n'
+  done
+fi
 port_line="$(emit_playback_env "RELAYTV_PORT" "")"
 if [ -n "$port_line" ]; then
   RUNTIME_ENV_BLOCK+="$port_line"$'\n'
 fi
-if [ "${X11_OVERLAY_FROM_ENV}" = "1" ]; then
+if [ "$MODE" = "drm-qt" ] || [ "${X11_OVERLAY_FROM_ENV}" = "1" ]; then
   if [ -n "${X11_OVERLAY_VAL}" ]; then
     RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_X11_OVERLAY" "${X11_OVERLAY_VAL}")
     RUNTIME_ENV_BLOCK+=$'\n'
@@ -1669,11 +1726,11 @@ if [ -n "${DRM_CONNECTOR_VAL}" ]; then
   RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_DRM_CONNECTOR" "${DRM_CONNECTOR_VAL}")
   RUNTIME_ENV_BLOCK+=$'\n'
 fi
-if [ "${PLAYER_BACKEND_VAL}" != "qt" ]; then
+if [ "$MODE" = "drm-qt" ] || [ "${PLAYER_BACKEND_VAL}" != "qt" ]; then
   RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_PLAYER_BACKEND" "${PLAYER_BACKEND_VAL}")
   RUNTIME_ENV_BLOCK+=$'\n'
 fi
-if [ "${QT_RUNTIME_MODE_FROM_ENV}" = "1" ]; then
+if [ "$MODE" = "drm-qt" ] || [ "${QT_RUNTIME_MODE_FROM_ENV}" = "1" ]; then
   RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_QT_RUNTIME_MODE" "${QT_RUNTIME_MODE_VAL}")
   RUNTIME_ENV_BLOCK+=$'\n'
 elif [ -n "${QT_RUNTIME_MODE_SAVED_LINE}" ]; then
@@ -1757,7 +1814,7 @@ for playback_setting in \
   fi
 done
 
-if [ "${HEADLESS_REMOTE_ENABLED_VAL}" = "1" ] || [ "${MODE}" = "headless" ]; then
+if [ "$MODE" = "drm-qt" ] || [ "${HEADLESS_REMOTE_ENABLED_VAL}" = "1" ] || [ "${MODE}" = "headless" ]; then
   # Always emit RELAYTV_HEADLESS_REMOTE_ENABLED in headless mode because the
   # entrypoint defaults it to 1 when unset; omitting 0 would re-enable Xvfb.
   HEADLESS_ENV_BLOCK+=$(emit_env_line "RELAYTV_HEADLESS_REMOTE_ENABLED" "${HEADLESS_REMOTE_ENABLED_VAL}")
@@ -1840,7 +1897,7 @@ write_runtime_env() {
     while IFS= read -r line || [ -n "$line" ]; do
       if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]]; then
         key="${BASH_REMATCH[2]}"
-        if ! installer_owned_env_key "$key"; then
+        if ! installer_owned_env_key "$key" "$line"; then
           printf '%s\n' "$line" >> "$preserved_tmp"
         fi
       fi

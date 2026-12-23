@@ -1,4 +1,25 @@
-FROM python:3.13-slim@sha256:d168b8d9eb761f4d3fe305ebd04aeb7e7f2de0297cec5fb2f8f6403244621664
+FROM python:3.13-slim@sha256:d168b8d9eb761f4d3fe305ebd04aeb7e7f2de0297cec5fb2f8f6403244621664 AS base
+
+# Debian trixie's libmpv 0.40 leaks a GL fence on each embedded video frame.
+# Backport mpv f74adc4243bd9e1a8ee96d187c939e6232510650 for drm-qt only.
+FROM base AS drm-qt-mpv
+RUN set -eux; \
+    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get build-dep -y --no-install-recommends mpv; \
+    mkdir /build; cd /build; \
+    apt-get source mpv; cd mpv-*/; \
+    sed -i 's/if (gl->FenceSync) {/if (gl->FenceSync \&\& p->params.swap_buffers) {/' video/out/opengl/context.c; \
+    grep -F 'if (gl->FenceSync && p->params.swap_buffers)' video/out/opengl/context.c; \
+    meson setup out --buildtype=release -Dlibmpv=true -Dcplayer=false -Dbuild-date=false \
+        -Dcdda=enabled -Ddvdnav=enabled -Dsdl2=enabled -Ddvbin=enabled; \
+    meson compile -C out -j 4; \
+    strip -o /libmpv.so.2 out/libmpv.so.2
+
+# Ship the corresponding patched source, including Debian packaging.
+RUN cd /build/mpv-*/ && tar --exclude='./out' -czf /mpv-source.tar.gz .
+
+FROM base
 
 ARG RELAYTV_INSTALL_QT=1
 ARG RELAYTV_INSTALL_X11_OVERLAY=0
@@ -188,6 +209,10 @@ RUN sh /tmp/gpu-clips.sh && rm /tmp/gpu-clips.sh
 
 COPY app/pi-ffmpeg /tmp/pi-ffmpeg
 RUN sh /tmp/pi-ffmpeg/install.sh && rm -rf /tmp/pi-ffmpeg
+
+COPY --from=drm-qt-mpv /libmpv.so.2 /opt/relaytv/libmpv-drm-qt/libmpv.so.2
+COPY --from=drm-qt-mpv /mpv-source.tar.gz /usr/share/doc/relaytv/
+RUN python -c 'import ctypes; ctypes.CDLL("/opt/relaytv/libmpv-drm-qt/libmpv.so.2")'
 
 WORKDIR /app
 COPY app/relaytv_app /app/relaytv_app

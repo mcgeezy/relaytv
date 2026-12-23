@@ -12,7 +12,7 @@ Supported default product profiles:
 
 Idle default note:
 
-- Raspberry Pi class hosts now default to the same embedded `libmpv` + browser-overlay Qt runtime used on x86/NUC desktop hosts.
+- On Raspberry Pi desktops the Qt shell normally uses a separate mpv process. The experimental `drm-qt` mode embeds libmpv on both Pi and x86 hosts.
 - Raspberry Pi class hosts now default to the browser-backed idle screen through the Qt web overlay.
 - The older native Qt idle layer is deprecated and retained only as an explicit override via `RELAYTV_QT_NATIVE_IDLE=1`.
 - Native Qt toast delivery is also deprecated as a compatibility override via `RELAYTV_QT_NATIVE_TOASTS=1`.
@@ -342,6 +342,33 @@ between videos, keep the idle dashboard, idle notifications and splash
 enabled. When the splash is off, notifications resume with the next video.
 See [DRM/KMS notifications](API.md#drmkms-notifications) for a test request
 and supported artwork.
+
+### Qt on DRM/KMS (experimental)
+
+Use `./scripts/install.sh --mode drm-qt` on a dedicated TV with a connected
+display and no active desktop holding the DRM device. Auto detection continues
+to select classic `drm` on console hosts. The installer remembers `drm-qt`
+across updates. Use `--mode drm` to return to classic playback or
+`--mode auto` to repeat detection.
+
+Qt EGLFS owns one fullscreen window. It embeds libmpv and the browser
+dashboard, so the idle clock, weather, QR and web notifications work without
+X11 or Wayland. The shell keeps the display between videos. Disabling the
+dashboard blanks the idle screen and leaves notifications available until
+you disable those separately.
+
+- Use the image built with this feature. Mounting only the app onto an older
+  image omits the required private libmpv build.
+- Set `drm_connector` to a connected output, such as `HDMI-A-1` or `DP-2`.
+  Raspberry Pi defaults to 1920×1080 when advertised, allowing a UHD TV to
+  upscale. Other displays use their preferred mode. An explicit `drm_mode`
+  such as `preferred`, `highest` or `1920x1080@60` overrides the default.
+  Numeric mpv mode indices select the preferred mode in Qt.
+- Output changes take effect on the next play or when applying settings
+  immediately during playback. An operator-provided
+  `QT_QPA_EGLFS_KMS_CONFIG` file takes precedence over generated settings.
+
+See [Qt on DRM checks](NATIVE_RUNTIME_OPERATIONS.md#qt-on-drm-checks).
 
 ### Headless
 

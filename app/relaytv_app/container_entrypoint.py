@@ -218,6 +218,30 @@ def _activate_pi_ffmpeg(env: dict[str, str]) -> None:
 def _normalize_runtime_defaults(env: dict[str, str]) -> None:
     """Fill app-policy defaults that do not need installer-generated .env rows."""
     mode = (env.get("RELAYTV_MODE") or "").strip().lower()
+    if mode == "drm-qt":
+        # Switching only RELAYTV_MODE must also work with a previous install's
+        # .env and Compose overrides. EGLFS owns the sole fullscreen surface.
+        env["RELAYTV_VIDEO_MODE"] = "drm"
+        env["RELAYTV_PLAYER_BACKEND"] = "qt"
+        env["QT_QPA_PLATFORM"] = "eglfs"
+        env["QT_QPA_EGLFS_INTEGRATION"] = "eglfs_kms"
+        env["XDG_SESSION_TYPE"] = env["RELAYTV_HOST_SESSION_TYPE"] = "tty"
+        env["RELAYTV_QT_SHELL_MODULE"] = "relaytv_app.qt_shell_app"
+        env["RELAYTV_QT_RUNTIME_MODE"] = "embed"
+        env["RELAYTV_QT_LIBMPV"] = "1"
+        env["RELAYTV_QT_OVERLAY_ENABLED"] = "1"
+        env["RELAYTV_QT_OVERLAY_TOPLEVEL"] = "0"
+        env["RELAYTV_QT_NATIVE_TOASTS"] = "0"
+        env["RELAYTV_QT_NATIVE_IDLE"] = "0"
+        env["RELAYTV_QT_OVERLAY_URL"] = f"http://127.0.0.1:{config.server_port()}/x11/overlay"
+        env["RELAYTV_HEADLESS_REMOTE_ENABLED"] = "0"
+        env["RELAYTV_X11_OVERLAY"] = "0"
+        env["RELAYTV_SPLASH"] = "0"
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
+            env.pop(key, None)
+            os.environ.pop(key, None)
+        return
+
     qpa = (env.get("QT_QPA_PLATFORM") or "").strip().lower()
     host_profile = _host_profile(env)
     qt_shell_module = (env.get("RELAYTV_QT_SHELL_MODULE") or "relaytv_app.qt_shell_app").strip()

@@ -56,6 +56,10 @@
     html,body{height:100%;margin:0;overflow:hidden;background:var(--overlay-debug-bg);color:var(--txt);font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;cursor:none!important;-webkit-font-smoothing:antialiased;}
     body *{cursor:none!important;}
     body,.stage{pointer-events:none;}
+    /* The persistent EGLFS surface can retain the final frame after Stop. */
+    body[data-drm-qt="true"]:not(.playing){background:#000;}
+    body.idle .toasts.bottom-right{bottom:max(var(--toast-edge-y),var(--qr-clearance-right,0px));}
+    body.idle .toasts.bottom-left{bottom:max(var(--toast-edge-y),var(--qr-clearance-left,0px));}
     .stage{position:fixed;inset:0;opacity:0;visibility:hidden;transition:opacity .20s ease,visibility .20s ease;}
     body.idle .stage{opacity:1;visibility:visible;}
     .idleFrame{position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent;pointer-events:none;}
@@ -241,7 +245,7 @@
 
   </style>
 </head>
-<body class="playing">
+<body class="playing" data-drm-qt="__DRM_QT__">
   <div class="stage">
     <iframe class="idleFrame" src="about:blank" title="RelayTV Idle" aria-label="RelayTV Idle"></iframe>
   </div>

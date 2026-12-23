@@ -10,6 +10,7 @@ import platform
 import tempfile
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from . import drm_qt
 from .config import (
     env_bool as _env_bool,
     normalize_drm_connector as _normalize_drm_connector,
@@ -1726,7 +1727,10 @@ def persist_settings() -> bool:
 
 def get_settings() -> dict:
     with SETTINGS_LOCK:
-        return dict(SETTINGS)
+        settings = dict(SETTINGS)
+    if drm_qt.enabled():
+        settings["video_mode"] = "drm"
+    return settings
 
 
 def update_settings(patch: dict) -> dict:

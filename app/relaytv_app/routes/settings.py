@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from .. import (
     devices,
     discovery_mdns,
+    drm_qt,
     i18n,
     player,
     public_media,
@@ -486,6 +487,9 @@ def _update_settings_locked(req: SettingsReq):
     else:
         patch = req.dict(exclude_unset=True)
     apply_now = bool(patch.pop("apply_now", False))
+    if drm_qt.enabled() and "video_mode" in patch:
+        if patch.pop("video_mode") != "drm":
+            raise HTTPException(status_code=400, detail="drm-qt requires video_mode=drm")
     existing = state.get_settings() if hasattr(state, "get_settings") else {}
     clear_seerr_key = bool(patch.pop("seerr_api_key_clear", False))
     if "seerr_api_key" in patch:

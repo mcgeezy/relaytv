@@ -127,10 +127,10 @@ def test_dockerfile_installs_vaapi_qsv_drivers_and_vainfo_via_pkg_is_installable
 
     # Extract the main RUN apt-get block up to `apt-get install` and execute it
     # under /bin/sh with mocked apt-get / apt-cache binaries for amd64 vs arm64.
-    run_start = content.index("RUN set -eux;")
     install_end = content.index("apt-get install -y --no-install-recommends $pkgs;") + len(
         "apt-get install -y --no-install-recommends $pkgs;"
     )
+    run_start = content.rindex("RUN set -eux;", 0, install_end)
     raw_run = content[run_start + len("RUN ") : install_end]
     # Unwrap Dockerfile line continuations while preserving comment lines.
     script_lines: list[str] = []

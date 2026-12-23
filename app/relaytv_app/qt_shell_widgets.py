@@ -995,7 +995,11 @@ class _LibMpvVideoWidget(QOpenGLWidget):
         self._player = player
         self.setObjectName("video-surface")
         self.setStyleSheet("background: #000;")
-        self._render_error_logged = False
+        if getattr(player, "require_render_context", False):
+            # paintGL clears the whole FBO. Suppress Qt's extra invalidation,
+            # which hits GL_INVALID_ENUM on EGLFS after libmpv unbinds it.
+            self.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
+        self.render_failed = False
         self._frame_scheduled = False
         self._frame_bridge = _LibMpvFrameBridge(self)
         self._frame_bridge.frame_ready.connect(
@@ -1075,6 +1079,7 @@ class _LibMpvVideoWidget(QOpenGLWidget):
                     pass
 
     def initializeGL(self) -> None:  # noqa: N802
+        self.render_failed = False
         try:
             # Runs once per GL context, so a recreated context re-hooks itself.
             self.context().aboutToBeDestroyed.connect(self.release_render_context)
@@ -1088,6 +1093,7 @@ class _LibMpvVideoWidget(QOpenGLWidget):
             if (not self._explicit_frame_timer) and (not self._player.has_update_callback()):
                 self._render_timer.start()
         except Exception as exc:
+            self.render_failed = True
             _eprint(f"qt-shell libmpv initializeGL failed: {exc}")
 
     def paintGL(self) -> None:  # noqa: N802
@@ -1102,21 +1108,23 @@ class _LibMpvVideoWidget(QOpenGLWidget):
             width = int(round(self.width() * ratio))
             height = int(round(self.height() * ratio))
             ctx = QOpenGLContext.currentContext()
-            if ctx is not None:
-                f = ctx.functions()
-                f.glViewport(0, 0, width, height)
-                f.glClearColor(0.0, 0.0, 0.0, 1.0)
-                f.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
+            fbo = int(self.defaultFramebufferObject())
+            if ctx is None or not fbo:
+                raise RuntimeError("missing Qt OpenGL context or framebuffer")
+            f = ctx.functions()
+            f.glViewport(0, 0, width, height)
+            f.glClearColor(0.0, 0.0, 0.0, 1.0)
+            f.glClear(0x00004000)  # GL_COLOR_BUFFER_BIT
             if self._player.render_context_ready():
                 self._player.render(
-                    fbo=int(self.defaultFramebufferObject()),
+                    fbo=fbo,
                     width=width,
                     height=height,
                 )
         except Exception as exc:
-            if not self._render_error_logged:
+            if not self.render_failed:
                 _eprint(f"qt-shell libmpv paintGL failed: {exc}")
-                self._render_error_logged = True
+                self.render_failed = True
 
     def closeEvent(self, event) -> None:  # noqa: N802
         try:
