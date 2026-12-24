@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from . import i18n, url_boundary, ytdlp_format_policy
+from . import drm_qt, i18n, url_boundary, ytdlp_format_policy
 from .config import (
     RuntimeConfig,
     SettingsSnapshot,
@@ -35,6 +35,12 @@ from .config import (
     normalize_video_mode,
     runtime_config,
 )
+
+
+def _effective_video_mode(value: object) -> str:
+    # The installer owns the KMS backend. Keep the saved desktop preference
+    # intact so a return to a desktop mode restores it.
+    return "drm" if drm_qt.enabled() else normalize_video_mode(value, strict=False)
 
 
 def settings_flag(value: object, default: bool = False) -> bool:
@@ -431,9 +437,7 @@ _SPECS_LIST: tuple[SettingSpec, ...] = (
     SettingSpec(
         "video_mode",
         normalizer=lambda v: normalize_video_mode(v, strict=False),
-        bus_projector=_project_single(
-            "RELAYTV_VIDEO_MODE", lambda v: normalize_video_mode(v, strict=False)
-        ),
+        bus_projector=_project_single("RELAYTV_VIDEO_MODE", _effective_video_mode),
         restart_scope="universal",
         restart_sensitive=True,
     ),
@@ -822,7 +826,7 @@ def redact_settings_for_client(raw: Mapping[str, object] | None) -> dict[str, ob
     out["seerr_shared_requests_enabled"] = request_mode == "shared_admin"
     out["locale"] = i18n.normalize_locale_setting(out.get("locale"))
     out["clock_format"] = i18n.normalize_clock_format(out.get("clock_format"))
-    out["video_mode"] = normalize_video_mode(out.get("video_mode"), strict=False)
+    out["video_mode"] = _effective_video_mode(out.get("video_mode"))
     out["drm_connector"] = normalize_drm_connector(out.get("drm_connector"), strict=False)
     out["drm_mode"] = normalize_drm_mode(out.get("drm_mode"), strict=False)
     out["audio_lang"] = normalize_media_lang_list(out.get("audio_lang"), allow_off=False)

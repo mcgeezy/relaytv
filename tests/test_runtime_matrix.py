@@ -49,7 +49,59 @@ _MATRIX_ENV_VARS = (
 )
 
 
+_DRM_QT_DEFAULTS = {
+    "RELAYTV_VIDEO_MODE": "drm",
+    "RELAYTV_PLAYER_BACKEND": "qt",
+    "QT_QPA_PLATFORM": "eglfs",
+    "QT_QPA_EGLFS_INTEGRATION": "eglfs_kms",
+    "XDG_SESSION_TYPE": "tty",
+    "RELAYTV_QT_SHELL_MODULE": "relaytv_app.qt_shell_app",
+    "RELAYTV_QT_RUNTIME_MODE": "embed",
+    "RELAYTV_QT_LIBMPV": "1",
+    "RELAYTV_QT_OVERLAY_ENABLED": "1",
+    "RELAYTV_QT_OVERLAY_TOPLEVEL": "0",
+    "RELAYTV_QT_NATIVE_TOASTS": "0",
+    "RELAYTV_QT_NATIVE_IDLE": "0",
+    "RELAYTV_QT_OVERLAY_URL": "http://127.0.0.1:8787/x11/overlay",
+    "RELAYTV_HEADLESS_REMOTE_ENABLED": "0",
+    "RELAYTV_X11_OVERLAY": "0",
+    "RELAYTV_SPLASH": "0",
+}
+
+
 RUNTIME_PROFILE_MATRIX = [
+    {
+        "profile": "amd64-drm-qt",
+        "description": "Intel NUC, direct KMS with Qt EGLFS and embedded libmpv",
+        "env": {"RELAYTV_MODE": "drm-qt", "RELAYTV_HOST_SESSION_TYPE": "tty"},
+        "host": {"machine": "x86_64", "model": "", "has_dri": True},
+        "decode": {"hwaccels": ["qsv", "vaapi"], "av1_paths": ["libdav1d"]},
+        "expected": {
+            "host_profile": "amd64",
+            "entrypoint_defaults": _DRM_QT_DEFAULTS,
+            "qt_backend_enabled": True,
+            "qt_runtime_mode_configured": "embed",
+            "qt_runtime_mode_effective": "embed",
+            "decode_profile": "intel_amd64_qsv",
+            "av1_allowed": True,
+        },
+    },
+    {
+        "profile": "raspi4-drm-qt",
+        "description": "Raspberry Pi 4, direct KMS with Qt EGLFS and embedded libmpv",
+        "env": {"RELAYTV_MODE": "drm-qt", "RELAYTV_HOST_SESSION_TYPE": "tty"},
+        "host": {"machine": "aarch64", "model": "Raspberry Pi 4 Model B Rev 1.4", "has_dri": True},
+        "decode": {"hwaccels": ["v4l2m2m", "drm"], "av1_paths": ["libdav1d"]},
+        "expected": {
+            "host_profile": "raspi",
+            "entrypoint_defaults": _DRM_QT_DEFAULTS,
+            "qt_backend_enabled": True,
+            "qt_runtime_mode_configured": "embed",
+            "qt_runtime_mode_effective": "embed",
+            "decode_profile": "arm_safe",
+            "av1_allowed": False,
+        },
+    },
     {
         "profile": "amd64-x11-native-qt-embed",
         "description": "amd64 mini PC, X11 session, native Qt embedded (product default)",
@@ -262,6 +314,7 @@ def test_runtime_profile_matrix(monkeypatch, row) -> None:
     _fake_host(monkeypatch, host)
 
     env = dict(row["env"])
+    monkeypatch.setattr(container_entrypoint.config, "server_port", lambda: 8787)
     baseline = dict(env)
     container_entrypoint._normalize_runtime_defaults(env)
 

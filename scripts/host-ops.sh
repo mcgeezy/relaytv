@@ -237,6 +237,9 @@ native_qt_enable_hint() {
     x11)
       printf "./scripts/install.sh --mode x11 --native-qt && ./scripts/host-ops.sh up --x11-native"
       ;;
+    drm-qt)
+      printf "./scripts/install.sh --mode drm-qt"
+      ;;
     headless|drm)
       printf "native_qt is the only retained profile; reinstall on a wayland/x11 desktop session for visual runtime checks"
       ;;

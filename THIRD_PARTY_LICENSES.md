@@ -52,6 +52,11 @@ hardware acceleration, audio, CEC, and diagnostics. Examples include:
 The generated inventory records installed Debian packages and versions when run
 inside the container or another Debian-based runtime environment.
 
+The `drm-qt` runtime loads a private libmpv built from Debian's mpv source
+with the [upstream OpenGL fence fix](https://github.com/mpv-player/mpv/commit/f74adc4243bd9e1a8ee96d187c939e6232510650).
+The image contains its patched source and license files in
+`/usr/share/doc/relaytv/mpv-source.tar.gz`. See `app/Dockerfile` for the build commands.
+
 The ARM64 image also bundles FFmpeg `8:7.1.6-0+deb13u1+rpt1` from the
 [Raspberry Pi OS package and source archive](https://archive.raspberrypi.com/debian/pool/main/f/ffmpeg/).
 These files are extracted separately from the system packages. The package

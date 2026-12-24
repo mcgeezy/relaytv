@@ -16,6 +16,7 @@ from .config import (
     runtime_config,
 )
 from .display_credentials import refresh_display_credentials
+from .drm_qt import enabled as _drm_qt_enabled
 from .qt_shell_engine import DEFAULT_SAFE_HWDEC
 import shlex
 import subprocess
@@ -138,13 +139,16 @@ def _x11_idle_notifications_available() -> bool:
 
 
 def _idle_qt_shell_enabled() -> bool:
+    # EGLFS owns the display for the whole session, even with idle UI hidden.
+    if _drm_qt_enabled():
+        return True
     # The playback shell owns a fullscreen, focusable window. A missing or
     # failed desktop overlay must never cause it to take over the desktop.
     return _idle_dashboard_enabled()
 
 
 def _idle_visual_surface_enabled() -> bool:
-    return bool(_idle_dashboard_enabled() or _idle_notifications_enabled())
+    return bool(_idle_qt_shell_enabled() or _idle_notifications_enabled())
 
 
 def idle_visual_surface_enabled() -> bool:
@@ -743,6 +747,8 @@ _SPLASH_IPC_DIR: tempfile.TemporaryDirectory | None = None
 IDLE_BROWSER_PROC: subprocess.Popen | None = None
 QT_SHELL_PROC: subprocess.Popen | None = None
 QT_SHELL_LOCK = threading.RLock()
+_DRM_QT_OWNER_KMS: tuple[str, str] | None = None
+_DRM_QT_ATTEMPT_KMS: tuple[str, str] | None = None
 _AUTO_AUDIO_DEVICE_CACHE: str | None = None
 _MPV_UPNEXT_LOCK = threading.Lock()
 _MPV_UPNEXT_ARMED_ID = ""
@@ -1013,6 +1019,8 @@ def _idle_browser_process_running() -> bool:
 
 
 def _qt_shell_backend_enabled() -> bool:
+    if _drm_qt_enabled():
+        return True
     configured = (os.getenv("RELAYTV_PLAYER_BACKEND") or "").strip().lower()
     if configured in ("qt", "qt-shell", "qtshell"):
         return True
@@ -1052,6 +1060,8 @@ def qt_runtime_mode_configured() -> str:
 
 def qt_runtime_mode_effective() -> str:
     """Effective Qt playback mode used by start_mpv."""
+    if _drm_qt_enabled():
+        return "embed"
     configured = qt_runtime_mode_configured()
     if configured != "auto":
         return configured
@@ -1180,7 +1190,11 @@ def _stop_qt_shell() -> None:
                 pass
         mpv_proc = MPV_PROC
         mpv_pid = getattr(mpv_proc, "pid", None) if mpv_proc is not None else None
-        orphan_pids = _iter_qt_runtime_pids()
+        # EGLFS runs libmpv in the tracked child. Never signal unrelated
+        # processes by command-line match or start a second display owner.
+        if _drm_qt_enabled() and _qt_shell_running():
+            raise RuntimeError("Previous EGLFS shell has not exited")
+        orphan_pids = [] if _drm_qt_enabled() else _iter_qt_runtime_pids()
         if orphan_pids:
             _signal_pids(orphan_pids, signal.SIGTERM)
             deadline = time.monotonic() + 1.2
@@ -1223,6 +1237,37 @@ def _stop_qt_shell() -> None:
         _clear_active_audio_volume_state()
 
 
+def _drm_qt_kms_settings(settings: dict) -> tuple[str, str]:
+    config = runtime_config.snapshot()
+    return (
+        normalize_drm_connector(
+            settings.get("drm_connector") or config.raw("RELAYTV_DRM_CONNECTOR")
+        ),
+        normalize_drm_mode(settings.get("drm_mode") or config.raw("RELAYTV_DRM_MODE")),
+    )
+
+
+def _ensure_drm_qt_playback_shell() -> None:
+    """Keep the same display owner unless the requested KMS output changed."""
+    launched = None
+    with QT_SHELL_LOCK:
+        requested = _drm_qt_kms_settings(state.get_settings())
+        if not _qt_shell_running() or _DRM_QT_OWNER_KMS != requested:
+            if not _qt_shell_display_available():
+                raise HTTPException(status_code=503, detail="KMS output unavailable")
+            try:
+                _start_qt_shell()
+                launched = QT_SHELL_PROC
+            except (OSError, RuntimeError) as exc:
+                logger.warning("eglfs_playback_start_failed error=%s", exc)
+                raise HTTPException(status_code=503, detail="EGLFS shell unavailable") from exc
+    if not wait_for_ipc_ready(timeout=float(os.getenv("RELAYTV_MPV_STARTUP_TIMEOUT", "5"))):
+        with QT_SHELL_LOCK:
+            if launched is not None and QT_SHELL_PROC is launched:
+                _stop_qt_shell()
+        raise HTTPException(status_code=503, detail="EGLFS shell not ready")
+
+
 def _start_qt_shell(
     stream_url: str | None = None,
     audio_url: str | None = None,
@@ -1232,7 +1277,8 @@ def _start_qt_shell(
     ytdl_format_override: str | None = None,
     ytdl_raw_options_override: str | None = None,
 ) -> bool:
-    global QT_SHELL_PROC
+    global QT_SHELL_PROC, _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC
+    global _DRM_QT_OWNER_KMS, _DRM_QT_ATTEMPT_KMS
     settings = getattr(state, "get_settings", lambda: {})()
     shell_module = (os.getenv("RELAYTV_QT_SHELL_MODULE") or "relaytv_app.qt_shell_app").strip()
     if not shell_module:
@@ -1322,19 +1368,44 @@ def _start_qt_shell(
         )
 
     with QT_SHELL_LOCK:
-        _stop_qt_shell()
-        launch_env = dict(refresh_display_credentials(os.environ))
+        if _drm_qt_enabled():
+            from .drm_qt import configure_kms
+
+            # A deliberate output change can be applied immediately. Throttle
+            # repeats of the same request even if discovery or spawning fails.
+            kms = _drm_qt_kms_settings(settings)
+            now = time.monotonic()
+            if kms == _DRM_QT_ATTEMPT_KMS and not _qt_shell_supervisor_restart_allowed(
+                now, "eglfs_start"
+            ):
+                raise HTTPException(status_code=503, detail="EGLFS shell restart pending")
+            _DRM_QT_ATTEMPT_KMS = kms
+            _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC = now
+            # Validate and prepare the new output before giving up the old one.
+            launch_env = dict(os.environ)
+            configure_kms(launch_env, settings)
+        else:
+            kms = None
+            _stop_qt_shell()
+            launch_env = dict(refresh_display_credentials(os.environ))
         gpu_args = video_profile.verified_mpv_options()
         if gpu_args:
             base = launch_env.get("RELAYTV_QT_SHELL_MPV_ARGS", "").strip() or launch_env.get("MPV_ARGS", "")
             launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(gpu_args)).strip()
+        if kms is not None:
+            _stop_qt_shell()
         QT_SHELL_PROC = subprocess.Popen(args, env=launch_env)
+        if kms is not None and QT_SHELL_PROC.poll() is not None:
+            raise RuntimeError("EGLFS shell exited during startup")
+        _DRM_QT_OWNER_KMS = kms
         _record_startup_audio_volume_state(audio_dev, startup_volume)
     return False
 
 
 def _qt_shell_resolve_prestop_enabled() -> bool:
     """Opt-in escape hatch for legacy x86 idle-shell pre-stop behavior."""
+    if _drm_qt_enabled():
+        return False
     raw = (os.getenv("RELAYTV_QT_RESOLVE_PRESTOP") or "").strip().lower()
     return raw in ("1", "true", "yes", "on")
 
@@ -1601,10 +1672,6 @@ def ensure_qt_shell_idle(*, force: bool = False) -> None:
         return
     if not _idle_qt_shell_enabled():
         return
-    qpa_platform = (os.getenv("QT_QPA_PLATFORM") or "").strip().lower()
-    headless_qpa = qpa_platform in ("offscreen", "vnc", "minimal")
-    if not (_has_x11_display() or _has_wayland_display() or headless_qpa):
-        return
     # Never relaunch idle shell during a play transition; that can race and
     # tear down an in-flight stream launch before mpv IPC is ready.
     if (not force) and playback_transitioning():
@@ -1628,9 +1695,21 @@ def ensure_qt_shell_idle(*, force: bool = False) -> None:
                 return
             if _qt_shell_running():
                 return
+            if _drm_qt_recovery_pending():
+                return
             if not _qt_shell_display_stable():
                 return
-            _start_qt_shell(None, audio_url=None)
+            try:
+                _start_qt_shell(None, audio_url=None)
+            except (OSError, RuntimeError, HTTPException) as exc:
+                if not _drm_qt_enabled():
+                    raise
+                # The API must still come up with HDMI disconnected. Leave
+                # retries to the supervisor, including after hotplug.
+                if isinstance(exc, HTTPException) and exc.status_code == 503:
+                    return
+                _qt_shell_supervisor_set(last_action="repair_failed", last_reason="eglfs_start")
+                logger.warning("eglfs_idle_start_failed error=%s", exc)
     finally:
         if acquired_mpv_lock:
             MPV_LOCK.release()
@@ -1648,7 +1727,7 @@ def reconcile_idle_surfaces(*, allow_stop_idle_shell: bool = True) -> str:
                 pass
         return "playing"
 
-    if _idle_dashboard_enabled():
+    if _idle_qt_shell_enabled():
         try:
             x11_overlay.stop_overlay()
         except Exception:
@@ -1893,7 +1972,7 @@ def start_splash_screen() -> None:
     """
     global SPLASH_PROC, _SPLASH_IPC_DIR, _SPLASH_QR_MESSAGE
 
-    if not splash_enabled():
+    if _drm_qt_enabled() or not splash_enabled():
         return
     if not _idle_dashboard_enabled():
         return
@@ -2314,6 +2393,12 @@ def _qt_shell_runtime_read() -> tuple[dict[str, Any] | None, float | None, str]:
         return None, None, "invalid"
     if not isinstance(data, dict):
         return None, None, "invalid"
+    if _drm_qt_enabled():
+        # A crash can leave a fresh heartbeat (and a stale control path)
+        # behind. Only the current live child can acknowledge a load.
+        proc = QT_SHELL_PROC
+        if proc is None or proc.poll() is not None or data.get("qt_shell_pid") != proc.pid:
+            return None, None, "missing"
     ts = data.get("ts")
     try:
         age = max(0.0, time.time() - float(ts))
@@ -2531,6 +2616,8 @@ def _qt_shell_runtime_startup_ready(*, max_age_sec: float = 1.0) -> bool:
     if telemetry.get("alive") is not True:
         return False
     control_file = str(telemetry.get("control_file") or "").strip()
+    if _drm_qt_enabled():
+        return bool(control_file and telemetry.get("mpv_runtime_initialized") is True)
     if control_file:
         return True
     if telemetry.get("mpv_runtime_initialized") is True:
@@ -3265,6 +3352,8 @@ def stop_mpv(*, restart_splash: bool = True):
     this item", which live in playback_service.
     """
     global MPV_PROC
+    if restart_splash and _drm_qt_enabled() and stop_playback_keep_qt_shell():
+        return
     _persist_runtime_volume_before_stop()
     _stop_qt_shell()
     _reset_mpv_up_next_state()
@@ -3296,6 +3385,8 @@ def stop_mpv(*, restart_splash: bool = True):
 
 def stop_playback_keep_qt_shell() -> bool:
     """Stop current media while keeping Qt shell alive for idle UI/toasts."""
+    if _drm_qt_enabled() and not _qt_shell_running():
+        return False
     if not _qt_shell_backend_enabled():
         return False
     if not _idle_qt_shell_enabled():
@@ -4111,12 +4202,20 @@ def _load_stream_in_existing_mpv(
     global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
-    if not _env_bool("RELAYTV_MPV_SEAMLESS_REPLACE", True):
+    if _drm_qt_enabled():
+        # Never post a load to the previous child's control file during
+        # startup. start_mpv waits for the new heartbeat on a cold start.
+        if (
+            _DRM_QT_OWNER_KMS != _drm_qt_kms_settings(state.get_settings())
+            or not _qt_shell_runtime_startup_ready(max_age_sec=3.0)
+        ):
+            return False
+    elif not _env_bool("RELAYTV_MPV_SEAMLESS_REPLACE", True):
         return False
     if (
         _qt_shell_backend_enabled()
         and (not _qt_runtime_uses_external_mpv())
-        and (not _idle_dashboard_enabled())
+        and (not _idle_qt_shell_enabled())
     ):
         sess = str(getattr(state, "SESSION_STATE", "") or "").strip().lower()
         has_now = isinstance(getattr(state, "NOW_PLAYING", None), dict)
@@ -4353,6 +4452,8 @@ def _load_stream_in_existing_mpv(
             return False
         if not isinstance(resp, dict) or resp.get("error") != "success":
             return False
+        if _drm_qt_enabled() and not _qt_shell_running():
+            return False
 
         if next_ytdl_overrides is not None:
             _ACTIVE_YTDL_OVERRIDES.update(next_ytdl_overrides)
@@ -4486,6 +4587,7 @@ def start_mpv(
     ytdl_format_override: str | None = None,
     ytdl_raw_options_override: str | None = None,
     video_mode: str | None = None,
+    pause: bool | None = False,
 ):
     """Start mpv fullscreen with an IPC socket so we can control it.
 
@@ -4495,6 +4597,23 @@ def start_mpv(
       - RELAYTV_VIDEO_MODE=drm: force DRM/KMS mode.
     """
     global MPV_PROC, _ACTIVE_YTDL_OVERRIDES
+    if _drm_qt_enabled():
+        # The display owner outlives every stream. Cold launches also start
+        # idle and use the acknowledged load path so a failed initial load
+        # cannot appear successful just because the shell came up.
+        _mark_playback_transition()
+        _ensure_drm_qt_playback_shell()
+        if not _load_stream_in_existing_mpv(
+            stream_url,
+            audio_url=audio_url,
+            start_pos=start_pos,
+            http_headers=http_headers,
+            ytdl_format_override=ytdl_format_override,
+            ytdl_raw_options_override=ytdl_raw_options_override,
+            pause=pause,
+        ):
+            raise HTTPException(status_code=503, detail="EGLFS shell failed to load stream")
+        return
     stream_url = youtube_stream.proxy_url(stream_url)
     audio_url = youtube_stream.proxy_url(audio_url)
     process_start_option_active = _normalize_start_pos(start_pos) is not None
@@ -4713,6 +4832,11 @@ def wait_for_ipc_ready(timeout: float = 5.0) -> bool:
     while time.time() < deadline:
         if _qt_shell_runtime_startup_ready(max_age_sec=heartbeat_age):
             return True
+        if _drm_qt_enabled():
+            if not _qt_shell_running():
+                return False
+            time.sleep(0.05)
+            continue
         if not _is_playing():
             time.sleep(0.05)
             continue
@@ -7952,6 +8076,11 @@ def _play_item_owned(
                 relay_stream=stream if relay_playback else "",
                 plex_stream=stream if plex_playback else "",
             )
+            drm_qt = _drm_qt_enabled()
+            if drm_qt:
+                # A rejected connector must leave the published stream intact.
+                # Claim a media load only once its display owner is ready.
+                _ensure_drm_qt_playback_shell()
             if not _begin_playback_load(intent):
                 _require_owned(
                     "pre_load",
@@ -7983,7 +8112,7 @@ def _play_item_owned(
             try:
                 reused_runtime = (
                     False
-                    if video_mode
+                    if video_mode and not drm_qt
                     else _load_stream_in_existing_mpv(
                         stream,
                         audio_url=audio,
@@ -7993,6 +8122,8 @@ def _play_item_owned(
                         **pause_load_kwargs,
                     )
                 )
+                if drm_qt and not reused_runtime:
+                    raise HTTPException(status_code=503, detail="EGLFS shell failed to load stream")
                 if (not reused_runtime) and (not video_mode) and _qt_shell_backend_enabled():
                     # ARM hosts can expose a brief control-gap at EOF; retry a couple
                     # of times before escalating to full player restart.
@@ -8816,6 +8947,11 @@ def _playback_runtime_idle_or_ended() -> bool:
         _clear_idle_candidate()
         return False
     if not _is_playing():
+        if _drm_qt_recovery_pending() and not _qt_shell_runtime_startup_ready(max_age_sec=3.0):
+            # A dead display owner is a recovery event, even for a live
+            # stream with no duration. Do not consume the next queue entry.
+            _clear_idle_candidate()
+            return False
         if has_now and sess == "paused":
             _reset_live_stream_stall_state()
             _clear_idle_candidate()
@@ -9817,6 +9953,13 @@ def _session_tracker_worker(stop_event: threading.Event | None = None) -> None:
 
 
 def _qt_shell_display_available() -> bool:
+    if _drm_qt_enabled():
+        from .drm_qt import connected
+
+        try:
+            return connected(state.get_settings())
+        except (OSError, RuntimeError):
+            return False
     qpa_platform = (os.getenv("QT_QPA_PLATFORM") or "").strip().lower()
     if qpa_platform in ("offscreen", "vnc", "minimal"):
         return True
@@ -9858,7 +10001,10 @@ def _qt_shell_display_stable(now_mono: float | None = None) -> bool:
         settle_sec = max(0.0, float(os.getenv("RELAYTV_QT_SHELL_DISPLAY_SETTLE_SEC", "5.0")))
     except Exception:
         settle_sec = 5.0
-    boot_remaining = _qt_shell_boot_grace_remaining()
+    if _drm_qt_enabled():
+        settle_sec = boot_remaining = 0.0
+    else:
+        boot_remaining = _qt_shell_boot_grace_remaining()
     stable = (
         boot_remaining <= 0.0
         and (now - float(_QT_SHELL_DISPLAY_READY_MONOTONIC or 0.0)) >= settle_sec
@@ -9878,6 +10024,10 @@ def _qt_shell_supervisor_restart_allowed(now_mono: float, reason: str) -> bool:
         cooldown = max(0.0, float(os.getenv("RELAYTV_QT_SHELL_SUPERVISOR_COOLDOWN_SEC", "20.0")))
     except Exception:
         pass
+    if _drm_qt_enabled():
+        if not _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC:
+            return True
+        cooldown = max(5.0, cooldown)
     if (now_mono - float(_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC or 0.0)) < cooldown:
         _qt_shell_supervisor_set(last_action="cooldown", last_reason=reason)
         return False
@@ -9909,6 +10059,8 @@ def _qt_shell_idle_needs_repair(telemetry: dict[str, Any]) -> tuple[bool, str]:
         return True, f"idle_telemetry_{freshness or 'missing'}"
     if telemetry.get("alive") is False:
         return True, "idle_runtime_not_alive"
+    if _drm_qt_enabled() and not telemetry.get("mpv_runtime_initialized"):
+        return True, "idle_engine_not_initialized"
     if telemetry.get("qt_overlay_enabled") is True and telemetry.get("qt_overlay_load_ok") is False:
         now_ts = time.time()
         try:
@@ -9947,6 +10099,17 @@ def _reset_qt_shell_playback_progress_state() -> None:
         )
 
 
+def _drm_qt_recovery_pending() -> bool:
+    """Reserve a lost EGLFS display for the current session's supervisor."""
+    return (
+        _drm_qt_enabled()
+        and _qt_shell_supervisor_enabled()
+        and not startup_session_restore_pending()
+        and state.SESSION_STATE in ("playing", "paused")
+        and isinstance(state.NOW_PLAYING, dict)
+    )
+
+
 def _qt_shell_active_video_repair_reason(
     telemetry: dict[str, Any], *, now_mono: float | None = None
 ) -> str:
@@ -9957,6 +10120,13 @@ def _qt_shell_active_video_repair_reason(
     if sess not in ("playing", "paused"):
         _reset_qt_shell_playback_progress_state()
         return ""
+    if _drm_qt_recovery_pending():
+        if not _qt_shell_running():
+            _reset_qt_shell_playback_progress_state()
+            return "active_shell_not_running"
+        if not _qt_shell_runtime_startup_ready(max_age_sec=3.0):
+            _reset_qt_shell_playback_progress_state()
+            return "active_telemetry_unavailable"
     if not _is_playing():
         _reset_qt_shell_playback_progress_state()
         return ""
@@ -10238,12 +10408,18 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                 else:
                     if not still_current():
                         return False
+                    if _drm_qt_enabled():
+                        if reason.startswith("active_telemetry_"):
+                            if _qt_shell_runtime_startup_ready(max_age_sec=3.0):
+                                return False
+                            _stop_qt_shell()
+                        load_kwargs["pause"] = paused
                     start_mpv(stream, audio_url=audio, start_pos=start_pos, **load_kwargs)
                 # Stop retires intents before waiting for MPV_LOCK. Never
                 # publish the captured item over that terminal transition.
                 if not playback_intent_current(intent):
                     return False
-                if paused and not reused_shell:
+                if paused and not reused_shell and not _drm_qt_enabled():
                     try:
                         mpv_set("pause", True)
                     except Exception:
@@ -10290,6 +10466,7 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
 
 
 def _repair_idle_qt_shell(reason: str) -> bool:
+    global _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC
     if not MPV_LOCK.acquire(blocking=False):
         return False
     try:
@@ -10301,12 +10478,23 @@ def _repair_idle_qt_shell(reason: str) -> bool:
             or not _idle_qt_shell_enabled()
         ):
             return False
+        if _drm_qt_enabled():
+            # The worker sampled telemetry before acquiring MPV_LOCK. An
+            # idle request may have started a healthy owner in the meantime.
+            if _drm_qt_recovery_pending() or not _qt_shell_supervisor_restart_allowed(
+                time.monotonic(), reason
+            ):
+                return False
         if _qt_shell_running():
             _stop_qt_shell()
         ensure_qt_shell_idle(force=True)
+        if _drm_qt_enabled() and not _qt_shell_running():
+            return False
         logger.warning("qt_shell_supervisor_restarted_idle_shell reason=%s", reason)
         return True
     except Exception as exc:
+        if _drm_qt_enabled():
+            _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC = time.monotonic()
         logger.warning("qt_shell_supervisor_idle_repair_failed reason=%s error=%s", reason, exc)
         _qt_shell_supervisor_set(last_action="repair_failed", last_reason=reason)
         return False
@@ -10315,6 +10503,7 @@ def _repair_idle_qt_shell(reason: str) -> bool:
 
 
 def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
+    global _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC
     if not _qt_shell_supervisor_enabled():
         _qt_shell_supervisor_set(
             enabled=False,
@@ -10348,6 +10537,8 @@ def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
         if _restart_active_qt_shell_playback(active_reason, playback_intent=intent):
             _qt_shell_supervisor_record_restart(active_reason, "restarted_active_playback")
             return True
+        if _drm_qt_enabled():
+            _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC = time.monotonic()
         return False
 
     if not _is_playing():
@@ -10745,7 +10936,7 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
                     pos = None
             _mark_playback_transition(window_sec=15.0)
             playback_service.suppress_auto_next(15.0, extend_only=True)
-            if not plex_restart:
+            if not plex_restart and not _drm_qt_enabled():
                 stop_mpv(restart_splash=False)
             # Use settings-driven video mode by default; apply_mode can force x11/drm.
             if normalized_apply_mode:
@@ -10766,6 +10957,8 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
         }
         if normalized_apply_mode:
             play_kwargs["video_mode"] = normalized_apply_mode
+        if was_paused and _drm_qt_enabled():
+            play_kwargs["pause"] = True
         try:
             now = play_item(target, **play_kwargs)
         except _PlaybackSuperseded:

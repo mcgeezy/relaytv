@@ -2,7 +2,7 @@
 
 ## Scope
 
-This runbook is the first-line operator workflow for native Qt on desktop hosts.
+This runbook is the first-line operator workflow for native Qt on desktop and DRM/KMS hosts.
 
 Primary docs:
 
@@ -10,6 +10,28 @@ Primary docs:
 - `docs/OPERATIONS_TEST_MATRIX.md`: per-profile expected runtime decisions
   and validation checklists (x11, wayland, headless, native Qt embedded,
   Qt external mpv, Raspberry Pi, arm64/amd64)
+
+## Qt on DRM checks
+
+With `RELAYTV_MODE=drm-qt`, check `/runtime/capabilities` for `drm_qt=true`,
+`qt_shell_running=true`, `qt_runtime_mode_effective=embed` and
+`visual_runtime_mode=qt_shell`. The notification strategy is `overlay`.
+Check `notifications_deliverable` after the web page connects. A missing
+desktop session is expected on EGLFS.
+
+1. Verify a single shell PID across idle, play, pause, stop and the next play.
+   Check that a moving test clip is visible and that notifications appear over
+   both video and the idle dashboard.
+2. Turn off the dashboard after Stop. Expect a black background. Check that
+   disabling idle notifications also suppresses toasts. Re-enable the dashboard
+   and check the QR code on a networked host.
+3. Watch `native_qt_fd_count` during sustained playback. A steady rise with
+   every frame indicates an incorrect libmpv build. Check the image for
+   `/opt/relaytv/libmpv-drm-qt/libmpv.so.2`.
+4. If the shell cannot start, verify connector status, device mappings,
+   permissions on the card and render nodes, and exclusive display access.
+   The supervisor throttles restart attempts. Check its last reason in
+   `/runtime/capabilities`. Use `./scripts/install.sh --mode drm` for rollback.
 
 ## Quick Health Snapshot
 

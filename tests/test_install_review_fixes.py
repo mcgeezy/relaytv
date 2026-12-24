@@ -395,6 +395,192 @@ def test_nvidia_cdi_override_emits_cdi_reservation_and_validates(
         assert "nvidia.com/gpu=all" in cfg.stdout
 
 
+DRM_QT_ENV = {
+    "RELAYTV_MODE": "drm-qt",
+    "RELAYTV_VIDEO_MODE": "drm",
+    "RELAYTV_PLAYER_BACKEND": "qt",
+    "XDG_SESSION_TYPE": "tty",
+    "RELAYTV_HOST_SESSION_TYPE": "tty",
+    "QT_QPA_PLATFORM": "eglfs",
+    "QT_QPA_EGLFS_INTEGRATION": "eglfs_kms",
+    "RELAYTV_QT_RUNTIME_MODE": "embed",
+    "RELAYTV_QT_LIBMPV": "1",
+    "RELAYTV_QT_OVERLAY_ENABLED": "1",
+    "RELAYTV_QT_OVERLAY_TOPLEVEL": "0",
+    "RELAYTV_QT_NATIVE_TOASTS": "0",
+    "RELAYTV_QT_NATIVE_IDLE": "0",
+    "RELAYTV_X11_OVERLAY": "0",
+    "RELAYTV_HEADLESS_REMOTE_ENABLED": "0",
+}
+
+OLD_DISPLAY_ENV = {
+    "DISPLAY": ":99",
+    "WAYLAND_DISPLAY": "wayland-0",
+    "XAUTHORITY": "/tmp/.Xauthority",
+    "XDG_SESSION_TYPE": "wayland",
+    "RELAYTV_HOST_SESSION_TYPE": "wayland",
+    "QT_QPA_PLATFORM": "xcb",
+    "QT_QPA_EGLFS_INTEGRATION": "none",
+    "RELAYTV_VIDEO_MODE": "x11",
+    "RELAYTV_PLAYER_BACKEND": "mpv",
+    "RELAYTV_QT_SHELL_MODULE": "old.shell",
+    "RELAYTV_QT_RUNTIME_MODE": "external_mpv",
+    "RELAYTV_QT_LIBMPV": "0",
+    "RELAYTV_QT_OVERLAY_ENABLED": "0",
+    "RELAYTV_QT_OVERLAY_TOPLEVEL": "1",
+    "RELAYTV_QT_NATIVE_TOASTS": "1",
+    "RELAYTV_QT_NATIVE_IDLE": "1",
+    "RELAYTV_X11_OVERLAY": "1",
+    "RELAYTV_HEADLESS_REMOTE_ENABLED": "1",
+}
+
+
+@pytest.mark.parametrize(
+    ("previous_mode", "rollback"), [("headless", "drm"), ("wayland", "auto"), ("x11", "headless")]
+)
+def test_drm_qt_installer_switch_update_and_rollback(
+    tmp_path: Path,
+    previous_mode: str,
+    rollback: str,
+) -> None:
+    # Exercise the installer against a fake connector and no host sessions or devices.
+    installer = _copy_host_installer(tmp_path)
+    script = installer.read_text()
+    for path in ("/dev/", "/sys/", "/proc/", "/run/user", "/tmp/.X11-unix"):
+        script = script.replace(path, f"{tmp_path}{path}")
+    script = script.replace(f"{tmp_path}/dev/null", "/dev/null")
+    script = script.replace("\ndetect_via_loginctl\n", "\n")
+    script = script.replace(
+        'NVIDIA_DEVICE_DETECTED="$(detect_nvidia_device)"', "NVIDIA_DEVICE_DETECTED=0"
+    )
+    script = script.replace("detect_cec_device_nodes() {", "detect_cec_device_nodes() { return 0;")
+    installer.write_text(script)
+    status = tmp_path / "sys/class/drm/card1-HDMI-A-1/status"
+    status.parent.mkdir(parents=True)
+    status.write_text("disconnected\n")
+    (tmp_path / "dev/dri").mkdir(parents=True)
+    (tmp_path / ".Xauthority").touch()
+    (tmp_path / "tmp/.X11-unix").mkdir(parents=True)
+    env = _clean_installer_env(
+        {
+            "RELAYTV_TARGET_HOME": str(tmp_path),
+            "RELAYTV_IMAGE_REF": "example.test/relaytv:local",
+            "RELAYTV_NVIDIA_DOCKER_TOOLKIT": "0",
+            "RELAYTV_NVIDIA_CDI": "0",
+        }
+    )
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        f"RELAYTV_MODE={previous_mode}\n"
+        + "".join(f"{key}={value}\n" for key, value in OLD_DISPLAY_ENV.items())
+    )
+
+    def install(*args, **overrides):
+        result = subprocess.run(
+            [str(installer), *args],
+            cwd=tmp_path,
+            env={**env, **overrides},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        rows = [
+            line.split("=", 1)
+            for line in dotenv.read_text().splitlines()
+            if line and not line.startswith("#")
+        ]
+        assert len(dict(rows)) == len(rows)
+        return dict(rows)
+
+    offline = subprocess.run(
+        [str(installer), "--mode", "drm-qt"], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert offline.returncode == 3 and "no connected DRM output" in offline.stderr
+    assert f"RELAYTV_MODE={previous_mode}\n" in dotenv.read_text()
+    status.write_text("connected\n")
+    if previous_mode == "headless":
+        settings = install(RELAYTV_INSTALL_MODE="drm-qt")
+    else:
+        settings = install("--mode", "drm-qt", "--use-shell-env", **OLD_DISPLAY_ENV)
+    assert DRM_QT_ENV.items() <= settings.items()
+    assert (
+        not {"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "RELAYTV_QT_SHELL_MODULE"}
+        & settings.keys()
+    )
+    assert settings["RELAYTV_DRM_CONNECTOR"] == "HDMI-A-1"
+    override = (tmp_path / "docker-compose.override.yml").read_text()
+    assert '      DISPLAY: ""' in override and '      WAYLAND_DISPLAY: ""' in override
+    assert ".Xauthority" not in override and ".X11-unix" not in override
+    assert "/dev/dri" in override
+
+    status.write_text("disconnected\n")
+    updated = install()
+    assert DRM_QT_ENV.items() <= updated.items()
+    assert updated["RELAYTV_DRM_CONNECTOR"] == "HDMI-A-1"
+
+    status.write_text("connected\n")
+    if rollback == "auto":
+        assert DRM_QT_ENV.items() <= install("--mode", "auto").items()
+        return
+
+    classic = install("--mode", rollback)
+    if rollback == "headless":
+        assert classic["RELAYTV_MODE"] == "headless"
+        assert classic["RELAYTV_HEADLESS_REMOTE_ENABLED"] == "1"
+    else:
+        assert classic["RELAYTV_MODE"] == classic["RELAYTV_VIDEO_MODE"] == "drm"
+        assert classic["RELAYTV_PLAYER_BACKEND"] == "mpv"
+        assert classic["QT_QPA_PLATFORM"] == "offscreen"
+    assert "QT_QPA_EGLFS_INTEGRATION" not in classic
+    assert not any(key.startswith("RELAYTV_QT_") for key in classic)
+    assert "RELAYTV_SPLASH" not in classic
+    assert "RELAYTV_X11_OVERLAY" not in classic
+
+    if rollback == "drm":
+        # A connected TV must not undo an explicit classic rollback on update.
+        saved = install()
+        assert saved["RELAYTV_MODE"] == "drm"
+        assert saved["RELAYTV_PLAYER_BACKEND"] == "mpv"
+        assert DRM_QT_ENV.items() <= install(RELAYTV_INSTALL_MODE="auto").items()
+
+
+@pytest.mark.parametrize("previous", [{}, OLD_DISPLAY_ENV], ids=["clean", "switch"])
+def test_drm_qt_entrypoint_mode_alone(monkeypatch: pytest.MonkeyPatch, previous: dict) -> None:
+    inherited = {"RELAYTV_MODE": "drm-qt", **previous}
+    if previous:
+        inherited.update(
+            RELAYTV_PORT="9797",
+            RELAYTV_SPLASH="1",
+            RELAYTV_QT_OVERLAY_URL="old",
+            WAYLAND_SOCKET="12",
+        )
+    monkeypatch.setattr(os, "environ", inherited)
+    monkeypatch.setattr(container_entrypoint, "_normalize_path_env", lambda env: None)
+    monkeypatch.setattr(container_entrypoint, "_prune_persisted_ytdlp", lambda env: None)
+    monkeypatch.setattr(container_entrypoint, "_activate_pi_ffmpeg", lambda env: None)
+    monkeypatch.setattr(container_entrypoint, "_sync_legacy_brand_assets", lambda: None)
+    monkeypatch.setattr(container_entrypoint, "_host_model", lambda: "")
+    monkeypatch.setattr(
+        container_entrypoint, "_start_headless_remote", lambda env: pytest.fail("Xvfb")
+    )
+    launched = []
+
+    def launch(args, *, env):
+        launched.append(env)
+        return SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(container_entrypoint.subprocess, "Popen", launch)
+    assert container_entrypoint.main(["dummy-server"]) == 0
+    [server_env] = launched
+    assert DRM_QT_ENV.items() <= server_env.items()
+    assert server_env["RELAYTV_QT_SHELL_MODULE"] == "relaytv_app.qt_shell_app"
+    assert server_env["RELAYTV_SPLASH"] == "0"
+    port = 9797 if previous else 8787
+    assert server_env["RELAYTV_QT_OVERLAY_URL"] == f"http://127.0.0.1:{port}/x11/overlay"
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
+        assert key not in server_env and key not in os.environ
+
+
 def test_entrypoint_clears_inherited_display_vars_in_drm_and_non_remote_headless(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

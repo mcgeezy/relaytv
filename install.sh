@@ -50,6 +50,9 @@ Options:
       device is present.
   --no-cec
       Do not enable HDMI-CEC passthrough.
+  --mode auto|wayland|x11|drm|drm-qt|headless
+      Auto selects drm-qt (Qt EGLFS/KMS) on a connected console display.
+      Use --mode drm for classic mpv playback.
   --no-pull
       Skip docker compose pull.
   --no-start
@@ -59,7 +62,7 @@ Options:
   -h, --help
       Show this help.
 
-Common scripts/install.sh flags like --mode, --runtime-profile,
+Common scripts/install.sh flags like --runtime-profile,
 --clean-autodetect, --use-shell-env, and --native-qt can also be passed
 directly.
 
@@ -1104,6 +1107,7 @@ if ! (
   if [ "$IS_UPDATE" = "1" ] && [ "$MODE_EXPLICIT" = "0" ] && ! grep -q 'SAVED_RELAYTV_MODE' ./scripts/install.sh 2>/dev/null; then
     saved_legacy_mode="$(read_dotenv_key "$INSTALL_DIR/.env" RELAYTV_MODE || true)"
     case "$saved_legacy_mode" in
+      drm-qt) export RELAYTV_INSTALL_MODE=drm ;; # Older tags only support classic DRM.
       headless|wayland|x11|drm)
         export RELAYTV_INSTALL_MODE="$saved_legacy_mode"
         ;;

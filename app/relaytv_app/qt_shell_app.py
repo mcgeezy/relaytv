@@ -46,7 +46,8 @@ except Exception:
 
 from . import i18n
 from .debug import get_logger
-from .display_inhibit import DisplayInhibitor
+from .display_inhibit import DisplayInhibitor, playing_video
+from .drm_qt import enabled as _drm_qt_mode
 from .qt_control_ipc import QtControlSocketServer, control_socket_path
 from .qt_shell_engine import (
     LibMpvEngine,
@@ -99,13 +100,15 @@ def _overlay_software_mode_enabled() -> bool:
         .strip()
         .lower()
     )
-    if "wayland" in qpa_platform or host_session == "wayland":
+    if _drm_qt_mode() or "wayland" in qpa_platform or host_session == "wayland":
         return True
     arch = (platform.machine() or "").strip().lower()
     return arch in ("aarch64", "arm64", "armv7l", "armv6l")
 
 
 def _embedded_web_overlay_enabled() -> bool:
+    if _drm_qt_mode():
+        return True
     override = _env_choice("RELAYTV_QT_OVERLAY_ENABLED")
     if override is not None:
         return bool(override)
@@ -142,6 +145,8 @@ def _overlay_watchdog_interval_ms() -> int:
 
 
 def _libmpv_enabled() -> bool:
+    if _drm_qt_mode():
+        return True
     override = _env_choice("RELAYTV_QT_LIBMPV")
     if override is not None:
         return bool(override)
@@ -153,6 +158,8 @@ def _libmpv_enabled() -> bool:
 
 
 def _native_overlay_toasts_enabled() -> bool:
+    if _drm_qt_mode():
+        return False
     override = _env_choice("RELAYTV_QT_NATIVE_TOASTS")
     if override is not None:
         return bool(override)
@@ -160,6 +167,8 @@ def _native_overlay_toasts_enabled() -> bool:
 
 
 def _native_idle_overlay_enabled() -> bool:
+    if _drm_qt_mode():
+        return False
     override = _env_choice("RELAYTV_QT_NATIVE_IDLE")
     if override is not None:
         return bool(override)
@@ -1066,6 +1075,7 @@ class _QtLibMpvPlayer(LibMpvEngine):
     def __init__(self, *, debug: bool = False) -> None:
         super().__init__(
             debug=debug,
+            require_render_context=_drm_qt_mode(),
             on_rotate_log=_rotate_mpv_log_if_needed,
         )
 
@@ -1177,6 +1187,30 @@ def _cleanup_stale_runtime_files(*paths: str) -> None:
                 os.remove(path)
         except Exception:
             pass
+
+
+def _use_toplevel_overlay(*, is_wayland: bool, use_libmpv: bool, debug: bool) -> bool:
+    # EGLFS composites the video and transparent WebEngine child in one window.
+    if _drm_qt_mode():
+        return False
+    overlay_toplevel_mode = (os.getenv("RELAYTV_QT_OVERLAY_TOPLEVEL") or "auto").strip().lower()
+    force_toplevel = overlay_toplevel_mode in ("1", "true", "yes", "on")
+    force_child = overlay_toplevel_mode in ("0", "false", "no", "off")
+    use_toplevel_overlay = force_toplevel or (not force_child and not is_wayland)
+    arch = (platform.machine() or "").strip().lower()
+    libmpv_force_child_arch = arch in ("x86_64", "amd64")
+    if (
+        use_libmpv
+        and libmpv_force_child_arch
+        and use_toplevel_overlay
+        and (not _env_bool("RELAYTV_QT_LIBMPV_TOPLEVEL_OVERLAY", False))
+    ):
+        use_toplevel_overlay = False
+        if debug:
+            _eprint(
+                "qt-shell: libmpv forcing child overlay (set RELAYTV_QT_LIBMPV_TOPLEVEL_OVERLAY=1 to override)"
+            )
+    return use_toplevel_overlay
 
 
 def _configure_toplevel_overlay_window(
@@ -1870,6 +1904,50 @@ def _subprocess_engine_tick(subprocess_engine: SubprocessMpvEngine | None) -> bo
     return subprocess_engine.exited()
 
 
+class _DrmQtRenderWatchdog:
+    """Keep an advancing mpv clock from masking a stalled Qt render loop."""
+
+    def __init__(self, player: _QtLibMpvPlayer, widget) -> None:
+        self.player = player
+        self.widget = widget
+        self._had_video = False
+        self._last_frame = None
+        self._since = 0.0
+        self._position = 0.0
+
+    def check(self, snapshot: dict[str, object]) -> str:
+        if self.widget.render_failed:
+            return "OpenGL video surface failed to initialize or paint"
+        if not self.widget.isValid():
+            return "Qt OpenGL widget is invalid"
+        if not self.player.render_context_ready():
+            return "libmpv render context unavailable"
+        # A stopped libmpv VO sends no further frames. Repaint the backing
+        # framebuffer once so hiding the dashboard cannot reveal the last video.
+        if "mpv_runtime_current_vo" in snapshot:
+            active = bool(snapshot["mpv_runtime_current_vo"])
+            if self._had_video and not active:
+                self.widget.update()
+            self._had_video = active
+        snapshot["mpv_runtime_rendered_frames"] = self.player.rendered_frames
+        position = _optional_float(snapshot.get("mpv_runtime_time_pos"))
+        if not playing_video(snapshot) or position is None:
+            self._last_frame = None
+            return ""
+        frame = (snapshot.get("mpv_runtime_path"), self.player.rendered_frames)
+        now = time.monotonic()
+        if frame != self._last_frame or position < self._position:
+            self._last_frame = frame
+            self._since = now
+            self._position = position
+        else:
+            # Recover a missed update callback without polling the FBO at idle.
+            self.widget.update()
+            if now - self._since >= 5.0 and position > self._position:
+                return "video clock advanced without a rendered frame for 5s"
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     if __name__ == "__main__":
         sys.modules.setdefault("relaytv_app.qt_shell_app", sys.modules[__name__])
@@ -1877,6 +1955,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_cli_args(argv)
     debug = _env_bool("RELAYTV_DEBUG") or _env_bool("MPV_DEBUG")
     qpa_platform = (os.getenv("QT_QPA_PLATFORM") or "").strip().lower()
+    drm_qt = _drm_qt_mode()
+    if drm_qt and qpa_platform.partition(":")[0] != "eglfs":
+        _eprint("qt-shell drm-qt requires QT_QPA_PLATFORM=eglfs")
+        return 2
     headless_qpa = qpa_platform in ("offscreen", "vnc", "minimal")
     overlay_enabled = _embedded_web_overlay_enabled()
     if headless_qpa and not _env_bool("RELAYTV_QT_OVERLAY_HEADLESS", False):
@@ -1927,6 +2009,9 @@ def main(argv: list[str] | None = None) -> int:
             from PySide6.QtWebEngineWidgets import QWebEngineView  # type: ignore[assignment]
             from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings  # type: ignore[assignment]
         except Exception as e:
+            if drm_qt:
+                _eprint("qt-shell drm-qt requires QtWebEngine:", e)
+                return 2
             _eprint("qt-shell: disabling overlay; QtWebEngine unavailable:", e)
             overlay_enabled = False
 
@@ -1983,17 +2068,15 @@ def main(argv: list[str] | None = None) -> int:
                 _eprint("qt-shell libmpv engine active")
             video_widget: QWidget = _LibMpvVideoWidget(win, libmpv_player)
         except Exception as exc:
+            if libmpv_player is not None:
+                libmpv_player.terminate()
+            if drm_qt:
+                _eprint(f"qt-shell drm-qt requires embedded libmpv: {exc}")
+                return 3
             _eprint(f"qt-shell libmpv disabled, falling back to mpv subprocess: {exc}")
             use_libmpv = False
             libmpv_player = None
-            video_widget = QWidget(win)
-            video_widget.setObjectName("video-surface")
-            video_widget.setStyleSheet("background: #000;")
-            try:
-                video_widget.setAttribute(Qt.WA_NativeWindow, True)
-            except Exception:
-                pass
-    else:
+    if not use_libmpv:
         video_widget = QWidget(win)
         video_widget.setObjectName("video-surface")
         video_widget.setStyleSheet("background: #000;")
@@ -2017,23 +2100,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         is_wayland = host_session_type == "wayland"
     use_wayland_window_flags = _prefer_wayland_window_flags(qpa_platform, host_session_type)
-    overlay_toplevel_mode = (os.getenv("RELAYTV_QT_OVERLAY_TOPLEVEL") or "auto").strip().lower()
-    force_toplevel = overlay_toplevel_mode in ("1", "true", "yes", "on")
-    force_child = overlay_toplevel_mode in ("0", "false", "no", "off")
-    use_toplevel_overlay = force_toplevel or (not force_child and not is_wayland)
-    arch = (platform.machine() or "").strip().lower()
-    libmpv_force_child_arch = arch in ("x86_64", "amd64")
-    if (
-        use_libmpv
-        and libmpv_force_child_arch
-        and use_toplevel_overlay
-        and (not _env_bool("RELAYTV_QT_LIBMPV_TOPLEVEL_OVERLAY", False))
-    ):
-        use_toplevel_overlay = False
-        if debug:
-            _eprint(
-                "qt-shell: libmpv forcing child overlay (set RELAYTV_QT_LIBMPV_TOPLEVEL_OVERLAY=1 to override)"
-            )
+    use_toplevel_overlay = _use_toplevel_overlay(
+        is_wayland=is_wayland, use_libmpv=use_libmpv, debug=debug
+    )
 
     overlay_win: QMainWindow | None = None
     overlay: QWebEngineView | None = None
@@ -2302,27 +2371,36 @@ def main(argv: list[str] | None = None) -> int:
     # QOpenGLWidget FBO and must stay in Qt's composition, not a native window.
     wid = 0 if use_libmpv else int(video_widget.winId())
 
+    render_watchdog = None
+    if drm_qt:
+        # Even the idle shell accepts load_stream via IPC. Verify GL before
+        # opening the control socket or publishing the first healthy snapshot.
+        render_watchdog = _DrmQtRenderWatchdog(libmpv_player, video_widget)
+        if error := render_watchdog.check({}):
+            _eprint(f"qt-shell drm-qt: {error}")
+            video_widget.release_render_context()
+            libmpv_player.terminate()
+            return 3
+
     if use_libmpv and libmpv_player is not None and stream:
-        initial_stream = stream
-        initial_audio = args.audio or None
-        initial_start = args.start
-        initial_load_attempts = {"n": 0}
+        initial_load_attempts = 0
 
         def _load_initial_libmpv_stream() -> None:
-            if libmpv_player is None:
-                return
-            initial_load_attempts["n"] += 1
+            nonlocal initial_load_attempts
+            initial_load_attempts += 1
             try:
                 if not libmpv_player.render_context_ready():
-                    if initial_load_attempts["n"] < 80:
+                    if initial_load_attempts < 80:
                         QTimer.singleShot(50, _load_initial_libmpv_stream)
                         return
                     raise RuntimeError("libmpv render context not ready")
-                libmpv_player.load_stream(initial_stream, initial_audio, initial_start)
+                libmpv_player.load_stream(stream, args.audio or None, args.start)
                 _sync_idle_visibility()
                 _nudge_overlay_stack()
             except Exception as exc:
                 _eprint(f"qt-shell libmpv initial load failed: {exc}")
+                if drm_qt:
+                    app.exit(3)
 
         QTimer.singleShot(0, _load_initial_libmpv_stream)
 
@@ -2371,16 +2449,21 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
 
     inhibitor = None
-    if not headless_qpa:
+    if not headless_qpa and not drm_qt:
         helper = QProcess(app)
         helper.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)
         inhibitor = DisplayInhibitor(helper)
 
     control_socket_server: QtControlSocketServer | None = None
     control_socket_bridge = None
+    shutting_down = False
 
     def _shutdown(*_a):
-        nonlocal libmpv_player, subprocess_engine, control_socket_server, inhibitor
+        nonlocal shutting_down, inhibitor
+        if shutting_down:
+            return
+        shutting_down = True
+        timer.stop()
         if inhibitor is not None:
             try:
                 inhibitor.shutdown()
@@ -2427,10 +2510,10 @@ def main(argv: list[str] | None = None) -> int:
     control_state = runtime_controller.control_state
 
     def _handle_runtime_control() -> bool:
-        return runtime_controller.handle_control_file()
+        return not shutting_down and runtime_controller.handle_control_file()
 
     def _write_runtime_status() -> None:
-        if not runtime_status_file and inhibitor is None:
+        if shutting_down or not (runtime_status_file or inhibitor or render_watchdog):
             return
         payload = _build_runtime_status_payload(
             runtime_control_file=runtime_control_file,
@@ -2441,6 +2524,10 @@ def main(argv: list[str] | None = None) -> int:
             libmpv_player=libmpv_player,
             subprocess_engine=subprocess_engine,
         )
+        if render_watchdog is not None and (error := render_watchdog.check(payload)):
+            _eprint(f"qt-shell drm-qt: {error}")
+            app.exit(3)
+            return
         if inhibitor is not None:
             inhibitor.update(payload)
         if runtime_status_file:

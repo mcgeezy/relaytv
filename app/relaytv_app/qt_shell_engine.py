@@ -38,6 +38,9 @@ logger = get_logger("qt_shell_engine")
 MPV_LOG_MAX_BYTES = 2_000_000
 MPV_RENDER_UPDATE_FRAME = 1
 DEFAULT_SAFE_HWDEC = "auto-safe"
+# Private build with the upstream sync_file fd leak fix (f74adc4243bd).
+# EGLFS must never silently load an affected distro library on the Pi.
+DRM_QT_LIBMPV_PATH = "/opt/relaytv/libmpv-drm-qt/libmpv.so.2"
 
 CANONICAL_SNAPSHOT_KEYS: tuple[str, ...] = (
     "mpv_runtime_initialized",
@@ -718,6 +721,7 @@ class LibMpvEngine:
         rtsp_transport: str = "",
         hwdec: str | None = None,
         arm_fast_profile: bool = False,
+        require_render_context: bool = False,
         track_list_refresh_sec: float = 5.0,
         on_rotate_log: Callable[[Callable[[str], None]], None] | None = None,
     ) -> None:
@@ -742,6 +746,8 @@ class LibMpvEngine:
         self._update_cb: Any = None
         self._has_update_callback = False
         self._have_render = False
+        self.require_render_context = require_render_context
+        self.rendered_frames = 0
         self._sub_forced_off = False
         self._track_list_cache: list[dict[str, object]] | None = None
         self._track_list_cache_ts = 0.0
@@ -751,7 +757,7 @@ class LibMpvEngine:
     def _bind_api(self) -> None:
         if self._lib is not None:
             return
-        lib_path = _find_libmpv()
+        lib_path = DRM_QT_LIBMPV_PATH if self.require_render_context else _find_libmpv()
         if not lib_path:
             raise RuntimeError("libmpv shared library not found")
         self._lib = ctypes.CDLL(lib_path)
@@ -807,7 +813,7 @@ class LibMpvEngine:
             ctypes.c_void_p,
             ctypes.POINTER(_MpvRenderParam),
         ]
-        self._lib.mpv_render_context_render.restype = None
+        self._lib.mpv_render_context_render.restype = ctypes.c_int
         if hasattr(self._lib, "mpv_render_context_update"):
             self._lib.mpv_render_context_update.argtypes = [ctypes.c_void_p]
             self._lib.mpv_render_context_update.restype = ctypes.c_uint64
@@ -881,6 +887,8 @@ class LibMpvEngine:
         s = str(stream or "").strip()
         if not s:
             raise RuntimeError("stream required")
+        if self.require_render_context and not self.render_context_ready():
+            raise RuntimeError("libmpv render context not ready")
 
         if isinstance(options, dict) and options:
             updates, next_sub_off = compute_load_stream_property_updates(
@@ -1177,7 +1185,8 @@ class LibMpvEngine:
             )
 
             # Ensure libmpv renders into our Qt OpenGL context, not a native window.
-            self._set_opt("vo", "libmpv")
+            if not self.require_render_context:
+                self._set_opt("vo", "libmpv")
             self._set_opt_best_effort("gpu-api", "opengl")
             if eff_hwdec and not has_opt(accepted_flags, "--hwdec"):
                 self._set_opt_best_effort("hwdec", eff_hwdec)
@@ -1188,7 +1197,8 @@ class LibMpvEngine:
             self._set_opt_best_effort("osd-playing-msg", "")
             self._set_opt_best_effort("term-playing-msg", "")
             self._set_opt_best_effort("terminal", "no")
-            self._set_opt_best_effort("force-window", "yes")
+            if not self.require_render_context:
+                self._set_opt_best_effort("force-window", "yes")
             self._set_opt_best_effort("demuxer-donate-buffer", "no")
             self._set_opt_best_effort("force-seekable", "yes")
             self._set_opt_best_effort("demuxer-seekable-cache", "yes")
@@ -1242,6 +1252,16 @@ class LibMpvEngine:
                     logger.info("libmpv ignoring extra arg %s", tok)
             for opt_name, opt_value in accepted_extra:
                 self._set_opt_best_effort(opt_name, opt_value)
+
+            if self.require_render_context:
+                # Qt creates its FBO after mpv_initialize. Opening a VO during
+                # initialization races that setup, even when starting idle.
+                self._set_opt("force-window", "no")
+                self._set_opt("vo", "libmpv")
+                # The multi-pass chroma scaler can output black frames on
+                # Mesa EGLFS even when render() succeeds. Keep hwdec independent.
+                if not has_opt(accepted_flags, "--cscale"):
+                    self._set_opt_best_effort("cscale", "bilinear")
 
             rc = int(self._lib.mpv_initialize(self._handle))
             if rc < 0:
@@ -1335,7 +1355,7 @@ class LibMpvEngine:
             return
         if width <= 0 or height <= 0:
             return
-        self.poll_render_update()
+        updates = self.poll_render_update()
         fbo_state = _MpvOpenGLFBO(int(fbo), int(width), int(height), 0x8058)
         params = (_MpvRenderParam * 3)()
         params[0] = _MpvRenderParam(
@@ -1347,7 +1367,13 @@ class LibMpvEngine:
             ctypes.cast(ctypes.pointer(self._flip_y), ctypes.c_void_p),
         )
         params[2] = _MpvRenderParam(_MPV_RENDER_PARAM_INVALID, ctypes.c_void_p())
-        self._lib.mpv_render_context_render(self._render_ctx, params)
+        rc = self._lib.mpv_render_context_render(self._render_ctx, params)
+        if rc < 0:
+            raise RuntimeError(f"mpv_render_context_render failed: {self._err(rc)}")
+        # Qt repaints (including the initial black clear) aren't evidence of
+        # video progress. Count only completed libmpv frame updates.
+        if updates & MPV_RENDER_UPDATE_FRAME:
+            self.rendered_frames += 1
 
     def release_render_context(self) -> None:
         """Free the mpv render context; the owning GL context should be current."""

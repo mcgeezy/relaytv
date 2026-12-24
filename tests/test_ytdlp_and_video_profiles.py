@@ -71,7 +71,7 @@ def test_installer_leaves_app_policy_defaults_to_entrypoint() -> None:
     assert 'QT_SHELL_MPV_ARGS_FROM_ENV="0"' in text
     assert '[ "${RELAYTV_QT_RUNTIME_MODE+x}" = "x" ]' in text
     assert '[ "${RELAYTV_QT_SHELL_MPV_ARGS+x}" = "x" ]' in text
-    assert 'if [ "${QT_RUNTIME_MODE_FROM_ENV}" = "1" ]' in text
+    assert 'if [ "$MODE" = "drm-qt" ] || [ "${QT_RUNTIME_MODE_FROM_ENV}" = "1" ]' in text
     assert '[ "${QT_RUNTIME_MODE_VAL}" != "auto" ]' not in text
     assert 'if [ "${QT_SHELL_MPV_ARGS_FROM_ENV}" = "1" ]' in text
     assert (

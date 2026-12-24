@@ -19,6 +19,8 @@ Regenerate the decision table after intentional changes with:
 <!-- BEGIN GENERATED RUNTIME PROFILE MATRIX (tests/test_runtime_matrix.py) -->
 | Profile | `RELAYTV_MODE` | Session | Backend | Qt runtime mode | Host profile | Entrypoint defaults | Decode profile | AV1 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `amd64-drm-qt` | `drm-qt` | tty | qt | embed | `amd64` | `QT_QPA_EGLFS_INTEGRATION=eglfs_kms`; `QT_QPA_PLATFORM=eglfs`; `RELAYTV_HEADLESS_REMOTE_ENABLED=0`; `RELAYTV_PLAYER_BACKEND=qt`; `RELAYTV_QT_LIBMPV=1`; `RELAYTV_QT_NATIVE_IDLE=0`; `RELAYTV_QT_NATIVE_TOASTS=0`; `RELAYTV_QT_OVERLAY_ENABLED=1`; `RELAYTV_QT_OVERLAY_TOPLEVEL=0`; `RELAYTV_QT_OVERLAY_URL=http://127.0.0.1:8787/x11/overlay`; `RELAYTV_QT_RUNTIME_MODE=embed`; `RELAYTV_QT_SHELL_MODULE=relaytv_app.qt_shell_app`; `RELAYTV_SPLASH=0`; `RELAYTV_VIDEO_MODE=drm`; `RELAYTV_X11_OVERLAY=0`; `XDG_SESSION_TYPE=tty` | `intel_amd64_qsv` | yes |
+| `raspi4-drm-qt` | `drm-qt` | tty | qt | embed | `raspi` | `QT_QPA_EGLFS_INTEGRATION=eglfs_kms`; `QT_QPA_PLATFORM=eglfs`; `RELAYTV_HEADLESS_REMOTE_ENABLED=0`; `RELAYTV_PLAYER_BACKEND=qt`; `RELAYTV_QT_LIBMPV=1`; `RELAYTV_QT_NATIVE_IDLE=0`; `RELAYTV_QT_NATIVE_TOASTS=0`; `RELAYTV_QT_OVERLAY_ENABLED=1`; `RELAYTV_QT_OVERLAY_TOPLEVEL=0`; `RELAYTV_QT_OVERLAY_URL=http://127.0.0.1:8787/x11/overlay`; `RELAYTV_QT_RUNTIME_MODE=embed`; `RELAYTV_QT_SHELL_MODULE=relaytv_app.qt_shell_app`; `RELAYTV_SPLASH=0`; `RELAYTV_VIDEO_MODE=drm`; `RELAYTV_X11_OVERLAY=0`; `XDG_SESSION_TYPE=tty` | `arm_safe` | no |
 | `amd64-x11-native-qt-embed` | `x11` | x11 | qt | embed | `amd64` | `RELAYTV_QT_RUNTIME_MODE=embed` | `intel_amd64_qsv` | yes |
 | `amd64-wayland-native-qt-embed` | `wayland` | wayland | qt | embed | `amd64` | `RELAYTV_QT_RUNTIME_MODE=embed` | `intel_amd64_qsv` | yes |
 | `amd64-amd-vaapi-native-qt-embed` | `wayland` | wayland | qt | embed | `amd64` | `RELAYTV_QT_RUNTIME_MODE=embed` | `vaapi_generic` | yes |
@@ -29,6 +31,8 @@ Regenerate the decision table after intentional changes with:
 | `raspi4-wayland-native-qt-embed` | `wayland` | wayland | qt | embed | `raspi` | `RELAYTV_QT_RUNTIME_MODE=embed`; `RELAYTV_QT_SHELL_MPV_ARGS=--gpu-api=opengl --opengl-es=yes` | `arm_safe` | no |
 | `arm64-x11-native-qt-embed` | `x11` | x11 | qt | embed | `arm` | `RELAYTV_QT_RUNTIME_MODE=embed` | `arm_safe` | no |
 
+- `amd64-drm-qt`: Intel NUC, direct KMS with Qt EGLFS and embedded libmpv
+- `raspi4-drm-qt`: Raspberry Pi 4, direct KMS with Qt EGLFS and embedded libmpv
 - `amd64-x11-native-qt-embed`: amd64 mini PC, X11 session, native Qt embedded (product default)
 - `amd64-wayland-native-qt-embed`: amd64, Wayland session, native Qt embedded (installer default for wayland mode; live appliance)
 - `amd64-amd-vaapi-native-qt-embed`: amd64 AMD Radeon box, Wayland session, native Qt embedded with VAAPI hardware decode

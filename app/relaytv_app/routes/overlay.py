@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from .. import (
     api_auth,
     config,
+    drm_qt,
     drm_thumbnail,
     i18n,
     playback_service,
@@ -42,6 +43,7 @@ from ._shared import (
     _tv_locale_settings,
 )
 from .capabilities import (
+    _drm_qt_overlay_unavailable,
     _idle_dashboard_enabled_for_player,
     _idle_notifications_enabled_for_player,
     _idle_visual_surface_enabled_for_player,
@@ -345,6 +347,8 @@ def _push_desktop_toast(
     allow_native_qt: bool,
 ) -> str:
     """Deliver desktop-ready artwork without reselecting the player runtime."""
+    if _drm_qt_overlay_unavailable():
+        return "unavailable"
     clean_title = str(title or "").strip() or None
     tv_locale = i18n.resolve_device_locale(_tv_locale_settings())
     tv_dir = "rtl" if i18n.is_rtl(tv_locale) else "ltr"
@@ -412,7 +416,8 @@ def _push_desktop_toast(
                 pass
     try:
         if (
-            realtime_hub.subscriber_count(OVERLAY_CHANNEL) <= 0
+            not drm_qt.enabled()
+            and realtime_hub.subscriber_count(OVERLAY_CHANNEL) <= 0
             and _routes_seam(
                 "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
             )()
@@ -570,7 +575,7 @@ def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
             x11_overlay.stop_overlay()
         except Exception:
             pass
-    elif dashboard_enabled_fn() and qt_backend:
+    elif drm_qt.enabled() or (dashboard_enabled_fn() and qt_backend):
         try:
             player.ensure_qt_shell_idle(force=True)
         except Exception:
@@ -650,6 +655,11 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
             x11_overlay.stop_overlay()
         except Exception:
             pass
+    if drm_qt.enabled():
+        # The embedded player and both web surfaces share one KMS owner.
+        # The overlay applies dashboard visibility from playback state.
+        player.ensure_qt_shell_idle()
+        return
     visual_surface_enabled_fn = _routes_seam(
         "_idle_visual_surface_enabled_for_player", _idle_visual_surface_enabled_for_player
     )

@@ -29,7 +29,7 @@
       return `<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false">${defs}${base}${glyph}</svg>`;
     }
     const overlayAllowToastImages = __OVERLAY_ALLOW_IMAGES__;
-    let _wasPlaying = true;
+    let _refreshOnIdle = true;
     let _overlayRealtimeTransport = null;
     let _overlayRealtimeGeneration = 0;
     let _overlayRealtimeConnecting = false;
@@ -201,6 +201,27 @@
       }catch(_e){}
     }
 
+    // The same-origin dashboard sizes and positions the code, including RTL.
+    // Track it across iframe reloads, settings changes and screen resizes.
+    if (typeof ResizeObserver === 'function') {
+      const frame = document.querySelector('.idleFrame');
+      const style = document.documentElement.style;
+      const observer = new ResizeObserver(([entry])=>{
+        const rect = entry.target.getBoundingClientRect();
+        const right = rect.left > window.innerWidth / 2;
+        const gap = rect.height ? window.innerHeight - rect.top + 16 : 0;
+        style.setProperty('--qr-clearance-right', right ? gap + 'px' : '0px');
+        style.setProperty('--qr-clearance-left', right ? '0px' : gap + 'px');
+      });
+      frame?.addEventListener('load', ()=>{
+        observer.disconnect();
+        style.removeProperty('--qr-clearance-right');
+        style.removeProperty('--qr-clearance-left');
+        const card = frame.contentDocument?.getElementById('idleQrWrap');
+        if (card) observer.observe(card);
+      });
+    }
+
     function refreshIdleFrame(force=false){
       const frame = document.querySelector('.idleFrame');
       if (!frame) return;
@@ -239,20 +260,20 @@
       if (isPlaying){
         document.body.classList.add('playing');
         document.body.classList.remove('idle');
-        _wasPlaying = true;
+        _refreshOnIdle = true;
         return 450;
       }
       if (idleEnabled) {
         document.body.classList.remove('playing');
         document.body.classList.add('idle');
-        if (_wasPlaying) refreshIdleFrame(true);
-        _wasPlaying = false;
+        if (_refreshOnIdle) refreshIdleFrame(true);
+        _refreshOnIdle = false;
         const nextDelay = 2500;
         return nextDelay;
       }
       document.body.classList.remove('playing');
       document.body.classList.remove('idle');
-      _wasPlaying = false;
+      _refreshOnIdle = true;
       return 2500;
     }
 

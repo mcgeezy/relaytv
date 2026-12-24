@@ -120,7 +120,9 @@ def _read_modes(path: str) -> list[str]:
         return []
 
 
-def list_drm_connectors(*, base: str = "/sys/class/drm") -> list[dict[str, Any]]:
+def list_drm_connectors(
+    *, base: str = "/sys/class/drm", include_vga: bool = False
+) -> list[dict[str, Any]]:
     """Return display connectors with connection status (best-effort)."""
     out: list[dict[str, Any]] = []
     try:
@@ -129,9 +131,9 @@ def list_drm_connectors(*, base: str = "/sys/class/drm") -> list[dict[str, Any]]
         return out
 
     # Typical names: card0-HDMI-A-1, card1-DP-1, card0-eDP-1, card0-DSI-1, card0-LVDS-1, card0-DVI-D-1
-    pat = re.compile(r"^card\d+-(HDMI|DP|DisplayPort|eDP|DSI|LVDS|DVI)-.*")
+    pat = re.compile(r"^card\d+-(HDMI|DP|DisplayPort|eDP|DSI|LVDS|DVI|VGA)-.*")
     for name in sorted(entries):
-        if not pat.match(name):
+        if not pat.match(name) or (not include_vga and "-VGA-" in name):
             continue
 
         status = _read_first_line(os.path.join(base, name, "status")) or "unknown"

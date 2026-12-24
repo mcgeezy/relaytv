@@ -8,11 +8,12 @@ Supported default product profiles:
 
 - Wayland desktop: native Qt
 - X11 desktop: native Qt
-- DRM/KMS or headless: explicit non-default path
+- DRM/KMS console with a connected display uses Qt EGLFS (`drm-qt`) by default.
+- Classic mpv (`--mode drm`) and headless (`--mode headless`) remain explicit options.
 
 Idle default note:
 
-- Raspberry Pi class hosts now default to the same embedded `libmpv` + browser-overlay Qt runtime used on x86/NUC desktop hosts.
+- On Raspberry Pi desktops the Qt shell normally uses a separate mpv process. The `drm-qt` mode embeds libmpv on both Pi and x86 hosts.
 - Raspberry Pi class hosts now default to the browser-backed idle screen through the Qt web overlay.
 - The older native Qt idle layer is deprecated and retained only as an explicit override via `RELAYTV_QT_NATIVE_IDLE=1`.
 - Native Qt toast delivery is also deprecated as a compatibility override via `RELAYTV_QT_NATIVE_TOASTS=1`.
@@ -118,7 +119,7 @@ What an installer update does:
 - regenerates installer-owned `.env` keys and `docker-compose.override.yml`
   while preserving operator secrets (`RELAYTV_API_TOKEN`, service credentials),
   port/playback overrides, `./data`, `./bin`, saved HDMI-CEC settings, and
-  explicit `headless` or inactive-session `wayland`/`x11`/`drm` runtime modes
+  saved `headless`, `drm-qt` or inactive-session `wayland`/`x11`/`drm` modes
 - pulls the configured image before recreating the container so playback stays
   up while downloading
 - verifies `/health` after restart and automatically rolls back the previous
@@ -162,9 +163,8 @@ docker compose up -d --build
 
 `scripts/install.sh`:
 
-- detects the active runtime (`wayland`, `x11`, or `drm`) and preserves saved
-  `headless` or inactive-session `wayland`/`x11`/`drm` modes on unattended or
-  SSH reruns
+- detects the active desktop (`wayland` or `x11`) or a connected console
+  display (`drm-qt`). See [DRM/KMS](#drmkms) for upgrades and rollback.
 - atomically refreshes installer-owned `.env` keys while preserving
   operator-owned values such as `RELAYTV_API_TOKEN` and `RELAYTV_PORT`
 - restricts `.env` permissions to the target user (`0600`)
@@ -328,14 +328,42 @@ RELAYTV_INSTALL_RUNTIME_PROFILE=native-qt ./scripts/install.sh --mode wayland
 
 ### DRM/KMS
 
-- selected only when no active Wayland or X11 session exists but a connected DRM output is detected
-- installer writes:
-  - `RELAYTV_MODE=drm`
-  - `RELAYTV_VIDEO_MODE=drm`
-  - `RELAYTV_DRM_CONNECTOR=<connected-connector>`
-  - `RELAYTV_PLAYER_BACKEND=mpv`
+On a fresh install with a connected display and no active desktop session,
+RelayTV selects `drm-qt`. The installer sets `RELAYTV_MODE=drm-qt`,
+`RELAYTV_VIDEO_MODE=drm`, `RELAYTV_PLAYER_BACKEND=qt` and the detected
+`RELAYTV_DRM_CONNECTOR`. Qt needs exclusive access to the DRM device.
 
-RelayTV loads its Lua notification script in mpv automatically on DRM/KMS.
+Console updates without a mode flag preserve both classic DRM and Qt,
+even with the TV off. To switch an existing installation, connect the
+display and run `./scripts/install.sh --mode drm-qt`. Use `--mode auto`
+to repeat detection. An active Wayland or X11 session takes priority
+during detection.
+
+Qt EGLFS owns one fullscreen window. It embeds libmpv and the browser
+dashboard, so the idle clock, weather, QR and web notifications work without
+X11 or Wayland. The shell keeps the display between videos. Disabling the
+dashboard blanks the idle screen and leaves notifications available until
+you disable those separately.
+
+- Use the image built with this feature. Mounting only the app onto an older
+  image omits the required private libmpv build.
+- Set `drm_connector` to a connected output, such as `HDMI-A-1` or `DP-2`.
+  Raspberry Pi defaults to 1920×1080 when advertised, allowing a UHD TV to
+  upscale. Other displays use their preferred mode. An explicit `drm_mode`
+  such as `preferred`, `highest` or `1920x1080@60` overrides the default.
+  Numeric mpv mode indices select the preferred mode in Qt.
+- Output changes take effect on the next play or when applying settings
+  immediately during playback. An operator-provided
+  `QT_QPA_EGLFS_KMS_CONFIG` file takes precedence over generated settings.
+
+See [Qt on DRM checks](NATIVE_RUNTIME_OPERATIONS.md#qt-on-drm-checks).
+
+### Classic DRM playback
+
+Use `./scripts/install.sh --mode drm` for standalone mpv playback. This
+sets `RELAYTV_MODE=drm` and `RELAYTV_PLAYER_BACKEND=mpv`.
+
+RelayTV loads its Lua notification script in mpv automatically in classic mode.
 The published image includes mpv with Lua support and FFmpeg for artwork.
 No desktop session or extra service is required. To receive notifications
 between videos, keep the idle dashboard, idle notifications and splash

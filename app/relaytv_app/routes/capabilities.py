@@ -7,7 +7,7 @@ import os
 
 from fastapi import APIRouter
 
-from .. import player, public_media, resolver, state, video_profile
+from .. import drm_qt, player, public_media, resolver, state, video_profile
 from ..config import runtime_config
 from ..realtime import OVERLAY_CHANNEL, realtime_hub
 from ._shared import _env_choice, _routes_seam
@@ -128,7 +128,7 @@ def _visual_runtime_mode() -> str:
     """Runtime visual mode: drm | qt_shell | x11_display | wayland_display | headless."""
     if player.drm_notification_mode():
         return "drm"
-    if _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)():
+    if drm_qt.enabled() or _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)():
         return "qt_shell"
     try:
         has_x11 = bool(
@@ -204,12 +204,26 @@ def _notification_strategy(visual_mode: str | None = None) -> str:
     return "overlay"
 
 
+def _drm_qt_overlay_unavailable() -> str | None:
+    if not drm_qt.enabled():
+        return None
+    if not _qt_shell_runtime_running():
+        return "qt_shell_unavailable"
+    if state.SESSION_STATE not in (
+        "playing", "paused"
+    ) and not _idle_notifications_enabled_for_player():
+        return "idle_notifications_disabled"
+    return None
+
+
 def _notifications_available(strategy: str | None = None) -> tuple[bool, str]:
     strategy = strategy or _notification_strategy()
     if strategy == "headless":
         return False, "headless_runtime"
     if strategy == "mpv_osd" and not player.drm_notification_ready():
         return False, "mpv_osd_unavailable"
+    if strategy == "overlay" and (reason := _drm_qt_overlay_unavailable()):
+        return False, reason
     return True, strategy
 
 
@@ -248,7 +262,10 @@ def _notification_capabilities() -> dict:
             )
         elif not available:
             overlay_info = state.update_overlay_delivery_state(
-                "headless", reason, client_event="server", client_reason=reason
+                "headless" if strategy == "headless" else "disconnected",
+                reason,
+                client_event="server",
+                client_reason=reason
             )
         elif strategy == "native_qt":
             overlay_info = state.update_overlay_delivery_state(
@@ -450,6 +467,7 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
         # surfaces without turning on debug and reproducing the failure.
         "last_playback_error": (getattr(player, "last_playback_error", lambda: None)() or None),
         "backend_runtime_mismatch": backend_runtime_mismatch,
+        "drm_qt": drm_qt.enabled(),
         "qt_shell_running": qt_running,
         "qt_shell_pid": qt_shell_pid,
         "mpv_pid": mpv_pid,
