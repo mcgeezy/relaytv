@@ -22,7 +22,8 @@ Options:
       session discovery.
   --mode auto|wayland|x11|drm|drm-qt|headless
       Auto selects drm-qt (Qt EGLFS/KMS with embedded libmpv) on a connected
-      console display. Use --mode drm for classic mpv playback.
+      console display. Updates migrate classic DRM to drm-qt.
+      Use --mode drm to keep classic mpv playback across updates.
   --runtime-profile native-qt|auto
       Choose runtime policy profile:
       - native-qt: retained product profile
@@ -401,6 +402,7 @@ else
 fi
 SAVED_RELAYTV_MODE="$(existing_env_value RELAYTV_MODE || true)"
 SAVED_DRM_CONNECTOR="$(existing_env_value RELAYTV_DRM_CONNECTOR || true)"
+SAVED_DRM_CLASSIC="$(existing_env_value RELAYTV_DRM_CLASSIC || true)"
 SAVED_QT_QPA_PLATFORM="$(existing_env_value QT_QPA_PLATFORM || true)"
 SAVED_DISPLAY="$(existing_env_value DISPLAY || true)"
 SAVED_WAYLAND_DISPLAY="$(existing_env_value WAYLAND_DISPLAY || true)"
@@ -729,7 +731,7 @@ if [ "$XDG_SESSION_TYPE_VAL" = "wayland" ] && [ -d "$XDG_RUNTIME_DIR_VAL" ]; the
 fi
 
 detect_connected_drm_connector() {
-  local status_file status name connector
+  local status_file status name connector first=""
   for status_file in /sys/class/drm/card*-*/status; do
     [ -r "$status_file" ] || continue
     name="$(basename "$(dirname "$status_file")")"
@@ -739,11 +741,16 @@ detect_connected_drm_connector() {
     status="$(tr -d '[:space:]' < "$status_file" | tr '[:upper:]' '[:lower:]')"
     if [ "$status" = "connected" ]; then
       connector="${name#*-}"
-      printf "%s" "$connector"
-      return 0
+      # Keep a connected TV on its existing output during an update.
+      # Explicit detection or an unplugged TV uses the first live connector.
+      if [[ "$INSTALL_MODE_EXPLICIT" = 0 && "$connector" = "$SAVED_DRM_CONNECTOR" ]]; then
+        printf "%s" "$connector"
+        return 0
+      fi
+      first="${first:-$connector}"
     fi
   done
-  printf ""
+  printf "%s" "$first"
 }
 
 DRM_CONNECTOR_DETECTED="$(detect_connected_drm_connector)"
@@ -753,9 +760,16 @@ if [ -n "$DRM_CONNECTOR_DETECTED" ]; then
 fi
 
 SAVED_MODE_FALLBACK_USED="0"
+CLASSIC_DRM_OPT_OUT="0"
 MODE=""
 if [ "$INSTALL_MODE" != "auto" ]; then
   MODE="$INSTALL_MODE"
+  if [ "$MODE" = drm ]; then
+    CLASSIC_DRM_OPT_OUT="1"
+  fi
+elif [[ "$INSTALL_MODE_EXPLICIT" = 0 && "$SAVED_RELAYTV_MODE" = drm && "$SAVED_DRM_CLASSIC" = 1 ]]; then
+  MODE="drm"
+  CLASSIC_DRM_OPT_OUT="1"
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [[ "$SAVED_RELAYTV_MODE" = headless || "$SAVED_RELAYTV_MODE" = drm-qt ]]; then
   # Keep these saved modes on flagless updates. --mode auto always redetects.
   MODE="$SAVED_RELAYTV_MODE"
@@ -766,9 +780,17 @@ elif [ "$XDG_SESSION_TYPE_VAL" = "x11" ] || [ -n "$DISPLAY_VAL" ]; then
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && { [ "$SAVED_RELAYTV_MODE" = "wayland" ] || [ "$SAVED_RELAYTV_MODE" = "x11" ]; }; then
   MODE="$SAVED_RELAYTV_MODE"
   SAVED_MODE_FALLBACK_USED="1"
-elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = "drm" ]; then
-  # Preserve classic DRM across console updates, including when the TV is off.
-  MODE="drm"
+elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = drm ]; then
+  # Older installers wrote drm for both automatic and explicit selection.
+  # Only an explicit choice made with the new installer opts out permanently.
+  if [[ "$IMAGE_REF_VAL" =~ ^ghcr\.io/mcgeezy/relaytv:v?0\.([0-9]+)(\.|@|$) ]] &&
+     (( 10#${BASH_REMATCH[1]} < 16 )); then
+    MODE="drm"
+    say "Keeping classic DRM for the pinned pre-0.16 image."
+  else
+    MODE="drm-qt"
+    say "Switching classic DRM to drm-qt. Use --mode drm to keep classic playback across updates."
+  fi
 elif [ "$DRM_CONNECTED" = "1" ]; then
   MODE="drm-qt"
 fi
@@ -785,7 +807,9 @@ is_drm_mode() {
 }
 
 if is_drm_mode && [ "$DRM_CONNECTED" != "1" ]; then
-  if [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = "$MODE" ]; then
+  # A TV may be off during an unattended upgrade or a classic rollback.
+  if [[ "$SAVED_RELAYTV_MODE" = drm || "$SAVED_RELAYTV_MODE" = drm-qt ]] &&
+     [[ "$INSTALL_MODE_EXPLICIT" = 0 || "$INSTALL_MODE" = drm ]]; then
     SAVED_MODE_FALLBACK_USED="1"
   else
     say "ERROR: DRM/KMS mode requested, but no connected DRM output was detected." >&2
@@ -796,7 +820,7 @@ fi
 
 if [ "$SAVED_MODE_FALLBACK_USED" = "1" ]; then
   if is_drm_mode; then
-    say "WARN: No connected DRM output detected; preserving saved RELAYTV_MODE=${MODE} from .env."
+    say "WARN: No connected DRM output detected. Configuring RELAYTV_MODE=${MODE} with the saved display settings."
   else
     say "WARN: No active graphical session detected; preserving saved RELAYTV_MODE=${MODE} from .env."
   fi
@@ -1679,7 +1703,7 @@ installer_owned_env_key() {
   done
   case "$1" in
     PUID|PGID|DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|WAYLAND_DISPLAY|QT_QPA_PLATFORM|MPV_AUDIO_DEVICE|\
-    RELAYTV_CEC|RELAYTV_CEC_ENABLED|RELAYTV_CEC_MONITOR|RELAYTV_DRM_CONNECTOR|\
+    RELAYTV_CEC|RELAYTV_CEC_ENABLED|RELAYTV_CEC_MONITOR|RELAYTV_DRM_CLASSIC|RELAYTV_DRM_CONNECTOR|\
     RELAYTV_HEADLESS_REMOTE_DISPLAY|RELAYTV_HEADLESS_REMOTE_ENABLED|RELAYTV_HEADLESS_REMOTE_RESOLUTION|\
     RELAYTV_HEADLESS_REMOTE_SOFTWARE|RELAYTV_HEADLESS_VNC_ENABLED|RELAYTV_HEADLESS_VNC_LISTEN|\
     RELAYTV_HEADLESS_VNC_PASSWORD_FILE|RELAYTV_HEADLESS_VNC_PORT|RELAYTV_HOST_PROFILE|\
@@ -1734,6 +1758,9 @@ if needs_stable_xauthority_bind; then
 fi
 RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_MODE" "${MODE}")
 RUNTIME_ENV_BLOCK+=$'\n'
+if [ "$CLASSIC_DRM_OPT_OUT" = "1" ]; then
+  RUNTIME_ENV_BLOCK+=$'RELAYTV_DRM_CLASSIC=1\n'
+fi
 if [ "$MODE" = "drm-qt" ]; then
   for setting in "${DRM_QT_ENV[@]}"; do
     RUNTIME_ENV_BLOCK+="$setting"$'\n'

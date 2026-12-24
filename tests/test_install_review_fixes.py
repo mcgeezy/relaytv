@@ -435,14 +435,8 @@ OLD_DISPLAY_ENV = {
 }
 
 
-@pytest.mark.parametrize(
-    ("previous_mode", "rollback"), [("headless", "drm"), ("wayland", "auto"), ("x11", "headless")]
-)
-def test_drm_qt_installer_switch_update_and_rollback(
-    tmp_path: Path,
-    previous_mode: str,
-    rollback: str,
-) -> None:
+@pytest.fixture
+def drm_installer(tmp_path: Path):
     # Exercise the installer against a fake connector and no host sessions or devices.
     installer = _copy_host_installer(tmp_path)
     script = installer.read_text()
@@ -470,11 +464,6 @@ def test_drm_qt_installer_switch_update_and_rollback(
         }
     )
     dotenv = tmp_path / ".env"
-    dotenv.write_text(
-        f"RELAYTV_MODE={previous_mode}\n"
-        + "".join(f"{key}={value}\n" for key, value in OLD_DISPLAY_ENV.items())
-    )
-
     def install(*args, **overrides):
         result = subprocess.run(
             [str(installer), *args],
@@ -491,6 +480,25 @@ def test_drm_qt_installer_switch_update_and_rollback(
         ]
         assert len(dict(rows)) == len(rows)
         return dict(rows)
+
+    return installer, status, env, install
+
+
+@pytest.mark.parametrize(
+    ("previous_mode", "rollback"), [("headless", "drm"), ("wayland", "auto"), ("x11", "headless")]
+)
+def test_drm_qt_installer_switch_update_and_rollback(
+    tmp_path: Path,
+    previous_mode: str,
+    rollback: str,
+    drm_installer,
+) -> None:
+    installer, status, env, install = drm_installer
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        f"RELAYTV_MODE={previous_mode}\n"
+        + "".join(f"{key}={value}\n" for key, value in OLD_DISPLAY_ENV.items())
+    )
 
     offline = subprocess.run(
         [str(installer), "--mode", "drm-qt"], cwd=tmp_path, env=env, capture_output=True, text=True
@@ -541,7 +549,63 @@ def test_drm_qt_installer_switch_update_and_rollback(
         saved = install()
         assert saved["RELAYTV_MODE"] == "drm"
         assert saved["RELAYTV_PLAYER_BACKEND"] == "mpv"
-        assert DRM_QT_ENV.items() <= install(RELAYTV_INSTALL_MODE="auto").items()
+        assert saved["RELAYTV_DRM_CLASSIC"] == "1"
+        desktop = install("--use-shell-env", XDG_SESSION_TYPE="x11", DISPLAY=":0")
+        assert desktop["RELAYTV_MODE"] == "drm"
+        status.write_text("disconnected\n")
+        assert install()["RELAYTV_MODE"] == "drm"
+        status.write_text("connected\n")
+        auto = install(RELAYTV_INSTALL_MODE="auto")
+        assert DRM_QT_ENV.items() <= auto.items()
+        assert "RELAYTV_DRM_CLASSIC" not in auto
+
+
+def test_drm_migration_preserves_connected_tv_and_offline_rollback(tmp_path, drm_installer):
+    _, first, _, install = drm_installer
+    second = first.parents[1] / "card1-HDMI-A-2/status"
+    second.parent.mkdir()
+    first.write_text("connected\n")
+    second.write_text("connected\n")
+    (tmp_path / ".env").write_text(
+        "RELAYTV_MODE=drm\nRELAYTV_DRM_CONNECTOR=HDMI-A-2\n"
+        "RELAYTV_PLAYER_BACKEND=mpv\nQT_QPA_PLATFORM=offscreen\n"
+    )
+    migrated = install()
+    assert DRM_QT_ENV.items() <= migrated.items()
+    assert migrated["RELAYTV_DRM_CONNECTOR"] == "HDMI-A-2"
+    assert install()["RELAYTV_DRM_CONNECTOR"] == "HDMI-A-2"
+
+    second.write_text("disconnected\n")
+    assert install()["RELAYTV_DRM_CONNECTOR"] == "HDMI-A-1"
+    first.write_text("disconnected\n")
+    classic = install(RELAYTV_INSTALL_MODE="drm")
+    assert classic["RELAYTV_MODE"] == "drm"
+    assert classic["RELAYTV_PLAYER_BACKEND"] == "mpv"
+    first.write_text("connected\n")
+    assert install()["RELAYTV_MODE"] == "drm"
+    switched = install("--mode", "drm-qt")
+    assert "RELAYTV_DRM_CLASSIC" not in switched
+    assert DRM_QT_ENV.items() <= switched.items()
+
+
+def test_drm_migration_waits_for_compatible_image(tmp_path, drm_installer):
+    _, status, _, install = drm_installer
+    status.write_text("connected\n")
+    (tmp_path / ".env").write_text("RELAYTV_MODE=drm\n")
+    old = install(RELAYTV_IMAGE_REF="ghcr.io/mcgeezy/relaytv:v0.15.0")
+    assert old["RELAYTV_MODE"] == "drm"
+    assert "RELAYTV_DRM_CLASSIC" not in old
+    new = install(RELAYTV_IMAGE_REF="ghcr.io/mcgeezy/relaytv:0.16.0")
+    assert DRM_QT_ENV.items() <= new.items()
+
+
+@pytest.mark.parametrize("session", ["wayland", "x11"])
+def test_drm_migration_keeps_active_desktop_precedence(tmp_path, drm_installer, session):
+    _, status, _, install = drm_installer
+    status.write_text("connected\n")
+    (tmp_path / ".env").write_text("RELAYTV_MODE=drm\n")
+    desktop = install("--use-shell-env", XDG_SESSION_TYPE=session, DISPLAY=":0")
+    assert desktop["RELAYTV_MODE"] == session
 
 
 @pytest.mark.parametrize("previous", [{}, OLD_DISPLAY_ENV], ids=["clean", "switch"])

@@ -52,7 +52,8 @@ Options:
       Do not enable HDMI-CEC passthrough.
   --mode auto|wayland|x11|drm|drm-qt|headless
       Auto selects drm-qt (Qt EGLFS/KMS) on a connected console display.
-      Use --mode drm for classic mpv playback.
+      Updates migrate classic DRM to drm-qt.
+      Use --mode drm to keep classic mpv playback across updates.
   --no-pull
       Skip docker compose pull.
   --no-start
@@ -1133,6 +1134,17 @@ if [ "$DO_PULL" = "1" ]; then
 fi
 
 if [ "$DO_START" = "1" ]; then
+  # A cached latest tag, custom image or digest can predate DRM-Qt. Test
+  # the selected image at startup, including after a staged --no-start update.
+  if [ "$(read_dotenv_key "$INSTALL_DIR/.env" RELAYTV_MODE || true)" = drm-qt ]; then
+    if ! "${DOCKER_CMD[@]}" run --rm --pull=never --network=none --read-only \
+      --entrypoint /usr/bin/test "$IMAGE_REF" -s /opt/relaytv/libmpv-drm-qt/libmpv.so.2; then
+      if [ "$IS_UPDATE" = "1" ]; then
+        rollback_failed_update "DRM-Qt image check"
+      fi
+      die "Cannot verify DRM-Qt support in the selected image. Pull a compatible image or use --mode drm."
+    fi
+  fi
   say ""
   say "Starting RelayTV..."
   if ! (cd "$INSTALL_DIR" && "${DOCKER_CMD[@]}" compose up -d); then

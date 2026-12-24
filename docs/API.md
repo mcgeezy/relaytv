@@ -818,7 +818,7 @@ Notification/runtime introspection:
 
 ### DRM/KMS notifications
 
-For `drm-qt`, the default on new DRM/KMS installs, `/runtime/capabilities` reports
+For `drm-qt`, the default on DRM/KMS consoles, `/runtime/capabilities` reports
 `drm_qt=true`, `visual_runtime_mode=qt_shell` and
 `notification_strategy=overlay`. The web overlay receives notifications.
 Reasons for unavailable delivery include `qt_shell_unavailable` and

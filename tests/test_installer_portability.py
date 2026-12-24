@@ -2115,7 +2115,7 @@ def test_host_installer_preserves_headless_offline_drm_and_raspi_wayland_qpa_on_
     )
     assert explicit_auto.returncode == 3
 
-    # 2. Saved RELAYTV_MODE=drm + RELAYTV_DRM_CONNECTOR=HDMI-A-1 survives SSH update while TV is off.
+    # 2. Upgrade classic DRM over SSH even with the TV off. Retain the configured output.
     drm_dir = tmp_path / "drm-offline"
     drm_dir.mkdir()
     (drm_dir / ".env").write_text(
@@ -2132,9 +2132,11 @@ def test_host_installer_preserves_headless_offline_drm_and_raspi_wayland_qpa_on_
         check=False,
     )
     assert drm_res.returncode == 0, drm_res.stderr
-    assert "preserving saved RELAYTV_MODE=drm" in drm_res.stdout
+    assert "drm-qt" in drm_res.stdout and "--mode drm" in drm_res.stdout
     drm_env = (drm_dir / ".env").read_text(encoding="utf-8")
-    assert "RELAYTV_MODE=drm\n" in drm_env
+    assert "RELAYTV_MODE=drm-qt\n" in drm_env
+    assert "RELAYTV_PLAYER_BACKEND=qt\n" in drm_env
+    assert "QT_QPA_PLATFORM=eglfs\n" in drm_env
     assert "RELAYTV_DRM_CONNECTOR=HDMI-A-1\n" in drm_env
 
     # 3. Raspberry Pi Wayland explicit QT_QPA_PLATFORM=wayland opt-in survives flagless update.
