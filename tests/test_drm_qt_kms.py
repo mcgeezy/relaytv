@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from relaytv_app import devices, drm_qt, host_topology, player, routes, state
+from relaytv_app import config, devices, drm_qt, host_topology, player, routes, state
 from relaytv_app.config import runtime_config
 from relaytv_app.main import create_app
 from relaytv_app.realtime import realtime_hub
@@ -103,6 +103,147 @@ def test_pi_uhd(monkeypatch, connectors, mode, expected):
     data = config_for(drm_connector="card1-HDMI-A-1", drm_mode=mode)
     assert data["outputs"][0] == {"name": "HDMI1", "primary": True, "mode": expected}
     assert drm_qt._mode({}, {"modes": ["1280x720"]}) == "preferred"
+
+
+def _add_connector(base: Path, name: str, status: str, modes: str = "1920x1080\n") -> None:
+    entry = base / name
+    entry.mkdir(exist_ok=True)
+    (entry / "status").write_text(status + "\n")
+    (entry / "modes").write_text(modes)
+
+
+@pytest.mark.parametrize(
+    "selected_connector,dvi_statuses",
+    [
+        ("DVI-D-1", (("D", "connected"), ("I", "disconnected"), ("A", "disconnected"))),
+        ("DVI-I-1", (("D", "disconnected"), ("I", "connected"))),
+    ],
+)
+def test_dvi_alias_selected_output_wins_with_unique_names(
+    connectors, tmp_path, selected_connector, dvi_statuses
+):
+    for kind, status in dvi_statuses:
+        _add_connector(tmp_path, f"card1-DVI-{kind}-1", status)
+    assert drm_qt.connected({"drm_connector": selected_connector})
+    data = config_for(drm_connector=selected_connector)
+    names = [entry["name"] for entry in data["outputs"]]
+    assert len(names) == len(set(names))
+    assert data["outputs"] == [
+        {"name": "DVI1", "primary": True, "mode": "preferred"},
+        {"name": "DP2", "mode": "skip"},
+        {"name": "HDMI1", "mode": "skip"},
+        {"name": "HDMI2", "mode": "skip"},
+    ]
+
+
+def test_non_selected_dvi_aliases_deduplicate_skip_and_preserve_hdmi_dp(connectors, tmp_path):
+    _add_connector(tmp_path, "card1-DVI-D-1", "connected")
+    _add_connector(tmp_path, "card1-DVI-I-1", "connected")
+    hdmi = config_for(drm_connector="HDMI-A-1")
+    assert hdmi["outputs"] == [
+        {"name": "HDMI1", "primary": True, "mode": "preferred"},
+        {"name": "DP2", "mode": "skip"},
+        {"name": "DVI1", "mode": "skip"},
+        {"name": "HDMI2", "mode": "skip"},
+    ]
+    dp = config_for(drm_connector="DP-2")
+    assert dp["outputs"] == [
+        {"name": "DP2", "primary": True, "mode": "preferred"},
+        {"name": "DVI1", "mode": "skip"},
+        {"name": "HDMI1", "mode": "skip"},
+        {"name": "HDMI2", "mode": "skip"},
+    ]
+
+
+def test_distinct_dvi_numbers_and_cards_do_not_collide(connectors, tmp_path):
+    connectors.add("/dev/dri/card0")
+    _add_connector(tmp_path, "card0-DVI-I-1", "connected")
+    _add_connector(tmp_path, "card1-DVI-D-1", "connected")
+    _add_connector(tmp_path, "card1-DVI-I-2", "connected")
+    data = config_for(drm_connector="card1-DVI-D-1")
+    assert data["device"] == "/dev/dri/card1"
+    assert data["outputs"] == [
+        {"name": "DVI1", "primary": True, "mode": "preferred"},
+        {"name": "DP2", "mode": "skip"},
+        {"name": "DVI2", "mode": "skip"},
+        {"name": "HDMI1", "mode": "skip"},
+        {"name": "HDMI2", "mode": "skip"},
+    ]
+
+
+@pytest.mark.parametrize("requested", ["DVI-D-1", "card1-DVI-D-1", "DVI-I-1"])
+def test_ambiguous_connected_dvi_aliases_fail_explicitly_when_requested(
+    connectors, tmp_path, requested
+):
+    _add_connector(tmp_path, "card1-DVI-D-1", "connected")
+    _add_connector(tmp_path, "card1-DVI-I-1", "connected")
+    assert not drm_qt.connected({"drm_connector": requested})
+    env: dict[str, str] = {}
+    with pytest.raises(RuntimeError, match=r"Ambiguous connected KMS outputs.*DVI1"):
+        drm_qt.configure_kms(env, {"drm_connector": requested})
+    assert "QT_QPA_EGLFS_KMS_CONFIG" not in env
+
+
+def test_ambiguous_connected_dvi_aliases_auto_select_behavior(tmp_path, monkeypatch):
+    _add_connector(tmp_path, "card1-DVI-D-1", "connected")
+    _add_connector(tmp_path, "card1-DVI-I-1", "connected")
+    scan = devices.list_drm_connectors
+    monkeypatch.setattr(
+        devices, "list_drm_connectors", lambda **opts: scan(base=str(tmp_path), **opts)
+    )
+    exists = os.path.exists
+    monkeypatch.setattr(
+        os.path,
+        "exists",
+        lambda p: str(p) == "/dev/dri/card1" if str(p).startswith("/dev/dri/") else exists(p),
+    )
+    assert not drm_qt.connected({})
+    env: dict[str, str] = {}
+    with pytest.raises(RuntimeError, match=r"Ambiguous connected KMS outputs.*DVI1"):
+        drm_qt.configure_kms(env, {})
+    assert "QT_QPA_EGLFS_KMS_CONFIG" not in env
+
+    # With an unambiguous connected output also present, auto-select chooses it safely.
+    _add_connector(tmp_path, "card1-HDMI-A-1", "connected")
+    assert drm_qt.connected({})
+    data = config_for()
+    assert data["outputs"] == [
+        {"name": "HDMI1", "primary": True, "mode": "preferred"},
+        {"name": "DVI1", "mode": "skip"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "raw_mode,expected_qt",
+    [
+        ("1920x1080@59.94", "1920x1080@60"),
+        ("1920x1080@23.976", "1920x1080@24"),
+        ("1920x1080@29.97", "1920x1080@30"),
+        ("1920x1080@59.94i", "1920x1080@60"),
+        ("1920x1080@23.976p", "1920x1080@24"),
+        ("1920x1080@50.0", "1920x1080@50"),
+        ("1920x1080@59.4", "1920x1080@59"),
+        ("1920x1080@59.5", "1920x1080@60"),
+        ("1920x1080@60", "1920x1080@60"),
+        ("1920x1080@0.4", "1920x1080"),
+        ("1920x1080i", "1920x1080"),
+    ],
+)
+def test_fractional_refresh_normalized_for_qt_without_changing_classic_mpv(
+    connectors, monkeypatch, raw_mode, expected_qt
+):
+    # Classic mpv consumes normalize_drm_mode directly and keeps fractional rates intact.
+    assert config.normalize_drm_mode(raw_mode, strict=True) == raw_mode
+    assert drm_qt._mode({"drm_mode": raw_mode}, {"modes": ["1920x1080"]}) == expected_qt
+    data = config_for(drm_connector="HDMI-A-1", drm_mode=raw_mode)
+    assert data["outputs"][0] == {"name": "HDMI1", "primary": True, "mode": expected_qt}
+    monkeypatch.setenv("RELAYTV_DRM_MODE", raw_mode)
+    runtime_config.refresh_from_env()
+    assert config_for(drm_connector="DP-2")["outputs"][0] == {
+        "name": "DP2",
+        "primary": True,
+        "mode": expected_qt,
+    }
 
 
 @pytest.mark.parametrize("connector", ["HDMI-A-2", "card0-VGA-1", "DP-3"])

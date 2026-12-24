@@ -120,8 +120,8 @@ What an installer update does:
   while preserving operator secrets (`RELAYTV_API_TOKEN`, service credentials),
   port/playback overrides, `./data`, `./bin`, saved HDMI-CEC settings, and
   saved `headless`, `drm-qt`, explicit classic DRM and inactive desktop modes
-- upgrades older classic DRM console installs to `drm-qt` unless you pass
-  `--mode drm` to keep standalone mpv
+- upgrades older classic DRM console installs to `drm-qt` when the image and
+  output support it, unless you pass `--mode drm` to keep standalone mpv
 - pulls the configured image before recreating the container so playback stays
   up while downloading
 - verifies `/health` after restart and automatically rolls back the previous
@@ -330,13 +330,13 @@ RELAYTV_INSTALL_RUNTIME_PROFILE=native-qt ./scripts/install.sh --mode wayland
 
 ### DRM/KMS
 
-On a fresh install with a connected display and no active desktop session,
-RelayTV selects `drm-qt`. The installer sets `RELAYTV_MODE=drm-qt`,
+On a fresh install with a supported display, a compatible image and no active
+desktop session, RelayTV selects `drm-qt`. The installer sets `RELAYTV_MODE=drm-qt`,
 `RELAYTV_VIDEO_MODE=drm`, `RELAYTV_PLAYER_BACKEND=qt` and the detected
 `RELAYTV_DRM_CONNECTOR`. Qt needs exclusive access to the DRM device.
 
-Starting in v0.16.0, a normal installer update upgrades existing classic
-DRM consoles to `drm-qt`. Earlier installers recorded the same mode for
+Starting in v0.16.0, a normal update switches supported classic DRM consoles
+to `drm-qt`. Earlier installers recorded the same mode for
 automatic and manual DRM installs. To keep standalone mpv, run
 `./install.sh --update --mode drm` once, even if you chose DRM manually
 in an earlier release. Subsequent updates remember that choice.
@@ -347,12 +347,35 @@ Wayland or X11 session still takes priority during automatic detection.
 Use `--mode auto` to clear the classic preference and repeat detection,
 or `--mode drm-qt` to select Qt directly with the TV connected.
 
-Official releases pinned below v0.16 keep classic DRM. Before starting
-DRM-Qt, the bootstrap installer checks the selected image for the bundled
-libmpv library. If the check fails during an update, it restores the previous
+Automatic selection uses classic DRM when the selected output is one Qt
+cannot use, such as DPI or Composite. This includes a saved output that is
+currently disconnected and, when the host has Python 3 and can read the
+settings file under `data/`, the output chosen in Settings. Classic DRM also handles
+two connected outputs on one card that Qt cannot tell apart, such as
+`DVI-D-1` and `DVI-I-1`. These automatic choices apply only to the current
+install or update. A later update can select `drm-qt`, or return an
+automatically selected `drm-qt` install to classic DRM. Updates keep
+`--mode drm-qt` and any output controlled by a `QT_QPA_EGLFS_KMS_CONFIG`
+entry in `.env`.
+
+Official images pinned below v0.16 also use classic DRM, whether the install
+is new, redetected or previously ran `drm-qt`. The installer respects an
+explicit `--mode drm-qt`. Before starting DRM-Qt, the bootstrap installer
+checks the selected image for the bundled libmpv library. If the check fails during an update, it restores the previous
 configuration and leaves the running container alone. Pull a compatible
 image or pass `--mode drm`. With `--no-start`, the check runs the next time
 the bootstrap installer starts RelayTV.
+
+Classic DRM obeys the saved `video_mode`, which `drm-qt` ignores. If an
+install moving from `drm-qt` to classic DRM still has `video_mode` set to
+`x11`, the installer stops without changing the configuration. Stop RelayTV,
+set `video_mode` to `drm` in `data/settings.json`, then rerun the installer.
+
+To return to an older release, run the
+[current bootstrap installer](#updating-relaytv) with `--branch v0.15.0`.
+It converts a `drm-qt` configuration to classic DRM for the older script and
+restores the v0.16 files if the downgrade fails. This works with the TV off
+for v0.13.2 and later. Turn the TV on before installing an older tag.
 
 For the image check on your first upgrade from an older version, use the
 [current bootstrap installer](#updating-relaytv). A saved pre-0.16

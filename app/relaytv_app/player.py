@@ -1242,7 +1242,7 @@ def _stop_qt_shell() -> None:
         _clear_active_audio_volume_state()
 
 
-def _drm_qt_kms_settings(settings: dict) -> tuple[str, str]:
+def _drm_output_settings(settings: dict) -> tuple[str, str]:
     config = runtime_config.snapshot()
     return (
         normalize_drm_connector(
@@ -1256,7 +1256,7 @@ def _ensure_drm_qt_playback_shell() -> None:
     """Keep the same display owner unless the requested KMS output changed."""
     launched = None
     with QT_SHELL_LOCK:
-        requested = _drm_qt_kms_settings(state.get_settings())
+        requested = _drm_output_settings(state.get_settings())
         if not _qt_shell_running() or _DRM_QT_OWNER_KMS != requested:
             if not _qt_shell_display_available():
                 raise HTTPException(status_code=503, detail="KMS output unavailable")
@@ -1401,7 +1401,7 @@ def _start_qt_shell(
 
             # A deliberate output change can be applied immediately. Throttle
             # repeats of the same request even if discovery or spawning fails.
-            kms = _drm_qt_kms_settings(settings)
+            kms = _drm_output_settings(settings)
             now = time.monotonic()
             if kms == _DRM_QT_ATTEMPT_KMS and not _qt_shell_supervisor_restart_allowed(
                 now, "eglfs_start"
@@ -1875,6 +1875,20 @@ def _ensure_private_log_file(path: str) -> None:
         pass
 
 
+def _append_drm_output_args(args: list[str], extra: list[str], settings: dict) -> None:
+    """mpv matches bare connector names and selects the card separately."""
+    connector, mode = _drm_output_settings(settings)
+    if connector and not _has_opt(args + extra, "--drm-connector"):
+        match = re.fullmatch(r"(card[0-9]+)-(.+)", connector)
+        if match:
+            card, connector = match.groups()
+            if not _has_opt(args + extra, "--drm-device"):
+                args.append(f"--drm-device=/dev/dri/{card}")
+        args.append(f"--drm-connector={connector}")
+    if mode and not _has_opt(args + extra, "--drm-mode"):
+        args.append(f"--drm-mode={mode}")
+
+
 def _build_splash_args(image_path: str, mode: str, *, ipc_path: str | None = None) -> list[str]:
     settings = getattr(state, "get_settings", lambda: {})()
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
@@ -1908,20 +1922,7 @@ def _build_splash_args(image_path: str, mode: str, *, ipc_path: str | None = Non
             args.append("--load-scripts=no")
         if ipc_path:
             args += [f"--input-ipc-server={ipc_path}", f"--script={_DRM_NOTIFY_SCRIPT}"]
-        conn = normalize_drm_connector(
-            settings.get("drm_connector")
-            or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
-            or ""
-        )
-        if conn and not _has_opt(args + extra, "--drm-connector"):
-            args.append(f"--drm-connector={conn}")
-        drm_mode = normalize_drm_mode(
-            settings.get("drm_mode")
-            or runtime_config.snapshot().raw("RELAYTV_DRM_MODE")
-            or ""
-        )
-        if drm_mode and not _has_opt(args + extra, "--drm-mode"):
-            args.append(f"--drm-mode={drm_mode}")
+        _append_drm_output_args(args, extra, settings)
     args += extra
     args.append(image_path)
     return _first_wins_dedupe(args)
@@ -3822,20 +3823,7 @@ def _build_mpv_args(
             "--gpu-context=drm",
             f"--script={_DRM_NOTIFY_SCRIPT}",
         ]
-        conn = normalize_drm_connector(
-            settings.get("drm_connector")
-            or runtime_config.snapshot().raw("RELAYTV_DRM_CONNECTOR")
-            or ""
-        )
-        if conn and not _has_opt(mpv_args + extra, "--drm-connector"):
-            mpv_args.append(f"--drm-connector={conn}")
-        drm_mode = normalize_drm_mode(
-            settings.get("drm_mode")
-            or runtime_config.snapshot().raw("RELAYTV_DRM_MODE")
-            or ""
-        )
-        if drm_mode and not _has_opt(mpv_args + extra, "--drm-mode"):
-            mpv_args.append(f"--drm-mode={drm_mode}")
+        _append_drm_output_args(mpv_args, extra, settings)
 
     sub_lang = _effective_sub_lang(settings, provider=provider_hint)
     if sub_lang:
@@ -4239,7 +4227,7 @@ def _load_stream_in_existing_mpv(
         # Never post a load to the previous child's control file during
         # startup. start_mpv waits for the new heartbeat on a cold start.
         if (
-            _DRM_QT_OWNER_KMS != _drm_qt_kms_settings(state.get_settings())
+            _DRM_QT_OWNER_KMS != _drm_output_settings(state.get_settings())
             or not _qt_shell_runtime_startup_ready(max_age_sec=3.0)
         ):
             return False
