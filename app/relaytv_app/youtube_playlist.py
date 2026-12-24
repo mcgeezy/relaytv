@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Callable
 from uuid import uuid4
@@ -229,6 +230,15 @@ class _Job:
         }
 
 
+def _abandon_reservation(intent: int | None, cleanup: ExitStack) -> bool:
+    retired = playback_service.retire_playlist_action(intent, before_load_only=True)
+    if retired and intent is not None and player.has_uncommitted_playback_load():
+        # Retirement advances the generation once. Wait for the superseded
+        # load only after releasing the import lock, including on exceptions.
+        cleanup.callback(playback_service.discard_abandoned_playlist_load, intent + 1)
+    return retired
+
+
 class PlaylistImports:
     """One-hour idempotency window; cancelled workers retain their resource slot."""
 
@@ -259,7 +269,7 @@ class PlaylistImports:
     ) -> dict:
         url = playlist_url(raw)
         options = (action, use_resolver, cec, preserve_current)
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             now = time.time()
             self._jobs = {
                 key: job for key, job in self._jobs.items()
@@ -314,17 +324,17 @@ class PlaylistImports:
                 self._workers.discard(worker)
                 self._jobs.pop(request_id, None)
                 # Otherwise the reserved play intent stays pending forever.
-                playback_service.retire_playlist_action(intent)
+                _abandon_reservation(intent, cleanup)
                 raise
             return job.public()
 
     def clear_queue(self) -> None:
         # Serialize Clear with both the loading -> committing boundary and
         # failure rollback. Slow resolution never holds this lock.
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             for job in self._jobs.values():
                 if job.status in {"loading", "adding"}:
-                    retired = playback_service.retire_playlist_action(job.intent, before_load_only=True)
+                    retired = _abandon_reservation(job.intent, cleanup)
                     if not retired and job.intent is not None and player.playback_intent_loading(job.intent):
                         # Loading the first video is already committed. Clear
                         # empties its tail, without orphaning its session publish.
@@ -343,14 +353,14 @@ class PlaylistImports:
             return job.public()
 
     def cancel(self, request_id: str) -> dict:
-        with self._lock:
+        with ExitStack() as cleanup, self._lock:
             job = self._jobs.get(request_id)
             if job is None:
                 raise HTTPException(404, "Playlist import not found")
             if job.status == "adding":
                 raise HTTPException(409, "The playlist is already being added; check its status")
             if job.status == "loading":
-                playback_service.retire_playlist_action(job.intent)
+                _abandon_reservation(job.intent, cleanup)
                 job.status = "cancelled"
                 job.detail = "Import cancelled; nothing was added"
             return job.public()
@@ -428,9 +438,11 @@ class PlaylistImports:
             # not stall submit/status/cancel behind them.
             self._notify(on_complete, published, result["snapshot"], generation)
         except Exception as exc:
-            with self._lock:
+            with ExitStack() as cleanup, self._lock:
                 if job.status == "cancelled" or generation.is_set():
                     return
+                if job.status == "loading":
+                    _abandon_reservation(job.intent, cleanup)
                 job.status = "failed"
                 job.detail = str(exc.detail) if isinstance(exc, HTTPException) else "Playlist import failed; check the queue before trying again"
                 published = job.public()

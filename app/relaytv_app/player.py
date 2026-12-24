@@ -509,6 +509,7 @@ _PLAYBACK_INFLIGHT_LOAD_INTENT: int = 0
 _PLAYBACK_ACTIVE_INTENTS: set[int] = set()
 _ACTIVE_PLAY_TARGET_URLS: dict[int, str] = {}
 _PLAYBACK_PUBLISHED_INTENT: int | None = None
+_PENDING_PLAYBACK_START: tuple[tuple, float] | None = None
 
 
 def _canonical_play_target_url(item_or_text: object) -> str:
@@ -612,6 +613,9 @@ def retire_playback_intent_if_current(intent: int, *, before_load_only: bool = F
         ):
             return False
         _PLAYBACK_INTENT += 1
+        if before_load_only:
+            # A playlist can give up its reservation before entering play_item.
+            _rearm_retained_playback_start(intent)
         return True
 
 
@@ -2670,6 +2674,7 @@ def _qt_shell_runtime_output_state(*, max_age_sec: float = 1.0) -> dict[str, Any
         "current_vo": str(snap.get("mpv_runtime_current_vo") or "").strip(),
         "current_ao": str(snap.get("mpv_runtime_current_ao") or "").strip(),
         "aid": snap.get("mpv_runtime_aid"),
+        "track_list": snap.get("mpv_runtime_track_list"),
         "playback_active": snap.get("mpv_runtime_playback_active") is True,
         "stream_loaded": snap.get("mpv_runtime_stream_loaded") is True,
         "playback_started": snap.get("mpv_runtime_playback_started") is True,
@@ -2898,10 +2903,12 @@ def _qt_shell_runtime_load_stream(
         payload["start_pos"] = pos
     if isinstance(options, dict) and options:
         payload["options"] = dict(options)
-    return _qt_shell_runtime_submit_control(
-        payload,
-        timeout_sec=max(1.5, _qt_shell_runtime_control_wait_sec()),
-    )
+    wait_sec = max(1.5, _qt_shell_runtime_control_wait_sec())
+    if _drm_qt_enabled():
+        # Opening media on the persistent shell can take longer than a
+        # routine command. Give the single request the startup budget.
+        wait_sec = max(wait_sec, float(os.getenv("RELAYTV_MPV_STARTUP_TIMEOUT", "5")))
+    return _qt_shell_runtime_submit_control(payload, timeout_sec=wait_sec)
 
 
 def qt_shell_runtime_overlay_toast(
@@ -6443,7 +6450,18 @@ def _playback_runtime_started() -> bool:
     return False
 
 
-def _arm_playback_start_watchdog(now_item: dict) -> None:
+def _rearm_retained_playback_start(failed_intent: int) -> None:
+    """Called under _INTENT_LOCK only by the current, failed replacement."""
+    if (
+        _PENDING_PLAYBACK_START is not None
+        and _PLAYBACK_PUBLISHED_INTENT not in (None, failed_intent)
+        and _PLAYBACK_LOAD_STARTED_INTENT == _PLAYBACK_PUBLISHED_INTENT
+        and isinstance(state.NOW_PLAYING, dict)
+    ):
+        _arm_playback_start_watchdog(state.NOW_PLAYING, retained=True)
+
+
+def _arm_playback_start_watchdog(now_item: dict, *, retained: bool = False) -> None:
     """Abort a stream that never starts instead of leaving a silent black screen.
 
     A resolved URL can accept the connection and then serve nothing (e.g. a
@@ -6451,7 +6469,11 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
     stalls mpv in loading forever with no user feedback. If the media produces
     no playback within the timeout, toast a warning and hand off to the normal
     end-of-playback policy (advance the queue, or return to idle).
+
+    Called under _INTENT_LOCK as part of publishing a load or retaining it
+    after a failed replacement. Only the worker samples the runtime.
     """
+    global _PENDING_PLAYBACK_START
     timeout = _playback_start_timeout_sec()
     if timeout <= 0 or not isinstance(now_item, dict):
         return
@@ -6461,7 +6483,28 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
     if not history_id:
         return
     watched_proc = MPV_PROC
-    watched_intent = current_playback_intent()
+    watched_shell = QT_SHELL_PROC
+    watched_intent = _PLAYBACK_INTENT
+    owner = (
+        _PLAYBACK_PUBLISHED_INTENT,
+        history_id,
+        started_marker,
+        id(watched_proc),
+        id(watched_shell),
+    )
+    if retained:
+        # The previous thread may already have retired during resolution.
+        # Reuse the original deadline only for its still-pending load.
+        if (
+            _PENDING_PLAYBACK_START is None
+            or _PENDING_PLAYBACK_START[0] != owner
+            or state.SESSION_STATE not in ("playing", "paused")
+        ):
+            return
+        deadline = _PENDING_PLAYBACK_START[1]
+    else:
+        deadline = time.monotonic() + timeout
+        _PENDING_PLAYBACK_START = (owner, deadline)
 
     def _same_playback() -> bool:
         current = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
@@ -6470,6 +6513,7 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
             and str(current.get("history_id") or "") == history_id
             and current.get("started") == started_marker
             and MPV_PROC is watched_proc
+            and QT_SHELL_PROC is watched_shell
             and playback_intent_current(watched_intent)
         )
 
@@ -6479,9 +6523,9 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
         snap, _ = _qt_mpv_sample(["time-pos"])
         return _qt_ipc_recovering(snap)
 
-    def _run() -> None:
+    def _watch() -> None:
+        global _PLAYBACK_TRANSITION_UNTIL
         poll_sec = max(0.05, min(2.0, timeout / 5.0))
-        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(poll_sec)
             if not _same_playback():
@@ -6503,6 +6547,13 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
         with MPV_LOCK:
             if not _same_playback() or state.SESSION_STATE == "paused":
                 return
+            if retained:
+                # A failed resolver extended the transition window. Its
+                # guard would otherwise suppress natural_end on an empty queue.
+                with _INTENT_LOCK, _PLAYBACK_TRANSITION_LOCK:
+                    if watched_intent != _PLAYBACK_INTENT:
+                        return
+                    _PLAYBACK_TRANSITION_UNTIL = 0.0
             try:
                 mpv_command(["stop"])
             except Exception:
@@ -6524,6 +6575,15 @@ def _arm_playback_start_watchdog(now_item: dict) -> None:
                 playback_service.natural_end()
         except Exception as exc:
             logger.warning("playback_start_timeout_recover_failed error=%s", exc)
+
+    def _run() -> None:
+        global _PENDING_PLAYBACK_START
+        try:
+            _watch()
+        finally:
+            with _INTENT_LOCK:
+                if watched_intent == _PLAYBACK_INTENT:
+                    _PENDING_PLAYBACK_START = None
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -7696,6 +7756,8 @@ def play_item(
                         _PLAYBACK_LOAD_STARTED_INTENT is not None
                         and _PLAYBACK_LOAD_STARTED_INTENT != _PLAYBACK_PUBLISHED_INTENT
                     )
+                    if still_current:
+                        _rearm_retained_playback_start(intent)
                 if still_current and (uncommitted_load or state.NOW_PLAYING is None):
                     if uncommitted_load or is_playing():
                         stop_mpv(restart_splash=True)
@@ -8436,6 +8498,7 @@ def _play_item_owned(
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )
+            _arm_playback_start_watchdog(now)
 
         # Replacing an item is a stop for whatever was on screen. Auto-advance
         # reports that itself before it gets here, but a user picking something
@@ -8476,8 +8539,7 @@ def _play_item_owned(
     except Exception:
         pass
 
-    _require_owned("pre_watchdog")
-    _arm_playback_start_watchdog(now)
+    _require_owned("pre_metadata")
     if isinstance(item_or_text, dict):
         try:
             prefetch_now_playing_metadata(now)
@@ -8976,7 +9038,7 @@ def _playback_runtime_idle_or_ended() -> bool:
         _clear_idle_candidate()
         return False
     if not _is_playing():
-        if _drm_qt_recovery_pending() and not _qt_shell_runtime_startup_ready(max_age_sec=3.0):
+        if drm_qt_waiting_for_recovery():
             # A dead display owner is a recovery event, even for a live
             # stream with no duration. Do not consume the next queue entry.
             _clear_idle_candidate()
@@ -10139,6 +10201,27 @@ def _drm_qt_recovery_pending() -> bool:
     )
 
 
+def drm_qt_waiting_for_recovery() -> bool:
+    """Lost display ownership is not evidence that the current media ended."""
+    return _drm_qt_recovery_pending() and not _qt_shell_runtime_startup_ready(max_age_sec=3.0)
+
+
+def _qt_audio_only(tracks: object) -> bool:
+    # mpv deselects a video track when its output fails to initialize. Its
+    # presence still calls for repair, unlike cover art on an audio track.
+    if not isinstance(tracks, list):
+        return False
+    audio = False
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        if track.get("type") == "video" and not track.get("albumart"):
+            return False
+        if track.get("type") == "audio" and track.get("selected") is not False:
+            audio = True
+    return audio
+
+
 def _qt_shell_active_video_repair_reason(
     telemetry: dict[str, Any], *, now_mono: float | None = None
 ) -> str:
@@ -10200,7 +10283,12 @@ def _qt_shell_active_video_repair_reason(
         or native_state.get("playback_started")
         or native_state.get("path")
     )
-    if media_loaded and has_audio and not has_video:
+    if (
+        media_loaded
+        and has_audio
+        and not has_video
+        and not _qt_audio_only(native_state.get("track_list"))
+    ):
         _reset_qt_shell_playback_progress_state()
         return "active_audio_without_video"
 

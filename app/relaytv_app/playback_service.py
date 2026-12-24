@@ -313,6 +313,20 @@ def retire_playlist_action(intent: int | None, *, before_load_only: bool = False
     )
 
 
+def discard_abandoned_playlist_load(retired_generation: int) -> None:
+    """Stop an older, unpublished load if no new command has taken ownership."""
+    with player.MPV_LOCK:
+        if not player.playback_intent_current(retired_generation) or not player.has_uncommitted_playback_load():
+            return
+        player.stop_mpv(restart_splash=True)
+        player.clear_uncommitted_playback_load(retired_generation)
+        if state.NOW_PLAYING is None or state.SESSION_STATE == "closed":
+            return
+        committed = commit_drm_idle(retired_generation)
+    if committed:
+        state.persist_session()
+
+
 def stage_playlist(
     items: list[dict], *, intent: int | None, preserved: dict | None = None
 ) -> dict | None:
@@ -1270,12 +1284,21 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
                     audio_url = audio.strip() if isinstance(audio, str) and audio.strip() else None
                     http_headers = player._item_http_headers(now)
                     header_kwargs = {"http_headers": http_headers} if http_headers else {}
+                    drm_qt = player._drm_qt_enabled()
+                    if drm_qt:
+                        player._ensure_drm_qt_playback_shell()
                     if not player._load_stream_in_existing_mpv(
                         stream_url,
                         audio_url=audio_url,
                         start_pos=start_pos,
                         **header_kwargs,
-                    ):
+                    ) and player.playback_intent_current(intent):
+                        # start_mpv reuses a live EGLFS shell. A missing ack
+                        # cannot tell us whether that owner already loaded it.
+                        if drm_qt and player._qt_shell_running():
+                            raise HTTPException(
+                                status_code=503, detail="EGLFS shell failed to load stream"
+                            )
                         player.start_mpv(
                             stream_url,
                             audio_url=audio_url,
@@ -1289,25 +1312,37 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
                                 resume_result = dict(result)
                         except Exception:
                             resume_result = None
-                    published = player.run_if_playback_intent_current(
-                        intent,
-                        lambda: state.update_session(
+
+                    def _publish_resumed() -> None:
+                        state.update_session(
                             now_playing=resumed,
                             session_state="playing",
                             pause_reason=None,
                             persist=False,
-                        ),
-                        mark_published=True,
+                        )
+                        player._arm_playback_start_watchdog(resumed)
+
+                    published = player.run_if_playback_intent_current(
+                        intent, _publish_resumed, mark_published=True
                     )
+                except Exception:
+                    if (
+                        player._drm_qt_enabled()
+                        and player.playback_intent_current(intent)
+                        and player.has_uncommitted_playback_load()
+                    ):
+                        # A timed-out load may still run. Queue stop behind it
+                        # before releasing the command lock. Keep the closed
+                        # session available for the next resume attempt.
+                        try:
+                            player.stop_mpv(restart_splash=True)
+                        finally:
+                            player.clear_uncommitted_playback_load(intent)
+                    raise
                 finally:
                     player._end_playback_load(intent)
         if published:
             state.persist_session()
-            if player.playback_intent_current(intent):
-                try:
-                    player._arm_playback_start_watchdog(resumed)
-                except Exception:
-                    pass
         else:
             current = state.NOW_PLAYING
             if isinstance(current, dict):
@@ -2050,6 +2085,9 @@ def reconcile_status_session(
         ):
             # The sample predates a newer transition. Report the live session
             # observationally and write nothing.
+            return _observe_live_session(live_sess, live_now, playing, paused)
+        if not playing and player.drm_qt_waiting_for_recovery():
+            # Keep the session and pause state the supervisor will restore.
             return _observe_live_session(live_sess, live_now, playing, paused)
         if intent_loading or manual_transition or queue_handoff_transition:
             if not playing and live_sess == "paused" and isinstance(live_now, dict):
