@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.16.0](https://github.com/mcgeezy/relaytv/compare/v0.15.0...v0.16.0) (2026-12-24)
+
+
+### Features
+
+* make the Qt dashboard the default for new DRM/KMS installs ([#232](https://github.com/mcgeezy/relaytv/issues/232)) ([eec715b](https://github.com/mcgeezy/relaytv/commit/eec715b8f77a7a3f235b65a636251f138f81eed9))
+* show notifications with large thumbnails on DRM/KMS displays ([#231](https://github.com/mcgeezy/relaytv/issues/231)) ([cf97d14](https://github.com/mcgeezy/relaytv/commit/cf97d142811cceeae9fc8a95f5c931b195b9576a))
+* upgrade existing DRM consoles to the Qt dashboard by default ([#235](https://github.com/mcgeezy/relaytv/issues/235)) ([70ca719](https://github.com/mcgeezy/relaytv/commit/70ca71960fe80746ede856b0c76b5f2b53f74008))
+
+
+### Bug Fixes
+
+* preserve playback recovery and safe DRM upgrades in RelayTV 0.16 ([#236](https://github.com/mcgeezy/relaytv/issues/236)) ([2b4d17b](https://github.com/mcgeezy/relaytv/commit/2b4d17b816614945deb191c460e35736022ee14f))
+* select compatible Raspberry Pi 4 streams and discover HEVC devices ([#233](https://github.com/mcgeezy/relaytv/issues/233)) ([912a80d](https://github.com/mcgeezy/relaytv/commit/912a80dd98856b80fd71b9900108c08bc4cd4dea))
+
 ## [0.15.0](https://github.com/mcgeezy/relaytv/compare/v0.14.1...v0.15.0) (2026-12-22)
 
 
