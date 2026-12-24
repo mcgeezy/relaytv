@@ -354,6 +354,12 @@ configuration and leaves the running container alone. Pull a compatible
 image or pass `--mode drm`. With `--no-start`, the check runs the next time
 the bootstrap installer starts RelayTV.
 
+For the image check on your first upgrade from an older version, use the
+[current bootstrap installer](#updating-relaytv). A saved pre-0.16
+`install.sh` downloads the new configuration script but still runs its own
+startup logic. Avoid `--no-pull` with that older installer if your cached
+image predates DRM-Qt.
+
 Qt EGLFS owns one fullscreen window. It embeds libmpv and the browser
 dashboard, so the idle clock, weather, QR and web notifications work without
 X11 or Wayland. The shell keeps the display between videos. Disabling the
