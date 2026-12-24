@@ -6,23 +6,23 @@ playback of movie and episode media that the selected server exposes.
 
 ## Set up Plex
 
-1. Open **Settings → Servers → Plex Integration** and enable Plex.
+1. Open **Settings → Media Libraries → Plex Integration** and enable Plex.
 2. Choose **Link Plex account**, then open **Continue on Plex**.
 3. Approve RelayTV on Plex's site and return to RelayTV.
 4. Choose **Check link**.
 5. Select a library server and choose **Apply Plex**.
-6. Choose **Test server** to confirm the saved connection and PMS version.
+6. Choose **Test saved server** to confirm the saved connection and PMS version.
 7. Choose a playback mode. **Automatic** prefers the original file and uses
    Plex conversion when necessary. **Direct play** always requests the original
    file. **Always transcode** makes Plex convert video and audio for RelayTV.
 8. Optionally choose a maximum video bitrate. Automatic mode converts a file
-   when PMS determines it exceeds the cap. Original quality removes the cap;
-   Direct play ignores it.
+   when PMS determines it exceeds the cap. Original quality removes the cap.
+   Direct play ignores it. Choose **Apply Plex** to save your playback choices.
 9. Close Settings and choose **Browse** in the RelayTV header to explore Home,
-   Movies, TV series, seasons, episodes, search, and details. When Jellyfin,
-   Emby, or additional servers in **Settings → Servers → Unified Browse Servers**
-   are also enabled, **Browse** merges and deduplicates titles across servers
-   automatically while preserving Plex version and track choices on playback.
+   Movies, TV series, seasons, episodes, search, and details. **Browse** includes
+   enabled Plex and Jellyfin/Emby integrations automatically. Add secondary
+   servers under **Settings → Media Libraries → Additional Browse Servers**.
+   RelayTV merges duplicate titles and preserves Plex version and track choices.
 10. Open a movie or episode and choose **Play now**, **Resume**, **Play next**,
    or **Add to queue**. Resume appears when Plex reports saved progress; Play
    now starts over.
@@ -146,9 +146,9 @@ create its own device identity and Plex authorization.
 - **A timeout occurs during link or refresh:** retry without deleting the
   private state file. Network failures do not erase credentials.
 - **Browse does not appear in the header (or omits Plex titles):** finish all
-  three setup steps: enable Plex, link an account, and select a server (and keep
-  the server enabled in **Unified Browse Servers**). The **Browse** launcher
-  remains hidden until at least one media library integration is ready.
+  three setup steps. Enable Plex, link an account and select a server. Use
+  **Test saved server** to check the connection. The **Browse** launcher remains
+  hidden until at least one media library integration is ready.
 - **An item becomes unavailable after changing servers:** reload the Plex
   browser. Item and artwork references are intentionally scoped to the server
   that returned them.

@@ -151,15 +151,35 @@ all keep the playback engine beside the TV.
   </tr>
 </table>
 
+### A TV dashboard without a desktop
+
+Connect a Raspberry Pi or mini PC directly to your TV. On supported DRM/KMS
+consoles, the Qt dashboard shows the clock, weather and a QR code for the
+remote between videos. You can also send [notifications with thumbnails](docs/API.md#drmkms-notifications)
+over video, even with the classic mpv player.
+
 <p align="center">
-  <img src="docs/images/readme/tv-runtime.png" alt="RelayTV living-room idle dashboard on a television" width="92%">
+  <img src="docs/images/readme/dashboard.webp" alt="Idle dashboard with a seven-day forecast, clock and remote QR code" width="92%">
 </p>
 
-### The TV keeps playing. Your phone is the remote.
+The Qt player asks supported Linux desktops to
+[keep the display awake](docs/NATIVE_RUNTIME_OPERATIONS.md#screen-sleep-during-video)
+during video playback. Pausing, stopping or playing audio alone lets the
+normal sleep timer run.
 
-RelayTV runs on the Linux device connected to the display. It owns playback,
-queue advancement, history, overlays, and the idle dashboard locally, while
-companion apps and automations remain optional ways to control it.
+### Find a setting or check playback
+
+Search all six **Settings** sections from your phone or desktop. You can
+manage room devices or IPTV playlists without losing unfinished edits.
+Open **TV & Idle** to customize the dashboard. During playback, open
+**Diagnostics** to see which decoder is active and which formats passed
+the startup tests. RelayTV uses those results to select compatible streams,
+including
+[HEVC on Raspberry Pi 4](docs/JELLYFIN_OPERATIONS.md#hevc-playback-on-raspberry-pi-4).
+
+<p align="center">
+  <img src="docs/images/readme/settings.webp" alt="Settings sidebar with TV &amp; Idle selected and controls for weather, notifications and the QR code" width="80%">
+</p>
 
 See the [product overview](https://relaytv.app/product/) for the complete system
 model and real [cross-device workflows](https://relaytv.app/demo/).
@@ -171,7 +191,14 @@ Pi 5 hardware profiles), Intel mini PCs, NUCs, HTPCs, and other `amd64` or
 `arm64` Linux hosts connected directly to a television. The installer can set up
 Docker with your approval when needed.
 
-**Install or update with the same script and command:**
+**Already running RelayTV?** Check the [update commands](docs/INSTALL.md#updating-relaytv)
+before upgrading. Starting in v0.16, compatible DRM/KMS consoles switch to
+the Qt dashboard by default. Use the current installer for its libmpv check
+and pass `--mode drm` once if you want to keep classic mpv. The installer
+preserves settings, `.env` secrets and library data. It rolls back if the
+startup health check fails.
+
+**For a new installation**, run these commands on the TV host.
 
 ```bash
 mkdir -p ~/relaytv
@@ -179,16 +206,10 @@ cd ~/relaytv
 curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash
 ```
 
-Run the exact same command again (or run the saved `~/relaytv/install.sh`
-script) at any time to update RelayTV in place while keeping your settings,
-`.env` secrets, and library data — with `/health` verification and automatic
-rollback if startup fails.
-
-Then scan the QR code on the TV's idle screen, or open
+Once RelayTV starts, scan the QR code on the TV's idle screen, or open
 `http://YOUR_RELAYTV_HOST:8787/ui` from a phone or desktop browser on the same
-network. Open **Settings** to connect your media services, then browse your
-libraries or send a video to the TV. The same QR code lets family and friends
-join in when you're watching together.
+network. Connect Plex, Jellyfin, Emby or Seerr under **Settings → Media
+Libraries**. For IPTV playlists, open **Settings → Streams & Storage**.
 
 Need runtime choices, hardware notes, or an existing source checkout? See the
 [complete installation guide](docs/INSTALL.md), or follow the public
