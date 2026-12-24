@@ -447,7 +447,18 @@ def advance_queue(
     return player.advance_queue_playback(**kwargs)
 
 
-def natural_end() -> str:
+def commit_drm_idle(intent: int) -> bool:
+    """Publish idle under the ended intent. Caller holds MPV_LOCK and persists later."""
+
+    def _commit() -> None:
+        state.update_session(
+            now_playing=None, session_state="idle", session_position=None, persist=False
+        )
+
+    return player.run_if_playback_intent_current(intent, _commit)
+
+
+def natural_end(*, drm_owner: tuple[object, int] | None = None) -> str:
     """Handle a confirmed natural end of playback (Phase 3 M6).
 
     Called by the player's autoplay monitor once its telemetry confirms
@@ -456,6 +467,18 @@ def natural_end() -> str:
     transition guards, suppression window) stays with the monitor; this is
     the decision policy. Returns the action taken, for logging/tests.
     """
+
+    def _go_idle() -> str:
+        if drm_owner is None:
+            committed = player._handle_playback_idle_no_queue()
+        else:
+            committed = player._handle_playback_idle_no_queue(drm_owner=drm_owner)
+        return "superseded" if committed is False else "idle"
+
+    if drm_owner is not None and (
+        player.MPV_PROC is not drm_owner[0] or not player.playback_intent_current(drm_owner[1])
+    ):
+        return "superseded"
     # A temporary clip that still owns playback returns to what it
     # interrupted; advancing the queue here would strand the restore.
     if complete_temporary_playback_on_natural_end():
@@ -468,8 +491,7 @@ def natural_end() -> str:
             return "hold_transition"
         if player._session_already_idle_without_queue():
             return "already_idle"
-        player._handle_playback_idle_no_queue()
-        return "idle"
+        return _go_idle()
 
     # The queue-empty handler above owns failure attribution for its branch.
     # Record here only when a successor is about to start; otherwise the same
@@ -495,8 +517,7 @@ def natural_end() -> str:
         )
         return "advanced"
     except QueueAdvanceEmptyError:
-        player._handle_playback_idle_no_queue()
-        return "idle"
+        return _go_idle()
     except QueueAdvanceSuppressedError:
         return "suppressed"
     except Exception as exc:

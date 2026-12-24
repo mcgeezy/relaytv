@@ -121,13 +121,13 @@ def _overlay_only_notifications_mode() -> bool:
 
 
 def _headless_runtime() -> bool:
-    return (not _routes_seam("_display_session_available", _display_session_available)()) and (
-        not _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)()
-    )
+    return _visual_runtime_mode() == "headless"
 
 
 def _visual_runtime_mode() -> str:
-    """Runtime visual mode: qt_shell | x11_display | wayland_display | headless."""
+    """Runtime visual mode: drm | qt_shell | x11_display | wayland_display | headless."""
+    if player.drm_notification_mode():
+        return "drm"
     if _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)():
         return "qt_shell"
     try:
@@ -193,22 +193,24 @@ def _native_qt_notification_runtime_enabled() -> bool:
         return False
 
 
-def _notification_strategy() -> str:
-    """Runtime notification routing mode: native_qt | overlay | headless."""
-    if _routes_seam("_headless_runtime", _headless_runtime)():
+def _notification_strategy(visual_mode: str | None = None) -> str:
+    visual_mode = visual_mode or _visual_runtime_mode()
+    if visual_mode == "drm":
+        return "mpv_osd"
+    if visual_mode == "headless":
         return "headless"
     if _native_qt_notification_runtime_enabled():
         return "native_qt"
     return "overlay"
 
 
-def _notifications_available() -> tuple[bool, str]:
-    strategy = _notification_strategy()
+def _notifications_available(strategy: str | None = None) -> tuple[bool, str]:
+    strategy = strategy or _notification_strategy()
     if strategy == "headless":
         return False, "headless_runtime"
-    if strategy == "native_qt":
-        return True, "native_qt"
-    return True, "overlay"
+    if strategy == "mpv_osd" and not player.drm_notification_ready():
+        return False, "mpv_osd_unavailable"
+    return True, strategy
 
 
 def _native_qt_overlay_compat_metadata() -> dict[str, object]:
@@ -225,9 +227,9 @@ def _native_qt_overlay_compat_metadata() -> dict[str, object]:
 
 
 def _notification_capabilities() -> dict:
-    strategy = _notification_strategy()
-    available, reason = _notifications_available()
     visual_runtime_mode = _visual_runtime_mode()
+    strategy = _notification_strategy(visual_runtime_mode)
+    available, reason = _notifications_available(strategy)
     subscribers = realtime_hub.subscriber_count(OVERLAY_CHANNEL)
     overlay_info = (
         state.get_overlay_delivery_state_info()
@@ -237,7 +239,14 @@ def _notification_capabilities() -> dict:
     if hasattr(state, "update_overlay_delivery_state"):
         overlay_state = str(overlay_info.get("overlay_delivery_state") or "")
         overlay_age = overlay_info.get("overlay_delivery_last_client_event_age_sec")
-        if not available:
+        if strategy == "mpv_osd":
+            overlay_info = state.update_overlay_delivery_state(
+                "connected" if available else "disconnected",
+                reason,
+                client_event="server",
+                client_reason=reason,
+            )
+        elif not available:
             overlay_info = state.update_overlay_delivery_state(
                 "headless", reason, client_event="server", client_reason=reason
             )
@@ -283,11 +292,9 @@ def _notification_capabilities() -> dict:
         "notifications_available": available,
         "notifications_reason": reason,
         "overlay_subscribers": max(0, int(subscribers)),
-        "notifications_deliverable": bool(
-            available and (strategy == "native_qt" or subscribers > 0)
-        ),
-        "headless_runtime": _headless_runtime(),
-        "overlay_only_notifications": _overlay_only_notifications_mode(),
+        "notifications_deliverable": available and (strategy != "overlay" or subscribers > 0),
+        "headless_runtime": strategy == "headless",
+        "overlay_only_notifications": strategy != "mpv_osd" and _overlay_only_notifications_mode(),
         **_native_qt_overlay_compat_metadata(),
         **overlay_info,
     }
@@ -447,7 +454,10 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
         "qt_shell_pid": qt_shell_pid,
         "mpv_pid": mpv_pid,
         "display_session_available": display_session_available,
-        "x11_overlay_mode": _routes_seam("_x11_mode_notifications", _x11_mode_notifications)(),
+        "x11_overlay_mode": (
+            caps.get("notification_strategy") != "mpv_osd"
+            and _routes_seam("_x11_mode_notifications", _x11_mode_notifications)()
+        ),
         "overlay_only_notifications": bool(caps.get("overlay_only_notifications")),
         "headless_runtime": bool(caps.get("headless_runtime")),
         "visual_runtime_mode": str(caps.get("visual_runtime_mode") or _visual_runtime_mode()),

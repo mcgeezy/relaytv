@@ -26,6 +26,11 @@ checks, and open product work.
   and `static/locales/` holds `manifest.json` and per-locale translation JSON
   catalogs. Browser controllers consume public route payloads and do not own
   catalog, request-policy, or playback product behavior.
+- `app/relaytv_app/static/overlay/relaytv_notify.lua` runs inside each DRM
+  mpv process. It owns overlay IDs, stacking and expiry so a toast survives
+  its short-lived IPC connection. `player.py` selects the active player or
+  the private idle splash socket. `drm_thumbnail.py` converts cached or inline
+  artwork into temporary premultiplied BGRA files for mpv.
 - `app/relaytv_app/i18n.py` and `app/relaytv_app/static/ui/i18n.js` +
   `static/locales/`: dual-scope localization — persisted device-wide TV locale
   for `/idle`, native/web overlay toasts, and TV-facing copy, alongside

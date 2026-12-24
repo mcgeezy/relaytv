@@ -70,6 +70,7 @@ _LAST_PRUNE_TS = 0.0
 _LOCAL_MEDIA_THUMB_PROVIDERS = frozenset({"jellyfin", "emby", "plex", "iptv"})
 # Ids queued or being fetched right now, and ids whose last fetch failed.
 _INFLIGHT_LOCK = threading.Lock()
+_THUMB_FINISHED = threading.Condition(_INFLIGHT_LOCK)
 _INFLIGHT: set[str] = set()
 _FAILED_AT: dict[str, float] = {}
 
@@ -93,8 +94,9 @@ def _claim_thumb(tid: str) -> bool:
 
 def _release_thumb(tid: str, *, failed: bool) -> None:
     now = time.time()
-    with _INFLIGHT_LOCK:
+    with _THUMB_FINISHED:
         _INFLIGHT.discard(tid)
+        _THUMB_FINISHED.notify_all()
         if failed:
             if len(_FAILED_AT) >= THUMB_FAILURE_MAP_MAX:
                 # Drop the oldest failures rather than growing without bound.
@@ -103,6 +105,12 @@ def _release_thumb(tid: str, *, failed: bool) -> None:
             _FAILED_AT[tid] = now
         else:
             _FAILED_AT.pop(tid, None)
+
+
+def wait_for_pending_thumbnail(tid: str, timeout_s: float) -> None:
+    """Wait only for existing cache work. Never claim a download or retry it."""
+    with _THUMB_FINISHED:
+        _THUMB_FINISHED.wait_for(lambda: tid not in _INFLIGHT, timeout=timeout_s)
 
 
 def reset_thumb_tracking_for_tests() -> None:

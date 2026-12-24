@@ -773,6 +773,7 @@ Notification entrypoints:
 
 Overlay request body:
 
+- `title?`
 - `text?`
 - `duration?`
 - `position?`
@@ -799,7 +800,7 @@ Overlay responses include:
 - `delivery_outcome` reports `delivered` for a handoff to the runtime or a
   connected client, `accepted` for a toast held until a surface connects,
   or `unavailable` when neither path was available. Handoff does not confirm
-  that a user saw the toast. During startup RelayTV retains up to eight
+  that a user saw the toast. During desktop startup RelayTV retains up to eight
   recent toasts for at most 15 seconds. Disabling notifications clears them.
 - `native_qt_idle_deprecated`
 - `native_qt_idle_status`
@@ -815,7 +816,48 @@ Notification/runtime introspection:
 - `GET /notifications/capabilities`
   - includes native Qt idle/toast deprecation and override-only metadata
 
-Advanced X11 overlay runtime endpoints:
+### DRM/KMS notifications
+
+When mpv drives the display directly, RelayTV reports `visual_runtime_mode=drm`
+and `notification_strategy=mpv_osd`. The `notifications_deliverable` flag
+checks for an eligible player and socket without contacting mpv. No WebSocket
+or SSE subscriber is required. A successful request reports
+`delivery_mode=mpv_osd` when the player accepts the message.
+
+```sh
+curl -X POST http://127.0.0.1:8787/notify -H 'Content-Type: application/json' \
+  -d '{"title":"Front door","text":"Someone rang the bell","icon":"camera","position":"top-right","duration":5}'
+```
+
+- Notifications appear over playing or paused video and the enabled idle
+  splash. A missing player returns HTTP 503 with `mpv_osd_unavailable`.
+  A failed or timed-out handoff returns HTTP 503 with
+  `mpv_osd_delivery_failed`. During startup the socket can exist before the
+  renderer is ready. RelayTV does not replay a timed-out message.
+- Up to four toasts stack at the latest requested position. Use `top-` or
+  `bottom-` with `left`, `center` or `right`. Duration is limited to 0.25–30
+  seconds. The renderer uses the TV locale and its own styling. CSS and
+  interactive links are ignored.
+- The idle splash can keep a QR code for the phone remote in the bottom
+  right. Set `idle_qr_enabled` and `idle_qr_size` (96–280, default 168)
+  in `/settings`. Changes apply while idle. The code uses the advertised
+  IP address and server port to open `/ui` without embedding credentials.
+  It is hidden if no usable address is available or playback starts.
+- The QR code has its own space and uses no notification slot.
+  Bottom-right notifications stack above it. On very small displays the
+  code temporarily hides if even one compact notification cannot fit.
+  Turning off `idle_notifications_enabled` leaves the QR setting intact.
+- For artwork, send a RelayTV `/thumbs/<id>.jpg` path, the exact HTTP(S) URL
+  of an already cached thumbnail (up to 8,192 characters), or a base64 JPEG
+  or PNG data URL up to 2 MiB decoded. The renderer centers and crops
+  the image to 16:9 below the text, like the web overlay. Large cards can
+  leave room for fewer than four notifications. The newest ones stay visible.
+  Uncached URLs cause no network request. Missing or disabled artwork falls
+  back to an icon.
+- “Added to queue” notifications wait up to two seconds for a thumbnail
+  already being cached. The queue request returns without waiting for artwork.
+
+### Advanced X11 overlay runtime endpoints
 
 - `GET /x11/overlay`
 - `WEBSOCKET /x11/overlay/ws`

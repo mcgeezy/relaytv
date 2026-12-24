@@ -335,6 +335,14 @@ RELAYTV_INSTALL_RUNTIME_PROFILE=native-qt ./scripts/install.sh --mode wayland
   - `RELAYTV_DRM_CONNECTOR=<connected-connector>`
   - `RELAYTV_PLAYER_BACKEND=mpv`
 
+RelayTV loads its Lua notification script in mpv automatically on DRM/KMS.
+The published image includes mpv with Lua support and FFmpeg for artwork.
+No desktop session or extra service is required. To receive notifications
+between videos, keep the idle dashboard, idle notifications and splash
+enabled. When the splash is off, notifications resume with the next video.
+See [DRM/KMS notifications](API.md#drmkms-notifications) for a test request
+and supported artwork.
+
 ### Headless
 
 Headless is explicit only. Auto mode does not silently choose it.

@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import socket
+import struct
 import threading
 import time
 from collections import OrderedDict, deque
@@ -775,6 +776,7 @@ def _send_ipc_frames(
     attempts: int | None,
     backoff: float | None,
     make_parser: Callable[[], tuple[Callable[[bytes], bool], Callable[[], tuple[Any, bool]]]],
+    expected_pid: int | None = None,
 ) -> Any:
     if not ipc_path or _stat_ipc_signature(ipc_path) is None:
         _retire_ipc_endpoint(ipc_path)
@@ -822,6 +824,15 @@ def _send_ipc_frames(
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(max(0.01, deadline - time.monotonic()))
                 s.connect(ipc_path)
+                if expected_pid is not None:
+                    # A replacement player can bind the same path while this
+                    # request waits for a slot. Check the actual connected peer.
+                    peercred = getattr(socket, "SO_PEERCRED", None)
+                    if peercred is None:
+                        raise HTTPException(status_code=409, detail="mpv IPC peer unavailable")
+                    creds = s.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
+                    if struct.unpack("3i", creds)[0] != expected_pid:
+                        raise HTTPException(status_code=409, detail="mpv IPC peer changed")
                 sent_bytes = True
                 s.sendall(encoded_data)
                 buf = b""
@@ -894,6 +905,7 @@ def mpv_ipc_request(
     timeout: float = 1.0,
     attempts: int | None = None,
     backoff: float | None = None,
+    expected_pid: int | None = None,
 ) -> dict:
     """Send one JSON IPC command to mpv and return parsed JSON response."""
     outgoing, req_id = _prepare_ipc_payload(payload)
@@ -935,6 +947,7 @@ def mpv_ipc_request(
         attempts=attempts,
         backoff=backoff,
         make_parser=_make_parser,
+        expected_pid=expected_pid,
     )
 
 

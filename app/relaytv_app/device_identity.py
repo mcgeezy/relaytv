@@ -271,8 +271,8 @@ def _resolve_local_ipv4() -> str:
     return link_local_fallback or "127.0.0.1"
 
 
-def local_ipv4() -> str:
-    """Best-effort LAN address other devices on the network can reach."""
+def local_ipv4(*, cached_only: bool = False) -> str:
+    """Return the advertised address, or an empty cache miss if discovery is unsafe."""
     host_override = env_str("RELAYTV_MDNS_HOST", "").strip()
     if host_override:
         return host_override
@@ -292,6 +292,8 @@ def local_ipv4() -> str:
             and (now - _CACHED_IPV4_TS) <= _IPV4_CACHE_TTL_SEC
         ):
             return _CACHED_IPV4
+    if cached_only:
+        return ""
     resolved = _resolve_local_ipv4()
     with _LOCK:
         _CACHED_IPV4 = resolved
