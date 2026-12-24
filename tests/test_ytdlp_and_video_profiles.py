@@ -359,13 +359,14 @@ def test_release_please_automation_is_configured() -> None:
     assert "Only after the image push succeeds" in release_doc
 
 
-def test_pi_ytdlp_defaults_prefer_1080p_non_av1_without_progressive_stage(
+def test_generic_arm_ytdlp_defaults_prefer_1080p_non_av1_without_progressive_stage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for key in (
         "YTDLP_FORMAT",
         "YTDLP_FORMAT_YOUTUBE",
         "YTDLP_FORMAT_RUMBLE",
+        "RELAYTV_PI_GENERATION",
         "RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT",
         "RELAYTV_YOUTUBE_PROGRESSIVE_FIRST",
     ):
@@ -399,7 +400,8 @@ def test_youtube_progressive_startup_candidates_edge_cases(profile: dict | None)
     ]
 
 
-def test_pi_ytdlp_safe_selector_remains_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_generic_arm_ytdlp_safe_selector_remains_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RELAYTV_PI_GENERATION", raising=False)
     for key in ("YTDLP_FORMAT", "YTDLP_FORMAT_YOUTUBE", "RELAYTV_YOUTUBE_PROGRESSIVE_FIRST"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT", "1")
@@ -414,7 +416,7 @@ def test_pi_ytdlp_safe_selector_remains_opt_in(monkeypatch: pytest.MonkeyPatch) 
     )
 
 
-def test_pi_youtube_resolver_does_not_fall_back_to_auto_when_av1_disallowed(
+def test_generic_arm_youtube_resolver_does_not_fall_back_to_auto_when_av1_disallowed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[list[str]] = []
@@ -427,6 +429,7 @@ def test_pi_youtube_resolver_does_not_fall_back_to_auto_when_av1_disallowed(
     for key in (
         "YTDLP_FORMAT",
         "YTDLP_FORMAT_YOUTUBE",
+        "RELAYTV_PI_GENERATION",
         "RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT",
         "RELAYTV_YOUTUBE_PROGRESSIVE_FIRST",
         "YTDLP_ARGS",

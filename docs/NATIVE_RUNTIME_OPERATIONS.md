@@ -19,6 +19,11 @@ With `RELAYTV_MODE=drm-qt`, check `/runtime/capabilities` for `drm_qt=true`,
 Check `notifications_deliverable` after the web page connects. A missing
 desktop session is expected on EGLFS.
 
+`video_profile.display_active_mode` reports the running Qt shell’s physical
+screen size. It is empty until fresh telemetry arrives. A UHD TV can report
+`3840x2160` as its preferred mode while the Pi 4 shell runs at `1920x1080`.
+Check the video track dimensions separately to see the stream resolution.
+
 1. Verify a single shell PID across idle, play, pause, stop and the next play.
    Check that a moving test clip is visible and that notifications appear over
    both video and the idle dashboard.

@@ -542,6 +542,7 @@ class StagedMpvOptions:
     ytdl_format: str | None = None
     ytdl_raw_options: str | None = None
     log_file: str | None = None
+    pi_hls_height: int | None = None
 
     def apply_property(self, name: str, value: object) -> bool:
         key = str(name or "").strip().lower()
@@ -585,6 +586,8 @@ class StagedMpvOptions:
     def merge_load_options(self, options: dict[str, object] | None) -> None:
         if not isinstance(options, dict) or not options:
             return
+        if isinstance(height := options.get("pi_hls_height"), int) and height > 0:
+            self.pi_hls_height = height
         if "user_agent" in options and options["user_agent"] is not None:
             self.user_agent = str(options["user_agent"]).strip() or None
         if "referrer" in options and options["referrer"] is not None:
@@ -1234,10 +1237,11 @@ class LibMpvEngine:
                 self._set_opt_best_effort("user-agent", user_agent)
             if referrer:
                 self._set_opt_best_effort("referrer", referrer)
+            script_opts = []
             if ytdl_enabled:
                 self._set_opt_best_effort("ytdl", "yes")
                 ypath = (ytdl_path or "").strip() or "yt-dlp"
-                self._set_opt_best_effort("script-opts", f"ytdl_hook-ytdl_path={ypath}")
+                script_opts.append(f"ytdl_hook-ytdl_path={ypath}")
                 if (ytdl_format or "").strip():
                     self._set_opt_best_effort("ytdl-format", (ytdl_format or "").strip())
                 if (ytdl_raw_options or "").strip():
@@ -1250,8 +1254,20 @@ class LibMpvEngine:
             if self.debug:
                 for tok in dropped_extra:
                     logger.info("libmpv ignoring extra arg %s", tok)
+            # libmpv rejects the CLI-only script and script-opts-append
+            # aliases. Supply native lists and retain the yt-dlp hook path.
+            scripts = []
             for opt_name, opt_value in accepted_extra:
-                self._set_opt_best_effort(opt_name, opt_value)
+                if opt_name in ("script", "scripts"):
+                    scripts.append(opt_value)
+                elif opt_name in ("script-opts", "script-opts-append"):
+                    script_opts.append(opt_value)
+                else:
+                    self._set_opt_best_effort(opt_name, opt_value)
+            if scripts:
+                self._set_opt_best_effort("scripts", os.pathsep.join(scripts))
+            if script_opts:
+                self._set_opt_best_effort("script-opts", ",".join(script_opts))
 
             if self.require_render_context:
                 # Qt creates its FBO after mpv_initialize. Opening a VO during
@@ -2158,6 +2174,15 @@ class SubprocessMpvEngine:
         if self.x11_bridge_mode:
             mpv_env.pop("WAYLAND_DISPLAY", None)
 
+        # An idle shell may predate the latest quality setting. Update the
+        # generated option before mpv opens its first file and selects tracks.
+        extra = self.extra_args
+        if self.staged.pi_hls_height is not None:
+            prefix = "--script-opts-append=relaytv_pi_hls-height="
+            extra = [
+                f"{prefix}{self.staged.pi_hls_height}" if arg.startswith(prefix) else arg
+                for arg in extra
+            ]
         cmd = build_mpv_args(
             s,
             wid=self.wid,
@@ -2176,7 +2201,7 @@ class SubprocessMpvEngine:
             ytdl_raw_options=self.staged.ytdl_raw_options,
             user_agent=self.staged.user_agent,
             referrer=self.staged.referrer,
-            extra=self.extra_args,
+            extra=extra,
             debug=self.debug,
             x11_bridge_mode=self.x11_bridge_mode,
             arm_fast_profile=self.arm_fast_profile,

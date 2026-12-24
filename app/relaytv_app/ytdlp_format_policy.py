@@ -122,6 +122,55 @@ def _arm_default_quality_cap() -> int:
     return _parse_cap(os.getenv("RELAYTV_ARM_DEFAULT_QUALITY")) or 1080
 
 
+def _is_pi4(profile: dict[str, Any] | None) -> bool:
+    # The resolver fingerprint can lack a profile. Consult the installer
+    # generation override without probing the host again on every request.
+    if isinstance(profile, dict) and profile.get("pi_generation") is not None:
+        return video_profile.is_pi4(profile)
+    return video_profile._pi_generation(model="") == 4
+
+
+def _quality_mode(settings: dict[str, Any] | None) -> str:
+    mode = settings.get("quality_mode") if isinstance(settings, dict) else None
+    return normalize_quality_mode(mode or runtime_config.snapshot().raw("RELAYTV_QUALITY_MODE"))
+
+
+def pi4_auto_profile(
+    settings: dict[str, Any] | None, *, provider: str, profile: dict[str, Any] | None
+) -> bool:
+    return (
+        _is_pi4(profile)
+        and _quality_mode(settings) == "auto_profile"
+        and not _provider_specific_env(provider)
+    )
+
+
+def _pi4_auto_format(provider: str, cap: int, *, muxed_only: bool = False) -> str:
+    cap = min(cap, _arm_default_quality_cap(), video_profile.PI4_MAX_HEIGHT)
+    fps = video_profile.PI4_MAX_FPS
+
+    def preferred(kind: str) -> str:
+        codecs = f"({kind}[vcodec~='^(avc|h264)']/{kind}[vcodec!^=?av01])"
+        # Prefer known playable rates. HLS may omit fps and direct MP4s can
+        # lack all metadata. The ? still excludes known excesses.
+        return (
+            f"({codecs}[height<={cap}][fps<={fps}]"
+            f"/{codecs}[height<=?{cap}][fps<=?{fps}])"
+            f"[width<=?{video_profile.PI4_MAX_WIDTH}]"
+        )
+
+    p = (provider or "").strip().lower()
+    muxed = preferred("best")
+    if muxed_only or p in ("twitch", "tiktok", "bitchute"):
+        return muxed
+    # bestvideo* also considers muxed renditions, so even a lower H.264
+    # stream beats VP9. Keep one top-level merge for postlive_relay.
+    video = preferred("bestvideo*")
+    # Rumble HLS variants can be marked video-only even without separate audio.
+    fallback = video if p == "rumble" else muxed
+    return f"{video}+bestaudio/{fallback}"
+
+
 def _auto_provider_format(
     provider: str,
     cap: int,
@@ -190,6 +239,12 @@ def youtube_progressive_startup_candidates(
     *,
     profile: dict[str, Any] | None = None,
 ) -> list[str]:
+    if pi4_auto_profile(settings, provider="youtube", profile=profile):
+        cap = _target_cap(settings, profile, "auto_profile")
+        return [
+            _pi4_auto_format("youtube", cap, muxed_only=True),
+            _pi4_auto_format("youtube", cap),
+        ]
     strict = youtube_progressive_startup_format(settings, profile=profile)
     s = settings if isinstance(settings, dict) else {}
     mode = normalize_quality_mode(
@@ -248,20 +303,21 @@ def effective_ytdlp_format(
     profile: dict[str, Any] | None = None,
 ) -> str:
     s = settings if isinstance(settings, dict) else {}
-    mode = normalize_quality_mode(
-        s.get("quality_mode") or runtime_config.snapshot().raw("RELAYTV_QUALITY_MODE")
-    )
+    mode = _quality_mode(s)
     cap = _target_cap(s, profile, mode)
 
-    provider_override = _provider_specific_env(provider)
-    if provider_override:
-        return _arm_safe_if_needed(provider_override, mode=mode, cap=cap)
+    explicit = _provider_specific_env(provider)
+    if mode == "manual" and not explicit:
+        explicit = (
+            s.get("ytdlp_format") or runtime_config.snapshot().raw("YTDLP_FORMAT") or ""
+        ).strip()
 
-    explicit = (
-        s.get("ytdlp_format") or runtime_config.snapshot().raw("YTDLP_FORMAT") or ""
-    ).strip()
-    if mode == "manual" and explicit:
-        return _arm_safe_if_needed(explicit, mode=mode, cap=cap)
+    # Older Pi 4 installs set the ARM muxed-only guard, limiting YouTube to
+    # 360p. The Pi 4 selector enforces its own limits and supports split audio.
+    if explicit:
+        return explicit if _is_pi4(profile) else _arm_safe_if_needed(explicit, mode=mode, cap=cap)
+    if _is_pi4(profile) and mode == "auto_profile":
+        return _pi4_auto_format(provider, cap)
 
     out = _auto_provider_format(
         provider,

@@ -827,6 +827,15 @@ def _is_hdr_video_range(
     return False
 
 
+PI4_MAX_WIDTH = 1920
+PI4_MAX_HEIGHT = 1080
+PI4_MAX_FPS = 30
+
+
+def is_pi4(profile: dict[str, Any]) -> bool:
+    return _safe_int(profile.get("pi_generation")) == 4
+
+
 def _pi_hevc_direct_ok(
     *,
     width: object,
@@ -847,9 +856,9 @@ def _pi_hevc_direct_ok(
     return (
         ranges == {"sdr"}
         and (bit_depth, stream_profile.replace(" ", "")) in {(8, "main"), (10, "main10")}
-        and 0 < _safe_int(width) <= 1920
-        and 0 < height <= 1080
-        and 0 < rate <= 30
+        and 0 < _safe_int(width) <= PI4_MAX_WIDTH
+        and 0 < height <= PI4_MAX_HEIGHT
+        and 0 < rate <= PI4_MAX_FPS
         and 0 < bitrate <= 25_000_000
     )
 
@@ -961,6 +970,14 @@ def codec_requires_transcode(
         return True, "av1_software_high_res"
     if display_cap_height > 0 and height > 0 and height > display_cap_height:
         return True, "exceeds_display_cap"
+    if pi_gen == 4:
+        if height > PI4_MAX_HEIGHT or _safe_int(video_width) > PI4_MAX_WIDTH:
+            return True, "pi4_resolution_limit"
+        try:
+            if float(video_fps or 0) > PI4_MAX_FPS:
+                return True, "pi4_framerate_limit"
+        except (TypeError, ValueError, OverflowError):
+            pass  # Missing or malformed rates leave the existing codec checks in force.
     if (
         is_constrained_arm
         and codec in {"h264", "avc", "avc1"}

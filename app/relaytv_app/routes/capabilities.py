@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 from fastapi import APIRouter
 
@@ -426,6 +427,17 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
     native_qt_selected = bool(qt_runtime_telemetry.get("selected"))
     native_qt_available = bool(qt_runtime_telemetry.get("available"))
     native_qt_freshness = str(qt_runtime_telemetry.get("freshness") or "")
+    if drm_qt.enabled():
+        # The Linux framebuffer may still report the desktop's mode after
+        # EGLFS takes over. Only the current live shell knows its screen size.
+        mode = str(qt_runtime_telemetry.get("qt_screen_mode") or "")
+        profile["display_active_mode"] = (
+            mode
+            if native_qt_available
+            and qt_runtime_telemetry.get("alive")
+            and re.fullmatch(r"[1-9][0-9]{1,4}x[1-9][0-9]{1,4}", mode)
+            else ""
+        )
     native_qt_playback_ready = any(
         qt_runtime_telemetry.get(key) is True
         for key in (

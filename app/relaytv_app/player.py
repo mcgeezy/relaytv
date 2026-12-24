@@ -41,6 +41,7 @@ from . import (
     device_identity,
     devices,
     drm_idle_qr,
+    host_topology,
     media_identity,
     mpv_ipc,
     postlive_relay,
@@ -1268,6 +1269,25 @@ def _ensure_drm_qt_playback_shell() -> None:
         raise HTTPException(status_code=503, detail="EGLFS shell not ready")
 
 
+def _pi_hls_height(settings: dict) -> int | None:
+    if host_topology.pi_generation(override=os.getenv("RELAYTV_PI_GENERATION")) != 4:
+        return None
+    return min(
+        video_profile.PI4_MAX_HEIGHT,
+        ytdlp_format_policy._arm_default_quality_cap(),
+        ytdlp_format_policy._target_cap(settings, None, "auto_profile"),
+    )
+
+
+def _pi_hls_options(settings: dict) -> list[str]:
+    """Select HLS tracks inside mpv without a second fetch of a private playlist."""
+    cap = _pi_hls_height(settings)
+    if cap is None:
+        return []
+    script = os.path.join(os.path.dirname(_DRM_NOTIFY_SCRIPT), "relaytv_pi_hls.lua")
+    return [f"--script={script}", f"--script-opts-append=relaytv_pi_hls-height={cap}"]
+
+
 def _start_qt_shell(
     stream_url: str | None = None,
     audio_url: str | None = None,
@@ -1388,10 +1408,10 @@ def _start_qt_shell(
             kms = None
             _stop_qt_shell()
             launch_env = dict(refresh_display_credentials(os.environ))
-        gpu_args = video_profile.verified_mpv_options()
-        if gpu_args:
+        mpv_options = video_profile.verified_mpv_options() + _pi_hls_options(settings)
+        if mpv_options:
             base = launch_env.get("RELAYTV_QT_SHELL_MPV_ARGS", "").strip() or launch_env.get("MPV_ARGS", "")
-            launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(gpu_args)).strip()
+            launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(mpv_options)).strip()
         if kms is not None:
             _stop_qt_shell()
         QT_SHELL_PROC = subprocess.Popen(args, env=launch_env)
@@ -2525,6 +2545,7 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "runtime": str((data or {}).get("runtime") or "qt_shell_native"),
         "alive": bool((data or {}).get("alive")) if data is not None else False,
         "qt_shell_pid": (data or {}).get("qt_shell_pid"),
+        "qt_screen_mode": (data or {}).get("qt_screen_mode"),
         "control_file": str((data or {}).get("control_file") or ""),
         "last_control_action": str((data or {}).get("last_control_action") or ""),
         "last_control_request_id": str((data or {}).get("last_control_request_id") or ""),
@@ -3639,6 +3660,7 @@ def _build_mpv_args(
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
     extra = mpv_options.filter_protected_extra_args(_split_env_args("MPV_ARGS"))
     extra.extend(video_profile.verified_mpv_options())
+    extra.extend(_pi_hls_options(settings))
     # Additional profile tuning remains opt-in.
     tune_enabled = _env_bool("RELAYTV_MPV_AUTO_TUNE", False)
     try:
@@ -4318,6 +4340,9 @@ def _load_stream_in_existing_mpv(
     from . import mpv_options
 
     load_options: dict[str, Any] = {}
+    # A persistent Qt or mpv instance can outlive changes to the quality cap.
+    if (cap := _pi_hls_height(state.get_settings())) is not None:
+        load_options["pi_hls_height"] = cap
     next_ytdl_overrides: dict[str, str] | None = None
     clear_ytdl_overrides = False
     if ytdl_format_override is not None or ytdl_raw_options_override is not None:

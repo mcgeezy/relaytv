@@ -1456,6 +1456,16 @@ def native_auto_transcode_guard_active(*, profile: dict | None = None) -> bool:
     return True
 
 
+def _manual_quality_height(settings: dict | None) -> int:
+    if isinstance(settings, dict) and str(settings.get("quality_mode")).strip().lower() == "manual":
+        cap = str(settings.get("quality_cap") or "").strip()
+        try:
+            return int(cap) if cap.isdigit() else 0
+        except ValueError:
+            pass
+    return 0
+
+
 def target_max_streaming_bitrate(
     *,
     profile: dict | None = None,
@@ -1469,16 +1479,8 @@ def target_max_streaming_bitrate(
     except Exception:
         pass
 
-    cap = 0
+    cap = _manual_quality_height(settings)
     vp = profile if isinstance(profile, dict) else {}
-    if isinstance(settings, dict):
-        try:
-            qmode = str(settings.get("quality_mode") or "").strip().lower()
-            qcap = str(settings.get("quality_cap") or "").strip()
-            if qmode == "manual" and qcap and qcap.isdigit():
-                cap = int(qcap)
-        except Exception:
-            cap = 0
     if cap <= 0:
         try:
             cap = int(vp.get("display_cap_height") or 0)
@@ -1500,6 +1502,17 @@ def target_max_streaming_bitrate(
     return 35_000_000
 
 
+def _playback_height(profile: dict, settings: dict | None) -> int:
+    try:
+        height = max(0, int(profile.get("display_cap_height") or 0))
+    except (ValueError, TypeError, OverflowError):
+        height = 0
+    if video_profile.is_pi4(profile):
+        limit = video_profile.PI4_MAX_HEIGHT
+        return min(height or limit, _manual_quality_height(settings) or limit, limit)
+    return height
+
+
 def transcode_target_limits(
     *,
     profile: dict | None = None,
@@ -1507,15 +1520,13 @@ def transcode_target_limits(
 ) -> tuple[int, int]:
     """Return ``(max_height, max_streaming_bitrate)`` for an H.264 transcode target.
 
-    ``max_height`` is 0 when uncapped. A desktop GPU whose probe shows H.264
-    decodes in software gets at most a 1080p target, with the bitrate of that
-    height; lower caps and an explicit bitrate override still win.
+    ``max_height`` is 0 when uncapped. Pi 4 and desktop GPUs with software
+    H.264 decoding get at most 1080p. Lower caps and bitrate overrides still win.
     """
     vp = profile if isinstance(profile, dict) else {}
-    try:
-        cap_height = max(0, int(vp.get("display_cap_height") or 0))
-    except Exception:
-        cap_height = 0
+    cap_height = _playback_height(vp, settings)
+    if video_profile.is_pi4(vp):
+        return cap_height, target_max_streaming_bitrate(profile={"display_cap_height": cap_height})
     bitrate = target_max_streaming_bitrate(profile=vp, settings=settings)
     if video_profile.verified_hwdec_support(vp, "h264") is False:
         cap_height = min(cap_height, 1080) if cap_height > 0 else 1080
@@ -1523,13 +1534,42 @@ def transcode_target_limits(
     return cap_height, bitrate
 
 
+def apply_pi4_transcode_limits(url: str, *, max_height: int) -> str:
+    """Constrain the actual HLS request, even when PlaybackInfo ignores the limits."""
+    parts = urlsplit(url)
+    limits = {
+        "MaxWidth": video_profile.PI4_MAX_WIDTH,
+        "MaxHeight": max_height,
+        "MaxFramerate": video_profile.PI4_MAX_FPS,
+    }
+    names = {key.lower(): key for key in limits}
+    query = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        name = names.get(key.lower())
+        if name:
+            try:
+                cap = float(value) if name == "MaxFramerate" else int(value)
+                if 0 < cap < limits[name]:
+                    limits[name] = cap
+            except (ValueError, OverflowError):
+                pass
+        elif key.lower() != "allowvideostreamcopy":
+            query.append((key, value))
+    query.extend(limits.items())
+    query.append(("AllowVideoStreamCopy", "false"))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
 def auto_prefers_transcode(
     *,
     item_detail: dict | None,
     profile: dict | None,
+    settings: dict | None = None,
 ) -> tuple[bool, str]:
     detail = item_detail if isinstance(item_detail, dict) else {}
     vp = profile if isinstance(profile, dict) else {}
+    if video_profile.is_pi4(vp):
+        vp = dict(vp, display_cap_height=_playback_height(vp, settings))
     return video_profile.codec_requires_transcode(
         video_codec=detail.get("video_codec"),
         video_height=detail.get("video_height"),
@@ -1714,7 +1754,9 @@ def select_playback_url(
             prefer_transcode = True
             reason = "auto_no_detail"
         else:
-            prefer_transcode, reason = auto_prefers_transcode(item_detail=detail, profile=profile)
+            prefer_transcode, reason = auto_prefers_transcode(
+                item_detail=detail, profile=profile, settings=settings
+            )
             if not prefer_transcode:
                 sub_transcode, sub_reason = _subtitle_requires_transcode(detail, sidx)
                 if sub_transcode:
@@ -1744,6 +1786,7 @@ def select_playback_url(
         audio_stream_index=aidx,
         subtitle_stream_index=sidx,
         max_height=(cap_height if cap_height > 0 else None),
+        max_framerate=video_profile.PI4_MAX_FPS if video_profile.is_pi4(profile) else None,
         max_streaming_bitrate=target_bitrate,
         user_id_override=user_id_override,
     )
@@ -1775,6 +1818,8 @@ def select_playback_url(
         t_method = "fallback_master"
         t_psid = _extract_play_session_id_from_url(t_url)
     if t_url:
+        if video_profile.is_pi4(profile):
+            t_url = apply_pi4_transcode_limits(t_url, max_height=cap_height)
         out_selected = {
             "url": t_url,
             "mode": "transcode",

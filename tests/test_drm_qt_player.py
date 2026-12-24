@@ -494,3 +494,25 @@ def test_failed_play_item_does_not_relaunch_or_repeat_load(playback):
     assert shell.requests[-1]["command"] == ["stop"]
     assert player.QT_SHELL_PROC is owner and owner.poll() is None
     state.update_session.assert_not_called()
+
+
+def test_pi4_loads_hls_selector_into_shell(shell, monkeypatch):
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    shell.settings["quality_cap"] = "720"
+    player.ensure_qt_shell_idle()
+    (proc,) = shell.children
+    options = proc.env["RELAYTV_QT_SHELL_MPV_ARGS"]
+    assert "relaytv_pi_hls.lua" in options
+    assert "relaytv_pi_hls-height=720" in options
+
+
+def test_next_load_updates_pi_hls_cap(shell, monkeypatch):
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    shell.settings["quality_cap"] = "1080"
+    player.ensure_qt_shell_idle()
+    player.start_mpv("one.m3u8")
+    shell.settings["quality_cap"] = "480"
+    player.start_mpv("two.m3u8")
+    assert len(shell.children) == 1
+    loads = [msg for msg in shell.requests if msg["action"] == "load_stream"]
+    assert [msg["options"]["pi_hls_height"] for msg in loads] == [1080, 480]
