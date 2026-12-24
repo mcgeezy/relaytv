@@ -12,14 +12,14 @@ Shared API-key browsing and requests do not have that restriction.
 
 ## Configure the Integration
 
-Open RelayTV's web UI, then choose **Settings → Sources → Seerr Integration**:
+Open **Settings → Media Libraries → Seerr Integration** in the web remote.
 
 1. Enable the integration.
 2. Enter the Seerr base URL, such as `http://seerr.lan:5055`. A trailing
    `/api/v1` is accepted and removed automatically.
 3. Choose exactly one request identity mode.
 4. Enter the API key when the selected mode requires it.
-5. Apply the settings, then use **Test connection**. Once enabled, **Add**
+5. Choose **Apply Seerr**, then **Test saved server**. Once enabled, **Add**
    appears in the RelayTV header to browse discovery sections, search, and
    manage requests.
 

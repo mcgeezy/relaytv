@@ -6,11 +6,12 @@ until it is enabled and an operator adds a source.
 
 ## Enable and Add a Source
 
-Open **Settings → Sources → IPTV Integration**, enable IPTV, and select
-**Apply IPTV**. The **TV** launcher then appears in the RelayTV header.
+Open **Settings → Streams & Storage → IPTV Integration** and select
+**Manage IPTV playlists**. Confirm **Enable IPTV** if prompted. This opens
+**Sources** and adds the **TV** launcher to the RelayTV header. Close the
+playlist manager to return to Settings with your other edits intact.
 
-Inside IPTV, navigation is link-driven with a Back control — there is no tab
-bar:
+Use the links inside IPTV to move between views and **Back** to return.
 
 - **My Channels** is the home: the channels you have added, with favorites
   pinned to the top. The star pins a channel and is only available here. My

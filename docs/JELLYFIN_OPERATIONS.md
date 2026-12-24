@@ -11,9 +11,10 @@ The old Jellyfin server plugin is deprecated and no longer ships in the public r
 
 The `/ui` remote opens its responsive media library browser via the **Browse**
 header action (`static/ui/jellyfin.js` and `static/ui/jellyfin.css`). When only
-the primary Jellyfin/Emby server is enabled it drives `/jellyfin/*` directly;
-when Plex or additional servers under **Settings → Servers → Unified Browse
-Servers** are also enabled, **Browse** uses the unified `/browse/*` endpoints to
+the primary Jellyfin/Emby server is enabled, it uses `/jellyfin/*` directly.
+To include more libraries, enable Plex or add a server under
+**Settings → Media Libraries → Additional Browse Servers**.
+With multiple servers, **Browse** uses the unified `/browse/*` endpoints to
 merge catalogs, deduplicate titles by lowest measured server latency, and
 combine watch progress across servers.
 
@@ -197,11 +198,11 @@ Settings separates **Client login** from **Shared cast target**:
   key in **Dashboard → Advanced → API Keys**, paste it, and apply. Name the key
   **RelayTV** to label the cast target `<configured device name> - RelayTV`.
 
-Both credential sections remain visible. Use **Apply Jellyfin / Emby** or the
-main Settings **Apply** button to save both together. Blank password/key fields
-preserve stored secrets; the explicit clear switches remove them. Client login
-and cast-target status are shown separately, so failed login remains visible
-while shared casting is connected.
+Both credential sections remain visible. Use the integration's **Save** button
+to save both sections, or **Save all & close** to save all pending settings.
+Blank password and key fields preserve stored secrets. Use the clear switches
+to remove them. RelayTV shows client login and cast status separately,
+so a failed login stays visible while shared casting is connected.
 
 With shared casting enabled, the API key owns the cast websocket, capability
 registration, session readback, and playing/progress/stopped reports. Local client
@@ -396,13 +397,36 @@ changes):
 
 ## Settings UI Credentials
 
-RelayTV Settings now supports Jellyfin credential and playback policy management directly:
+Open **Settings → Media Libraries → Jellyfin / Emby Integration** to manage
+credentials and playback policy.
 
-1. Credentials can be set/updated in RelayTV settings.
-2. Password remains write-only in API/UI responses (`jellyfin_password` is masked on reads).
-3. Runtime connect/re-auth is attempted immediately when settings are complete.
-4. Playback mode (`auto|direct|transcode`) can be changed in the same settings section and applies without requiring restart.
-5. `/integrations/jellyfin/status` remains source of truth for auth/sync diagnostics.
+1. Enable the integration and enter the server URL. Under **Client login**,
+   enter your username and password. RelayTV masks `jellyfin_password` on
+   reads. For shared casting, see [Shared Cast Target Authentication](#shared-cast-target-authentication).
+2. Choose a playback mode (`auto`, `direct` or `transcode`) and apply your
+   changes. RelayTV connects as soon as the settings are complete. Playback
+   mode changes take effect without a restart.
+3. Check `GET /integrations/jellyfin/status` for authentication and sync details.
+
+## HEVC playback on Raspberry Pi 4
+
+On a 64-bit Pi 4, choose **Auto** for playback mode. If Jellyfin transcodes
+an HEVC video you expected to play directly, check these details.
+
+1. Open **Settings → Diagnostics**. Both HEVC Main and Main 10 must pass
+   the startup hardware tests. You can also check for
+   `video_profile.pi_hevc_verified=true` in `GET /runtime/capabilities`.
+   If the decoder is missing, check the [Pi device mappings](INSTALL.md#raspberry-pi-notes).
+2. Check the source metadata. Auto can direct-play SDR Main or Main 10 up to
+   1920×1080, 30 fps and 25 Mbps. A lower display or quality limit, missing
+   metadata or subtitles that need burning in can still require transcoding.
+3. During playback, check the active decoder in **Diagnostics** or inspect
+   `hwdec_current` in `GET /runtime/capabilities`. The startup tests show
+   what the device can decode. This field shows what the player is using.
+
+For incompatible streams, Auto requests an H.264 transcode up to 1080p30
+from either the primary or an additional Jellyfin server. Forcing direct
+play bypasses these checks.
 
 ## Heartbeat and Registration Retry
 

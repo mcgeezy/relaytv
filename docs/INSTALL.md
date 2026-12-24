@@ -1,17 +1,15 @@
 # Install
 
-RelayTV supports a native Qt desktop runtime by default. Rollback for a broken
-runtime rollout is an immutable release-image redeploy, not a parallel compatibility
-runtime.
+RelayTV can run on a Linux desktop or drive a TV directly. The installer
+detects the display when you install or [update RelayTV](#updating-relaytv).
 
-Supported default product profiles:
+- An active Wayland or X11 desktop uses native Qt.
+- A compatible DRM/KMS console with a connected display uses Qt EGLFS
+  (`drm-qt`) by default. See [DRM/KMS](#drmkms) for output requirements.
+- Choose `--mode drm` for [classic mpv](#classic-drm-playback) or
+  `--mode headless` for [hosts without a display](#headless).
 
-- Wayland desktop: native Qt
-- X11 desktop: native Qt
-- DRM/KMS console with a connected display uses Qt EGLFS (`drm-qt`) by default.
-- Classic mpv (`--mode drm`) and headless (`--mode headless`) remain explicit options.
-
-Idle default note:
+## Idle dashboard
 
 - On Raspberry Pi desktops the Qt shell normally uses a separate mpv process. The `drm-qt` mode embeds libmpv on both Pi and x86 hosts.
 - Raspberry Pi class hosts now default to the browser-backed idle screen through the Qt web overlay.
@@ -57,9 +55,9 @@ installed in the target directory, generates `.env` and
 detected and approved, pulls and starts the published image, and verifies
 `/health`.
 
-On an existing host, running the **exact same command** (or running the saved
-`~/relaytv/install.sh` script) updates RelayTV in place while preserving your
-`.env` secrets, settings, and `./data`; see [Updating RelayTV](#updating-relaytv).
+For an existing installation, see [Updating RelayTV](#updating-relaytv)
+to choose the display mode before the upgrade. The installer preserves
+your settings, `.env` secrets and `./data`.
 
 Common bootstrap options:
 
@@ -88,29 +86,36 @@ curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | b
 
 ## Updating RelayTV
 
-Installing and updating use the same `install.sh` script and the same command:
+Run the current installer in your existing RelayTV directory. For a first
+upgrade from a release before v0.16, a saved copy of `install.sh` can skip
+the check for a compatible libmpv in the new image. Avoid `--no-pull`
+with an older installer if the cached image predates DRM-Qt.
+
+**Choose one update command.** The default switches supported DRM/KMS
+consoles to the Qt dashboard. An active Wayland or X11 desktop takes
+priority during automatic detection.
 
 ```bash
-mkdir -p ~/relaytv && cd ~/relaytv && curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update
 ```
 
-Because initial installation also saves `install.sh` into your RelayTV
-directory, you can run the local script directly as well:
+**To keep classic mpv on a DRM/KMS console**, use this command instead,
+even if you chose classic DRM manually before v0.16. The installer remembers
+your choice on subsequent updates.
 
 ```bash
-~/relaytv/install.sh
+curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update --mode drm
 ```
 
-When run inside your RelayTV directory (or invoked via `~/relaytv/install.sh`),
-the script automatically detects the deployed installation and updates it in
-place. If you run `curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash`
-interactively from outside your install directory (for example right after an
-SSH login into `~`), the installer detects an existing RelayTV deployment via
-the `relaytv` container's Compose working-directory label (or `~/relaytv`) and
-offers to update it instead of creating a second copy. Pass `--update` (for
-example `~/relaytv/install.sh --update` or `... | bash -s -- --update --yes`) to
-target the discovered installation automatically and fail cleanly if no
-installation exists.
+Use `--mode auto` to repeat detection. See [DRM/KMS](#drmkms) for supported
+outputs, explicit Qt selection and rollback to older versions.
+
+After the first upgrade, you can also run the refreshed local copy with
+`./install.sh --update`. From outside the install directory, `--update`
+locates the deployment using the `relaytv` container's Compose working
+directory or `~/relaytv`. It fails if no installation exists. To target a
+specific installation, add `--dir /path/to/relaytv`. Without `--update`,
+an interactive installer offers to update a detected installation.
 
 What an installer update does:
 
@@ -336,10 +341,9 @@ desktop session, RelayTV selects `drm-qt`. The installer sets `RELAYTV_MODE=drm-
 `RELAYTV_DRM_CONNECTOR`. Qt needs exclusive access to the DRM device.
 
 Starting in v0.16.0, a normal update switches supported classic DRM consoles
-to `drm-qt`. Earlier installers recorded the same mode for
-automatic and manual DRM installs. To keep standalone mpv, run
-`./install.sh --update --mode drm` once, even if you chose DRM manually
-in an earlier release. Subsequent updates remember that choice.
+to `drm-qt`. Earlier installers recorded the same mode for automatic and
+manual DRM installs. To keep standalone mpv, use the
+[classic DRM update command](#updating-relaytv) once.
 
 The installer keeps a connected TV on its current output and remembers
 the saved connector if you update over SSH with the TV off. An active
@@ -376,12 +380,6 @@ To return to an older release, run the
 It converts a `drm-qt` configuration to classic DRM for the older script and
 restores the v0.16 files if the downgrade fails. This works with the TV off
 for v0.13.2 and later. Turn the TV on before installing an older tag.
-
-For the image check on your first upgrade from an older version, use the
-[current bootstrap installer](#updating-relaytv). A saved pre-0.16
-`install.sh` downloads the new configuration script but still runs its own
-startup logic. Avoid `--no-pull` with that older installer if your cached
-image predates DRM-Qt.
 
 Qt EGLFS owns one fullscreen window. It embeds libmpv and the browser
 dashboard, so the idle clock, weather, QR and web notifications work without
@@ -625,17 +623,17 @@ PipeWire/PulseAudio exposes only the 3.5mm mailbox jack while HDMI audio stays o
 `vc4hdmi*`), auto-detect selects the confirmed HDMI output matching the connected
 DRM port.
 
-In the Web UI (**Settings → Device & TV → Audio device**), RelayTV curates viable
+In the Web UI (**Settings → Playback & Device → Audio device**), RelayTV curates viable
 PipeWire, PulseAudio, and connected ALSA HDMI/analog/optical outputs with
 human-readable TV/monitor names while filtering dummy/monitor sinks and
 disconnected HDMI ports. You can also set `MPV_AUDIO_DEVICE` manually in `.env`.
 
 ### yt-dlp Auto-Update
 
-Toggleable at runtime in the web UI (Settings -> Sources -> YouTube -> "Keep
-yt-dlp up to date"): enabling it runs an immediate update check and then a
-background check every 6 hours by default, no container restart needed. The env
-values seed the toggle's default and tune the schedule:
+Open **Settings → Streams & Storage → YouTube** and enable **Keep yt-dlp
+up to date**. RelayTV checks immediately, then every six hours by default.
+The toggle takes effect without a restart. These environment variables set
+the defaults and schedule.
 
 ```bash
 RELAYTV_YTDLP_AUTO_UPDATE=1
@@ -709,7 +707,9 @@ devices:
 
 ### TV Language, Clock Format, and Custom Fonts
 
-RelayTV separates per-browser remote language from the shared living-room TV display:
+Choose the language for this browser under **Settings → This Remote**.
+Use **Settings → TV & Idle** to change the shared display language and
+clock format for everyone watching the TV.
 
 - `RELAYTV_LOCALE`: default TV display locale (`auto` resolves to English `en`, or set a BCP-47 tag such as `es`, `de`, `ja`, `ar`, or `he`; nine locales ship: `en`, `es`, `de`, `fr`, `pt-BR`, `ja`, `pl`, `ar`, `he`, with `ar` and `he` rendered right-to-left and legacy `iw` accepted as `he`). Governs the TV idle dashboard, weather outlook, and server-originated TV notifications, and can also be updated live through `/settings` without restarting `mpv` or the container.
 - `RELAYTV_CLOCK_FORMAT`: TV idle clock preference (`auto`, `12h`, or `24h`; default `auto` follows the active TV locale).
