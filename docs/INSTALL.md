@@ -119,7 +119,9 @@ What an installer update does:
 - regenerates installer-owned `.env` keys and `docker-compose.override.yml`
   while preserving operator secrets (`RELAYTV_API_TOKEN`, service credentials),
   port/playback overrides, `./data`, `./bin`, saved HDMI-CEC settings, and
-  saved `headless`, `drm-qt` or inactive-session `wayland`/`x11`/`drm` modes
+  saved `headless`, `drm-qt`, explicit classic DRM and inactive desktop modes
+- upgrades older classic DRM console installs to `drm-qt` unless you pass
+  `--mode drm` to keep standalone mpv
 - pulls the configured image before recreating the container so playback stays
   up while downloading
 - verifies `/health` after restart and automatically rolls back the previous
@@ -333,11 +335,24 @@ RelayTV selects `drm-qt`. The installer sets `RELAYTV_MODE=drm-qt`,
 `RELAYTV_VIDEO_MODE=drm`, `RELAYTV_PLAYER_BACKEND=qt` and the detected
 `RELAYTV_DRM_CONNECTOR`. Qt needs exclusive access to the DRM device.
 
-Console updates without a mode flag preserve both classic DRM and Qt,
-even with the TV off. To switch an existing installation, connect the
-display and run `./scripts/install.sh --mode drm-qt`. Use `--mode auto`
-to repeat detection. An active Wayland or X11 session takes priority
-during detection.
+Starting in v0.16.0, a normal installer update upgrades existing classic
+DRM consoles to `drm-qt`. Earlier installers recorded the same mode for
+automatic and manual DRM installs. To keep standalone mpv, run
+`./install.sh --update --mode drm` once, even if you chose DRM manually
+in an earlier release. Subsequent updates remember that choice.
+
+The installer keeps a connected TV on its current output and remembers
+the saved connector if you update over SSH with the TV off. An active
+Wayland or X11 session still takes priority during automatic detection.
+Use `--mode auto` to clear the classic preference and repeat detection,
+or `--mode drm-qt` to select Qt directly with the TV connected.
+
+Official releases pinned below v0.16 keep classic DRM. Before starting
+DRM-Qt, the bootstrap installer checks the selected image for the bundled
+libmpv library. If the check fails during an update, it restores the previous
+configuration and leaves the running container alone. Pull a compatible
+image or pass `--mode drm`. With `--no-start`, the check runs the next time
+the bootstrap installer starts RelayTV.
 
 Qt EGLFS owns one fullscreen window. It embeds libmpv and the browser
 dashboard, so the idle clock, weather, QR and web notifications work without
