@@ -1939,3 +1939,35 @@ def test_mpv_get_many_fresh_bypasses_subprocess_snapshot_and_active_intent_track
     allow_finish.set()
     t.join(timeout=1.0)
     assert player.playback_any_intent_active() is False
+
+
+@pytest.mark.parametrize("namespace", ["self_unreadable", "target_unreadable", "different", "same"])
+def test_orphan_cleanup_requires_matching_pid_namespace(monkeypatch, namespace):
+    import io
+    import signal
+    from types import SimpleNamespace
+
+    def readlink(path):
+        own = path == "/proc/self/ns/pid"
+        if namespace == ("self_unreadable" if own else "target_unreadable"):
+            raise PermissionError(path)
+        return "pid:[2]" if not own and namespace == "different" else "pid:[1]"
+
+    def kill(pid, sig):
+        if sig == 0:
+            raise ProcessLookupError(pid)
+        signals.append((pid, sig))
+
+    signals = []
+    proc = SimpleNamespace(
+        getenv=player.os.getenv, getpid=lambda: 7, listdir=lambda path: ["8"],
+        readlink=readlink, kill=kill,
+    )
+    monkeypatch.setattr(player, "os", proc)
+    monkeypatch.setattr(player, "open", lambda *args: io.BytesIO(b"python\0-m\0relaytv_app.qt_shell_app\0"), raising=False)
+    monkeypatch.setattr(player, "MPV_PROC", None)
+    monkeypatch.setattr(player, "QT_SHELL_PROC", None)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_clear_active_audio_volume_state", lambda: None)
+    player._stop_qt_shell()
+    assert signals == ([(8, signal.SIGTERM)] if namespace == "same" else [])

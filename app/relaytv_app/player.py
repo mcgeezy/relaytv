@@ -1130,8 +1130,10 @@ def _stop_qt_shell() -> None:
         ipc_token = f"--input-ipc-server={ipc_path}".lower() if ipc_path else "--input-ipc-server="
         try:
             self_pid_ns = os.readlink("/proc/self/ns/pid")
-        except Exception:
-            self_pid_ns = ""
+        except OSError:
+            # /proc may expose a different container's player while denying
+            # access to namespace links. Never guess ownership from argv.
+            return []
         try:
             for name in os.listdir("/proc"):
                 if not name.isdigit():
@@ -1151,13 +1153,11 @@ def _stop_qt_shell() -> None:
                 is_qt_shell = "relaytv_app.qt_shell_app" in text
                 is_mpv_ipc = (" mpv " in f" {text} ") and (ipc_token in text)
                 if is_qt_shell or is_mpv_ipc:
-                    if self_pid_ns:
-                        try:
-                            target_ns = os.readlink(f"/proc/{pid}/ns/pid")
-                        except OSError:
-                            target_ns = ""
-                        if target_ns and target_ns != self_pid_ns:
+                    try:
+                        if os.readlink(f"/proc/{pid}/ns/pid") != self_pid_ns:
                             continue
+                    except OSError:
+                        continue
                     out.append(pid)
         except Exception:
             return []
