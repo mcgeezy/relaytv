@@ -11,8 +11,10 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
-from relaytv_app import drm_qt, player, qt_control_ipc, state
+from relaytv_app import drm_qt, playback_service, player, qt_control_ipc, routes, state
+from relaytv_app.main import create_app
 
 
 @pytest.fixture
@@ -45,6 +47,8 @@ def shell(monkeypatch, tmp_path):
     monkeypatch.setattr(state, "SESSION_STATE", "idle")
     monkeypatch.setattr(state, "SESSION_POSITION", None)
     monkeypatch.setattr(state, "NOW_PLAYING", None)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0)
+    monkeypatch.setattr(state, "_persist_session_payload", Mock())
     monkeypatch.setattr(state, "persist_session", Mock())
     monkeypatch.setattr(state, "update_settings", Mock())
     monkeypatch.setattr(player, "IPC_PATH", str(tmp_path / "mpv.sock"))
@@ -60,6 +64,7 @@ def shell(monkeypatch, tmp_path):
         "_PLAYBACK_LOAD_STARTED_TS",
         "_PLAYBACK_INTENT",
         "_MPV_UPNEXT_ARMED_AT",
+        "_QT_RUNTIME_ACTIVE_LAST_TS",
     ):
         monkeypatch.setattr(player, attr, 0)
     for attr in (
@@ -293,9 +298,19 @@ def test_reject_fresh_heartbeat_from_old_child_and_uninitialized_engine(shell):
     assert not shell.requests
 
 
+@pytest.fixture
+def status_client(shell, monkeypatch):
+    monkeypatch.setattr(routes, "_runtime_capabilities", lambda **_: {})
+    monkeypatch.setattr(state, "QUEUE", [])
+    return TestClient(create_app(testing=True))
+
+
+@pytest.mark.parametrize("poll", [False, True])
 @pytest.mark.parametrize("session", ["playing", "paused"])
 @pytest.mark.parametrize("failure", ["crash", "hang"])
-def test_crash_recovers_current_item_not_idle_or_next(shell, monkeypatch, session, failure):
+def test_crash_recovers_current_item_not_idle_or_next(
+    shell, status_client, monkeypatch, session, failure, poll
+):
     player.ensure_qt_shell_idle()
     (proc,) = shell.children
     if failure == "crash":
@@ -305,9 +320,14 @@ def test_crash_recovers_current_item_not_idle_or_next(shell, monkeypatch, sessio
     monkeypatch.setattr(state, "SESSION_STATE", session)
     monkeypatch.setattr(state, "NOW_PLAYING", {"url": "movie", "stream": "movie", "started": 1})
     monkeypatch.setattr(state, "SESSION_POSITION", 47)
-    monkeypatch.setattr(state, "update_session", Mock())
     monkeypatch.setattr(player, "_runtime_gap_completion_plausible", lambda *a, **kw: True)
     monkeypatch.setattr(player, "_PLAYBACK_IDLE_CANDIDATE_SINCE", time.time() - 10)
+    if poll:
+        response = status_client.get("/status")
+        assert response.status_code == 200
+        assert response.json()["state"] == session
+        assert state.SESSION_STATE == session
+        assert state.SESSION_POSITION == 47
     assert not player._playback_runtime_idle_or_ended()
     assert not player._qt_shell_supervisor_tick()
     player._QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC -= 30
@@ -318,8 +338,159 @@ def test_crash_recovers_current_item_not_idle_or_next(shell, monkeypatch, sessio
     assert proc.poll() is not None
     assert shell.requests[0]["stream"] == "movie" and shell.requests[0]["start_pos"] == 47
     assert shell.requests[0]["pause"] is (session == "paused")
-    assert state.update_session.call_args.kwargs["session_state"] == session
+    assert state.SESSION_STATE == session
+    assert state.NOW_PLAYING["mode"] == "supervisor_recover"
     assert player.qt_shell_supervisor_state()["last_action"] == "restarted_active_playback"
+
+
+@pytest.mark.parametrize("action", ["stop", "close", "eof"])
+def test_status_does_not_resurrect_ended_playback(shell, status_client, monkeypatch, action):
+    player.ensure_qt_shell_idle()
+    (owner,) = shell.children
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", Mock())
+    monkeypatch.setattr(player, "update_history_progress", Mock())
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    item = {"url": "movie", "stream": "movie", "started": 1, "duration_sec": 90, "resume_pos": 90}
+    monkeypatch.setattr(state, "NOW_PLAYING", item)
+    if action == "eof":
+        shell.heartbeat(owner.pid, mpv_runtime_eof_reached=True, mpv_runtime_core_idle=True)
+        assert player._playback_runtime_idle_or_ended()
+    else:
+        owner.poll.return_value = -6
+        if action == "stop":
+            playback_service.stop_current()
+        else:
+            playback_service.close_current(idle_surface_enabled=True, keep_shell_allowed=True)
+    expected = "closed" if action == "close" else "idle"
+    assert status_client.get("/status").json()["state"] == expected
+    assert state.SESSION_STATE == expected
+    player._QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC -= 30
+    player._qt_shell_supervisor_tick()
+    assert not [msg for msg in shell.requests if msg["action"] == "load_stream"]
+
+
+@pytest.mark.parametrize("video", [None, "albumart", "failed_vo", "selected"])
+def test_missing_video_output_only_reloads_video(shell, monkeypatch, video):
+    player.ensure_qt_shell_idle()
+    (owner,) = shell.children
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": "media", "stream": "media", "started": 1})
+    tracks = [{"type": "audio", "id": 1, "selected": True}]
+    if video:
+        tracks.append(
+            {
+                "type": "video",
+                "id": 1,
+                # mpv can deselect the video track when VO initialization fails.
+                "selected": video != "failed_vo",
+                "albumart": video == "albumart",
+            }
+        )
+    for pos in (38, 41):
+        shell.heartbeat(
+            owner.pid,
+            mpv_runtime_core_idle=False,
+            mpv_runtime_paused=False,
+            mpv_runtime_playback_active=True,
+            mpv_runtime_playback_started=True,
+            mpv_runtime_current_ao="alsa",
+            mpv_runtime_current_vo="",
+            mpv_runtime_aid=1,
+            mpv_runtime_track_list=tracks,
+            mpv_runtime_time_pos=pos,
+            mpv_runtime_path="media",
+        )
+        player._QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC -= 30
+        restarted = player._qt_shell_supervisor_tick()
+        if restarted:
+            break
+    loads = [msg["stream"] for msg in shell.requests if msg["action"] == "load_stream"]
+    assert loads == (["media"] if video in ("selected", "failed_vo") else [])
+
+
+@pytest.fixture
+def closed(shell, monkeypatch):
+    player.ensure_qt_shell_idle()
+    monkeypatch.setattr(state, "SESSION_STATE", "closed")
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": "movie", "stream": "movie", "closed": True})
+    monkeypatch.setattr(state, "SESSION_POSITION", 47)
+    monkeypatch.setattr(player, "note_playback_started", Mock())
+    monkeypatch.setenv("RELAYTV_MPV_STARTUP_TIMEOUT", "5")
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_CONTROL_WAIT_SEC", "1.5")
+    return shell
+
+
+def test_late_resume_ack_loads_once(closed):
+    (owner,) = closed.children
+
+    def delayed(msg):
+        closed.requests.append(msg)
+        if len(closed.requests) == 1:
+            time.sleep(1.65)  # Beyond a routine control timeout, within the startup budget.
+            closed.heartbeat(owner.pid)
+        return {"ok": True}
+
+    closed.dispatch.side_effect = delayed
+    playback_service.resume_session()
+    (load,) = [msg for msg in closed.requests if msg["action"] == "load_stream"]
+    assert (load["stream"], load["start_pos"]) == ("movie", 47)
+    assert player.QT_SHELL_PROC is owner and state.SESSION_STATE == "playing"
+
+
+def test_unacknowledged_resume_is_not_replayed_on_live_owner(closed, monkeypatch):
+    # Keep the shell busy until the real socket client times out. A second
+    # request would have its own ID and succeed, hiding the ambiguous result.
+    timed_out = threading.Event()
+    send = qt_control_ipc.send_control_command_socket
+
+    def send_short(control_file, payload, timeout_sec):
+        result = send(control_file, payload, timeout_sec=0.1)
+        if result.get("timed_out"):
+            timed_out.set()
+        return result
+
+    def hold_first(msg):
+        closed.requests.append(msg)
+        assert timed_out.wait(3)
+        return {"ok": True}
+
+    monkeypatch.setattr(qt_control_ipc, "send_control_command_socket", send_short)
+    closed.dispatch.side_effect = hold_first
+    with pytest.raises(HTTPException, match="failed to load stream"):
+        playback_service.resume_session()
+    assert timed_out.is_set()
+    assert sum(msg["action"] == "load_stream" for msg in closed.requests) == 1
+    assert closed.requests[-1].get("command") == ["stop"]
+    assert not player.has_uncommitted_playback_load()
+    assert state.SESSION_STATE == "closed"
+    assert state.NOW_PLAYING["closed"] and state.SESSION_POSITION == 47
+
+
+@pytest.mark.parametrize("exit_during_load", [False, True])
+def test_resume_falls_back_only_after_owner_exits(closed, exit_during_load):
+    (owner,) = closed.children
+    player._QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC -= 30
+
+    def reject_first(msg):
+        closed.requests.append(msg)
+        if len(closed.requests) == 1:
+            if exit_during_load:
+                owner.poll.return_value = -6
+            return {"ok": False, "error": "load failed"}
+        return {"ok": True}
+
+    closed.dispatch.side_effect = reject_first
+    if exit_during_load:
+        playback_service.resume_session()
+        assert state.SESSION_STATE == "playing"
+        assert player.QT_SHELL_PROC is not owner
+    else:
+        with pytest.raises(HTTPException, match="failed to load stream"):
+            playback_service.resume_session()
+        assert state.SESSION_STATE == "closed"
+        assert player.QT_SHELL_PROC is owner
+    loads = [msg["start_pos"] for msg in closed.requests if msg["action"] == "load_stream"]
+    assert loads == ([47, 47] if exit_during_load else [47])
 
 
 def test_stale_idle_repair_cannot_take_down_new_owner(shell, monkeypatch):

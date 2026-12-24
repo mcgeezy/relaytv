@@ -52,7 +52,7 @@ Options:
       Do not enable HDMI-CEC passthrough.
   --mode auto|wayland|x11|drm|drm-qt|headless
       Auto selects drm-qt (Qt EGLFS/KMS) on a connected console display.
-      Updates migrate classic DRM to drm-qt.
+      Updates migrate classic DRM to drm-qt when the image and output support it.
       Use --mode drm to keep classic mpv playback across updates.
   --no-pull
       Skip docker compose pull.
@@ -907,6 +907,7 @@ mkdir -p "$INSTALL_DIR/scripts" "$INSTALL_DIR/data" "$INSTALL_DIR/bin" \
 
 tmp_dir="$(mktemp -d)"
 STAGE_FILES=()
+KEEP_BACKUP=0
 cleanup() {
   local f
   for f in "${STAGE_FILES[@]}"; do
@@ -914,17 +915,22 @@ cleanup() {
       rm -f "$f"
     fi
   done
-  rm -rf "$tmp_dir"
+  if [ "$KEEP_BACKUP" = 0 ]; then
+    rm -rf "$tmp_dir"
+  fi
 }
 trap cleanup EXIT
 
 install_file_atomic() {
   local src="$1" dest="$2" mode="$3" stage
-  stage="$(mktemp "${dest}.tmp.XXXXXX")"
+  # Callers test our status, which disables errexit inside the function.
+  stage="$(mktemp "${dest}.tmp.XXXXXX")" || return 1
   STAGE_FILES+=("$stage")
-  cp "$src" "$stage"
-  chmod "$mode" "$stage"
-  mv -f "$stage" "$dest"
+  if ! cp "$src" "$stage" || ! chmod "$mode" "$stage" || ! mv -f "$stage" "$dest"; then
+    # A subshell's STAGE_FILES changes won't reach the parent EXIT trap.
+    rm -f "$stage"
+    return 1
+  fi
 }
 
 restore_target_ownership() {
@@ -1013,12 +1019,15 @@ rollback_failed_update() {
           mode="$backed_mode"
         fi
       fi
-      install_file_atomic "$tmp_dir/backup/$rel" "$INSTALL_DIR/$rel" "$mode" || true
+      install_file_atomic "$tmp_dir/backup/$rel" "$INSTALL_DIR/$rel" "$mode" || KEEP_BACKUP=1
     elif [ -f "$INSTALL_DIR/$rel" ]; then
       rm -f "$INSTALL_DIR/$rel" || true
     fi
   done
   restore_target_ownership
+  if [ "$KEEP_BACKUP" = 1 ]; then
+    die "Rollback could not restore all files. Recover the previous configuration from $tmp_dir/backup."
+  fi
 
   rollback_image_ref="$(read_dotenv_key "$INSTALL_DIR/.env" RELAYTV_IMAGE_REF || true)"
   if [ -z "$rollback_image_ref" ]; then
@@ -1050,12 +1059,104 @@ rollback_failed_update() {
 }
 
 stage_release_files() {
-  install_file_atomic "$tmp_dir/docker-compose.yml" "$INSTALL_DIR/docker-compose.yml" 0644
-  install_file_atomic "$tmp_dir/bootstrap-install.sh" "$INSTALL_DIR/install.sh" 0755
-  install_file_atomic "$tmp_dir/install.sh" "$INSTALL_DIR/scripts/install.sh" 0755
-  install_file_atomic "$tmp_dir/doctor.sh" "$INSTALL_DIR/scripts/doctor.sh" 0755
-  install_file_atomic "$tmp_dir/host-ops.sh" "$INSTALL_DIR/scripts/host-ops.sh" 0755
+  install_file_atomic "$tmp_dir/docker-compose.yml" "$INSTALL_DIR/docker-compose.yml" 0644 || return 1
+  install_file_atomic "$tmp_dir/bootstrap-install.sh" "$INSTALL_DIR/install.sh" 0755 || return 1
+  install_file_atomic "$tmp_dir/install.sh" "$INSTALL_DIR/scripts/install.sh" 0755 || return 1
+  install_file_atomic "$tmp_dir/doctor.sh" "$INSTALL_DIR/scripts/doctor.sh" 0755 || return 1
+  install_file_atomic "$tmp_dir/host-ops.sh" "$INSTALL_DIR/scripts/host-ops.sh" 0755 || return 1
   restore_target_ownership
+}
+
+# v0.13.2 through v0.15.x honor a saved drm mode with the TV off, but do not
+# recognize drm-qt. Present the older script with the classic configuration it
+# understands, without the defaults generated for drm-qt. rollback_failed_update
+# restores the original file if the downgrade fails.
+translate_drm_qt_env_for_legacy() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "${line%$'\r'}" in
+      RELAYTV_DRM_QT_AUTOMATIC=1|\
+      QT_QPA_EGLFS_INTEGRATION=eglfs_kms|RELAYTV_QT_LIBMPV=1|RELAYTV_QT_OVERLAY_ENABLED=1|\
+      RELAYTV_QT_OVERLAY_TOPLEVEL=0|RELAYTV_QT_NATIVE_TOASTS=0|RELAYTV_QT_NATIVE_IDLE=0|\
+      RELAYTV_QT_RUNTIME_MODE=embed|RELAYTV_X11_OVERLAY=0|RELAYTV_HEADLESS_REMOTE_ENABLED=0)
+        continue
+        ;;
+    esac
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?RELAYTV_MODE= ]]; then
+      line="RELAYTV_MODE=drm"
+    fi
+    printf '%s\n' "$line" || return 1
+  done < "$INSTALL_DIR/.env" > "$tmp_dir/legacy.env" || return 1
+  install_file_atomic "$tmp_dir/legacy.env" "$INSTALL_DIR/.env" 0600
+}
+
+# The old player honors a saved X11 preference that drm-qt masks. Check only
+# after the legacy script has selected classic DRM, before pulling or starting.
+check_legacy_drm_settings() {
+  local state_dir settings_file mode
+  state_dir="$(read_dotenv_key .env RELAYTV_STATE_DIR || true)"
+  state_dir="${state_dir:-$(read_dotenv_key .env BRAVECAST_STATE_DIR || true)}"
+  settings_file="$(read_dotenv_key .env RELAYTV_SETTINGS_FILE || true)"
+  settings_file="${settings_file:-$(read_dotenv_key .env BRAVECAST_SETTINGS_FILE || true)}"
+  if [ -z "$state_dir$settings_file" ] && [ ! -f data/settings.json ]; then
+    return 0
+  fi
+  if ! mode="$(python3 -I -S -c '
+import json, os, stat, sys
+path = os.path.normpath(os.path.join("/app", *sys.argv[1:]))
+if not path.startswith("/data/"):
+    sys.exit()
+path = os.path.realpath("." + path)
+if not path.startswith(os.path.realpath("data") + "/") or not os.path.isfile(path):
+    sys.exit()
+# Recheck the opened file in case a path component changed after resolution.
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, encoding="utf-8") as f:
+    if not stat.S_ISREG(os.fstat(fd).st_mode) or os.path.realpath("/proc/self/fd/%d" % fd) != path:
+        sys.exit()
+    doc = json.load(f)
+doc.pop("schema_version", None)
+if list(doc) == ["settings"]:
+    doc = doc["settings"]
+if str(doc.get("video_mode")).strip().lower() == "x11":
+    print("x11")
+' "${state_dir:-/data}" "${settings_file:-settings.json}" 2>/dev/null)"; then
+    say "WARN: Could not check saved settings. If video_mode=x11, change video_mode to drm before using classic DRM." >&2
+  elif [ "$mode" = x11 ]; then
+    say "ERROR: Saved video_mode=x11 overrides classic DRM in this release." >&2
+    say "Stop RelayTV, change video_mode to drm in its settings file (normally data/settings.json), then retry." >&2
+    return 1
+  fi
+}
+
+run_host_installer() {
+  RELAYTV_NVIDIA_DOCKER_TOOLKIT="$NVIDIA_TOOLKIT_HINT" RELAYTV_NVIDIA_CDI="$NVIDIA_CDI_HINT" RELAYTV_IMAGE_REF="$IMAGE_REF" RELAYTV_INSTALL_YES="$ASSUME_YES" ./scripts/install.sh "$@"
+}
+
+# Run a pre-0.16 script with an explicit classic mode. Those scripts exit 3 for
+# --mode drm while the TV is off, although they accept a saved drm mode.
+run_legacy_classic_installer() {
+  local status=0 skip_value="0" arg args=()
+  run_host_installer "${INSTALL_ARGS[@]}" || status=$?
+  [ "$status" = 3 ] || return "$status"
+  for arg in "${INSTALL_ARGS[@]}"; do
+    if [ "$skip_value" = 1 ]; then
+      skip_value="0"
+    elif [ "$arg" = --mode ]; then
+      skip_value="1"
+    else
+      args+=("$arg")
+    fi
+  done
+  say "Retrying with the saved classic DRM settings because no display is connected."
+  unset RELAYTV_INSTALL_MODE
+  run_host_installer "${args[@]}" || return $?
+  # An active desktop outranks a saved mode in these scripts. Do not let it
+  # silently replace the requested mode.
+  if [ "$(read_dotenv_key .env RELAYTV_MODE || true)" != drm ]; then
+    say "ERROR: The older installer selected the active desktop instead of drm. Connect the TV and retry." >&2
+    return 1
+  fi
 }
 
 if [ "$IS_UPDATE" = "1" ]; then
@@ -1096,25 +1197,51 @@ fi
 say ""
 say "Generating RelayTV runtime configuration..."
 if ! (
-  cd "$INSTALL_DIR"
+  cd "$INSTALL_DIR" || exit 1
   # Do not turn a saved CEC choice into an explicit override of runtime flags.
   if [ "$CEC_EXPLICIT" = "1" ]; then
     export RELAYTV_CEC_ENABLED="$CEC_CHOICE"
   else
     unset RELAYTV_CEC_ENABLED
   fi
+  legacy_classic="0"
+  translated_drm_qt="0"
+  if [ "$IS_UPDATE" = "1" ] && ! grep -q 'drm-qt' ./scripts/install.sh 2>/dev/null; then
+    if [ "$(read_dotenv_key .env RELAYTV_MODE || true)" = drm-qt ]; then
+      translate_drm_qt_env_for_legacy || exit 1
+      translated_drm_qt="1"
+    fi
+    requested_mode="${RELAYTV_INSTALL_MODE:-}"
+    previous_arg=""
+    for install_arg in "${INSTALL_ARGS[@]}"; do
+      if [ "$previous_arg" = --mode ]; then
+        requested_mode="$install_arg"
+      fi
+      previous_arg="$install_arg"
+    done
+    if [ "${requested_mode,,}" = drm ] && [ "$(read_dotenv_key .env RELAYTV_MODE || true)" = drm ] &&
+       grep -q 'SAVED_RELAYTV_MODE' ./scripts/install.sh 2>/dev/null; then
+      legacy_classic="1"
+    fi
+  fi
   # Pre-0.13.2 tags carry a scripts/install.sh without SAVED_RELAYTV_MODE support;
   # forward the saved mode on flagless rollbacks so headless/offline hosts do not exit 3.
   if [ "$IS_UPDATE" = "1" ] && [ "$MODE_EXPLICIT" = "0" ] && ! grep -q 'SAVED_RELAYTV_MODE' ./scripts/install.sh 2>/dev/null; then
     saved_legacy_mode="$(read_dotenv_key "$INSTALL_DIR/.env" RELAYTV_MODE || true)"
     case "$saved_legacy_mode" in
-      drm-qt) export RELAYTV_INSTALL_MODE=drm ;; # Older tags only support classic DRM.
       headless|wayland|x11|drm)
         export RELAYTV_INSTALL_MODE="$saved_legacy_mode"
         ;;
     esac
   fi
-  RELAYTV_NVIDIA_DOCKER_TOOLKIT="$NVIDIA_TOOLKIT_HINT" RELAYTV_NVIDIA_CDI="$NVIDIA_CDI_HINT" RELAYTV_IMAGE_REF="$IMAGE_REF" RELAYTV_INSTALL_YES="$ASSUME_YES" ./scripts/install.sh "${INSTALL_ARGS[@]}"
+  if [ "$legacy_classic" = "1" ]; then
+    run_legacy_classic_installer || exit 1
+  else
+    run_host_installer "${INSTALL_ARGS[@]}" || exit 1
+  fi
+  if [ "$translated_drm_qt" = "1" ] && [ "$(read_dotenv_key .env RELAYTV_MODE || true)" = drm ]; then
+    check_legacy_drm_settings || exit 1
+  fi
 ); then
   if [ "$IS_UPDATE" = "1" ]; then
     rollback_failed_update "runtime configuration"

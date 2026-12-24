@@ -7,7 +7,14 @@ import time
 
 import pytest
 
-from relaytv_app import player
+from relaytv_app import player, video_profile
+
+
+@pytest.fixture(autouse=True)
+def isolated_display_profile():
+    video_profile.reset_cache_for_tests()
+    yield
+    video_profile.reset_cache_for_tests()
 
 
 @pytest.mark.parametrize("generation", ["3", "4", "5"])
@@ -71,13 +78,16 @@ def hls_master(tmp_path_factory):
     [
         ("1080", [], "2:2"),
         ("480", [], "1:1"),
+        (None, [], "1:1"),
         ("1080", ["--vid=3"], "3:3"),
         ("1080", ["--hls-bitrate=min"], "1:1"),
     ],
 )
 def test_pi_hls_pairs_video_and_audio(hls_master, monkeypatch, cap, explicit, expected):
     monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
-    options = player._pi_hls_options({"quality_cap": cap})
+    monkeypatch.delenv("RELAYTV_DISPLAY_CAP_HEIGHT", raising=False)
+    settings = {"quality_cap": cap} if cap else {"drm_mode": "854x480@59.94"}
+    options = player._pi_hls_options(settings)
     result = subprocess.run(
         [
             "mpv",
@@ -170,3 +180,25 @@ def test_subprocess_hls_first_load_uses_current_cap(hls_master, monkeypatch, tmp
         assert props["aid"] == 1
     finally:
         engine.terminate()
+
+
+def test_pi_hls_uses_published_cap_and_current_mode_without_discovery(monkeypatch):
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    monkeypatch.delenv("RELAYTV_DISPLAY_CAP_HEIGHT", raising=False)
+    monkeypatch.delenv("RELAYTV_ARM_DEFAULT_QUALITY", raising=False)
+    monkeypatch.setattr(player.state, "get_settings", lambda: {})
+    monkeypatch.setattr(
+        video_profile,
+        "_build_profile",
+        lambda: {"display_cap_height": 576, "display_cap_source": "drm"},
+    )
+    video_profile.get_profile(force_refresh=True)
+    monkeypatch.setattr(
+        video_profile, "_build_profile", lambda: pytest.fail("probed while loading")
+    )
+    assert player._pi_hls_height({"quality_cap": "1080"}) == 576
+    assert player._pi_hls_height({"quality_cap": "360"}) == 360
+    assert player._pi_hls_height({"drm_connector": "DP-2", "quality_cap": "1080"}) == 1080
+    assert player._pi_hls_height({"drm_mode": "1280x720", "quality_cap": "1080"}) == 720
+    monkeypatch.setenv("RELAYTV_DISPLAY_CAP_HEIGHT", "480")
+    assert player._pi_hls_height({"drm_mode": "1280x720", "quality_cap": "1080"}) == 480

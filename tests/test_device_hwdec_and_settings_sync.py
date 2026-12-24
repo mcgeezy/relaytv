@@ -587,7 +587,8 @@ def test_settings_validation_persistence_and_drm_mode_plumbing(
     drm_args = player._build_mpv_args("https://example.com/4k.mkv", None, mode="drm")
     assert "--vo=gpu" in drm_args
     assert "--gpu-context=drm" in drm_args
-    assert "--drm-connector=card0-HDMI-A-1" in drm_args
+    assert "--drm-connector=HDMI-A-1" in drm_args
+    assert "--drm-device=/dev/dri/card0" in drm_args
     assert [a for a in drm_args if a.startswith("--drm-mode")] == ["--drm-mode=3840x2160@60"]
 
     # _first_wins_dedupe treats --drm-mode as a singleton.
@@ -841,3 +842,23 @@ def test_play_temporary_volume_override_not_clobbered_and_seamless_skips_audio_p
 
     assert normalize_drm_mode("highest", strict=True) == "highest"
     assert normalize_drm_mode("0", strict=True) == "0"
+
+
+@pytest.mark.parametrize("splash", [True, False])
+@pytest.mark.parametrize(
+    "connector,extra,expected",
+    [
+        ("card12-DVI-D-1", "", ["--drm-device=/dev/dri/card12", "--drm-connector=DVI-D-1"]),
+        ("HDMI-A-1", "", ["--drm-connector=HDMI-A-1"]),
+        ("card1-DP-1", "--drm-device=/dev/dri/card2", ["--drm-device=/dev/dri/card2", "--drm-connector=DP-1"]),
+        ("card1-DP-1", "--drm-connector=DP-2", ["--drm-connector=DP-2"]),
+    ],
+)
+def test_classic_drm_uses_mpv_card_and_connector(monkeypatch, splash, connector, extra, expected):
+    monkeypatch.setattr(state, "get_settings", lambda: {"drm_connector": connector})
+    monkeypatch.setenv("RELAYTV_SPLASH_ARGS" if splash else "MPV_ARGS", extra)
+    if splash:
+        args = player._build_splash_args("splash.png", mode="drm")
+    else:
+        args = player._build_mpv_args("https://example.com/movie.mkv", None, mode="drm")
+    assert sorted(a for a in args if a.startswith(("--drm-device=", "--drm-connector="))) == sorted(expected)

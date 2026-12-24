@@ -22,7 +22,8 @@ Options:
       session discovery.
   --mode auto|wayland|x11|drm|drm-qt|headless
       Auto selects drm-qt (Qt EGLFS/KMS with embedded libmpv) on a connected
-      console display. Updates migrate classic DRM to drm-qt.
+      console display. Updates migrate classic DRM to drm-qt. Older images
+      and outputs Qt cannot use, such as DPI and Composite, stay on drm.
       Use --mode drm to keep classic mpv playback across updates.
   --runtime-profile native-qt|auto
       Choose runtime policy profile:
@@ -403,6 +404,7 @@ fi
 SAVED_RELAYTV_MODE="$(existing_env_value RELAYTV_MODE || true)"
 SAVED_DRM_CONNECTOR="$(existing_env_value RELAYTV_DRM_CONNECTOR || true)"
 SAVED_DRM_CLASSIC="$(existing_env_value RELAYTV_DRM_CLASSIC || true)"
+SAVED_DRM_QT_AUTOMATIC="$(existing_env_value RELAYTV_DRM_QT_AUTOMATIC || true)"
 SAVED_QT_QPA_PLATFORM="$(existing_env_value QT_QPA_PLATFORM || true)"
 SAVED_DISPLAY="$(existing_env_value DISPLAY || true)"
 SAVED_WAYLAND_DISPLAY="$(existing_env_value WAYLAND_DISPLAY || true)"
@@ -730,6 +732,52 @@ if [ "$XDG_SESSION_TYPE_VAL" = "wayland" ] && [ -d "$XDG_RUNTIME_DIR_VAL" ]; the
   fi
 fi
 
+# Match drm_qt._qt_name: DVI-D-1 and DVI-I-1 are both DVI1 to Qt.
+drm_qt_output_name() {
+  local kind="${1%-*}"
+  case "$kind" in
+    DVI-*|HDMI-*) kind="${kind%%-*}" ;;
+    DisplayPort) kind="DP" ;;
+  esac
+  printf '%s%s' "$kind" "${1##*-}"
+}
+
+# Mirror drm_qt._select_output. Qt on DRM cannot select DPI or Composite, or tell
+# apart connected outputs on one card that share a Qt name. A name without its
+# card can match several cards, and any unambiguous connected match will do.
+drm_qt_supports_connector() {
+  local requested="$1" connector="$1" card="card[0-9]*" selected status_file other qt_name ambiguous="0"
+  if [[ "$requested" =~ ^(card[0-9]+)-(.+)$ ]]; then
+    card="${BASH_REMATCH[1]}"
+    connector="${BASH_REMATCH[2]}"
+  fi
+  [[ "$connector" =~ ^(HDMI|DP|DisplayPort|eDP|DSI|LVDS|DVI|VGA)-. ]] || return 1
+  qt_name="$(drm_qt_output_name "$connector")"
+  # $card is a glob unless the connector names one.
+  for selected in /sys/class/drm/$card-"$connector"/status; do
+    grep -qix connected "$selected" 2>/dev/null || continue
+    card="${selected%-"$connector"/status}"
+    ambiguous="0"
+    for status_file in "$card"-*/status; do
+      other="${status_file#"$card"-}"
+      other="${other%/status}"
+      if [[ "$other" != "$connector" && "$(drm_qt_output_name "$other")" = "$qt_name" ]] &&
+         grep -qix connected "$status_file" 2>/dev/null; then
+        ambiguous="1"
+      fi
+    done
+    [ "$ambiguous" = 1 ] || return 0
+  done
+  [ "$ambiguous" = 0 ]
+}
+
+# Published images before 0.16 lack the private libmpv that drm-qt needs.
+# The bootstrap probes custom images and other tags before startup.
+image_predates_drm_qt() {
+  [[ "$IMAGE_REF_VAL" =~ ^ghcr\.io/mcgeezy/relaytv:v?0\.([0-9]+)([.@-]|$) ]] &&
+    (( 10#${BASH_REMATCH[1]} < 16 ))
+}
+
 detect_connected_drm_connector() {
   local status_file status name connector first=""
   for status_file in /sys/class/drm/card*-*/status; do
@@ -743,8 +791,10 @@ detect_connected_drm_connector() {
       connector="${name#*-}"
       # Keep a connected TV on its existing output during an update.
       # Explicit detection or an unplugged TV uses the first live connector.
-      if [[ "$INSTALL_MODE_EXPLICIT" = 0 && "$connector" = "$SAVED_DRM_CONNECTOR" ]]; then
-        printf "%s" "$connector"
+      # The saved name may include its card, which must be kept.
+      if [[ "$INSTALL_MODE_EXPLICIT" = 0 &&
+            ( "$connector" = "$SAVED_DRM_CONNECTOR" || "$name" = "$SAVED_DRM_CONNECTOR" ) ]]; then
+        printf "%s" "$SAVED_DRM_CONNECTOR"
         return 0
       fi
       first="${first:-$connector}"
@@ -754,10 +804,79 @@ detect_connected_drm_connector() {
 }
 
 DRM_CONNECTOR_DETECTED="$(detect_connected_drm_connector)"
+if [[ "$INSTALL_MODE_EXPLICIT" = 0 && "$SAVED_RELAYTV_MODE" = drm-qt ]] &&
+   ! drm_qt_supports_connector "$DRM_CONNECTOR_DETECTED" &&
+   drm_qt_supports_connector "$SAVED_DRM_CONNECTOR"; then
+  # The configured TV is off. Do not replace it with an output Qt cannot use.
+  DRM_CONNECTOR_DETECTED=""
+fi
+DRM_CONNECTOR_SELECTED="${DRM_CONNECTOR_VAL:-${DRM_CONNECTOR_DETECTED:-$SAVED_DRM_CONNECTOR}}"
+
+# The output and video mode saved in Settings override .env at runtime. Read them
+# only to check compatibility, following state.py's path and state_schema.py's
+# payload rules. Without python3 or access to the file, rely on .env.
+read_display_settings() {
+  local state_dir settings_file
+  state_dir="$(existing_env_value RELAYTV_STATE_DIR || true)"
+  state_dir="${state_dir:-$(existing_env_value BRAVECAST_STATE_DIR || true)}"
+  settings_file="$(existing_env_value RELAYTV_SETTINGS_FILE || true)"
+  settings_file="${settings_file:-$(existing_env_value BRAVECAST_SETTINGS_FILE || true)}"
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -I -S -c '
+import json, os, re, sys
+data, state_dir, name = sys.argv[1:]
+path = os.path.normpath(os.path.join("/app", state_dir, name))
+if not path.startswith("/data/"):
+    sys.exit()  # Only the data mount is visible on the host.
+data = os.path.realpath(data)
+path = os.path.realpath(os.path.join(data, path[len("/data/"):]))
+if os.path.commonpath([data, path]) != data or not os.path.isfile(path):
+    sys.exit()  # Do not follow links off the mount or wait on a pipe.
+with open(path, encoding="utf-8") as f:
+    doc = json.load(f)
+doc.pop("schema_version", None)
+if list(doc) == ["settings"]:
+    doc = doc["settings"]
+connector = doc.get("drm_connector")
+connector = connector.strip() if isinstance(connector, str) else ""
+if not re.fullmatch(r"(?:card\d+-)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}", connector):
+    connector = ""
+print(connector)
+print("x11" if str(doc.get("video_mode")).strip().lower() == "x11" else "")
+' "$ROOT/data" "${state_dir:-/data}" "${settings_file:-settings.json}" 2>/dev/null || true
+}
+SETTINGS_DRM_CONNECTOR=""
+SETTINGS_VIDEO_MODE=""
+{ read -r SETTINGS_DRM_CONNECTOR; read -r SETTINGS_VIDEO_MODE; } < <(read_display_settings) || true
+DRM_CONNECTOR_EFFECTIVE="${SETTINGS_DRM_CONNECTOR:-$DRM_CONNECTOR_SELECTED}"
+CUSTOM_KMS_CONFIG="$(existing_env_value QT_QPA_EGLFS_KMS_CONFIG || true)"
 DRM_CONNECTED="0"
 if [ -n "$DRM_CONNECTOR_DETECTED" ]; then
   DRM_CONNECTED="1"
 fi
+
+# Resolve automatic console choices without recording a classic opt-out, so a
+# later update can move to drm-qt once the image and output support it.
+drm_qt_output_unavailable() {
+  # A custom KMS file replaces the connector selection.
+  [ -z "$CUSTOM_KMS_CONFIG" ] && [ -n "$DRM_CONNECTOR_EFFECTIVE" ] &&
+    ! drm_qt_supports_connector "$DRM_CONNECTOR_EFFECTIVE"
+}
+
+# drm-qt is recorded as automatic so an update can also move back to classic DRM.
+DRM_QT_AUTOMATIC="0"
+choose_console_mode() {
+  if image_predates_drm_qt; then
+    MODE="drm"
+    say "Using classic DRM for the pinned pre-0.16 image."
+  elif drm_qt_output_unavailable; then
+    MODE="drm"
+    say "Using classic DRM because drm-qt cannot select output ${DRM_CONNECTOR_EFFECTIVE}."
+  else
+    MODE="drm-qt"
+    DRM_QT_AUTOMATIC="1"
+  fi
+}
 
 SAVED_MODE_FALLBACK_USED="0"
 CLASSIC_DRM_OPT_OUT="0"
@@ -773,6 +892,9 @@ elif [[ "$INSTALL_MODE_EXPLICIT" = 0 && "$SAVED_RELAYTV_MODE" = drm && "$SAVED_D
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [[ "$SAVED_RELAYTV_MODE" = headless || "$SAVED_RELAYTV_MODE" = drm-qt ]]; then
   # Keep these saved modes on flagless updates. --mode auto always redetects.
   MODE="$SAVED_RELAYTV_MODE"
+  if [ "$MODE" = drm-qt ] && { [ "$SAVED_DRM_QT_AUTOMATIC" = 1 ] || image_predates_drm_qt; }; then
+    choose_console_mode
+  fi
 elif [ "$XDG_SESSION_TYPE_VAL" = "wayland" ] || [ -n "$WAYLAND_DISPLAY_VAL" ]; then
   MODE="wayland"
 elif [ "$XDG_SESSION_TYPE_VAL" = "x11" ] || [ -n "$DISPLAY_VAL" ]; then
@@ -783,16 +905,12 @@ elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && { [ "$SAVED_RELAYTV_MODE" = "wayland"
 elif [ "$INSTALL_MODE_EXPLICIT" = "0" ] && [ "$SAVED_RELAYTV_MODE" = drm ]; then
   # Older installers wrote drm for both automatic and explicit selection.
   # Only an explicit choice made with the new installer opts out permanently.
-  if [[ "$IMAGE_REF_VAL" =~ ^ghcr\.io/mcgeezy/relaytv:v?0\.([0-9]+)(\.|@|$) ]] &&
-     (( 10#${BASH_REMATCH[1]} < 16 )); then
-    MODE="drm"
-    say "Keeping classic DRM for the pinned pre-0.16 image."
-  else
-    MODE="drm-qt"
+  choose_console_mode
+  if [ "$MODE" = drm-qt ]; then
     say "Switching classic DRM to drm-qt. Use --mode drm to keep classic playback across updates."
   fi
 elif [ "$DRM_CONNECTED" = "1" ]; then
-  MODE="drm-qt"
+  choose_console_mode
 fi
 
 if [ -z "$MODE" ]; then
@@ -816,6 +934,21 @@ if is_drm_mode && [ "$DRM_CONNECTED" != "1" ]; then
     say "Connect an HDMI/DP display and re-run ./scripts/install.sh." >&2
     exit 3
   fi
+fi
+
+# drm-qt ignores a saved X11 video mode, but classic playback obeys it and would
+# start without a display. The API cannot change it while drm-qt is running.
+if [[ "$SAVED_RELAYTV_MODE" = drm-qt && "$MODE" = drm && "$SETTINGS_VIDEO_MODE" = x11 ]]; then
+  say "ERROR: Classic DRM cannot play video because the saved RelayTV settings contain video_mode=x11." >&2
+  say "Stop RelayTV, change video_mode to drm in its settings file (normally data/settings.json)," >&2
+  say "then rerun this installer. No configuration was changed." >&2
+  exit 1
+fi
+
+# Keep an explicit drm-qt choice: a custom KMS file can drive outputs
+# that automatic selection must avoid.
+if [ "$MODE" = drm-qt ] && drm_qt_output_unavailable; then
+  say "WARN: drm-qt cannot select output ${DRM_CONNECTOR_EFFECTIVE} without QT_QPA_EGLFS_KMS_CONFIG. Use --mode drm for classic playback." >&2
 fi
 
 if [ "$SAVED_MODE_FALLBACK_USED" = "1" ]; then
@@ -1098,7 +1231,7 @@ if [ -z "$VIDEO_MODE_VAL" ]; then
 fi
 
 if [ -z "$DRM_CONNECTOR_VAL" ] && is_drm_mode; then
-  DRM_CONNECTOR_VAL="${DRM_CONNECTOR_DETECTED:-$SAVED_DRM_CONNECTOR}"
+  DRM_CONNECTOR_VAL="$DRM_CONNECTOR_SELECTED"
 fi
 
 detect_render_gid() {
@@ -1703,7 +1836,7 @@ installer_owned_env_key() {
   done
   case "$1" in
     PUID|PGID|DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_RUNTIME_DIR|WAYLAND_DISPLAY|QT_QPA_PLATFORM|MPV_AUDIO_DEVICE|\
-    RELAYTV_CEC|RELAYTV_CEC_ENABLED|RELAYTV_CEC_MONITOR|RELAYTV_DRM_CLASSIC|RELAYTV_DRM_CONNECTOR|\
+    RELAYTV_CEC|RELAYTV_CEC_ENABLED|RELAYTV_CEC_MONITOR|RELAYTV_DRM_CLASSIC|RELAYTV_DRM_CONNECTOR|RELAYTV_DRM_QT_AUTOMATIC|\
     RELAYTV_HEADLESS_REMOTE_DISPLAY|RELAYTV_HEADLESS_REMOTE_ENABLED|RELAYTV_HEADLESS_REMOTE_RESOLUTION|\
     RELAYTV_HEADLESS_REMOTE_SOFTWARE|RELAYTV_HEADLESS_VNC_ENABLED|RELAYTV_HEADLESS_VNC_LISTEN|\
     RELAYTV_HEADLESS_VNC_PASSWORD_FILE|RELAYTV_HEADLESS_VNC_PORT|RELAYTV_HOST_PROFILE|\
@@ -1760,6 +1893,9 @@ RUNTIME_ENV_BLOCK+=$(emit_env_line "RELAYTV_MODE" "${MODE}")
 RUNTIME_ENV_BLOCK+=$'\n'
 if [ "$CLASSIC_DRM_OPT_OUT" = "1" ]; then
   RUNTIME_ENV_BLOCK+=$'RELAYTV_DRM_CLASSIC=1\n'
+fi
+if [ "$DRM_QT_AUTOMATIC" = "1" ]; then
+  RUNTIME_ENV_BLOCK+=$'RELAYTV_DRM_QT_AUTOMATIC=1\n'
 fi
 if [ "$MODE" = "drm-qt" ]; then
   for setting in "${DRM_QT_ENV[@]}"; do

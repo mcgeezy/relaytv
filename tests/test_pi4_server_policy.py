@@ -72,13 +72,16 @@ def jellyfin(request, monkeypatch):
     monkeypatch.setattr(jellyfin_receiver, "_open_http", open_http)
     monkeypatch.setattr(browse_service, "_custom_jf_post_json", post)
 
-    def select(profile=PI4, mode="auto", query="", stream=None, **settings):
+    def select(
+        profile=PI4, mode="auto", query="", stream=None, *, item=None, mid="selected", **settings
+    ):
         monkeypatch.setattr(video_profile, "get_profile", lambda: profile)
         if query:
             response["MediaSources"][0]["TranscodingUrl"] = f"/Videos/id/master.m3u8?{query}"
         video = {"Type": "Video", "Codec": "h264", "Height": 1080, "Width": 1920}
         detail = jellyfin_receiver._normalize_catalog_item(
-            {
+            item
+            or {
                 "MediaSources": [
                     {"Id": "default", "MediaStreams": [dict(video, RealFrameRate=24)]},
                     {"Id": "selected", "MediaStreams": [video | (stream or {"RealFrameRate": 60})]},
@@ -89,7 +92,7 @@ def jellyfin(request, monkeypatch):
         )
         args = dict(
             item_id="id",
-            media_source_id="selected",
+            media_source_id=mid,
             settings=dict(settings, jellyfin_playback_mode=mode),
         )
         if request.param == "custom":
@@ -180,3 +183,57 @@ def test_jellyfin_direct_and_verified_hevc(jellyfin):
     assert not bodies
     result = select(profile=verified, stream=hevc, quality_mode="manual", quality_cap="720")
     assert result["mode"] == "transcode" and bodies[0]["MaxHeight"] == 720
+
+
+@pytest.mark.parametrize("streams", [None, [], [{"Type": "Audio", "Codec": "aac"}]])
+def test_default_version_keeps_item_video_limits(jellyfin, streams):
+    select, bodies = jellyfin
+    default = {"Id": "default"}
+    if streams is not None:
+        default["MediaStreams"] = streams
+    item = {
+        "MediaStreams": [
+            {"Type": "Video", "Codec": "h264", "Height": 2160, "Width": 3840, "RealFrameRate": 60}
+        ],
+        "MediaSources": [default, {"Id": "alternate"}],
+    }
+    assert select(item=item, mid="default")["mode"] == "transcode"
+    assert bodies[0]["MediaSourceId"] == "default"
+    # A different version with no metadata must not inherit the 4K default.
+    assert select(item=item, mid="alternate")["mode"] == "direct"
+    assert len(bodies) == 1
+
+
+def test_explicit_primary_version_owns_fallback_metadata(jellyfin):
+    select, _ = jellyfin
+    item = {
+        "PrimaryMediaSourceId": "primary",
+        "MediaStreams": [{"Type": "Video", "Codec": "h264", "Height": 2160}],
+        "MediaSources": [
+            {"Id": "other", "MediaStreams": [{"Type": "Video", "Height": 720}]},
+            {"Id": "primary"},
+        ],
+    }
+    assert select(item=item, mid="primary")["mode"] == "transcode"
+    assert select(item=item, mid="other")["mode"] == "direct"
+
+
+def test_unlisted_primary_does_not_change_first_alternate(jellyfin):
+    select, _ = jellyfin
+    item = {
+        "PrimaryMediaSourceId": "primary",
+        "MediaStreams": [{"Type": "Video", "Height": 2160}],
+        "MediaSources": [{"Id": "alternate"}, {"Id": "other"}],
+    }
+    assert select(item=item, mid="alternate")["mode"] == "direct"
+
+
+@pytest.mark.parametrize("profile", [PI5, {"decode_profile": "intel_amd64_vaapi"}])
+def test_display_limit_applies_without_codec_on_other_hosts(jellyfin, profile):
+    select, bodies = jellyfin
+    profile = dict(profile, display_cap_height=1080)
+    for height, expected in [(1080, "direct"), (2160, "transcode")]:
+        stream = {"Codec": None, "Height": height, "RealFrameRate": 24}
+        assert select(profile=profile, stream=stream)["mode"] == expected
+    (body,) = bodies
+    assert body["MaxHeight"] == 1080 and "MaxFramerate" not in body
