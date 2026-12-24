@@ -3276,7 +3276,8 @@ def _resolve_custom_jf_playback_url(
         elif not isinstance(detail, dict) or not detail:
             prefer_transcode = True
             reason = "auto_no_detail"
-        elif video_meta.get("video_codec") or video_profile.is_pi4(profile):
+        else:
+            # Even codec-less versions can exceed the display cap.
             prefer_transcode, reason = jellyfin_service.auto_prefers_transcode(
                 item_detail=video_meta, profile=profile, settings=settings_snap,
             )
@@ -3285,8 +3286,6 @@ def _resolve_custom_jf_playback_url(
                 if sub_tc:
                     prefer_transcode = True
                     reason = sub_reason
-        else:
-            reason = "direct_ok"
 
     if not prefer_transcode:
         base, token, _uid = _resolve_custom_jf_auth(server)

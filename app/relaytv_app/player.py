@@ -1275,7 +1275,11 @@ def _pi_hls_height(settings: dict) -> int | None:
     return min(
         video_profile.PI4_MAX_HEIGHT,
         ytdlp_format_policy._arm_default_quality_cap(),
-        ytdlp_format_policy._target_cap(settings, None, "auto_profile"),
+        ytdlp_format_policy._target_cap(
+            settings,
+            {"display_cap_height": video_profile.playback_display_cap_height(settings)},
+            "auto_profile",
+        ),
     )
 
 

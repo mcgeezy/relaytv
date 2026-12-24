@@ -2348,18 +2348,19 @@ def _normalize_catalog_item(data: dict[str, object], *, base: str, token: str) -
             progress_percent = max(0.0, min(100.0, (resume_pos / runtime_sec) * 100.0))
     except Exception:
         progress_percent = 0.0
-    selected_source = _select_media_source_entry(data)
-    audio_streams, subtitle_streams, audio_language, subtitle_language = _extract_stream_languages(
-        data
-    )
-    active_streams = (
-        selected_source.get("MediaStreams")
-        if isinstance(selected_source, dict)
-        and isinstance(selected_source.get("MediaStreams"), list)
-        else data.get("MediaStreams")
-    )
-    video_fields = _extract_video_stream_fields(active_streams)
     media_source_id = _extract_media_source_id(data)
+    selected_source = _select_media_source_entry(data, media_source_id=media_source_id)
+    audio_streams, subtitle_streams, audio_language, subtitle_language = _extract_stream_languages(
+        data, media_source_id=media_source_id
+    )
+    # Some servers put video metadata only on the item. Keep that fallback
+    # on the default version so projecting it later cannot erase known limits.
+    # The selector falls back to the first source even for an unlisted ID.
+    if media_source_id and _media_source_entry_id(selected_source or {}) != media_source_id:
+        selected_source = None
+    video_fields = _extract_video_stream_fields((selected_source or {}).get("MediaStreams"))
+    if not any(video_fields.values()):
+        video_fields = _extract_video_stream_fields(data.get("MediaStreams"))
     raw_media_sources = data.get("MediaSources")
     normalized_media_sources: list[dict[str, object]] = []
     if isinstance(raw_media_sources, list):
@@ -2371,7 +2372,11 @@ def _normalize_catalog_item(data: dict[str, object], *, base: str, token: str) -
                     {"MediaSources": [ms], **{k: v for k, v in data.items() if k != "MediaSources"}},
                     media_source_id=ms_id,
                 )
-                ms_video = _extract_video_stream_fields(ms.get("MediaStreams"))
+                ms_video = (
+                    video_fields
+                    if ms is selected_source
+                    else _extract_video_stream_fields(ms.get("MediaStreams"))
+                )
                 normalized_media_sources.append(
                     {
                         "id": ms_id,

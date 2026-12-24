@@ -545,11 +545,31 @@ def _av1_allowed(arch: str, av1_paths: list[str], *, model: str | None = None) -
     return bool(av1_paths)
 
 
+def _env_display_cap() -> int | None:
+    try:
+        return max(1, int(os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT", "")))
+    except ValueError:
+        return None
+
+
+def playback_display_cap_height(settings: dict[str, Any]) -> int | None:
+    """Use current overrides or the published display probe, without blocking on discovery."""
+    env_cap = _env_display_cap()
+    if env_cap is not None:
+        return env_cap
+    mode = str(settings.get("drm_mode") or "").strip()
+    if dims := _parse_mode_dims(mode):
+        return max(1, dims[1])
+    connector = str(settings.get("drm_connector") or "").strip()
+    with _CACHE_LOCK:
+        if _CACHE_KEY is not None and _CACHE_KEY[0] == (connector, mode, env_cap):
+            return (_CACHE_PROFILE or {}).get("display_cap_height")
+    return None
+
+
 def _cache_key() -> tuple[Any, ...]:
     return (
-        _configured_drm_connector(),
-        _configured_drm_mode(),
-        (os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT") or "").strip(),
+        (_configured_drm_connector(), _configured_drm_mode(), _env_display_cap()),
         (os.getenv("RELAYTV_VIDEO_PROFILE_ALLOW_AV1") or "").strip(),
         (os.getenv("RELAYTV_PI_GENERATION") or "").strip(),
         host_topology.hardware_hotplug_fingerprint(),
@@ -601,7 +621,7 @@ def _build_profile(*, startup: bool = False) -> dict[str, Any]:
     )
     active_mode, active_cap = _display_active_mode_from_sysfs()
     conn_mode = preferred_mode
-    env_cap = (os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT") or "").strip()
+    env_cap = _env_display_cap()
 
     if detected_cap is not None:
         display_cap_height: int | None = int(detected_cap)
@@ -621,12 +641,9 @@ def _build_profile(*, startup: bool = False) -> dict[str, Any]:
             display_cap_height = max(1, int(parsed_drm_mode[1]))
             display_cap_source = "drm_mode"
 
-    if env_cap:
-        try:
-            display_cap_height = max(1, int(env_cap))
-            display_cap_source = "env"
-        except Exception:
-            pass
+    if env_cap is not None:
+        display_cap_height = env_cap
+        display_cap_source = "env"
 
     raw_hwaccels = _ffmpeg_hwaccels()
     decoders = _ffmpeg_decoders()
