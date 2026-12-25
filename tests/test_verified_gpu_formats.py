@@ -254,8 +254,29 @@ def test_ytdlp_real_selection_avoids_software_4k(ytdlp_env, codecs, extra, full,
 def test_ytdlp_unchanged_at_1080p_unknown_pi_and_manual(ytdlp_env, monkeypatch):
     unsupported = desktop(ALL_FALSE, status="failed")
     capped = youtube(unsupported, quality_cap="1080")
-    assert capped == youtube(desktop(), quality_cap="1080") and "vp9" not in capped
+    assert "vp9" not in capped
+    assert "vcodec!*=av01" in capped
+    assert ydl_pick(capped, YT_FULL) == "248"
+    assert ydl_pick(capped, [f for f in YT_FULL if f["format_id"] in {"399", "140"}]) == "399"
+
+    # Verified HW AV1 keeps direct <=1080p AV1 selection without exclusion.
+    assert youtube(desktop(), quality_cap="1080") == (
+        "bestvideo[height<=1080][fps<=60]+bestaudio/best[height<=1080]/best"
+    )
     assert youtube(desktop(ALL_FALSE, status="pending")) == youtube(desktop())
+
+    # Default settings' implicit 1080p ytdlp_format must not cap 4K displays in auto mode.
+    default_auto_settings = {
+        "quality_mode": "auto_profile",
+        "quality_cap": "",
+        "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best",
+    }
+    fmt_4k_default = ytdlp_format_policy.effective_ytdlp_format(
+        default_auto_settings,
+        provider="youtube",
+        profile=desktop(dict(ALL_TRUE, av1=False), status="partial"),
+    )
+    assert ydl_pick(fmt_4k_default, YT_FULL) == "313"
 
     pi = dict(PI, av1_allowed=True)
     probed_pi = dict(pi, hardware_decode={"backend": "drm", "status": "partial", "codecs": ALL_FALSE})

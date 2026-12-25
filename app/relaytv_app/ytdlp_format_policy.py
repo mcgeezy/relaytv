@@ -64,6 +64,17 @@ def _display_cap_height(profile: dict[str, Any] | None) -> int | None:
     return _parse_cap(os.getenv("RELAYTV_DISPLAY_CAP_HEIGHT"))
 
 
+# Implicit fallback strings produced by state._default_ytdlp_format() when
+# YTDLP_FORMAT is unset. Treating their built-in height<=1080 clause as an
+# explicit user cap would silently clamp 4K displays to 1080p in auto_profile.
+_IMPLICIT_DEFAULT_YTDLP_FORMATS: frozenset[str] = frozenset(
+    {
+        "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best",
+        "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01][height<=1080]/best",
+    }
+)
+
+
 def _user_cap(settings: dict[str, Any] | None) -> int | None:
     s = settings if isinstance(settings, dict) else {}
     cap = _parse_cap(s.get("quality_cap"))
@@ -72,7 +83,13 @@ def _user_cap(settings: dict[str, Any] | None) -> int | None:
     cap = _parse_cap(runtime_config.snapshot().raw("RELAYTV_QUALITY_CAP"))
     if cap is not None:
         return cap
-    return extract_quality_cap_from_format(s.get("ytdlp_format"))
+    raw_fmt = str(s.get("ytdlp_format") or "").strip()
+    if (
+        raw_fmt in _IMPLICIT_DEFAULT_YTDLP_FORMATS
+        and not (runtime_config.snapshot().raw("YTDLP_FORMAT") or "").strip()
+    ):
+        return None
+    return extract_quality_cap_from_format(raw_fmt)
 
 
 def _target_cap(settings: dict[str, Any] | None, profile: dict[str, Any] | None, mode: str) -> int:
@@ -211,17 +228,32 @@ def _auto_provider_format(
             f"bestvideo[vcodec!*=av01][height<={cap}][fps<=60]+bestaudio"
             f"/best[vcodec!*=av01][height<={cap}]/best"
         )
-    no_av1 = "[vcodec!*=av01]" if never_av1 or (av1_hwdec is False and high_res) else ""
+    no_av1 = "[vcodec!*=av01]" if never_av1 or av1_hwdec is False else ""
     if no_av1 or no_vp9:
-        # One grouped video branch: a >=1080p pick without the software-only
-        # codecs, else the best <=1080p video in any allowed codec. Grouping
-        # keeps the 1080p fallback when post_live splits video from audio, and
-        # the >=1080 floor stops a 360p H.264 rendition beating 1080p VP9/AV1.
         excl = f"{no_av1}{no_vp9}"
+        if high_res:
+            # One grouped video branch: a >=1080p pick without the software-only
+            # codecs, else the best <=1080p video in any allowed codec. Grouping
+            # keeps the 1080p fallback when post_live splits video from audio, and
+            # the >=1080 floor stops a 360p H.264 rendition beating 1080p VP9/AV1.
+            if av1_hwdec is False and not never_av1 and no_vp9:
+                return (
+                    f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
+                    f"/bestvideo[vcodec!*=av01][height<=1080][fps<=60]"
+                    f"/bestvideo[height<=1080][fps<=60])+bestaudio"
+                    f"/best{excl}[height<={cap}]/best"
+                )
+            return (
+                f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
+                f"/bestvideo{never_av1}[height<=1080][fps<=60])+bestaudio"
+                f"/best{excl}[height<={cap}]/best"
+            )
+        # Prefer hardware-decodable VP9/H.264 over software AV1 even at <=1080p,
+        # while keeping an AV1 fallback for AV1-only videos.
         return (
-            f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
-            f"/bestvideo{never_av1}[height<=1080][fps<=60])+bestaudio"
-            f"/best{excl}[height<={cap}]/best"
+            f"(bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
+            f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
+            f"/best[vcodec!*=av01][height<={cap}]/best"
         )
     return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 

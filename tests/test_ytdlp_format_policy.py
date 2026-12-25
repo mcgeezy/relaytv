@@ -85,9 +85,35 @@ def test__user_cap(mock_runtime_config):
     assert _user_cap({}) == 1080
     assert _user_cap(None) == 1080
 
-    # Case 3: from ytdlp_format setting
+    # Case 3: from ytdlp_format setting (explicit custom cap is honored; built-in
+    # default 1080p fallback does not silently cap 4K auto_profile displays)
     mock_snapshot.raw.return_value = None
     assert _user_cap({"ytdlp_format": "bestvideo[height<=1440]"}) == 1440
+    assert (
+        _user_cap(
+            {
+                "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best"
+            }
+        )
+        is None
+    )
+    mock_snapshot.raw.side_effect = (
+        lambda key, *_a, **_k: (
+            "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best"
+            if key == "YTDLP_FORMAT"
+            else ""
+        )
+    )
+    assert (
+        _user_cap(
+            {
+                "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best"
+            }
+        )
+        == 1080
+    )
+    mock_snapshot.raw.side_effect = None
+    mock_snapshot.raw.return_value = None
 
     # Case 4: None
     assert _user_cap({}) is None
