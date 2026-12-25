@@ -6409,11 +6409,24 @@ def _same_media_ref(left: object, right: object) -> bool:
     return normalized is not None and normalized == parts(b)
 
 
-def mpv_handoff_pending() -> bool:
-    # mpv can enter the next file before the tracker publishes NOW_PLAYING.
+def cec_sample_matches_playback(props: dict[str, Any], now: dict | None) -> bool:
+    """mpv can enter the next file before the tracker publishes NOW_PLAYING."""
     with _MPV_UPNEXT_LOCK:
-        armed = bool(_MPV_UPNEXT_ARMED_ID or _MPV_UPNEXT_ARMED_URL)
-    return armed or auto_next_transitioning()
+        armed_url = _MPV_UPNEXT_ARMED_URL
+        armed = bool(_MPV_UPNEXT_ARMED_ID or armed_url)
+    path = props.get("path")
+    if armed:
+        # The same URL may appear twice in the playlist. A path match
+        # alone cannot identify which instance would receive the command.
+        position = props.get("playlist-pos")
+        if position is None:
+            if _same_media_ref(path, armed_url):
+                return False
+        elif position not in (0, "0"):
+            return False
+    return _telemetry_matches_active_playback_path(
+        path, now, require_match=armed or auto_next_transitioning()
+    )
 
 
 def _telemetry_matches_active_playback_path(

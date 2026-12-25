@@ -408,11 +408,19 @@ def test_delayed_qt_pause_ack_must_confirm_this_request(media, monkeypatch, outc
         assert playback_service._CEC_PAUSE_OWNER is None
 
 
-@pytest.mark.parametrize("path", ["https://example.test/video?id=B", None, " "])
-def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path):
+@pytest.mark.parametrize(
+    "path,duplicate",
+    [
+        ("https://example.test/video?id=B", False),
+        (None, False),
+        (" ", False),
+        ("https://example.test/video?id=A", True),
+    ],
+)
+def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path, duplicate):
     """mpv is on B, but the tracker is still publishing the removal of B from the queue."""
     old = "https://example.test/video?id=A"
-    new = "https://example.test/video?id=B"
+    new = old if duplicate else "https://example.test/video?id=B"
     item = {"url": new, "provider": "generic"}
     monkeypatch.setattr(state, "NOW_PLAYING", {"url": old})
     monkeypatch.setattr(state, "QUEUE", [item])
@@ -428,7 +436,15 @@ def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path):
         assert release.wait(5)
 
     def sample(keys, *, fresh=False):
-        return {"pause": False, "playlist-pos": 1, "time-pos": 0.5, "path": path if fresh else new}
+        # Either field can arrive first. Identical entries can only be
+        # distinguished by playlist position while publication is stalled.
+        props = {
+            "pause": False,
+            "playlist-pos": 1 if not fresh or duplicate else None,
+            "time-pos": 0.5,
+            "path": path if fresh else new,
+        }
+        return {key: props.get(key) for key in keys}
 
     apply = playback_service.apply_cec_event
 
@@ -515,3 +531,15 @@ def test_cec_needs_a_known_source_during_auto_next(media, monkeypatch):
     player._pause_for_tv_standby()
     assert media.commands == media.hints == []
     assert state.SESSION_STATE == "playing"
+
+
+def test_duplicate_playlist_item_needs_position_for_control(media, monkeypatch):
+    url = state.NOW_PLAYING["url"]
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_URL", url)
+    sample = {"path": url, "pause": False}
+    monkeypatch.setattr(player, "mpv_get_many", lambda keys, *, fresh: dict(sample))
+    leave()
+    assert media.commands == []
+    sample["playlist-pos"] = 0
+    leave()
+    assert media.commands == [True]
