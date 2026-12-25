@@ -293,13 +293,13 @@ def _auto_provider_format(
                 f"/best[vcodec!*=av01][height>=720][height<={cap}][fps<=60]"
                 f"/best[height>=720][height<={cap}][fps<=60]"
                 f"/best[vcodec!*=av01][height<={cap}][fps<=60]"
-                f"/best[height<={cap}][fps<=60]/best"
+                f"/best[height<={cap}][fps<=60]/best[height<={cap}]/best"
             )
         return (
             f"(bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
             f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
             f"/best[vcodec!*=av01][height<={cap}][fps<=60]"
-            f"/best[height<={cap}][fps<=60]/best"
+            f"/best[height<={cap}][fps<=60]/best[height<={cap}]/best"
         )
     return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 

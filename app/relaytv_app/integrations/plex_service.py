@@ -1533,15 +1533,22 @@ def stop_all_transcodes() -> int:
     return len(entries) + custom_stopped
 
 
-_TIMELINE_PENDING_EVENTS: set[threading.Event] = set()
+_TIMELINE_PENDING_EVENTS: dict[int, threading.Event] = {}
+_TIMELINE_RETIRED_BEFORE_SEQ = 0
 
 
-def flush_pending_timelines(timeout: float = 5.0) -> None:
-    """Wait for every previously dispatched async Plex timeline worker to finish."""
+def flush_pending_timelines(timeout: float = 5.0) -> bool:
+    """Wait for previously dispatched async Plex timeline workers to finish.
+
+    Returns True if all pending workers completed within ``timeout``. On
+    timeout, atomically retires any unsent pending worker sequences so a late
+    async ``stopped`` report cannot fire after a replacement stream loads.
+    """
+    global _TIMELINE_RETIRED_BEFORE_SEQ
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         with _TIMELINE_LOCK:
-            pending = list(_TIMELINE_PENDING_EVENTS)
+            pending = list(_TIMELINE_PENDING_EVENTS.values())
         if not pending:
             break
         remaining = deadline - time.monotonic()
@@ -1552,8 +1559,20 @@ def flush_pending_timelines(timeout: float = 5.0) -> None:
             if rem <= 0.0:
                 break
             ev.wait(rem)
-    with _TIMELINE_SEND_LOCK:
-        pass
+    timed_out = False
+    with _TIMELINE_LOCK:
+        if _TIMELINE_PENDING_EVENTS:
+            timed_out = True
+            _TIMELINE_RETIRED_BEFORE_SEQ = max(
+                _TIMELINE_RETIRED_BEFORE_SEQ,
+                max(_TIMELINE_PENDING_EVENTS.keys()),
+            )
+    remaining = max(0.0, deadline - time.monotonic())
+    if _TIMELINE_SEND_LOCK.acquire(timeout=remaining):
+        _TIMELINE_SEND_LOCK.release()
+    else:
+        timed_out = True
+    return not timed_out
 
 
 def emit_timeline_hint(
@@ -1614,11 +1633,18 @@ def emit_timeline_hint(
             snapshot = dict(now)
             done_event = threading.Event()
             if not sync:
-                _TIMELINE_PENDING_EVENTS.add(done_event)
+                _TIMELINE_PENDING_EVENTS[sequence] = done_event
 
     if not should_send:
         flush_pending_timelines()
         return False
+
+    def _forget_unsent_stop_locked() -> None:
+        if state_name != "stopped":
+            return
+        latest = _TIMELINE_LAST.get(identity)
+        if latest is not None and latest[3] == sequence:
+            _TIMELINE_LAST.pop(identity, None)
 
     def _forget_unsent_stop() -> None:
         # Stopped is reported once per item, so a failed report must not count
@@ -1626,14 +1652,15 @@ def emit_timeline_hint(
         if state_name != "stopped":
             return
         with _TIMELINE_LOCK:
-            latest = _TIMELINE_LAST.get(identity)
-            if latest is not None and latest[3] == sequence:
-                _TIMELINE_LAST.pop(identity, None)
+            _forget_unsent_stop_locked()
 
     def _run() -> None:
         try:
             with _TIMELINE_SEND_LOCK:
                 with _TIMELINE_LOCK:
+                    if not sync and sequence <= _TIMELINE_RETIRED_BEFORE_SEQ:
+                        _forget_unsent_stop_locked()
+                        return
                     latest = _TIMELINE_LAST.get(identity)
                     if latest is None or latest[3] != sequence:
                         return
@@ -1654,7 +1681,8 @@ def emit_timeline_hint(
         finally:
             done_event.set()
             with _TIMELINE_LOCK:
-                _TIMELINE_PENDING_EVENTS.discard(done_event)
+                if _TIMELINE_PENDING_EVENTS.get(sequence) is done_event:
+                    _TIMELINE_PENDING_EVENTS.pop(sequence, None)
 
     if sync:
         flush_pending_timelines()
@@ -1669,7 +1697,8 @@ def emit_timeline_hint(
     except Exception:
         done_event.set()
         with _TIMELINE_LOCK:
-            _TIMELINE_PENDING_EVENTS.discard(done_event)
+            if _TIMELINE_PENDING_EVENTS.get(sequence) is done_event:
+                _TIMELINE_PENDING_EVENTS.pop(sequence, None)
         _forget_unsent_stop()
         return False
     return True

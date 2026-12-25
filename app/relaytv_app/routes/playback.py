@@ -264,7 +264,7 @@ def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
     )
 
 
-def _call_jellyfin_emit_stopped_hint(
+def _invoke_stopped_hint(
     position_sec: float | None = None,
     duration_sec: float | None = None,
     *,
@@ -1020,7 +1020,7 @@ def close():
     if not result["stopped_in_place"]:
         _ensure_notification_surface(wait_for_subscriber=False)
     if preserve_resume:
-        _call_jellyfin_emit_stopped_hint(
+        _invoke_stopped_hint(
             pos,
             result["duration"],
             now=result.get("stopped_now"),
@@ -1075,7 +1075,7 @@ def stop():
     stopped_now = result.get("stopped_now") or stop_hint_now
     stopped_intent = result.get("stopped_intent")
     if result["preserve_resume"]:
-        _call_jellyfin_emit_stopped_hint(
+        _invoke_stopped_hint(
             pos,
             result["duration"],
             now=stopped_now,
@@ -1084,7 +1084,7 @@ def stop():
         return {"status": "stopped", "resume_available": bool(state.NOW_PLAYING), "position": pos}
 
     if emit_stopped_hint:
-        _call_jellyfin_emit_stopped_hint(
+        _invoke_stopped_hint(
             pos,
             result["duration"],
             now=stopped_now,

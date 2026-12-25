@@ -288,6 +288,32 @@ def _outbound_progress_seq_active_locked(seq: int) -> bool:
     return _OUTBOUND_REPORT_SEQ == seq and _OUTBOUND_STOPPED_SEQ < seq
 
 
+_RECENTLY_DELETED_ENCODINGS: dict[tuple[int | None, str, str], float] = {}
+_RECENTLY_DELETED_ENCODINGS_TTL_SEC = 5.0
+
+
+def _claim_encoding_delete_once(
+    generation: int | None, device_id: str, play_session_id: str
+) -> bool:
+    psid = str(play_session_id or "").strip()
+    if not psid:
+        return False
+    key = (generation, str(device_id or "").strip(), psid)
+    now_mono = time.monotonic()
+    with _OUTBOUND_REPORT_STATE_LOCK:
+        stale = [
+            k
+            for k, ts in _RECENTLY_DELETED_ENCODINGS.items()
+            if (now_mono - ts) >= _RECENTLY_DELETED_ENCODINGS_TTL_SEC
+        ]
+        for k in stale:
+            _RECENTLY_DELETED_ENCODINGS.pop(k, None)
+        if key in _RECENTLY_DELETED_ENCODINGS:
+            return False
+        _RECENTLY_DELETED_ENCODINGS[key] = now_mono
+        return True
+
+
 def _reset_user_watch_sync_state() -> None:
     global _USER_WATCH_STOP_SEQ
     global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
@@ -310,6 +336,7 @@ def _reset_user_watch_sync_state() -> None:
         _OUTBOUND_STOPPED_SEQ = 0
         _OUTBOUND_STOPPED_INTENT = None
         _OUTBOUND_STOPPED_TARGET = None
+        _RECENTLY_DELETED_ENCODINGS.clear()
 
 
 def _capture_user_progress_context() -> dict[str, object] | None:
@@ -4375,15 +4402,20 @@ def emit_stopped_payload(
     stopped_generation = jellyfin_receiver.config_generation()
     # The intent lock is not reentrant: a caller reporting from inside an owned
     # playback effect already holds it and must say which intent it owns.
-    stopped_intent = (
-        _current_playback_intent_safe() if playback_intent is None else playback_intent
+    current_intent = _current_playback_intent_safe()
+    stopped_intent = current_intent if playback_intent is None else playback_intent
+    is_historical_stop = (
+        playback_intent is not None
+        and current_intent is not None
+        and playback_intent < current_intent
     )
     with _OUTBOUND_REPORT_STATE_LOCK:
-        _OUTBOUND_REPORT_SEQ += 1
-        seq = _OUTBOUND_REPORT_SEQ
-        _OUTBOUND_STOPPED_SEQ = seq
-        _OUTBOUND_STOPPED_INTENT = stopped_intent
-        _OUTBOUND_STOPPED_TARGET = _outbound_target_key(stopped_iid, stopped_psid)
+        if not is_historical_stop:
+            _OUTBOUND_REPORT_SEQ += 1
+            seq = _OUTBOUND_REPORT_SEQ
+            _OUTBOUND_STOPPED_SEQ = seq
+            _OUTBOUND_STOPPED_INTENT = stopped_intent
+            _OUTBOUND_STOPPED_TARGET = _outbound_target_key(stopped_iid, stopped_psid)
         ticket = _claim_outbound_ticket()
 
     def _run() -> None:
@@ -4406,7 +4438,9 @@ def emit_stopped_payload(
                 stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
             except Exception:
                 stop_res = None
-            if stopped_psid:
+            if stopped_psid and _claim_encoding_delete_once(
+                stopped_generation, stopped_dev_id, stopped_psid
+            ):
                 try:
                     del_fn = jellyfin_receiver.delete_active_encodings
                     del_kwargs: dict[str, object] = {"device_id": stopped_dev_id}

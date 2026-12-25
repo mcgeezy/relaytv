@@ -4402,7 +4402,11 @@ def _load_stream_in_existing_mpv(
     from . import mpv_options
 
     load_options: dict[str, Any] = {}
+    ytdl_format_gen = _YTDL_FORMAT_GENERATION
     lang_settings = getattr(state, "get_settings", lambda: {})()
+    if _YTDL_FORMAT_GENERATION != ytdl_format_gen:
+        ytdl_format_gen = _YTDL_FORMAT_GENERATION
+        lang_settings = getattr(state, "get_settings", lambda: {})()
     # A persistent Qt or mpv instance can outlive changes to the quality cap.
     if (cap := _pi_hls_height(lang_settings)) is not None:
         load_options["pi_hls_height"] = cap
@@ -4426,7 +4430,9 @@ def _load_stream_in_existing_mpv(
     next_ytdl_overrides: dict[str, str] | None = None
     clear_ytdl_overrides = False
     next_synced_ytdl_format: str | None = None
-    ytdl_format_gen = _YTDL_FORMAT_GENERATION
+    if _YTDL_FORMAT_GENERATION != ytdl_format_gen:
+        ytdl_format_gen = _YTDL_FORMAT_GENERATION
+        lang_settings = getattr(state, "get_settings", lambda: {})()
     if ytdl_format_override is not None or ytdl_raw_options_override is not None:
         next_ytdl_overrides = {
             "ytdl-format": ytdl_format_override or "",
@@ -5052,12 +5058,18 @@ def _project_plex_conversion_property(key: str, value):
         duration = float(now.get("duration_sec"))
     except (TypeError, ValueError):
         duration = 0.0
-    if key == "duration":
-        return duration if duration > 0.0 else value
     try:
         offset = max(0.0, float(now.get("_playback_started_pos") or 0.0))
     except (TypeError, ValueError):
         offset = 0.0
+    if key == "duration":
+        if duration > 0.0:
+            return duration
+        if offset > 0.0:
+            if isinstance(value, (int, float)) and float(value) > 0.0:
+                return offset + float(value)
+            return None
+        return value
     if offset <= 0.0:
         return value
     projected = max(0.0, float(value)) + offset
@@ -8312,6 +8324,13 @@ def _play_item_owned(
                     _plex_svc.flush_pending_timelines()
                 except Exception:
                     pass
+                # Recheck ownership after synchronous teardown so a Stop that
+                # landed during the network wait aborts before loading media.
+                _require_owned(
+                    "pre_load",
+                    relay_stream=stream if relay_playback else "",
+                    plex_stream=stream if plex_playback else "",
+                )
             note_playback_started(start_pos)
             t_mpv = time.monotonic()
             # Resolver work can outlast the initial transition window. Refresh it
@@ -8665,8 +8684,19 @@ def _play_item_owned(
                     pass
             if outgoing_jf_id and (
                 provider not in {"jellyfin", "emby"}
-                or (outgoing_jf_psid and outgoing_jf_psid != incoming_jf_psid)
-                or (mode != "jellyfin_play" and outgoing_jf_id != incoming_jf_id)
+                or (
+                    mode != "jellyfin_play"
+                    and (
+                        outgoing_jf_id != incoming_jf_id
+                        or (outgoing_jf_psid and outgoing_jf_psid != incoming_jf_psid)
+                    )
+                )
+                or (
+                    mode == "jellyfin_play"
+                    and outgoing_jf_id == incoming_jf_id
+                    and outgoing_jf_psid
+                    and outgoing_jf_psid != incoming_jf_psid
+                )
             ):
                 _emit_jellyfin_stopped_from_now(_outgoing_now)
         _run_owned(
@@ -9723,19 +9753,9 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
     if not isinstance(payload, dict):
         return
     try:
-        # Only mark the flag in global state if NOW_PLAYING is still this exact
-        # item; never overwrite a replacement item with an outgoing snapshot.
-        cur = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-        if cur is not None and (
-            cur is now
-            or (
-                str(cur.get("jellyfin_item_id") or "") == str(now.get("jellyfin_item_id") or "")
-                and str(cur.get("url") or "") == str(now.get("url") or "")
-            )
-        ):
-            updated = dict(cur)
-            updated["jellyfin_stopped_emitted"] = True
-            state.set_now_playing(updated)
+        from . import playback_service
+
+        playback_service.mark_jellyfin_stopped_emitted_if_current(now)
     except Exception:
         pass
     try:

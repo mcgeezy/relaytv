@@ -426,3 +426,81 @@ def test_plex_fallback_transcode_rebuilds_query_with_pi4_fps_limit(monkeypatch):
     assert "video.frameRate" in refs[-1][1] or "video.frameRate" in parse_qs(
         urlsplit(refs[-1][1]).query
     ).get("X-Plex-Client-Profile-Extra", [""])[0]
+
+
+def test_custom_plex_fallback_transcode_rebuilds_query_with_pi4_fps_limit(monkeypatch):
+    monkeypatch.setattr(video_profile, "get_profile", lambda: PI4)
+    decision_queries: list[dict] = []
+
+    class _FakeClient:
+        def get(self, path, query=None, **_kw):
+            if path == plex_service.TRANSCODE_DECISION_PATH:
+                decision_queries.append(dict(query or {}))
+                return {
+                    "MediaContainer": {
+                        "generalDecisionCode": 1001,
+                        "Metadata": [{"Media": [{"Part": [{"decision": "transcode"}]}]}],
+                    }
+                }
+            return {
+                "MediaContainer": {
+                    "Metadata": [
+                        {
+                            "ratingKey": "6",
+                            "key": "/library/metadata/6",
+                            "type": "movie",
+                            "title": "Custom Demo",
+                            "Media": [
+                                {
+                                    "id": "m1",
+                                    "container": "mkv",
+                                    "videoCodec": "h264",
+                                    "audioCodec": "eac3",
+                                    "height": 1080,
+                                    "width": 1920,
+                                    "Part": [
+                                        {
+                                            "id": "p1",
+                                            "key": "/library/parts/1/file.mkv",
+                                            "Stream": [
+                                                {
+                                                    "streamType": 1,
+                                                    "codec": "h264",
+                                                    "frameRate": "23.976",
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+
+    server = {"id": "srv_custom_plex", "type": "plex", "enabled": True, "url": "http://plex.custom"}
+    monkeypatch.setattr(
+        browse_service,
+        "_custom_plex_item_source",
+        lambda _raw: (server, "/library/metadata/6"),
+    )
+    monkeypatch.setattr(
+        browse_service,
+        "_custom_plex_client",
+        lambda _srv: _FakeClient(),
+    )
+    monkeypatch.setattr(
+        browse_service.state,
+        "get_settings",
+        lambda: {"plex_max_bitrate": 8000},
+    )
+    resolved = browse_service.resolve_custom_plex_playback_item(
+        {"provider": "plex", "plex_item_id": "ms2~srv_custom_plex~item~6"}
+    )
+    assert resolved["plex_stream_mode"] == "transcode"
+    assert len(decision_queries) == 2
+    assert decision_queries[0]["directPlay"] == 1
+    assert decision_queries[1]["directPlay"] == 0
+    assert "name=video.frameRate&value=30&replace=true" in str(
+        decision_queries[1].get("X-Plex-Client-Profile-Extra") or ""
+    )

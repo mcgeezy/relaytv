@@ -1418,6 +1418,116 @@ def test_flush_pending_timelines_waits_for_queued_worker_before_send_lock(
         flusher.join(5)
 
 
+def test_flush_pending_timelines_retires_stale_worker_on_timeout(
+    service, monkeypatch
+) -> None:
+    import threading
+
+    worker_created = threading.Event()
+    allow_worker = threading.Event()
+    worker_exited = threading.Event()
+    reported: list[str] = []
+    orig_thread = plex_service.threading.Thread
+
+    class _StalledThread(orig_thread):
+        def __init__(self, *args, target=None, **kwargs):
+            def _wrapped():
+                worker_created.set()
+                allow_worker.wait(5)
+                try:
+                    if target is not None:
+                        target()
+                finally:
+                    worker_exited.set()
+
+            super().__init__(*args, target=_wrapped, **kwargs)
+
+    monkeypatch.setattr(plex_service.threading, "Thread", _StalledThread)
+    monkeypatch.setattr(
+        plex_service.catalog_service,
+        "report_timeline",
+        lambda now, *, playback_state, **kw: reported.append(f"{now.get('plex_item_id')}:{playback_state}") or True,
+    )
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-timeout-1",
+        "history_id": "hist-timeout-1",
+        "resume_pos": 25.0,
+        "duration_sec": 3600.0,
+    }
+    assert plex_service.emit_timeline_hint(now, playback_state="stopped") is True
+    assert worker_created.wait(5)
+
+    try:
+        assert plex_service.flush_pending_timelines(timeout=0.05) is False
+        allow_worker.set()
+        assert worker_exited.wait(5)
+        # The timed-out worker was retired atomically so it cannot fire after load B.
+        assert reported == []
+    finally:
+        allow_worker.set()
+
+
+def test_play_item_aborts_if_superseded_during_sync_plex_teardown(service, monkeypatch) -> None:
+    from relaytv_app import player, state
+
+    loads: list[str] = []
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old",
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+
+    def retire_during_teardown(now, playback_state, **kw):
+        player.retire_playback_intents("stop_during_plex_flush")
+
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", retire_during_teardown)
+    monkeypatch.setattr(
+        player, "_load_stream_in_existing_mpv", lambda *a, **kw: loads.append("loaded") or True
+    )
+    monkeypatch.setattr(player, "start_mpv", lambda *a, **kw: loads.append("started"))
+
+    player.play_item(incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play")
+    assert loads == []
+
+
+def test_plex_conversion_without_library_duration_derives_absolute_duration_for_seek(
+    monkeypatch,
+) -> None:
+    from relaytv_app import player, state
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-nodur-1",
+        "plex_stream_mode": "transcode",
+        "url": "http://127.0.0.1:8787/plex/stream/nodur",
+        "stream": "http://127.0.0.1:8787/plex/stream/nodur",
+        "_playback_started_pos": 2400.0,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    assert player._project_plex_conversion_property("time-pos", 30.0) == 2430.0
+    # Remainder 1200s from offset 2400s -> absolute duration 3600s, never clamping seek 2460s to 1200s.
+    assert player._project_plex_conversion_property("duration", 1200.0) == 3600.0
+    assert player._project_plex_conversion_property("duration", None) is None
+
+
 def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypatch) -> None:
     from fastapi.testclient import TestClient
     from relaytv_app import player, state

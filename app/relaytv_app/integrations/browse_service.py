@@ -3645,45 +3645,53 @@ def report_custom_jellyfin_playback_event(
         or str(server.get("type") or "").strip().lower() not in {"jellyfin", "emby"}
     ):
         return False
+    post_ok = False
     try:
         def _send(base: str, token: str, _uid: str) -> Any:
             return _custom_jf_post_json(f"{base}{epath}", payload, token=token, timeout=3.0)
 
         _call_custom_jf_with_reauth(server, _send)
-        if event_norm == "stopped":
-            psid = str(
-                payload.get("PlaySessionId")
-                or now.get("jellyfin_play_session_id")
-                or jellyfin_service._extract_play_session_id_from_url(str(now.get("url") or ""))
-                or ""
-            ).strip()
-            if psid:
-                dev_id = str(
-                    now.get("jellyfin_transcode_device_id")
-                    or jellyfin_service._extract_device_id_from_url(str(now.get("url") or ""))
-                    or _custom_jf_device_id()
-                ).strip()
-                if dev_id:
-                    query = _urlparse.urlencode({"deviceId": dev_id, "playSessionId": psid})
-
-                    def _delete_enc(base: str, token: str, _uid: str) -> Any:
-                        _custom_jf_delete(
-                            f"{base}/Videos/ActiveEncodings?{query}",
-                            token=token,
-                            timeout=3.0,
-                        )
-                        return True
-
-                    try:
-                        _call_custom_jf_with_reauth(server, _delete_enc)
-                    except Exception:
-                        pass
+        post_ok = True
         if event_norm == "start":
             ensure_custom_jf_progress_ticker()
-        return True
     except Exception as exc:
         logger.debug("custom_jf_report_failed server=%s event=%s err=%s", sid, event, _safe_error(exc))
-        return False
+
+    delete_ok = False
+    if event_norm == "stopped":
+        psid = str(
+            payload.get("PlaySessionId")
+            or now.get("jellyfin_play_session_id")
+            or jellyfin_service._extract_play_session_id_from_url(str(now.get("url") or ""))
+            or ""
+        ).strip()
+        if psid:
+            dev_id = str(
+                now.get("jellyfin_transcode_device_id")
+                or jellyfin_service._extract_device_id_from_url(str(now.get("url") or ""))
+                or _custom_jf_device_id()
+            ).strip()
+            if dev_id:
+                query = _urlparse.urlencode({"deviceId": dev_id, "playSessionId": psid})
+
+                def _delete_enc(base: str, token: str, _uid: str) -> Any:
+                    _custom_jf_delete(
+                        f"{base}/Videos/ActiveEncodings?{query}",
+                        token=token,
+                        timeout=3.0,
+                    )
+                    return True
+
+                try:
+                    _call_custom_jf_with_reauth(server, _delete_enc)
+                    delete_ok = True
+                except Exception as exc:
+                    logger.debug(
+                        "custom_jf_delete_encodings_failed server=%s err=%s",
+                        sid,
+                        _safe_error(exc),
+                    )
+    return post_ok or delete_ok
 
 
 def report_active_custom_jf_progress() -> dict[str, object]:
@@ -3955,7 +3963,11 @@ def resolve_custom_plex_playback_item(
 
         try:
             decision, decision_query = _decide(direct_play=can_direct_play)
-            if decision != "direct" and can_direct_play and (eff_audio_id or eff_sub_id):
+            needs_conversion_requery = can_direct_play and (
+                bool(eff_audio_id or eff_sub_id)
+                or (decision == "transcode" and any(v > 0 for v in catalog._transcode_target_limits()))
+            )
+            if decision != "direct" and needs_conversion_requery:
                 decision, decision_query = _decide(direct_play=False)
             if decision != "direct":
                 stream_mode = decision

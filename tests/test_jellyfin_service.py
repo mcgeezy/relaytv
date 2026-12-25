@@ -2144,3 +2144,115 @@ def test_custom_jellyfin_stopped_event_deletes_active_encodings_and_preserves_st
     assert "/Videos/ActiveEncodings?" in deleted[0]
     assert "deviceId=custom-dev" in deleted[0]
     assert "playSessionId=custom-psid-A" in deleted[0]
+
+    # Even if the custom-server stopped POST fails, DELETE /Videos/ActiveEncodings still executes.
+    deleted.clear()
+    monkeypatch.setattr(
+        browse_service,
+        "_custom_jf_post_json",
+        lambda url, body, **kw: (_ for _ in ()).throw(RuntimeError("stopped post failed")),
+    )
+    ok = browse_service.report_custom_jellyfin_playback_event(
+        outgoing, "stopped", {"ItemId": "custom-item-A", "PlaySessionId": "custom-psid-A"}
+    )
+    assert ok is True
+    assert len(deleted) == 1
+    assert "playSessionId=custom-psid-A" in deleted[0]
+
+
+def test_delayed_jellyfin_stop_does_not_suppress_replacement_start_report(monkeypatch) -> None:
+    jellyfin_service._reset_user_watch_sync_state()
+    events: list[str] = []
+    start_b_done = threading.Event()
+    stop_a_done = threading.Event()
+
+    stop_a_intent = player.retire_playback_intents("stop_a")
+    play_b_intent = player.claim_playback_intent()
+    assert stop_a_intent < play_b_intent
+
+    now_b = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-B",
+        "jellyfin_play_session_id": "session-B",
+        "url": "http://jf.test/Videos/item-B/master.m3u8?PlaySessionId=session-B",
+    }
+    now_a = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-A",
+        "jellyfin_play_session_id": "session-A",
+        "jellyfin_transcode_device_id": "dev-client",
+        "url": "http://jf.test/Videos/item-A/master.m3u8?PlaySessionId=session-A&DeviceId=dev-client",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now_b))
+    monkeypatch.setattr(
+        jellyfin_service,
+        "progress_snapshot",
+        lambda *a, **kw: {"ItemId": "item-B", "PlaySessionId": "session-B"},
+    )
+
+    def fake_start(payload):
+        events.append(f"start:{payload.get('ItemId')}")
+        start_b_done.set()
+        return {"ok": True}
+
+    def fake_progress(payload):
+        events.append(f"progress:{payload.get('ItemId')}")
+        return {"ok": True}
+
+    def fake_stopped(payload):
+        events.append(f"stopped:{payload.get('ItemId')}")
+        return {"ok": True}
+
+    def fake_delete(psid, *, device_id="", expected_generation=None):
+        events.append(f"delete:{psid}")
+        stop_a_done.set()
+        return {"ok": True}
+
+    monkeypatch.setattr(jellyfin_receiver, "send_playback_start_once", fake_start)
+    monkeypatch.setattr(jellyfin_receiver, "send_progress_payload_once", fake_progress)
+    monkeypatch.setattr(jellyfin_receiver, "send_playback_stopped_once", fake_stopped)
+    monkeypatch.setattr(jellyfin_receiver, "delete_active_encodings", fake_delete)
+    monkeypatch.setattr(jellyfin_service, "sync_user_watch_stopped", lambda *a, **kw: None)
+    monkeypatch.setattr(jellyfin_service, "sync_user_watch_progress", lambda *a, **kw: None)
+
+    # Queue start B first, then delayed historical stop A with stop_a_intent < play_b_intent.
+    jellyfin_service.emit_playback_start_hint()
+    jellyfin_service.emit_stopped_payload(
+        {"ItemId": "item-A", "PlaySessionId": "session-A"},
+        now=now_a,
+        playback_intent=stop_a_intent,
+    )
+    assert start_b_done.wait(5), f"start B was suppressed by delayed stop A: {events}"
+    assert stop_a_done.wait(5), f"delete A did not run: {events}"
+    assert "start:item-B" in events
+    assert "delete:session-A" in events
+    assert "delete:session-B" not in events
+
+
+def test_mark_jellyfin_stopped_emitted_atomic_under_session_lock(monkeypatch) -> None:
+    item_a = {
+        "history_id": "h-a",
+        "started": 100.0,
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-A",
+        "jellyfin_play_session_id": "ps-A",
+        "url": "http://jf.test/Videos/item-A/stream",
+    }
+    item_b = {
+        "history_id": "h-b",
+        "started": 200.0,
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-B",
+        "jellyfin_play_session_id": "ps-B",
+        "url": "http://jf.test/Videos/item-B/stream",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(item_a))
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+
+    assert playback_service.mark_jellyfin_stopped_emitted_if_current(item_a) is True
+    assert state.NOW_PLAYING["jellyfin_stopped_emitted"] is True
+
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(item_b))
+    assert playback_service.mark_jellyfin_stopped_emitted_if_current(item_a) is False
+    assert state.NOW_PLAYING["jellyfin_item_id"] == "item-B"
+    assert "jellyfin_stopped_emitted" not in state.NOW_PLAYING

@@ -90,7 +90,7 @@ def test_ytdlp_format_policy_av1_hwdec_handling(monkeypatch: pytest.MonkeyPatch)
         "/best[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
         "/best[height>=720][height<=1080][fps<=60]"
         "/best[vcodec!*=av01][height<=1080][fps<=60]"
-        "/best[height<=1080][fps<=60]/best"
+        "/best[height<=1080][fps<=60]/best[height<=1080]/best"
     )
 
     # 4K display + av1_allowed=True + av1_hwdec=True -> allow 4K AV1 directly

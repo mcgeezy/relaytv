@@ -326,6 +326,20 @@ def test_ytdlp_unchanged_at_1080p_unknown_pi_and_manual(ytdlp_env, monkeypatch):
     ]
     assert _ydl_pick(fmt_4k_default, muxed_1080_av1_2160_vp9) == "m2160"
 
+    # Missing FPS metadata on a <=1080p muxed track must still respect the height cap.
+    muxed_1080_unknown_fps_vs_4k60 = [
+        {**_yt("m1080u", "av01.0.08M.08", 1080, acodec="mp4a.40.2"), "fps": None},
+        {**_yt("m2160", "av01.0.12M.08", 2160, acodec="mp4a.40.2"), "fps": 60},
+    ]
+    assert _ydl_pick(fmt_1080_no_av1, muxed_1080_unknown_fps_vs_4k60) == "m1080u"
+
+    fmt_480_no_av1 = youtube(desktop(dict(ALL_TRUE, av1=False), status="partial", display_cap_height=480))
+    muxed_480_unknown_fps_vs_1080 = [
+        {**_yt("m480u", "av01.0.04M.08", 480, acodec="mp4a.40.2"), "fps": None},
+        {**_yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"), "fps": 60},
+    ]
+    assert _ydl_pick(fmt_480_no_av1, muxed_480_unknown_fps_vs_1080) == "m480u"
+
     pi = dict(PI, av1_allowed=True)
     probed_pi = dict(pi, hardware_decode={"backend": "drm", "status": "partial", "codecs": ALL_FALSE})
     assert youtube(probed_pi) == youtube(pi)

@@ -1099,7 +1099,7 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
     the transition outcome; response shaping and notification/Jellyfin side
     effects stay with the caller.
     """
-    player.retire_playback_intents("close_current")
+    stopped_intent = player.retire_playback_intents("close_current")
     # Prevent the autoplay worker from immediately advancing.
     suppress_auto_next(3600 * 24)
     discard_interrupted_playback_state("close")
@@ -1181,8 +1181,40 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
         "duration": dur,
         "stopped_in_place": stopped_in_place,
         "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
-        "stopped_intent": player.current_playback_intent(),
+        "stopped_intent": stopped_intent,
     }
+
+
+def mark_jellyfin_stopped_emitted_if_current(now: dict[str, Any] | None) -> bool:
+    """Atomically mark ``jellyfin_stopped_emitted`` if ``NOW_PLAYING`` still matches ``now``."""
+    if not isinstance(now, dict):
+        return False
+    target_key = (
+        str(now.get("history_id") or ""),
+        now.get("started"),
+        str(now.get("jellyfin_item_id") or ""),
+        str(now.get("jellyfin_play_session_id") or ""),
+        str(now.get("url") or ""),
+    )
+    updated = False
+    with state.SESSION_LOCK:
+        cur = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if cur is not None:
+            cur_key = (
+                str(cur.get("history_id") or ""),
+                cur.get("started"),
+                str(cur.get("jellyfin_item_id") or ""),
+                str(cur.get("jellyfin_play_session_id") or ""),
+                str(cur.get("url") or ""),
+            )
+            if cur is now or cur_key == target_key:
+                next_now = dict(cur)
+                next_now["jellyfin_stopped_emitted"] = True
+                state.NOW_PLAYING = next_now
+                updated = True
+    if updated:
+        state.persist_session()
+    return updated
 
 
 def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -1803,7 +1835,7 @@ def stop_current() -> dict[str, Any]:
     Mirrors ``close_current``'s split: the transition core lives here, the
     caller owns response shaping and the Jellyfin stopped hint.
     """
-    player.retire_playback_intents("stop_current")
+    stopped_intent = player.retire_playback_intents("stop_current")
     suppress_auto_next(3600 * 24)
     discard_interrupted_playback_state("stop")
 
@@ -1879,7 +1911,7 @@ def stop_current() -> dict[str, Any]:
             "duration": dur,
             "stopped_in_place": stopped_in_place,
             "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
-            "stopped_intent": player.current_playback_intent(),
+            "stopped_intent": stopped_intent,
         }
 
     player._emit_plex_timeline_from_now(
@@ -1894,7 +1926,7 @@ def stop_current() -> dict[str, Any]:
         "duration": dur,
         "stopped_in_place": stopped_in_place,
         "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
-        "stopped_intent": player.current_playback_intent(),
+        "stopped_intent": stopped_intent,
     }
 
 
