@@ -4425,6 +4425,11 @@ def emit_stopped_payload(
             _OUTBOUND_STOPPED_SEQ = seq
             _OUTBOUND_STOPPED_INTENT = stopped_intent
             _OUTBOUND_STOPPED_TARGET = _outbound_target_key(stopped_iid, stopped_psid)
+        elif _OUTBOUND_STOPPED_INTENT is None:
+            # Record historical stop metadata without advancing _OUTBOUND_STOPPED_SEQ
+            # so already-queued replacement start reports are never suppressed.
+            _OUTBOUND_STOPPED_INTENT = stopped_intent
+            _OUTBOUND_STOPPED_TARGET = _outbound_target_key(stopped_iid, stopped_psid)
         ticket = _claim_outbound_ticket()
 
     def _run() -> None:

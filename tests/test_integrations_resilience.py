@@ -1134,6 +1134,8 @@ def plex_timeline(monkeypatch):
             pending.append(self._target)
 
     monkeypatch.setattr(plex_service, "_TIMELINE_LAST", {})
+    monkeypatch.setattr(plex_service, "_TIMELINE_PENDING_EVENTS", {})
+    monkeypatch.setattr(plex_service, "_TIMELINE_RETIRED_BEFORE_SEQ", 0)
     monkeypatch.setattr(plex_service.threading, "Thread", _Thread)
     now = {"provider": "plex", "plex_item_id": "i1", "history_id": "h1"}
     return SimpleNamespace(
