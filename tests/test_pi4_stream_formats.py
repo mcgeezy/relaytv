@@ -155,6 +155,36 @@ def test_pi4_bitchute_single_mp4_without_metadata(ydl):
     assert pick(ydl, fmt, formats) == ["file"]
 
 
+def test_pi4_twitch_60fps_ladder_prefers_720p60_over_480p30(ydl):
+    twitch_60 = [
+        stream("160p", 160, 30, audio=AAC, protocol="m3u8_native"),
+        stream("360p", 360, 30, audio=AAC, protocol="m3u8_native"),
+        stream("480p", 480, 30, audio=AAC, protocol="m3u8_native"),
+        stream("720p60", 720, 60, audio=AAC, protocol="m3u8_native"),
+        stream("1080p60__source_", 1080, 60, audio=AAC, protocol="m3u8_native"),
+    ]
+    fmt = policy.effective_ytdlp_format({}, provider="twitch", profile=PI4)
+    assert pick(ydl, fmt, twitch_60) == ["720p60"]
+
+    fmt_720 = policy.effective_ytdlp_format({"quality_cap": "720"}, provider="twitch", profile=PI4)
+    assert pick(ydl, fmt_720, twitch_60) == ["720p60"]
+
+    fmt_480 = policy.effective_ytdlp_format({"quality_cap": "480"}, provider="twitch", profile=PI4)
+    assert pick(ydl, fmt_480, twitch_60) == ["480p"]
+
+    # When 720p30 is available alongside 720p60, still prefer 720p30.
+    with_720p30 = [*twitch_60, stream("720p", 720, 30, audio=AAC, protocol="m3u8_native")]
+    assert pick(ydl, fmt, with_720p30) == ["720p"]
+
+    # When 1080p30 is available, still prefer 1080p30 over 720p60.
+    with_1080p30 = [*with_720p30, stream("1080p", 1080, 30, audio=AAC, protocol="m3u8_native")]
+    assert pick(ydl, fmt, with_1080p30) == ["1080p"]
+
+    # Unpartnered stream with only 720p60 source still plays.
+    only_720p60 = [stream("720p60", 720, 60, audio=AAC, protocol="m3u8_native")]
+    assert pick(ydl, fmt, only_720p60) == ["720p60"]
+
+
 def test_pi4_env_fallback_and_other_arm_hosts(ydl, monkeypatch):
     monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
     assert pick(ydl, policy.effective_ytdlp_format({}, provider="youtube"), SPLIT) == ["137", "140"]

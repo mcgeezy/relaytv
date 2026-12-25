@@ -847,6 +847,8 @@ def _is_hdr_video_range(
 PI4_MAX_WIDTH = 1920
 PI4_MAX_HEIGHT = 1080
 PI4_MAX_FPS = 30
+PI4_HIGH_FPS_MAX_HEIGHT = 720
+PI4_HIGH_FPS_MAX_FPS = 60
 
 
 def is_pi4(profile: dict[str, Any]) -> bool:

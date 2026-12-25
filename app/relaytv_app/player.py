@@ -1468,6 +1468,7 @@ def _start_qt_shell(
             raise RuntimeError("EGLFS shell exited during startup")
         _DRM_QT_OWNER_KMS = kms
         _record_startup_audio_volume_state(audio_dev, startup_volume)
+        _record_startup_ytdl_format(ytdl_format)
     return False
 
 
@@ -2255,6 +2256,7 @@ _ACTIVE_AUDIO_DEVICE: str | None = None
 _ACTIVE_VOLUME: float | None = None
 _LAST_SYNCED_SETTINGS_VOLUME: float | None = None
 _LAST_SYNCED_AUDIO_SETTINGS_KEY: tuple[str, str] | None = None
+_LAST_SYNCED_YTDL_FORMAT: str | None = None
 _ACTIVE_RUNTIME_OWNER: tuple[object, ...] | None = None
 _PENDING_LOAD_PROVIDER: str | None = None
 _LAST_MPV_SUB_FORCED_OFF: bool = False
@@ -2293,23 +2295,39 @@ def _audio_settings_key(settings: dict[str, Any] | None = None) -> tuple[str, st
 def _clear_active_audio_volume_state() -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    global _LAST_SYNCED_YTDL_FORMAT
     _ACTIVE_AUDIO_DEVICE = None
     _ACTIVE_VOLUME = None
     _LAST_SYNCED_SETTINGS_VOLUME = None
     _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
+    _LAST_SYNCED_YTDL_FORMAT = None
     _ACTIVE_RUNTIME_OWNER = None
 
 
 def _sync_active_runtime_owner() -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    global _LAST_SYNCED_YTDL_FORMAT
     owner = _current_runtime_owner()
     if _ACTIVE_RUNTIME_OWNER is not None and _ACTIVE_RUNTIME_OWNER != owner:
         _ACTIVE_AUDIO_DEVICE = None
         _ACTIVE_VOLUME = None
         _LAST_SYNCED_SETTINGS_VOLUME = None
         _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
+        _LAST_SYNCED_YTDL_FORMAT = None
     _ACTIVE_RUNTIME_OWNER = owner
+
+
+def _record_startup_ytdl_format(ytdl_format: str | None) -> None:
+    global _LAST_SYNCED_YTDL_FORMAT
+    _LAST_SYNCED_YTDL_FORMAT = str(ytdl_format or "").strip()
+
+
+def invalidate_synced_ytdl_format() -> None:
+    """Force the next seamless stream load to push the provider's effective ytdl-format."""
+    global _LAST_SYNCED_YTDL_FORMAT
+    if _LAST_SYNCED_YTDL_FORMAT is not None:
+        _LAST_SYNCED_YTDL_FORMAT = ""
 
 
 def _record_startup_audio_volume_state(audio_dev: str | None, volume: float | None) -> None:
@@ -4264,6 +4282,7 @@ def _load_stream_in_existing_mpv(
     global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    global _LAST_SYNCED_YTDL_FORMAT
     if _drm_qt_enabled():
         # Never post a load to the previous child's control file during
         # startup. start_mpv waits for the new heartbeat on a cold start.
@@ -4380,35 +4399,11 @@ def _load_stream_in_existing_mpv(
     from . import mpv_options
 
     load_options: dict[str, Any] = {}
+    lang_settings = getattr(state, "get_settings", lambda: {})()
     # A persistent Qt or mpv instance can outlive changes to the quality cap.
-    if (cap := _pi_hls_height(state.get_settings())) is not None:
+    if (cap := _pi_hls_height(lang_settings)) is not None:
         load_options["pi_hls_height"] = cap
-    next_ytdl_overrides: dict[str, str] | None = None
-    clear_ytdl_overrides = False
-    if ytdl_format_override is not None or ytdl_raw_options_override is not None:
-        next_ytdl_overrides = {
-            "ytdl-format": ytdl_format_override or "",
-            "ytdl-raw-options": ytdl_raw_options_override or "",
-        }
-        load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
-        load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
-    elif _ACTIVE_YTDL_OVERRIDES:
-        settings = getattr(state, "get_settings", lambda: {})()
-        provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
-        default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
-        default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
-        load_options["ytdl_format"] = default_ytdl_format
-        load_options["ytdl_raw_options"] = default_ytdl_raw
-        clear_ytdl_overrides = True
 
-    update_http_headers = False
-    if headers or _ACTIVE_HTTP_HEADERS:
-        load_options["user_agent"] = headers.get("User-Agent", "")
-        load_options["referrer"] = headers.get("Referer", "")
-        update_http_headers = True
-
-    stream_url = youtube_stream.proxy_url(stream_url)
-    audio_url = youtube_stream.proxy_url(audio_url)
     now = getattr(state, "NOW_PLAYING", None)
     # Resume reloads the current item without a pending provider, and a Jellyfin
     # stream URL does not identify its provider.
@@ -4422,9 +4417,41 @@ def _load_stream_in_existing_mpv(
     load_provider = (
         _PENDING_LOAD_PROVIDER
         or str(resumed_item.get("provider") or "").strip().lower()
-        or _provider_hint_for_stream(stream_url, fallback_now_playing=False)
+        or _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
     )
-    lang_settings = getattr(state, "get_settings", lambda: {})()
+
+    next_ytdl_overrides: dict[str, str] | None = None
+    clear_ytdl_overrides = False
+    next_synced_ytdl_format: str | None = None
+    if ytdl_format_override is not None or ytdl_raw_options_override is not None:
+        next_ytdl_overrides = {
+            "ytdl-format": ytdl_format_override or "",
+            "ytdl-raw-options": ytdl_raw_options_override or "",
+        }
+        load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
+        load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
+        next_synced_ytdl_format = next_ytdl_overrides["ytdl-format"]
+    elif _ACTIVE_YTDL_OVERRIDES:
+        default_ytdl_format = _effective_ytdl_format(lang_settings, provider=load_provider)
+        default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
+        load_options["ytdl_format"] = default_ytdl_format
+        load_options["ytdl_raw_options"] = default_ytdl_raw
+        clear_ytdl_overrides = True
+        next_synced_ytdl_format = default_ytdl_format
+    elif _LAST_SYNCED_YTDL_FORMAT is not None:
+        default_ytdl_format = _effective_ytdl_format(lang_settings, provider=load_provider)
+        if default_ytdl_format != _LAST_SYNCED_YTDL_FORMAT:
+            load_options["ytdl_format"] = default_ytdl_format
+            next_synced_ytdl_format = default_ytdl_format
+
+    update_http_headers = False
+    if headers or _ACTIVE_HTTP_HEADERS:
+        load_options["user_agent"] = headers.get("User-Agent", "")
+        load_options["referrer"] = headers.get("Referer", "")
+        update_http_headers = True
+
+    stream_url = youtube_stream.proxy_url(stream_url)
+    audio_url = youtube_stream.proxy_url(audio_url)
     audio_lang = _effective_audio_lang(lang_settings, provider=load_provider)
     sub_lang = _effective_sub_lang(lang_settings, provider=load_provider)
     prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
@@ -4524,6 +4551,8 @@ def _load_stream_in_existing_mpv(
             _ACTIVE_YTDL_OVERRIDES.update(next_ytdl_overrides)
         elif clear_ytdl_overrides:
             _ACTIVE_YTDL_OVERRIDES.clear()
+        if next_synced_ytdl_format is not None:
+            _LAST_SYNCED_YTDL_FORMAT = next_synced_ytdl_format
         if update_http_headers:
             _ACTIVE_HTTP_HEADERS = dict(headers)
         if audio_needs_sync or sub_needs_sync:
@@ -4579,6 +4608,8 @@ def _load_stream_in_existing_mpv(
 
         if clear_ytdl_overrides:
             _ACTIVE_YTDL_OVERRIDES.clear()
+        if next_synced_ytdl_format is not None:
+            _LAST_SYNCED_YTDL_FORMAT = next_synced_ytdl_format
         if update_http_headers:
             _ACTIVE_HTTP_HEADERS = dict(headers)
         if audio_needs_sync or sub_needs_sync:
@@ -4706,8 +4737,15 @@ def start_mpv(
                 "ytdl-format": str(ytdl_format_override or "").strip(),
                 "ytdl-raw-options": str(ytdl_raw_options_override or "").strip(),
             }
+            _record_startup_ytdl_format(ytdl_format_override)
         else:
             _ACTIVE_YTDL_OVERRIDES = {}
+            _record_startup_ytdl_format(
+                _effective_ytdl_format(
+                    settings,
+                    provider=_provider_hint_for_stream(stream_url or "", fallback_now_playing=True),
+                )
+            )
         _record_startup_audio_volume_state(
             _effective_audio_device(settings), _configured_start_volume()
         )

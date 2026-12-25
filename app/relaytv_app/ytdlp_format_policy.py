@@ -148,16 +148,30 @@ def pi4_auto_profile(
 def _pi4_auto_format(provider: str, cap: int, *, muxed_only: bool = False) -> str:
     cap = min(cap, _arm_default_quality_cap(), video_profile.PI4_MAX_HEIGHT)
     fps = video_profile.PI4_MAX_FPS
+    hfr_cap = min(cap, video_profile.PI4_HIGH_FPS_MAX_HEIGHT)
+    hfr_fps = video_profile.PI4_HIGH_FPS_MAX_FPS
 
     def preferred(kind: str) -> str:
         codecs = f"({kind}[vcodec~='^(avc|h264)']/{kind}[vcodec!^=?av01])"
-        # Prefer known playable rates. HLS may omit fps and direct MP4s can
-        # lack all metadata. The ? still excludes known excesses.
-        return (
-            f"({codecs}[height<={cap}][fps<={fps}]"
-            f"/{codecs}[height<=?{cap}][fps<=?{fps}])"
-            f"[width<=?{video_profile.PI4_MAX_WIDTH}]"
-        )
+        # Prefer known playable rates: >=720p at <=30fps first, then up to
+        # 720p60 (whose pixel rate is lower than 1080p30 — essential for Twitch
+        # streams whose ladder jumps from 720p60 down to 480p30), then
+        # metadata-incomplete renditions whose known fields fit Pi 4 limits.
+        if cap >= video_profile.PI4_HIGH_FPS_MAX_HEIGHT:
+            branches = (
+                f"{codecs}[height>={hfr_cap}][height<={cap}][fps<={fps}]",
+                f"{codecs}[height<={hfr_cap}][fps<={hfr_fps}]",
+                f"{codecs}[height<=?{cap}][fps<=?{fps}]",
+                f"{codecs}[height<=?{hfr_cap}][fps<=?{hfr_fps}]",
+            )
+        else:
+            branches = (
+                f"{codecs}[height<={cap}][fps<={fps}]",
+                f"{codecs}[height<={cap}][fps<={hfr_fps}]",
+                f"{codecs}[height<=?{cap}][fps<=?{fps}]",
+                f"{codecs}[height<=?{cap}][fps<=?{hfr_fps}]",
+            )
+        return f"({'/'.join(branches)})[width<=?{video_profile.PI4_MAX_WIDTH}]"
 
     p = (provider or "").strip().lower()
     muxed = preferred("best")

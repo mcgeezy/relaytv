@@ -87,6 +87,7 @@ def shell(monkeypatch, tmp_path):
         "_ACTIVE_RUNTIME_OWNER",
         "_LAST_SYNCED_SETTINGS_VOLUME",
         "_LAST_SYNCED_AUDIO_SETTINGS_KEY",
+        "_LAST_SYNCED_YTDL_FORMAT",
         "_PLAYBACK_LOAD_STARTED_INTENT",
         "_PLAYBACK_PUBLISHED_INTENT",
         "_QT_RUNTIME_FILE_CACHE",
@@ -687,3 +688,35 @@ def test_next_load_updates_pi_hls_cap(shell, monkeypatch):
     assert len(shell.children) == 1
     loads = [msg for msg in shell.requests if msg["action"] == "load_stream"]
     assert [msg["options"]["pi_hls_height"] for msg in loads] == [1080, 480]
+
+
+def test_drm_qt_syncs_provider_ytdl_format_across_seamless_loads(shell, monkeypatch):
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    monkeypatch.setenv("YTDLP_FORMAT_TWITCH", "best[height<=720][fps<=60]/best")
+    monkeypatch.setattr(
+        player.video_profile,
+        "get_profile",
+        lambda: {"pi_generation": 4, "decode_profile": "arm_safe", "display_cap_height": 1080},
+    )
+    player.ensure_qt_shell_idle()
+    (proc,) = shell.children
+    startup_fmt = next(a.split("=", 1)[1] for a in proc.args if a.startswith("--ytdl-format="))
+    assert startup_fmt != "best[height<=720][fps<=60]/best"
+
+    # First Twitch load must push the Twitch-specific selector into the persistent shell.
+    player.start_mpv("https://m.twitch.tv/asmongold247")
+    # Second Twitch load with the same effective selector does not re-send redundantly.
+    player.start_mpv("https://www.twitch.tv/anotherchannel")
+    # Switching back to a non-Twitch stream restores the default provider selector.
+    player.start_mpv("https://example.test/live.m3u8")
+    # Invalidating after a settings change forces a re-sync on the next load.
+    player.invalidate_synced_ytdl_format()
+    player.start_mpv("https://m.twitch.tv/asmongold247")
+
+    loads = [msg for msg in shell.requests if msg["action"] == "load_stream"]
+    assert [msg.get("options", {}).get("ytdl_format") for msg in loads] == [
+        "best[height<=720][fps<=60]/best",
+        None,
+        startup_fmt,
+        "best[height<=720][fps<=60]/best",
+    ]

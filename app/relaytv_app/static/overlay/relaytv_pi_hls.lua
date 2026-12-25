@@ -13,9 +13,19 @@ local function rank(track, cap)
         or height <= 0 then
         return nil
     end
-    -- Prefer a known playable frame rate over a larger unspecified variant.
-    -- If all variants are high frame rate, still avoid the UHD program.
-    local speed = fps <= 0 and 1 or (fps <= 30.01 and 2 or 0)
+    -- Prefer known playable frame rates: >=720p at <=30fps first, then up to
+    -- 720p60 (whose pixel rate is below 1080p30) or <=480p30, then unspecified
+    -- frame rates, avoiding >720p high-frame-rate and UHD programs.
+    local speed
+    if fps <= 0 then
+        speed = 1
+    elseif fps <= 30.01 and height >= 720 then
+        speed = 3
+    elseif (height <= 720 and fps <= 60.01) or fps <= 30.01 then
+        speed = 2
+    else
+        speed = 0
+    end
     local avc = track.codec == "h264" and 1 or 0
     -- When no rendition fits, take the smallest rather than mpv's maximum.
     local width = track["demux-w"] or 0
@@ -46,3 +56,43 @@ mp.add_hook("on_preloaded", 50, function()
     end
     if id then mp.set_property("file-local-options/vid", tostring(id)) end
 end)
+
+-- Cap >30fps software/copy-decoded streams (such as Twitch 720p60) to 30fps
+-- before GPU upload so Pi 4's V3D/QOpenGLWidget compositor keeps locked 30fps
+-- pacing with zero VO frame drops. Leave <=30fps and zero-copy HWDEC untouched.
+local FPS_FILTER_LABEL = "relaytv_pi_fps"
+local fps_filter_active = false
+
+local function has_custom_fps_filter()
+    for _, entry in ipairs(mp.get_property_native("vf") or {}) do
+        if entry.label ~= FPS_FILTER_LABEL and entry.name == "fps" then
+            return true
+        end
+    end
+    return false
+end
+
+local function clear_fps_cap()
+    if fps_filter_active then
+        mp.commandv("vf", "remove", "@" .. FPS_FILTER_LABEL)
+        fps_filter_active = false
+    end
+end
+
+local function sync_fps_cap()
+    local fps = mp.get_property_number("container-fps") or 0
+    local hwdec = mp.get_property("hwdec-current") or ""
+    local sw_or_copy = hwdec == "" or hwdec == "no" or hwdec:sub(-5) == "-copy"
+    if fps > 30.5 and sw_or_copy and not has_custom_fps_filter() then
+        if not fps_filter_active then
+            mp.commandv("vf", "add", "@" .. FPS_FILTER_LABEL .. ":fps=30")
+            fps_filter_active = true
+        end
+    else
+        clear_fps_cap()
+    end
+end
+
+mp.register_event("start-file", clear_fps_cap)
+mp.observe_property("container-fps", "number", sync_fps_cap)
+mp.observe_property("hwdec-current", "string", sync_fps_cap)
