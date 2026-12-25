@@ -705,6 +705,21 @@ devices:
   - /dev/ttyACM0:/dev/ttyACM0
 ```
 
+If more than one adapter is visible, use `GET /devices` to check the
+`cec_devices` list. To pin the controller to a specific port, set
+`RELAYTV_CEC_ADAPTER=/dev/cec0` in `.env` (substitute the port connected to
+your TV) and recreate the container. Leave it unset for libCEC's automatic
+selection. A missing or inaccessible configured port disables commands
+until it is available. Selecting a port does not grant device access.
+
+In **Settings → TV & Idle → TV Control** and enable **Control the TV on playback** to
+choose a **TV action**. The default wakes the TV and selects RelayTV's input.
+Use **Wake TV only** to omit the input announcement, or **Switch input only**
+to omit the wake request. Switch-only requires a registered monitor. TVs can
+react to either command by changing both power and input. Expand **HDMI-CEC
+diagnostics** to inspect the controller and last reports. See the
+[verification guide](CEC.md) for troubleshooting.
+
 ### TV Language, Clock Format, and Custom Fonts
 
 Choose the language for this browser under **Settings → This Remote**.

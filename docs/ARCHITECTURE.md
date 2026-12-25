@@ -65,10 +65,15 @@ checks, and open product work.
   resolution stay outside both. Remaining local entries advance through the
   existing autoplay worker after teardown.
 - `app/relaytv_app/player.py`: playback process/runtime adapter (mpv
-  lifecycle, Qt shell coordination, CEC, track/property control, diagnostic log
+  lifecycle, Qt shell coordination, CEC wiring, track/property control, diagnostic log
   extraction). Queue Play-now opts into an explicit superseded exception so
   canceled resolution can use revision-guarded queue rollback; legacy player
   callers retain their normal return contract.
+- `app/relaytv_app/cec_controller.py` supervises the registered libCEC
+  client and parses HDMI traffic. `devices.py` shares adapter discovery across
+  the device and TV endpoints. `cec_policy.py` decides which outbound action
+  is needed. `cec_events.py` queues playback events for the transition
+  service. See [HDMI-CEC playback and verification](CEC.md).
 - `app/relaytv_app/qt_shell_app.py`, `app/relaytv_app/qt_shell_engine.py`,
   `app/relaytv_app/x11_overlay.py`, `app/relaytv_app/overlay_app.py`, and
   `app/relaytv_app/display_credentials.py`: native Qt TV shell (`qt_shell_app.py`

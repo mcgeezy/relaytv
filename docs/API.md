@@ -900,7 +900,16 @@ native Qt control surface.
     `av1_hwdec` flag stays boolean. Inside `video_profile`, a manual decoder
     choice or incomplete probe can leave `av1_hwdec` unknown (`null`).
 - `GET /tv/status`
-  - HDMI-CEC / TV control status
+  - `tv_power_state` and `active_source_phys_addr` are the latest HDMI-CEC
+    observations. Their independent ages in seconds are `tv_power_age_sec`
+    and `active_source_age_sec`. Unknown ages are `null`. Losing the controller
+    clears both observations. Reading status sends no TV command.
+  - `cec_controller.availability` includes detected ports, `selected_adapter`
+    (empty for automatic selection) and probe errors. The controller reports
+    `logical_addr`, `phys_addr`, `last_decision`, `last_decision_ts`,
+    `last_command_state`, `last_wake_tx`, `last_feature_abort` and `last_error`.
+    A decision records what RelayTV intended. A transmitted frame alone cannot
+    establish the TV's resulting power state.
 - `GET /devices`
   - discovered device/runtime capability helpers
 - `GET /discovery/status`
@@ -949,9 +958,15 @@ native Qt control surface.
       `jellyfin_sub_lang` is exactly `no`. Use `nor` to keep Norwegian without
       the warning
     - `cec_enabled`
-    - `tv_takeover_enabled`
+    - `tv_takeover_enabled` controls automatic TV actions on Play, Share and
+      explicit Resume. Internal reloads and automatic queue advancement skip them.
+    - `tv_takeover_mode` accepts `wake_and_switch` (default), `wake_only` or
+      `switch_only`. Changes apply live and preserve the enable switch.
+      RelayTV skips a satisfied action only when the relevant power or input
+      reports are under 30 seconds old. Combined mode requires both.
     - `tv_pause_on_input_change`
-    - `tv_auto_resume_on_return`
+    - `tv_auto_resume_on_return` applies only to a confirmed CEC pause on the
+      same playback and controller connection. A manual pause cancels it.
     - `volume`
     - `idle_dashboard_enabled`
     - `idle_notifications_enabled`
