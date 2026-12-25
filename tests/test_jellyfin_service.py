@@ -2826,9 +2826,54 @@ def test_manual_intent_reservation_before_first_autoplay_tick_cancels_startup_re
     assert player._SESSION_RESTORE_ATTEMPTED is True
     assert player.startup_session_restore_pending() is False
     assert player.playback_intent_current(reserved) is True
+    assert player._capture_startup_restore_baseline_intent() is None
+
+    # Drive real _autoplay_next_worker handoff race: autoplay passes the outer
+    # check while _SESSION_RESTORE_ATTEMPTED is False, then a manual playlist
+    # claims B under _INTENT_LOCK before baseline capture runs.
+    monkeypatch.setattr(player, "_SESSION_RESTORE_ATTEMPTED", False)
+    stop_ev = threading.Event()
+    restore_calls: list[object] = []
+    tick_entered = threading.Event()
+    release_tick = threading.Event()
+
+    def _step_wait(ev, _interval):
+        if not tick_entered.is_set():
+            tick_entered.set()
+            release_tick.wait(5)
+            return False
+        stop_ev.set()
+        return True
+
+    monkeypatch.setattr(player, "_worker_wait", _step_wait)
+    monkeypatch.setattr(
+        player,
+        "_restore_session_on_startup_if_needed",
+        lambda **kw: restore_calls.append(kw) or True,
+    )
+    monkeypatch.setattr(player, "_playback_runtime_idle_or_ended", lambda: False)
+
+    worker = threading.Thread(target=player._autoplay_next_worker, args=(stop_ev,), daemon=True)
+    worker.start()
+    try:
+        assert tick_entered.wait(5)
+        with player._INTENT_LOCK:
+            release_tick.set()
+            # Reserve B while holding _INTENT_LOCK (same atomic transition as claim_playback_intent).
+            player._SESSION_RESTORE_ATTEMPTED = True
+            player._PLAYBACK_INTENT += 1
+            reserved_b = player._PLAYBACK_INTENT
+        worker.join(5)
+        assert not worker.is_alive()
+    finally:
+        release_tick.set()
+        stop_ev.set()
+
+    assert restore_calls == []
+    assert player.playback_intent_current(reserved_b) is True
 
 
-@pytest.mark.parametrize("bad_pos", ["", "not-a-number", float("nan")])
+@pytest.mark.parametrize("bad_pos", ["", "not-a-number", float("nan"), 10**400])
 def test_startup_restore_handles_malformed_resume_pos_without_crashing(
     monkeypatch, bad_pos
 ) -> None:

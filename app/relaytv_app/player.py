@@ -766,6 +766,18 @@ def finish_playback_intent(intent: int, effect: Callable[[], None]) -> bool:
         return True
 
 
+def _capture_startup_restore_baseline_intent() -> int | None:
+    """Atomically read startup-restore eligibility and current playback intent."""
+    with _INTENT_LOCK:
+        if _SESSION_RESTORE_ATTEMPTED:
+            return None
+        sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
+        now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if not (sess in ("playing", "paused") and now):
+            return None
+        return _PLAYBACK_INTENT
+
+
 def _claim_playback_intent_if_current(expected_intent: int) -> int | None:
     """Atomically claim a new playback intent only if ``expected_intent`` is still current."""
     global _PLAYBACK_INTENT
@@ -9457,12 +9469,11 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
         if _worker_wait(ev, 0.25):
             break
         if not _SESSION_RESTORE_ATTEMPTED:
-            if restore_bound_intent is None and startup_session_restore_pending():
-                restore_bound_intent = current_playback_intent()
-            elif (
-                restore_bound_intent is not None
-                and current_playback_intent() != restore_bound_intent
-            ):
+            if restore_bound_intent is None:
+                restore_bound_intent = _capture_startup_restore_baseline_intent()
+                if restore_bound_intent is None and _SESSION_RESTORE_ATTEMPTED:
+                    continue
+            elif current_playback_intent() != restore_bound_intent:
                 _SESSION_RESTORE_ATTEMPTED = True
                 continue
             if (
@@ -9474,6 +9485,9 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
                 restore_bound_intent is not None
                 and current_playback_intent() != restore_bound_intent
             ):
+                _SESSION_RESTORE_ATTEMPTED = True
+                continue
+            if restore_bound_intent is None:
                 _SESSION_RESTORE_ATTEMPTED = True
                 continue
             _SESSION_RESTORE_ATTEMPTED = True
@@ -10104,7 +10118,7 @@ def _restore_session_on_startup_if_needed(*, expected_intent: int | None = None)
             candidate = float(start_pos)
             if math.isfinite(candidate):
                 start_pos_f = candidate
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             start_pos_f = None
 
     play_kwargs: dict[str, Any] = {
