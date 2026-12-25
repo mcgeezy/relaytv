@@ -769,6 +769,9 @@ def retire_playback_intents(reason: str = "") -> int:
     Returns the new generation, which no in-flight play owns, so each will
     abandon itself at its next ownership check.
     """
+    global _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+    _SESSION_RESTORE_ATTEMPTED = True
+    _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
     intent = claim_playback_intent()
     debug_log(
         "player", f"playback_intents_retired reason={reason or 'unspecified'} intent={intent}"
@@ -7834,7 +7837,12 @@ def play_item(
     """
     # Claim before any resolving, IPTV lookup, relay preparation, or
     # availability wait, so this play both supersedes older ones and can be
-    # superseded itself.
+    # superseded itself. Any non-startup play also cancels pending startup
+    # session restore so a deferred restore never replays the new item.
+    if mode != "startup_resume":
+        global _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+        _SESSION_RESTORE_ATTEMPTED = True
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
     clear_last_play_superseded()
     intent = claim_playback_intent() if playback_intent is None else playback_intent
     target_url = _canonical_play_target_url(item_or_text)
@@ -9431,14 +9439,29 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
     """
     global _SESSION_RESTORE_ATTEMPTED
     ev = stop_event if stop_event is not None else threading.Event()
+    restore_bound_intent: int | None = None
     while not ev.is_set():
         if _worker_wait(ev, 0.25):
             break
         if not _SESSION_RESTORE_ATTEMPTED:
+            if restore_bound_intent is None and startup_session_restore_pending():
+                restore_bound_intent = current_playback_intent()
+            elif (
+                restore_bound_intent is not None
+                and current_playback_intent() != restore_bound_intent
+            ):
+                _SESSION_RESTORE_ATTEMPTED = True
+                continue
             if (
                 _startup_session_restore_waiting_for_qt_runtime()
                 or _startup_session_restore_waiting_for_jellyfin_auth()
             ):
+                continue
+            if (
+                restore_bound_intent is not None
+                and current_playback_intent() != restore_bound_intent
+            ):
+                _SESSION_RESTORE_ATTEMPTED = True
                 continue
             _SESSION_RESTORE_ATTEMPTED = True
             if _restore_session_on_startup_if_needed():
@@ -10107,7 +10130,13 @@ def _startup_session_restore_waiting_for_jellyfin_auth() -> bool:
         or not str(st.get("server_url") or "").strip()
     ):
         return False
-    if bool(st.get("authenticated")) or bool(st.get("api_key_configured")):
+    if "catalog_ready" in st:
+        if bool(st.get("catalog_ready")):
+            _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+            return False
+    elif bool(st.get("authenticated")) or (
+        bool(st.get("api_key_configured")) and not bool(st.get("auth_user_configured"))
+    ):
         _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
         return False
     if not bool(st.get("auth_user_configured")):

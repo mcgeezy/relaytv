@@ -1097,6 +1097,7 @@ def test_a_retired_heartbeat_generation_stays_retired(monkeypatch) -> None:
             seen[me] = not stop.is_set()
 
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
     monkeypatch.setattr(jellyfin_receiver, "_heartbeat_worker", _probe)
 
     jellyfin_receiver._start_worker()

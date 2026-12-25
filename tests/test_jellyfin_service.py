@@ -2574,12 +2574,19 @@ def test_startup_session_restore_waits_for_jellyfin_auth_before_resuming(monkeyp
     # While Jellyfin user auth is still pending on startup, defer restore.
     assert player._startup_session_restore_waiting_for_jellyfin_auth() is True
 
-    # Once authentication finishes, allow startup restore immediately.
+    # Mixed credentials (shared API key + client login) still wait while catalog_ready is False.
+    status_box["api_key_configured"] = True
+    status_box["catalog_ready"] = False
+    assert player._startup_session_restore_waiting_for_jellyfin_auth() is True
+
+    # Once catalog_ready becomes True, allow startup restore immediately.
     status_box["authenticated"] = True
+    status_box["catalog_ready"] = True
     assert player._startup_session_restore_waiting_for_jellyfin_auth() is False
 
     # If auth never completes past the bounded timeout, stop waiting.
     status_box["authenticated"] = False
+    status_box["catalog_ready"] = False
     monkeypatch.setattr(
         player,
         "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED",
@@ -2595,3 +2602,69 @@ def test_startup_session_restore_waits_for_jellyfin_auth_before_resuming(monkeyp
     )
     monkeypatch.setattr(player, "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED", None)
     assert player._startup_session_restore_waiting_for_jellyfin_auth() is False
+
+
+def test_manual_playback_during_startup_auth_wait_cancels_startup_restore(monkeypatch) -> None:
+    persisted_a = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-persisted-A",
+        "url": "https://jellyfin.invalid/item/item-persisted-A",
+        "title": "Persisted A",
+        "resume_pos": 120.0,
+    }
+    manual_b = {
+        "provider": "plex",
+        "plex_item_id": "plex-manual-B",
+        "url": "http://127.0.0.1:8787/plex/stream/B",
+        "title": "Manual B",
+    }
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(persisted_a))
+    monkeypatch.setattr(player, "_SESSION_RESTORE_ATTEMPTED", False)
+    monkeypatch.setattr(player, "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED", None)
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "status",
+        lambda: {
+            "enabled": True,
+            "running": True,
+            "server_url": "http://jf.test",
+            "auth_user_configured": True,
+            "authenticated": False,
+            "catalog_ready": False,
+        },
+    )
+    assert player._startup_session_restore_waiting_for_jellyfin_auth() is True
+
+    # User starts manual playback B while persisted item A is waiting for Jellyfin auth.
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *a, **kw: True)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "note_playback_started", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "update_session", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda *a, **kw: None)
+    from relaytv_app.integrations import plex_service
+
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(plex_service, "flush_pending_timelines", lambda timeout=5.0: True)
+
+    player.play_item(manual_b, use_resolver=False, cec=False, clear_queue=True, mode="play_now")
+    assert player._SESSION_RESTORE_ATTEMPTED is True
+    assert player.startup_session_restore_pending() is False
+
+
+def test_main_starts_jellyfin_receiver_before_autoplay_worker() -> None:
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent / "app" / "relaytv_app" / "main.py"
+    text = src.read_text(encoding="utf-8")
+    jf_idx = text.index("jellyfin_receiver.start()")
+    autoplay_idx = text.index("start_autoplay_worker()")
+    assert jf_idx < autoplay_idx
