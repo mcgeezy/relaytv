@@ -1469,8 +1469,9 @@ def test_flush_pending_timelines_retires_stale_worker_on_timeout(
         allow_worker.set()
 
 
+@pytest.mark.parametrize("active_plex", [True, False])
 def test_play_item_blocks_replacement_when_inflight_plex_stop_fails_to_drain(
-    service, monkeypatch
+    service, monkeypatch, active_plex, timeline_registry
 ) -> None:
     import threading
     from fastapi import HTTPException
@@ -1500,7 +1501,11 @@ def test_play_item_blocks_replacement_when_inflight_plex_stop_fails_to_drain(
         "url": "http://127.0.0.1:8787/plex/stream/new",
         "title": "New",
     }
-    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    active = outgoing if active_plex else {"provider": "youtube", "title": "Still playing"}
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(active))
+    monkeypatch.setattr(player, "_PLAYBACK_LOAD_STARTED_INTENT", 10)
+    monkeypatch.setattr(player, "_PLAYBACK_PUBLISHED_INTENT", 10)
+    monkeypatch.setattr(player, "stop_mpv", lambda **kw: loads.append("stopped"))
     monkeypatch.setattr(state, "SESSION_STATE", "playing")
     monkeypatch.setattr(plex_service.catalog_service, "report_timeline", stuck_report)
     monkeypatch.setattr(
@@ -1542,6 +1547,9 @@ def test_play_item_blocks_replacement_when_inflight_plex_stop_fails_to_drain(
             )
         assert exc_info.value.status_code == 503
         assert loads == []
+        assert state.NOW_PLAYING == active
+        assert state.SESSION_STATE == "playing"
+        assert not player.has_uncommitted_playback_load()
         assert incoming["url"] in stopped_prepared
     finally:
         release_report.set()
@@ -1602,6 +1610,8 @@ def test_play_item_allows_replacement_after_completed_plex_timeline_error(
 def test_play_item_aborts_if_superseded_during_sync_plex_teardown(service, monkeypatch) -> None:
     from relaytv_app import player, state
 
+    monkeypatch.setattr(player, "_PLAYBACK_LOAD_STARTED_INTENT", None)
+    monkeypatch.setattr(player, "_PLAYBACK_PUBLISHED_INTENT", None)
     loads: list[str] = []
     outgoing = {
         "provider": "plex",
@@ -1635,6 +1645,7 @@ def test_play_item_aborts_if_superseded_during_sync_plex_teardown(service, monke
 
     player.play_item(incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play")
     assert loads == []
+    assert not player.has_uncommitted_playback_load()
 
 
 def test_plex_conversion_without_library_duration_derives_absolute_duration_for_seek(

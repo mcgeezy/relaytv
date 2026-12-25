@@ -8333,20 +8333,13 @@ def _play_item_owned(
                 # A rejected connector must leave the published stream intact.
                 # Claim a media load only once its display owner is ready.
                 _ensure_drm_qt_playback_shell()
-            if not _begin_playback_load(intent):
-                _require_owned(
-                    "pre_load",
-                    relay_stream=stream if relay_playback else "",
-                    plex_stream=stream if plex_playback else "",
-                )
             _outgoing_now = (
                 dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
             )
-            # Only after ownership, DRM connector validation, and load-claim
-            # succeed: flush the outgoing Plex item's "stopped" timeline (and
-            # wait for any already-queued async stops) BEFORE mpv opens the new
-            # Plex stream, so a late stop never kills the replacement session.
+            # Drain the previous timeline before opening the new Plex stream.
+            # A slow connector check may have lost ownership in the meantime.
             if plex_playback:
+                _require_owned("pre_load", plex_stream=stream)
                 from .integrations import plex_service as _plex_svc
 
                 plex_teardown_drained = True
@@ -8373,8 +8366,9 @@ def _play_item_owned(
                         status_code=503,
                         detail="Previous Plex playback stop is still in flight; retry shortly",
                     )
-                # Recheck ownership after synchronous teardown so a Stop that
-                # landed during the network wait aborts before loading media.
+            # Claim the actual load only after preflight succeeds. On timeout or
+            # supersession mpv still owns the previously published session.
+            if not _begin_playback_load(intent):
                 _require_owned(
                     "pre_load",
                     relay_stream=stream if relay_playback else "",
