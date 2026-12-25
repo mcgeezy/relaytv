@@ -198,6 +198,10 @@ def _cec_client_probe_uncached() -> dict[str, Any]:
         out["adapters_reported"].append(line.strip()[:256])
         # Only exact port identifiers may reach argv, never a switch or a label.
         kind, port = match.groups()
+        # The kernel backend reports "com port: Linux" for every connector.
+        # Expose its device nodes as selectable ports, never the backend label.
+        if port.lower() == "linux":
+            continue
         if port.startswith("/dev/") or kind.lower() == "com port":
             if re.fullmatch(r"(?:/dev/)?[a-zA-Z0-9][a-zA-Z0-9._-]*", port) and port not in ports:
                 ports.append(port)

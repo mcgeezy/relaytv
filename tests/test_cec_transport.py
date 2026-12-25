@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """CEC outbound command delivery, adapter ownership and shared probe."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from io import StringIO
 import subprocess
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from relaytv_app import cec_controller as cec, devices, player, routes
+from relaytv_app import cec_controller as cec, devices, player, routes, state
 from relaytv_app.config import runtime_config
 from relaytv_app.routes.devices import get_devices
 
@@ -48,7 +49,7 @@ def _connect(bus):
 @pytest.mark.parametrize(
     "wake,switch,expected",
     [
-        (True, True, "tx 40:04\nas\n"),
+        (True, True, "tx 40:04\ntx 4f:82:21:30\n"),
         (True, False, "tx 40:04\n"),
         (False, True, "tx 4f:82:21:30\n"),
         (False, False, ""),
@@ -135,7 +136,7 @@ def ports(monkeypatch):
         assert args == ["cec-client", "-l"]
         calls.append(args)
         return SimpleNamespace(
-            stdout="adapter: Kernel\ncom port: /dev/cec8\ncom port: /dev/ttyACM0\ncom port: -s",
+            stdout="adapter: Kernel\ncom port: Linux\ncom port: /dev/cec8\ncom port: /dev/ttyACM0\ncom port: -s",
             stderr="",
             returncode=0,
         )
@@ -205,7 +206,7 @@ def test_selected_port_is_applied_to_all_clients(bus, ports, monkeypatch):
     assert len(ports) == 1
 
 
-@pytest.mark.parametrize("port", ["/dev/cec0", "/dev/cec9", "-s", "/dev/cec8\nas", "Kernel"])
+@pytest.mark.parametrize("port", ["/dev/cec0", "/dev/cec9", "-s", "/dev/cec8\nas", "Kernel", "Linux"])
 def test_invalid_port_never_falls_back_to_auto(bus, ports, monkeypatch, port):
     monkeypatch.setenv("RELAYTV_CEC_ADAPTER", port)
     status = cec.cec_probe_status(bus)
@@ -215,6 +216,7 @@ def test_invalid_port_never_falls_back_to_auto(bus, ports, monkeypatch, port):
     )
     cec.tv_on_and_switch(bus)
     assert bus.controller_status["last_command_state"] == "skipped"
+    monkeypatch.setattr(bus.monitor_stop, "wait", lambda delay: True)
     cec.monitor_loop(bus)
     assert bus.controller_status["last_error"] == status["last_error"]
 
@@ -226,7 +228,7 @@ def test_port_change_does_not_reuse_another_adapter(bus, monkeypatch):
     cec.tv_on_and_switch(bus)
     monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec9")
     cec.tv_on_and_switch(bus)
-    assert pipe.getvalue() == "tx 40:04\nas\n"
+    assert pipe.getvalue() == "tx 40:04\ntx 4f:82:21:30\n"
     assert bus.controller_status["last_error"] == "cec_adapter_mismatch"
 
 
@@ -277,3 +279,212 @@ def test_monitor_starting_precludes_second_owner(bus):
     bus.set_monitor_thread(threading.current_thread())
     cec.send_one_shot(bus, "on 0\nas\n")
     assert bus.controller_status["last_error"] == "cec_controller_busy"
+
+
+@pytest.fixture
+def paused(bus, monkeypatch):
+    monkeypatch.setenv("RELAYTV_CEC_AUTO_ON_SWITCH", "1")
+    monkeypatch.setattr(state, "SETTINGS", {"tv_takeover_enabled": "1"})
+    monkeypatch.setattr(state, "TV_STATE", {"confidence": {}})
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": "https://example.test/clip"})
+    monkeypatch.setattr(state, "SESSION_STATE", "paused")
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", "user")
+    monkeypatch.setattr(state, "_persist_session_payload", lambda *a: True)
+    monkeypatch.setattr(player, "mpv_set_result", lambda *a: {"error": "success"})
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a: None)
+    monkeypatch.setattr(player, "_PLAYBACK_INTENT", 42)
+    monkeypatch.setattr(player, "start_cec_monitor", lambda: None)
+    return bus
+
+
+@pytest.mark.parametrize("mode", ["wake_and_switch", "wake_only", "switch_only", "fallback"])
+def test_retired_resume_waiting_for_writer_cannot_control_tv(paused, monkeypatch, mode):
+    calls = []
+    if mode == "fallback":
+        pipe = StringIO()
+        monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
+        monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec8")
+        monkeypatch.setattr(
+            player,
+            "cec_probe_status",
+            lambda **kw: (
+                calls.append("probe") or {"available": True, "selected_adapter": "/dev/cec8"}
+            ),
+        )
+    else:
+        pipe = _connect(paused)
+        monkeypatch.setitem(state.SETTINGS, "tv_takeover_mode", mode)
+    monkeypatch.setattr(
+        player.subprocess,
+        "run",
+        lambda cmd, **kw: calls.append(cmd) or SimpleNamespace(returncode=0),
+    )
+    waiting = threading.Event()
+    lock = paused.write_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    monkeypatch.setattr(player, "_CEC_CONTROLLER_WRITE_LOCK", ObservedLock())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with lock:
+            resume = pool.submit(routes.resume)
+            assert waiting.wait(2)
+            assert not player.MPV_LOCK.locked()
+            pool.submit(player.retire_playback_intents, "stop").result(timeout=2)
+        assert resume.result(timeout=2)["ok"]
+    assert pipe.getvalue() == ""
+    assert calls == []
+    assert paused.controller_status["last_error"] == "cec_intent_superseded"
+
+
+def test_retired_resume_during_adapter_probe_cannot_launch_fallback(paused, monkeypatch):
+    port = "/dev/cec8"
+    monkeypatch.setenv("RELAYTV_CEC_ADAPTER", port)
+    monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
+    probing = threading.Event()
+    release = threading.Event()
+    launches = []
+
+    def probe(**kwargs):
+        probing.set()
+        assert release.wait(3)
+        return {"available": True, "selected_adapter": port}
+
+    monkeypatch.setattr(player, "cec_probe_status", probe)
+    monkeypatch.setattr(
+        player.subprocess,
+        "run",
+        lambda cmd, **kw: launches.append(cmd) or SimpleNamespace(returncode=0),
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resume = pool.submit(routes.resume)
+        try:
+            assert probing.wait(2)
+            pool.submit(player.claim_playback_intent).result(timeout=2)
+        finally:
+            release.set()
+        assert resume.result(timeout=2)["ok"]
+    assert launches == []
+    assert paused.controller_status["last_error"] == "cec_intent_superseded"
+
+
+def test_disconnect_retries_missing_pinned_adapter_and_recovers(bus, monkeypatch):
+    port = "/dev/cec8"
+    monkeypatch.setenv("RELAYTV_CEC_ADAPTER", port)
+    commands = []
+    delays = []
+    probes = iter(
+        [
+            {"available": True, "selected_adapter": port},
+            {"available": False, "last_error": "cec_adapter_not_found"},
+            {"available": True, "selected_adapter": port},
+        ]
+    )
+
+    def probe(*, force):
+        assert force == bool(delays)
+        return next(probes)
+
+    bus.probe_status = probe
+
+    def wait(delay):
+        delays.append(delay)
+        assert len(delays) <= 2
+        if len(delays) == 1:
+            monkeypatch.delenv("RELAYTV_CEC_ADAPTER")
+        return False
+
+    def popen(cmd, **kw):
+        commands.append(cmd)
+        if len(commands) == 2:
+            bus.monitor_stop.set()
+        return nullcontext(SimpleNamespace(pid=len(commands), stdout=StringIO(), poll=lambda: 0))
+
+    monkeypatch.setattr(bus.monitor_stop, "wait", wait)
+    bus.popen_subprocess = popen
+    cec.monitor_loop(bus)
+    assert commands == [["cec-client", "-d", bus.get_monitor_log_level(), port]] * 2
+    assert len(delays) == 2 and 0 < delays[0] < delays[1] <= 30
+    assert bus.controller_status["restart_count"] == 2
+
+
+def test_retired_resume_leaves_controller_wait_without_queueing(paused, monkeypatch):
+    waiting = threading.Event()
+    release = threading.Event()
+
+    # Block inside the real controller startup poll until a controller arrives.
+    def sleep(_delay):
+        waiting.set()
+        assert release.wait(3)
+
+    monkeypatch.setattr(cec, "time", SimpleNamespace(time=cec.time.time, sleep=sleep))
+    paused.set_monitor_thread(threading.current_thread())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with paused.write_lock:
+            resume = pool.submit(routes.resume)
+            try:
+                assert waiting.wait(2)
+                pool.submit(player.retire_playback_intents, "stop").result(timeout=2)
+                pipe = _connect(paused)
+            finally:
+                release.set()
+            # A stale command must not wait behind an unrelated writer.
+            assert resume.result(timeout=1)["ok"]
+    assert pipe.getvalue() == ""
+    assert paused.controller_status["last_error"] == "cec_intent_superseded"
+
+
+def test_stop_interrupts_missing_adapter_backoff(bus, monkeypatch):
+    monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec8")
+    bus.probe_status = lambda **kw: {"available": False, "last_error": "cec_adapter_not_found"}
+    waiting = threading.Event()
+    wait = bus.monitor_stop.wait
+
+    def observe_wait(delay):
+        waiting.set()
+        return wait(delay)
+
+    monkeypatch.setattr(bus.monitor_stop, "wait", observe_wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monitor = pool.submit(cec.monitor_loop, bus)
+        try:
+            assert waiting.wait(2)
+        finally:
+            cec.stop_cec_monitor(bus)
+        monitor.result(timeout=1)
+    assert bus.controller_status["last_error"] == "cec_adapter_not_found"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_inflight_cec_io_does_not_hold_playback_locks(paused, monkeypatch, fallback):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(*a, **kw):
+        entered.set()
+        assert release.wait(3)
+        return SimpleNamespace(returncode=0)
+
+    if fallback:
+        monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
+        monkeypatch.setattr(player.subprocess, "run", blocked)
+    else:
+        _connect(paused)
+        paused.get_proc().stdin = SimpleNamespace(write=blocked, flush=lambda: None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resume = pool.submit(routes.resume)
+        try:
+            assert entered.wait(2)
+            assert not player.MPV_LOCK.locked()
+            pool.submit(player.retire_playback_intents, "stop").result(timeout=1)
+        finally:
+            release.set()
+        assert resume.result(timeout=2)["ok"]
+    assert paused.controller_status["last_command_ok"] is True

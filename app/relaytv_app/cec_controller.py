@@ -41,6 +41,8 @@ _DEFAULT_CONTROLLER_STATUS: dict[str, Any] = {
     "running": False,
     "pid": None,
     "last_error": "",
+    "last_decision": "",
+    "last_decision_ts": 0.0,
     "last_command": "",
     "last_command_ok": None,
     "last_command_state": "",
@@ -223,6 +225,7 @@ class CecRuntimeBindings:
     on_tv_state: Callable[..., None]
     on_playback_event: Callable[[str], None]
     reset_playback_events: Callable[[], None]
+    intent_current: Callable[[], bool] | None = None
 
 
 def our_phys_addr(bindings: CecRuntimeBindings) -> str | None:
@@ -277,11 +280,16 @@ def cec_probe_status(bindings: CecRuntimeBindings, force: bool = False) -> dict[
     return status
 
 
-def _client_command(bindings: CecRuntimeBindings, *options: str) -> list[str] | None:
+def _client_command(
+    bindings: CecRuntimeBindings,
+    *options: str,
+    adapter: str | None = None,
+    refresh: bool = False,
+) -> list[str] | None:
     cmd = ["cec-client", *options]
-    requested = devices.configured_cec_adapter()
+    requested = devices.configured_cec_adapter() if adapter is None else adapter
     if requested:
-        status = bindings.probe_status()
+        status = bindings.probe_status(force=refresh)
         if not status.get("available") or status.get("selected_adapter") != requested:
             _skip_command(bindings, status.get("last_error") or "cec_adapter_not_found")
             return None
@@ -331,6 +339,14 @@ def _skip_command(bindings: CecRuntimeBindings, reason: str) -> None:
     )
 
 
+def _superseded(bindings: CecRuntimeBindings) -> bool:
+    """Check the issuing play after any waits, without holding its lock during I/O."""
+    if bindings.intent_current is None or bindings.intent_current():
+        return False
+    _skip_command(bindings, "cec_intent_superseded")
+    return True
+
+
 def send_via_controller(
     bindings: CecRuntimeBindings,
     cmds: str,
@@ -352,23 +368,29 @@ def send_via_controller(
             _skip_command(bindings, "cec_adapter_mismatch")
             return False
 
+        # libCEC's "as" also sends Image View On. Where both addresses
+        # are registered, issue each requested opcode exactly once.
+        active_source = ""
+        if (
+            re.fullmatch("[1-9a-e]", logical)
+            and phys
+            and phys not in ("0000", "ffff")
+            and "0" not in phys.rstrip("0")
+        ):
+            active_source = f"tx {logical}f:82:{phys[:2]}:{phys[2:]}\n"
         if switch_only:
-            # libCEC's "as" can wake the TV. Broadcast Active Source directly
-            # only from a registered source with a valid, non-root HDMI path.
-            if (
-                not re.fullmatch("[1-9a-e]", logical)
-                or not phys
-                or phys in ("0000", "ffff")
-                or "0" in phys.rstrip("0")
-            ):
+            if not active_source:
                 _skip_command(bindings, "cec_source_address_unavailable")
                 return False
-            cmds = f"tx {logical}f:82:{phys[:2]}:{phys[2:]}\n"
+            cmds = active_source
         elif wake_addr == "0" and re.fullmatch("[0-9a-e]", logical):
-            # Only the TV needs the raw Image View On workaround. Preserve
-            # the caller's choice of whether to follow it with "as".
-            cmds = f"tx {logical}0:04\n" + cmds.partition("\n")[2]
+            followup = cmds.partition("\n")[2]
+            if followup == "as\n" and active_source:
+                followup = active_source
+            cmds = f"tx {logical}0:04\n" + followup
         normalized = cmds if cmds.endswith("\n") else f"{cmds}\n"
+        if _superseded(bindings):
+            return False
         try:
             proc.stdin.write(normalized)
             proc.stdin.flush()
@@ -400,6 +422,8 @@ def send_one_shot(bindings: CecRuntimeBindings, cmds: str) -> None:
         with bindings.controller_lock:
             proc = bindings.get_proc()
             thread = bindings.get_monitor_thread()
+        if _superseded(bindings):
+            return
         if (proc is not None and proc.poll() is None) or (thread and thread.is_alive()):
             _skip_command(bindings, "cec_controller_busy")
             return
@@ -412,7 +436,7 @@ def _run_one_shot(bindings: CecRuntimeBindings, cmds: str) -> None:
     single = payload.count("\n") == 1
     options = ["-s"] if single else []
     cmd = _client_command(bindings, *options, "-d", "1")
-    if cmd is None:
+    if cmd is None or _superseded(bindings):
         return
     try:
         p = bindings.run_subprocess(
@@ -467,6 +491,8 @@ def cec_send(
             bindings.start_monitor()
             if bindings.get_monitor_thread() is not None:
                 wait_for_controller(bindings)
+            if _superseded(bindings):
+                return
         if controller_running(bindings):
             send_via_controller(bindings, cmds, wake_addr=wake_addr)
             return
@@ -611,13 +637,31 @@ def _release_controller(
 
 def monitor_loop(bindings: CecRuntimeBindings) -> None:
     """Own cec-client for both event monitoring and command writes."""
+    adapter = devices.configured_cec_adapter()
     restart_count = 0
     while not bindings.monitor_stop.is_set():
+        if restart_count:
+            update_controller_status(
+                bindings, restart_count=restart_count, last_restart_ts=time.time()
+            )
+            if bindings.monitor_stop.wait(min(30.0, 1.0 + restart_count * 2.0)):
+                break
         # A fallback already in flight must release the port before we open it.
         with bindings.write_lock:
-            cmd = _client_command(bindings, "-d", bindings.get_monitor_log_level())
-        if cmd is None or bindings.monitor_stop.is_set():
+            cmd = _client_command(
+                bindings,
+                "-d",
+                bindings.get_monitor_log_level(),
+                adapter=adapter,
+                refresh=restart_count > 0,
+            )
+        if bindings.monitor_stop.is_set():
             break
+        if cmd is None:
+            # A disconnected adapter can disappear from the inventory for
+            # several probes. Keep waiting for that port, never another one.
+            restart_count += 1
+            continue
         logger.info("cec_controller_start cmd=%s", " ".join(cmd))
         proc = None
         error = ""
@@ -659,14 +703,7 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
         if not released or bindings.monitor_stop.is_set():
             break
         restart_count += 1
-        delay = min(30.0, 1.0 + (restart_count * 2.0))
-        update_controller_status(
-            bindings,
-            restart_count=restart_count,
-            last_restart_ts=time.time(),
-            last_error="controller_exited",
-        )
-        bindings.monitor_stop.wait(delay)
+        update_controller_status(bindings, last_error="controller_exited")
     logger.info("cec_controller_stopped")
 
 

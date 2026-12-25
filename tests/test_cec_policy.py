@@ -38,7 +38,7 @@ def tv(monkeypatch):
 @pytest.mark.parametrize(
     "mode,commands",
     [
-        ("wake_and_switch", "tx 40:04\nas\n"),
+        ("wake_and_switch", "tx 40:04\ntx 4f:82:20:00\n"),
         ("wake_only", "tx 40:04\n"),
         ("switch_only", "tx 4f:82:20:00\n"),
     ],
@@ -84,7 +84,7 @@ def test_each_observation_expires_independently(tv, monkeypatch, refresh):
         OBSERVATION_TTL_SEC,
     ]
     player.maybe_take_over_tv(True, intent=intent)
-    assert tv.getvalue() == "tx 40:04\nas\n"
+    assert tv.getvalue() == "tx 40:04\ntx 4f:82:20:00\n"
     state.update_tv_state(tv_power_status="unknown", active_source_phys_addr="")
     info = routes.tv_status()
     assert info["active_source_age_sec"] is info["tv_power_age_sec"] is None

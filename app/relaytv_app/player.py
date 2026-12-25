@@ -276,7 +276,9 @@ def _set_cec_monitor_thread(thread: threading.Thread | None) -> None:
     _CEC_MONITOR_THREAD = thread
 
 
-def _cec_bindings() -> cec_controller.CecRuntimeBindings:
+def _cec_bindings(
+    *, intent_current: Callable[[], bool] | None = None
+) -> cec_controller.CecRuntimeBindings:
     return cec_controller.CecRuntimeBindings(
         controller_lock=_CEC_CONTROLLER_LOCK,
         write_lock=_CEC_CONTROLLER_WRITE_LOCK,
@@ -298,6 +300,7 @@ def _cec_bindings() -> cec_controller.CecRuntimeBindings:
         on_tv_state=lambda **kw: state.update_tv_state(**kw),
         on_playback_event=_CEC_EVENTS.submit,
         reset_playback_events=_CEC_EVENTS.reset,
+        intent_current=intent_current,
     )
 
 
@@ -375,9 +378,16 @@ def cec_send(cmds: str) -> None:
     cec_controller.cec_send(_cec_bindings(), cmds)
 
 
-def tv_on_and_switch() -> None:
-    """Power on the TV (best-effort) and switch to this source."""
-    cec_controller.tv_on_and_switch(_cec_bindings())
+def tv_on_and_switch(
+    *,
+    wake: bool = True,
+    switch: bool = True,
+    intent_current: Callable[[], bool] | None = None,
+) -> None:
+    """Power on the TV (best-effort) and/or switch to this source."""
+    cec_controller.tv_on_and_switch(
+        _cec_bindings(intent_current=intent_current), wake=wake, switch=switch
+    )
 
 
 def maybe_take_over_tv(request: bool | None, *, intent: int) -> None:
@@ -398,11 +408,11 @@ def maybe_take_over_tv(request: bool | None, *, intent: int) -> None:
     _update_cec_controller_status(
         last_decision=decision or "already_satisfied", last_decision_ts=time.time()
     )
-    if decision == "wake_and_switch":
-        tv_on_and_switch()
-    elif decision in ("wake_only", "switch_only"):
-        cec_controller.tv_on_and_switch(
-            _cec_bindings(), wake=decision == "wake_only", switch=decision == "switch_only"
+    if decision in ("wake_and_switch", "wake_only", "switch_only"):
+        tv_on_and_switch(
+            wake=decision != "switch_only",
+            switch=decision != "wake_only",
+            intent_current=lambda: playback_intent_current(intent),
         )
 
 
@@ -5069,6 +5079,22 @@ def mpv_set_result(prop: str, value) -> dict[str, Any]:
     return dict(r)
 
 
+def cec_control_confirmed(result: dict[str, Any]) -> bool:
+    """Allow a late Qt acknowledgement without sending a second command."""
+    if result.get("error") != "success":
+        return False
+    if result.get("ack_observed") is not False:
+        return True
+    request_id = str(result.get("request_id") or "").strip()
+    if not request_id:
+        return False
+    # This worker serializes with the tracker and manual controls. Only spend
+    # the remainder of the normal control budget, capped at one extra second.
+    remaining = _qt_shell_runtime_control_wait_sec() - _qt_shell_runtime_pause_wait_sec()
+    ack = _qt_shell_runtime_wait_for_ack(request_id, timeout_sec=max(0.0, min(1.0, remaining)))
+    return ack.get("ok") is True and ack["telemetry"].get("last_control_ok") is True
+
+
 def mpv_set(prop: str, value):
     mpv_set_result(prop, value)
     return True
@@ -6338,10 +6364,64 @@ def _playback_start_timeout_sec() -> float:
         return 45.0
 
 
-def _telemetry_matches_active_playback_path(runtime_path: str, now_item: dict | None) -> bool:
+_VOLATILE_MEDIA_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "expires",
+        "exp",
+        "signature",
+        "sig",
+        "token",
+        "x-emby-token",
+        "x-jellyfin-token",
+        "x-plex-token",
+        "jwt",
+    }
+)
+
+
+def _same_media_ref(left: object, right: object) -> bool:
+    """Compare queue and telemetry paths, preserving media selectors like id= and v=."""
+
+    def parts(raw: str) -> tuple[str, str, str, list[tuple[str, str]]] | None:
+        try:
+            parsed = urlsplit(raw)
+            if not (parsed.scheme and parsed.netloc):
+                return None
+            query = sorted(
+                (key.lower(), value)
+                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+                if key.lower() not in _VOLATILE_MEDIA_QUERY_KEYS
+            )
+        except ValueError:
+            return None
+        return parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, query
+
+    a, b = str(left or "").strip(), str(right or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    normalized = parts(a)
+    return normalized is not None and normalized == parts(b)
+
+
+def mpv_handoff_pending() -> bool:
+    # mpv can enter the next file before the tracker publishes NOW_PLAYING.
+    with _MPV_UPNEXT_LOCK:
+        armed = bool(_MPV_UPNEXT_ARMED_ID or _MPV_UPNEXT_ARMED_URL)
+    return armed or auto_next_transitioning()
+
+
+def _telemetry_matches_active_playback_path(
+    runtime_path: str | None, now_item: dict | None, *, require_match: bool = False
+) -> bool:
     path = str(runtime_path or "").strip()
     if not path or not isinstance(now_item, dict):
-        return True
+        return not require_match
     candidates: set[str] = set()
     for key in ("stream", "_resolved_stream", "_postlive_spool_path", "_local_stream_path", "url"):
         raw_val = str(now_item.get(key) or "").strip()
@@ -6360,24 +6440,8 @@ def _telemetry_matches_active_playback_path(runtime_path: str, now_item: dict | 
         if spool_cand:
             candidates.add(spool_cand)
     if not candidates:
-        return True
-    if path in candidates:
-        return True
-    try:
-        p_split = urlsplit(path)
-        for cand in candidates:
-            c_split = urlsplit(cand)
-            if (
-                p_split.scheme
-                and p_split.netloc
-                and p_split.scheme.lower() == c_split.scheme.lower()
-                and p_split.netloc.lower() == c_split.netloc.lower()
-                and p_split.path == c_split.path
-            ):
-                return True
-    except Exception:
-        pass
-    return False
+        return not require_match
+    return path in candidates or any(_same_media_ref(path, candidate) for candidate in candidates)
 
 
 def _playback_runtime_started() -> bool:
@@ -6748,68 +6812,6 @@ def _consume_mpv_queued_next_if_started(
     """When mpv auto-advances to queued item, consume queue head into app state."""
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
-        return False
-
-    def _same_media_ref(left: object, right: object) -> bool:
-        volatile_query_keys = {
-            "api_key",
-            "apikey",
-            "auth",
-            "expires",
-            "exp",
-            "signature",
-            "sig",
-            "token",
-            "x-emby-token",
-            "x-jellyfin-token",
-            "jwt",
-        }
-
-        def _normalized_url_parts(
-            raw: str,
-        ) -> tuple[str, str, str, tuple[tuple[str, str], ...]] | None:
-            try:
-                parsed = urlsplit(raw)
-            except Exception:
-                return None
-            if not (parsed.scheme and parsed.netloc):
-                return None
-            stable_query: list[tuple[str, str]] = []
-            try:
-                for k, v in parse_qsl(parsed.query, keep_blank_values=True):
-                    key = str(k or "").strip().lower()
-                    if not key:
-                        continue
-                    if key in volatile_query_keys:
-                        continue
-                    stable_query.append((key, str(v or "").strip()))
-                stable_query.sort()
-            except Exception:
-                stable_query = []
-            return (
-                parsed.scheme.lower(),
-                parsed.netloc.lower(),
-                parsed.path,
-                tuple(stable_query),
-            )
-
-        left_norm = str(left or "").strip()
-        right_norm = str(right or "").strip()
-        if not left_norm or not right_norm:
-            return False
-        if left_norm == right_norm:
-            return True
-        ln = _normalized_url_parts(left_norm)
-        rn = _normalized_url_parts(right_norm)
-        if ln and rn:
-            # Primary match keeps media-identifying query params (for example,
-            # YouTube v=...), while ignoring volatile auth/token params.
-            if ln == rn:
-                return True
-            # If no stable query params remain after filtering, path-only match
-            # is still acceptable for tokenized stream endpoints.
-            if (not ln[3]) and (not rn[3]) and ln[:3] == rn[:3]:
-                return True
         return False
 
     if not _is_playing():

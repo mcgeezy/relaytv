@@ -304,7 +304,7 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
     monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **k: None)
     monkeypatch.setattr(player, "cec_auto_on_switch", lambda cec: True)
     monkeypatch.setattr(player, "cec_available", lambda: False)
-    monkeypatch.setattr(player, "tv_on_and_switch", lambda: takeover_calls.append(True))
+    monkeypatch.setattr(player, "tv_on_and_switch", lambda **kw: takeover_calls.append(True))
     monkeypatch.setattr(player, "validate_user_url", lambda url: url)
     monkeypatch.setattr(player, "provider_from_url", lambda url: "generic")
     monkeypatch.setattr(
@@ -407,8 +407,12 @@ def test_registered_wake_commands(controller, monkeypatch, device, tv, expected)
     if device:
         cec_controller._handle_monitor_line(controller, _registration(device))
     player.tv_on_and_switch()
-    assert controller.get_proc().stdin.getvalue() == f"{expected}\nas\n"
-    assert player.cec_controller_status()["last_command"] == f"{expected}\nas"
+    if expected.startswith("tx "):
+        expected += f"\ntx {expected[3]}f:82:10:00"
+    else:
+        expected += "\nas"
+    assert controller.get_proc().stdin.getvalue() == f"{expected}\n"
+    assert player.cec_controller_status()["last_command"] == expected
 
 
 @pytest.mark.parametrize("failure", ["disabled", "broken_pipe"])
@@ -556,7 +560,7 @@ def test_queued_wake_uses_replacement_controllers_address(controller):
     worker.join(2)
     assert not worker.is_alive()
     assert old.stdin.getvalue() == ""
-    assert new.stdin.getvalue() == "tx 40:04\nas\n"
+    assert new.stdin.getvalue() == "tx 40:04\ntx 4f:82:10:00\n"
 
 
 def test_explicit_stop_drops_controller_addresses_and_observations(controller):

@@ -359,3 +359,159 @@ def test_stop_while_persisting_retires_timeline(media, monkeypatch):
         command.result(timeout=2)
     assert media.commands == [True]
     assert media.hints == []
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "failed", "unrelated", "missing", "disconnect"])
+def test_delayed_qt_pause_ack_must_confirm_this_request(media, monkeypatch, outcome):
+    """The Pi can finish the original pause after the fast control wait."""
+    waiting = threading.Event()
+    release = threading.Event()
+    control = player.mpv_set_result
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_CONTROL_WAIT_SEC", "0.45")
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_PAUSE_WAIT_SEC", "0.05")
+
+    def pending(prop, value):
+        result = control(prop, value)
+        if value:
+            result.update(ack_observed=False, request_id="cec-pause")
+        return result
+
+    def telemetry(**kwargs):
+        waiting.set()
+        assert release.wait(2)
+        return {
+            "last_control_request_id": "other" if outcome == "unrelated" else "cec-pause",
+            "last_control_handled": 123.0,
+            "last_control_ok": None if outcome == "missing" else outcome != "failed",
+        }
+
+    monkeypatch.setattr(player, "mpv_set_result", pending)
+    monkeypatch.setattr(player, "qt_shell_runtime_telemetry", telemetry)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pause = pool.submit(leave)
+        try:
+            assert waiting.wait(1)
+            assert playback_service._CEC_PAUSE_OWNER is None
+            if outcome == "disconnect":
+                player._CEC_EVENTS.reset()
+        finally:
+            release.set()
+        pause.result(timeout=2)
+
+    come_back()
+    if outcome == "confirmed":
+        assert media.commands == [True, False]
+        assert [hint[1] for hint in media.hints] == ["paused", "playing"]
+    else:
+        assert media.commands == [True]
+        assert media.hints == []
+        assert playback_service._CEC_PAUSE_OWNER is None
+
+
+@pytest.mark.parametrize("path", ["https://example.test/video?id=B", None, " "])
+def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path):
+    """mpv is on B, but the tracker is still publishing the removal of B from the queue."""
+    old = "https://example.test/video?id=A"
+    new = "https://example.test/video?id=B"
+    item = {"url": new, "provider": "generic"}
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": old})
+    monkeypatch.setattr(state, "QUEUE", [item])
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", player._queue_item_identity(item))
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_URL", new)
+    monkeypatch.setattr(player, "_add_history_entry", lambda now: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **kw: None)
+    entered, release, completed = (threading.Event() for _ in range(3))
+
+    def persist(snapshot):
+        entered.set()
+        assert release.wait(5)
+
+    def sample(keys, *, fresh=False):
+        return {"pause": False, "playlist-pos": 1, "time-pos": 0.5, "path": path if fresh else new}
+
+    apply = playback_service.apply_cec_event
+
+    def observe(event):
+        apply(event)
+        completed.set()
+
+    monkeypatch.setattr(state, "persist_queue_payload", persist)
+    monkeypatch.setattr(player, "mpv_get_many", sample)
+    monkeypatch.setattr(playback_service, "apply_cec_event", observe)
+    player._CEC_EVENTS.start()
+    with ThreadPoolExecutor(1) as pool:
+        tracker = pool.submit(player._session_tracker_tick)
+        try:
+            assert entered.wait(2)
+            assert state.NOW_PLAYING["url"] == old and not state.QUEUE
+            player._CEC_EVENTS.submit("input_changed")
+            assert completed.wait(2)
+            assert media.commands == media.hints == []
+            assert state.SESSION_STATE == "playing" and state.get_pause_reason() is None
+        finally:
+            release.set()
+        tracker.result(timeout=2)
+    assert state.NOW_PLAYING["url"] == new
+    leave()
+    assert media.commands == [True]
+
+
+@pytest.mark.parametrize(
+    "item,path",
+    [
+        (
+            {"url": "https://example.test/video?id=A&token=old"},
+            "https://example.test/video?token=new&id=A",
+        ),
+        (
+            {
+                "provider": "upload",
+                "url": "http://relay.test/uploads/a",
+                "stream": "/data/uploads/a.mp4",
+            },
+            "/data/uploads/a.mp4",
+        ),
+        ({"provider": "upload", "stream": "/data/uploads/a.mp4"}, None),
+    ],
+)
+def test_cec_accepts_same_media_and_ingest_paths(media, monkeypatch, item, path):
+    monkeypatch.setattr(state, "NOW_PLAYING", item)
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", "next" if path else "")
+    monkeypatch.setattr(
+        player, "_MPV_UPNEXT_ARMED_URL", "https://example.test/next" if path else ""
+    )
+    monkeypatch.setattr(player, "_AUTO_NEXT_TRANSITION", False)
+    monkeypatch.setattr(
+        player, "mpv_get_many", lambda keys, *, fresh: {"pause": media.paused, "path": path}
+    )
+    leave()
+    come_back()
+    assert media.commands == [True, False]
+
+
+def test_cec_return_rejects_new_video_at_shared_endpoint(media, monkeypatch):
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": "https://example.test/watch?v=first"})
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", "next")
+    current = {"path": state.NOW_PLAYING["url"]}
+    monkeypatch.setattr(
+        player, "mpv_get_many", lambda keys, *, fresh: {"pause": media.paused, **current}
+    )
+    leave()
+    current["path"] = "https://example.test/watch?v=second"
+    come_back()
+    assert media.commands == [True]
+    assert state.get_pause_reason() == "input_changed"
+
+
+def test_cec_needs_a_known_source_during_auto_next(media, monkeypatch):
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", "")
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_URL", "")
+    monkeypatch.setattr(player, "_AUTO_NEXT_TRANSITION", True)
+    monkeypatch.setattr(state, "NOW_PLAYING", {"title": "Movie"})
+    monkeypatch.setattr(
+        player, "mpv_get_many", lambda *a, **kw: {"pause": False, "path": "/data/unknown.mp4"}
+    )
+    player._pause_for_tv_standby()
+    assert media.commands == media.hints == []
+    assert state.SESSION_STATE == "playing"

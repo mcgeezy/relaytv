@@ -1468,8 +1468,8 @@ def apply_cec_event(event: CecEvent) -> None:
         # Unknown pause state cannot establish who paused the player.
         if props.get("pause") is not (event.action == "returned"):
             return
-        if props.get("path") and not player._telemetry_matches_active_playback_path(
-            props["path"], state.NOW_PLAYING
+        if not player._telemetry_matches_active_playback_path(
+            props.get("path"), state.NOW_PLAYING, require_match=player.mpv_handoff_pending()
         ):
             return
         if (
@@ -1479,7 +1479,7 @@ def apply_cec_event(event: CecEvent) -> None:
         ):
             return
         result = player.mpv_set_result("pause", pause)
-        if result.get("error") != "success" or result.get("ack_observed") is False:
+        if not player.cec_control_confirmed(result):
             return
 
         position = None
