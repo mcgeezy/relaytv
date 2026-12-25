@@ -9,10 +9,11 @@ import time
 from typing import Any
 
 from . import host_topology
+from .config import env_str
 
 _DISCOVER_CACHE_TTL_SEC = 60.0
 _MPV_AUDIO_CACHE_TTL_SEC = 60.0
-_CEC_CACHE_TTL_SEC = 300.0
+_CEC_CACHE_TTL_SEC = 10.0
 
 
 class _SingleFlightCache:
@@ -153,33 +154,88 @@ def list_drm_connectors(
 
 
 def list_cec_devices() -> list[str]:
-    devs = []
-    for p in ("/dev/cec0", "/dev/cec1", "/dev/cec2", "/dev/cec3"):
-        if os.path.exists(p):
-            devs.append(p)
-    return devs
+    try:
+        nodes = [name for name in os.listdir("/dev") if re.fullmatch(r"cec[0-9]+", name)]
+    except OSError:
+        return []
+    return [f"/dev/{name}" for name in sorted(nodes, key=lambda name: int(name[3:]))]
+
+
+def configured_cec_adapter() -> str:
+    return env_str("RELAYTV_CEC_ADAPTER")
 
 
 def _cec_client_probe_uncached() -> dict[str, Any]:
-    out: dict[str, Any] = {"cec_client_available": False, "adapters_reported": [], "raw": ""}
-    if not list_cec_devices() and shutil.which("cec-client") is None:
-        return out
+    nodes = list_cec_devices()
+    requested = configured_cec_adapter()
+    out: dict[str, Any] = {
+        "available": False,
+        "cec_client_available": False,
+        "devices": nodes,
+        "adapters_reported": [],
+        "selected_adapter": "",
+        "client_port": "",
+        "permission_ok": False,
+        "last_probe_ts": time.time(),
+        "last_error": "",
+    }
     try:
+        if not nodes and shutil.which("cec-client") is None:
+            raise FileNotFoundError
         p = subprocess.run(["cec-client", "-l"], text=True, capture_output=True, timeout=3)
     except FileNotFoundError:
+        out["last_error"] = "cec-client_not_installed"
         return out
-    except Exception:
+    except Exception as exc:
+        out["last_error"] = str(exc)
         return out
 
     txt = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
-    out["raw"] = txt[:2000]
-    if p.returncode == 0 and txt:
-        out["cec_client_available"] = True
-    adapters: list[str] = []
-    for ln in txt.splitlines():
-        if "adapter:" in ln.lower() or "device:" in ln.lower():
-            adapters.append(ln.strip())
-    out["adapters_reported"] = adapters[:20]
+    ports = list(nodes)
+    linux_port = False
+    reported_ports = set()
+    for line in txt.splitlines():
+        match = re.fullmatch(r"(com port|device|adapter)\s*:\s*(.+)", line.strip(), re.I)
+        if not match:
+            continue
+        out["adapters_reported"].append(line.strip()[:256])
+        # Only exact port identifiers may reach argv, never a switch or a label.
+        kind, port = match.groups()
+        # libCEC 7 maps the virtual port "Linux" to /dev/cec0. Passing
+        # the literal device path selects the USB backend on that build.
+        if port.lower() == "linux":
+            linux_port |= kind.lower() == "com port" and port == "Linux"
+            continue
+        if port.startswith("/dev/") or kind.lower() == "com port":
+            if re.fullmatch(r"(?:/dev/)?[a-zA-Z0-9][a-zA-Z0-9._-]*", port):
+                reported_ports.add(port)
+                if port not in ports:
+                    ports.append(port)
+    out["adapters_reported"] = out["adapters_reported"][:20]
+    out["devices"] = ports
+    out["cec_client_available"] = p.returncode == 0
+    if p.returncode:
+        out["last_error"] = (
+            p.stderr or p.stdout or f"cec-client -l exited {p.returncode}"
+        ).strip()[:500]
+    elif requested and requested not in ports:
+        out["last_error"] = "cec_adapter_not_found"
+    elif (
+        linux_port and re.fullmatch(r"/dev/cec[0-9]+", requested)
+        and requested != "/dev/cec0" and requested not in reported_ports
+    ):
+        out["last_error"] = "cec_adapter_unsupported"
+    else:
+        out["selected_adapter"] = requested  # Empty keeps libCEC's automatic selection.
+        out["client_port"] = "Linux" if linux_port and requested == "/dev/cec0" else requested
+        candidates = [requested] if requested else ports
+        out["permission_ok"] = any(
+            not port.startswith("/dev/") or os.access(port, os.R_OK | os.W_OK)
+            for port in candidates
+        )
+        out["available"] = out["permission_ok"] or (not ports and bool(out["adapters_reported"]))
+        if candidates and not out["permission_ok"]:
+            out["last_error"] = "cec_adapter_permission_denied"
     return out
 
 
@@ -190,6 +246,7 @@ def cec_client_probe(*, force_refresh: bool = False) -> dict[str, Any]:
             host_topology.ObjIdentityToken(list_cec_devices),
             host_topology.ObjIdentityToken(shutil.which),
             tuple(list_cec_devices()),
+            configured_cec_adapter(),
         ),
         _cec_client_probe_uncached,
         force_refresh=force_refresh,
@@ -917,8 +974,6 @@ def _discover_cache_key() -> tuple[Any, ...]:
         host_topology.ObjIdentityToken(_probe_mpv_audio_devices),
         host_topology.ObjIdentityToken(list_alsa_devices),
         host_topology.ObjIdentityToken(list_drm_connectors),
-        host_topology.ObjIdentityToken(cec_client_probe),
-        host_topology.ObjIdentityToken(list_cec_devices),
         host_topology.ObjIdentityToken(subprocess.run),
         _video_profile_fn_token(),
         os.getenv("DISPLAY") or "",
@@ -927,9 +982,6 @@ def _discover_cache_key() -> tuple[Any, ...]:
 
 
 def _discover_uncached(*, force_refresh: bool = False) -> dict[str, Any]:
-    if force_refresh:
-        _CEC_CACHE.invalidate()
-    cec_probe = cec_client_probe()
     profile: dict[str, Any] = {}
     try:
         from . import video_profile
@@ -959,9 +1011,6 @@ def _discover_uncached(*, force_refresh: bool = False) -> dict[str, Any]:
             mpv_entries=mpv_entries,
             alsa_devices=alsa_devices,
         ),
-        "cec_devices": list_cec_devices(),
-        "cec_client_available": cec_probe.get("cec_client_available", False),
-        "cec_adapters_reported": cec_probe.get("adapters_reported", []),
         "has_dri": os.path.exists("/dev/dri"),
         "has_snd": os.path.exists("/dev/snd"),
         "display": os.getenv("DISPLAY") or "",
@@ -970,8 +1019,20 @@ def _discover_uncached(*, force_refresh: bool = False) -> dict[str, Any]:
 
 
 def discover(*, force_refresh: bool = False) -> dict:
-    return _DISCOVER_CACHE.get_or_compute(
+    info = _DISCOVER_CACHE.get_or_compute(
         _discover_cache_key,
         lambda: _discover_uncached(force_refresh=force_refresh),
         force_refresh=force_refresh,
     )
+    # Keep CEC outside the longer-lived display/audio cache so /devices and
+    # /tv/status see the same adapter selection, including after a refresh.
+    if force_refresh:
+        _CEC_CACHE.invalidate()
+    cec = cec_client_probe()
+    info.update(
+        cec_devices=cec.get("devices", []),
+        cec_client_available=cec.get("cec_client_available", False),
+        cec_adapters_reported=cec.get("adapters_reported", []),
+        cec_selected_adapter=cec.get("selected_adapter", ""),
+    )
+    return info

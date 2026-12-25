@@ -652,7 +652,7 @@ def test_cec_playback_origin(monkeypatch, action, wake):
     monkeypatch.setenv("RELAYTV_CEC_AUTO_ON_SWITCH", "1")
     runtime_config.refresh_from_env()
     calls = []
-    monkeypatch.setattr(player, "tv_on_and_switch", lambda: calls.append("wake"))
+    monkeypatch.setattr(player, "tv_on_and_switch", lambda **kw: calls.append("wake"))
     monkeypatch.setattr(player, "is_playing", lambda: False)
     monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
     monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
@@ -700,7 +700,7 @@ def test_cec_takeover_runs_outside_intent_lock_and_honors_post_cec_retirement(
     cec_release = threading.Event()
     started_mpv: list[str] = []
 
-    def blocking_tv_on_and_switch() -> None:
+    def blocking_tv_on_and_switch(**kw) -> None:
         cec_entered.set()
         assert cec_release.wait(5.0)
 

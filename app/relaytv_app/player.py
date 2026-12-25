@@ -38,6 +38,8 @@ from fastapi import HTTPException
 
 from . import (
     cec_controller,
+    cec_events,
+    cec_policy,
     device_identity,
     devices,
     drm_idle_qr,
@@ -173,13 +175,13 @@ def _native_sidecar_health_snapshot(require_qt_shell: bool = False):
 #
 # Transport, subprocess lifecycle, probe caching, and traffic/registration
 # parsers live in ``cec_controller.py``; ``player.py`` retains thin delegating
-# wrappers, monkeypatch seams, and atomic session-state commits outside MPV_LOCK.
+# wrappers. The playback service owns CEC pause and resume transitions.
 
 CEC_TV_ADDR = cec_controller.CEC_TV_ADDR
 
 _CEC_MONITOR_THREAD: threading.Thread | None = None
 _CEC_MONITOR_STOP = threading.Event()
-_CEC_LAST_STANDBY = 0.0
+_CEC_LAST_STANDBY = 0.0  # Legacy diagnostic seam for controller replay tools.
 _CEC_CONTROLLER_PROC: subprocess.Popen | None = None
 _CEC_CONTROLLER_LOCK = threading.RLock()
 _CEC_CONTROLLER_WRITE_LOCK = threading.Lock()
@@ -250,44 +252,18 @@ def _cec_notify_timelines(
     _notify_jellyfin_progress_from_cec(now)
 
 
-def _cec_commit_standby_paused(pos: float | None, _cur_paused: bool) -> dict[str, Any] | None:
-    """Atomically persist standby pause under MPV_LOCK -> SESSION_LOCK."""
-    if getattr(state, "SESSION_STATE", None) == "closed":
-        return None
-    session_kwargs: dict[str, Any] = {
-        "session_state": "paused",
-        "pause_reason": "tv_standby",
-    }
-    now_for_notify = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
-    if pos is not None:
-        session_kwargs["session_position"] = float(pos)
-        if isinstance(now_for_notify, dict):
-            now_for_notify["resume_pos"] = float(pos)
-            session_kwargs["now_playing"] = dict(now_for_notify)
-    state.update_session(**session_kwargs)
-    return now_for_notify
+def _apply_cec_event(event: cec_events.CecEvent) -> None:
+    from . import playback_service
+
+    if cec_monitor_enabled():
+        playback_service.apply_cec_event(event)
 
 
-def _cec_commit_input_away_paused(pos: float | None) -> dict[str, Any] | None:
-    """Atomically persist input-change pause under MPV_LOCK -> SESSION_LOCK."""
-    if getattr(state, "SESSION_STATE", None) == "closed":
-        return None
-    session_kwargs: dict[str, Any] = {
-        "session_state": "paused",
-        "pause_reason": "input_changed",
-    }
-    if pos is not None:
-        session_kwargs["session_position"] = float(pos)
-    state.update_session(**session_kwargs)
-    return dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
-
-
-def _cec_commit_input_return_resumed() -> dict[str, Any] | None:
-    """Atomically persist input-return resume under MPV_LOCK -> SESSION_LOCK."""
-    if getattr(state, "SESSION_STATE", None) == "closed":
-        return None
-    state.update_session(session_state="playing", pause_reason=None)
-    return dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+# The reader samples counters without waiting on a playback lock. The consumer
+# verifies both under their respective locks before it can commit.
+_CEC_EVENTS = cec_events.CecEvents(
+    lambda: (_PLAYBACK_INTENT, state.SESSION_CONTROL_REVISION), _apply_cec_event
+)
 
 
 def _set_cec_controller_proc(proc: subprocess.Popen | None) -> None:
@@ -300,12 +276,9 @@ def _set_cec_monitor_thread(thread: threading.Thread | None) -> None:
     _CEC_MONITOR_THREAD = thread
 
 
-def _set_cec_last_standby(ts: float) -> None:
-    global _CEC_LAST_STANDBY
-    _CEC_LAST_STANDBY = float(ts)
-
-
-def _cec_bindings() -> cec_controller.CecRuntimeBindings:
+def _cec_bindings(
+    *, intent_current: Callable[[], bool] | None = None
+) -> cec_controller.CecRuntimeBindings:
     return cec_controller.CecRuntimeBindings(
         controller_lock=_CEC_CONTROLLER_LOCK,
         write_lock=_CEC_CONTROLLER_WRITE_LOCK,
@@ -316,8 +289,6 @@ def _cec_bindings() -> cec_controller.CecRuntimeBindings:
         set_proc=_set_cec_controller_proc,
         get_monitor_thread=lambda: _CEC_MONITOR_THREAD,
         set_monitor_thread=_set_cec_monitor_thread,
-        get_last_standby=lambda: _CEC_LAST_STANDBY,
-        set_last_standby=_set_cec_last_standby,
         get_settings=_cec_get_settings,
         get_tv_addr=lambda: CEC_TV_ADDR,
         get_monitor_log_level=lambda: CEC_MONITOR_LOG_LEVEL,
@@ -326,18 +297,10 @@ def _cec_bindings() -> cec_controller.CecRuntimeBindings:
         probe_status=lambda force=False: cec_probe_status(force=force),
         start_monitor=lambda: start_cec_monitor(),
         send_cmds=lambda cmds: cec_send(cmds),
-        is_playing=lambda: is_playing(),
-        mpv_lock=MPV_LOCK,
-        mpv_get=lambda name: mpv_get(name),
-        mpv_set=lambda name, value: mpv_set(name, value),
-        get_pause_reason=lambda: state.get_pause_reason(),
         on_tv_state=lambda **kw: state.update_tv_state(**kw),
-        on_standby_paused=_cec_commit_standby_paused,
-        on_input_away_paused=_cec_commit_input_away_paused,
-        on_input_return_resumed=_cec_commit_input_return_resumed,
-        on_timeline_notify=_cec_notify_timelines,
-        on_standby_event=lambda: _pause_for_tv_standby(),
-        on_source_switch_event=lambda phys, event: _handle_tv_source_switch(phys, event=event),
+        on_playback_event=_CEC_EVENTS.submit,
+        reset_playback_events=_CEC_EVENTS.reset,
+        intent_current=intent_current,
     )
 
 
@@ -415,26 +378,69 @@ def cec_send(cmds: str) -> None:
     cec_controller.cec_send(_cec_bindings(), cmds)
 
 
-def tv_on_and_switch() -> None:
-    """Power on the TV (best-effort) and switch to this source."""
-    cec_controller.tv_on_and_switch(_cec_bindings())
-
-
-def _pause_for_tv_standby() -> None:
-    """Pause mpv and persist resume position when TV goes to standby."""
-    cec_controller.pause_for_tv_standby(_cec_bindings())
-
-
-def _handle_tv_source_switch(phys: str, *, event: str) -> None:
-    """Pause/resume playback when the TV's active input moves away from or back to us."""
-    cec_controller.handle_tv_source_switch(
-        _cec_bindings(), phys, event=event, our_phys_fn=_our_phys_addr
+def tv_on_and_switch(
+    *,
+    wake: bool = True,
+    switch: bool = True,
+    intent_current: Callable[[], bool] | None = None,
+) -> None:
+    """Power on the TV (best-effort) and/or switch to this source."""
+    cec_controller.tv_on_and_switch(
+        _cec_bindings(intent_current=intent_current), wake=wake, switch=switch
     )
 
 
+def maybe_take_over_tv(request: bool | None, *, intent: int) -> None:
+    """Apply the same policy on fresh loads and explicit in-place resumes.
+
+    Never wait for controller I/O while holding playback or intent locks.
+    """
+    if request is None or not cec_auto_on_switch(request):
+        return
+    settings = _cec_get_settings()
+    mode = cec_policy.normalize_takeover_mode(settings.get("tv_takeover_mode"))
+    if not cec_controller.setting_enabled("tv_takeover_enabled", True, get_settings=lambda: settings):
+        decision = "disabled"
+    else:
+        decision = cec_policy.takeover_action(mode, state.get_tv_state(), _our_phys_addr())
+    if not playback_intent_current(intent):
+        return
+    _update_cec_controller_status(
+        last_decision=decision or "already_satisfied", last_decision_ts=time.time()
+    )
+    if decision in ("wake_and_switch", "wake_only", "switch_only"):
+        tv_on_and_switch(
+            wake=decision != "switch_only",
+            switch=decision != "wake_only",
+            intent_current=lambda: playback_intent_current(intent),
+        )
+
+
+def _pause_for_tv_standby() -> None:
+    """Synchronous compatibility entry point for an addressed standby."""
+    from . import playback_service
+
+    playback_service.apply_cec_event(_CEC_EVENTS.capture("tv_standby"))
+
+
+def _handle_tv_source_switch(phys: str, *, event: str) -> None:
+    """Synchronous compatibility entry point through the same observation path."""
+    from . import playback_service
+
+    bindings = _cec_bindings()
+    bindings.on_playback_event = lambda action: playback_service.apply_cec_event(
+        _CEC_EVENTS.capture(action)
+    )
+    cec_controller.handle_tv_source_switch(bindings, phys, event=event)
+
+
 def _cec_monitor_loop() -> None:
-    """Own cec-client for both event monitoring and command writes."""
-    cec_controller.monitor_loop(_cec_bindings())
+    """Own one playback consumer across controller reconnects."""
+    _CEC_EVENTS.start()
+    try:
+        cec_controller.monitor_loop(_cec_bindings())
+    finally:
+        _CEC_EVENTS.stop()
 
 
 def stop_cec_monitor() -> None:
@@ -5073,6 +5079,22 @@ def mpv_set_result(prop: str, value) -> dict[str, Any]:
     return dict(r)
 
 
+def cec_control_confirmed(result: dict[str, Any]) -> bool:
+    """Allow a late Qt acknowledgement without sending a second command."""
+    if result.get("error") != "success":
+        return False
+    if result.get("ack_observed") is not False:
+        return True
+    request_id = str(result.get("request_id") or "").strip()
+    if not request_id:
+        return False
+    # This worker serializes with the tracker and manual controls. Only spend
+    # the remainder of the normal control budget, capped at one extra second.
+    remaining = _qt_shell_runtime_control_wait_sec() - _qt_shell_runtime_pause_wait_sec()
+    ack = _qt_shell_runtime_wait_for_ack(request_id, timeout_sec=max(0.0, min(1.0, remaining)))
+    return ack.get("ok") is True and ack["telemetry"].get("last_control_ok") is True
+
+
 def mpv_set(prop: str, value):
     mpv_set_result(prop, value)
     return True
@@ -6342,10 +6364,77 @@ def _playback_start_timeout_sec() -> float:
         return 45.0
 
 
-def _telemetry_matches_active_playback_path(runtime_path: str, now_item: dict | None) -> bool:
+_VOLATILE_MEDIA_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "expires",
+        "exp",
+        "signature",
+        "sig",
+        "token",
+        "x-emby-token",
+        "x-jellyfin-token",
+        "x-plex-token",
+        "jwt",
+    }
+)
+
+
+def _same_media_ref(left: object, right: object) -> bool:
+    """Compare queue and telemetry paths, preserving media selectors like id= and v=."""
+
+    def parts(raw: str) -> tuple[str, str, str, list[tuple[str, str]]] | None:
+        try:
+            parsed = urlsplit(raw)
+            if not (parsed.scheme and parsed.netloc):
+                return None
+            query = sorted(
+                (key.lower(), value)
+                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+                if key.lower() not in _VOLATILE_MEDIA_QUERY_KEYS
+            )
+        except ValueError:
+            return None
+        return parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, query
+
+    a, b = str(left or "").strip(), str(right or "").strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    normalized = parts(a)
+    return normalized is not None and normalized == parts(b)
+
+
+def cec_sample_matches_playback(props: dict[str, Any], now: dict | None) -> bool:
+    """mpv can enter the next file before the tracker publishes NOW_PLAYING."""
+    with _MPV_UPNEXT_LOCK:
+        armed_url = _MPV_UPNEXT_ARMED_URL
+        armed = bool(_MPV_UPNEXT_ARMED_ID or armed_url)
+    path = props.get("path")
+    if armed:
+        # The same URL may appear twice in the playlist. A path match
+        # alone cannot identify which instance would receive the command.
+        position = props.get("playlist-pos")
+        if position is None:
+            if _same_media_ref(path, armed_url):
+                return False
+        elif position not in (0, "0"):
+            return False
+    return _telemetry_matches_active_playback_path(
+        path, now, require_match=armed or auto_next_transitioning()
+    )
+
+
+def _telemetry_matches_active_playback_path(
+    runtime_path: str | None, now_item: dict | None, *, require_match: bool = False
+) -> bool:
     path = str(runtime_path or "").strip()
     if not path or not isinstance(now_item, dict):
-        return True
+        return not require_match
     candidates: set[str] = set()
     for key in ("stream", "_resolved_stream", "_postlive_spool_path", "_local_stream_path", "url"):
         raw_val = str(now_item.get(key) or "").strip()
@@ -6364,24 +6453,8 @@ def _telemetry_matches_active_playback_path(runtime_path: str, now_item: dict | 
         if spool_cand:
             candidates.add(spool_cand)
     if not candidates:
-        return True
-    if path in candidates:
-        return True
-    try:
-        p_split = urlsplit(path)
-        for cand in candidates:
-            c_split = urlsplit(cand)
-            if (
-                p_split.scheme
-                and p_split.netloc
-                and p_split.scheme.lower() == c_split.scheme.lower()
-                and p_split.netloc.lower() == c_split.netloc.lower()
-                and p_split.path == c_split.path
-            ):
-                return True
-    except Exception:
-        pass
-    return False
+        return not require_match
+    return path in candidates or any(_same_media_ref(path, candidate) for candidate in candidates)
 
 
 def _playback_runtime_started() -> bool:
@@ -6754,68 +6827,6 @@ def _consume_mpv_queued_next_if_started(
         _reset_mpv_up_next_state()
         return False
 
-    def _same_media_ref(left: object, right: object) -> bool:
-        volatile_query_keys = {
-            "api_key",
-            "apikey",
-            "auth",
-            "expires",
-            "exp",
-            "signature",
-            "sig",
-            "token",
-            "x-emby-token",
-            "x-jellyfin-token",
-            "jwt",
-        }
-
-        def _normalized_url_parts(
-            raw: str,
-        ) -> tuple[str, str, str, tuple[tuple[str, str], ...]] | None:
-            try:
-                parsed = urlsplit(raw)
-            except Exception:
-                return None
-            if not (parsed.scheme and parsed.netloc):
-                return None
-            stable_query: list[tuple[str, str]] = []
-            try:
-                for k, v in parse_qsl(parsed.query, keep_blank_values=True):
-                    key = str(k or "").strip().lower()
-                    if not key:
-                        continue
-                    if key in volatile_query_keys:
-                        continue
-                    stable_query.append((key, str(v or "").strip()))
-                stable_query.sort()
-            except Exception:
-                stable_query = []
-            return (
-                parsed.scheme.lower(),
-                parsed.netloc.lower(),
-                parsed.path,
-                tuple(stable_query),
-            )
-
-        left_norm = str(left or "").strip()
-        right_norm = str(right or "").strip()
-        if not left_norm or not right_norm:
-            return False
-        if left_norm == right_norm:
-            return True
-        ln = _normalized_url_parts(left_norm)
-        rn = _normalized_url_parts(right_norm)
-        if ln and rn:
-            # Primary match keeps media-identifying query params (for example,
-            # YouTube v=...), while ignoring volatile auth/token params.
-            if ln == rn:
-                return True
-            # If no stable query params remain after filtering, path-only match
-            # is still acceptable for tokenized stream endpoints.
-            if (not ln[3]) and (not rn[3]) and ln[:3] == rn[:3]:
-                return True
-        return False
-
     if not _is_playing():
         return False
 
@@ -7063,9 +7074,10 @@ def _consume_mpv_queued_next_if_started(
         pass
 
     _add_history_entry(now_item)
-    state.set_now_playing(now_item)
-    state.set_session_state("playing")
-    state.set_pause_reason(None)
+    # mpv can advance its own playlist without claiming a playback intent.
+    state.update_session(
+        now_playing=now_item, session_state="playing", pause_reason=None, new_control=True
+    )
     _reset_mpv_up_next_state()
     if str(now_item.get("provider") or "").strip().lower() in ("jellyfin", "emby") and now_item.get(
         "jellyfin_item_id"
@@ -7937,25 +7949,12 @@ def _play_item_owned(
     else:
         safe_raw = public_media.sanitize_public_url(raw) or "<media-url>"
         debug_log("player", f"raw_url={safe_raw!r}")
-    # A TV can retain our input while in standby. Only skip a known-on match.
-    tv_state = state.get_tv_state() if hasattr(state, "get_tv_state") else {}
-    active_src = str(tv_state.get("active_source_phys_addr") or "")
-    ours = _our_phys_addr() or ""
-    should_take_over = _setting_enabled("tv_takeover_enabled", True) and (
-        not ours or active_src != ours or tv_state.get("tv_power_status") != "on"
+    maybe_take_over_tv(cec, intent=intent)
+    _require_owned(
+        "post_cec_takeover",
+        relay_stream=prepared_relay_stream,
+        plex_stream=prepared_plex_stream,
     )
-    if cec is not None and cec_auto_on_switch(cec) and should_take_over:
-        _require_owned(
-            "pre_cec_takeover",
-            relay_stream=prepared_relay_stream,
-            plex_stream=prepared_plex_stream,
-        )
-        tv_on_and_switch()
-        _require_owned(
-            "post_cec_takeover",
-            relay_stream=prepared_relay_stream,
-            plex_stream=prepared_plex_stream,
-        )
 
     if clear_queue:
 
@@ -8487,6 +8486,7 @@ def _play_item_owned(
             state.update_session(
                 now_playing=now,
                 session_state=target_session_state,
+                new_control=True,
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )
@@ -9931,6 +9931,7 @@ def _session_tracker_tick() -> None:
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
         return
+    pause_revision = state.SESSION_PAUSE_REVISION
     sampled_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     sampled_identity = (
         (
@@ -9985,7 +9986,6 @@ def _session_tracker_tick() -> None:
             or _telemetry_matches_active_playback_path(runtime_path, now)
         )
         pos = props.get("time-pos") if path_matches_now else None
-        paused = bool(props.get("pause"))
         updated = None
         if pos is not None:
             pos_f = float(pos)
@@ -9998,18 +9998,27 @@ def _session_tracker_tick() -> None:
                         updated["duration_sec"] = duration_f
                 except Exception:
                     pass
-            session_update = {
-                "now_playing": updated,
-                "session_position": pos_f,
-                "session_state": "paused" if paused else "playing",
-            }
-            if not paused:
-                session_update["pause_reason"] = None
-            state.update_session(**session_update, persist=False)
-            persist_session = True
-        elif not paused:
-            state.update_session(pause_reason=None, persist=False)
-            persist_session = True
+        # A pause can land while the sample is in flight, or the tracker can
+        # see its mpv effect just before the command records the pause reason.
+        with state.SESSION_LOCK:
+            if not consumed and (MPV_LOCK.locked() or state.SESSION_PAUSE_REVISION != pause_revision):
+                return
+            paused = props.get("pause")
+            if paused is None:
+                paused = state.SESSION_STATE == "paused"
+            if updated is not None:
+                session_update = {
+                    "now_playing": updated,
+                    "session_position": pos_f,
+                    "session_state": "paused" if paused else "playing",
+                }
+                if not paused:
+                    session_update["pause_reason"] = None
+                state.update_session(**session_update, persist=False)
+                persist_session = True
+            elif not paused:
+                state.update_session(pause_reason=None, persist=False)
+                persist_session = True
     if persist_session:
         state.persist_session()
     if updated is not None:
@@ -10546,6 +10555,7 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                     session_kwargs: dict[str, Any] = {
                         "now_playing": updated,
                         "session_state": "paused" if paused else "playing",
+                        "new_control": True,
                         "persist": False,
                     }
                     if pos is not None:

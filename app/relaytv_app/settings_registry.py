@@ -21,6 +21,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import drm_qt, i18n, url_boundary, ytdlp_format_policy
+from .cec_policy import normalize_takeover_mode
 from .config import (
     RuntimeConfig,
     SettingsSnapshot,
@@ -533,6 +534,7 @@ _SPECS_LIST: tuple[SettingSpec, ...] = (
         "tv_takeover_enabled",
         normalizer=lambda v: normalize_flag_str_01(v, default=True),
     ),
+    SettingSpec("tv_takeover_mode", normalizer=normalize_takeover_mode),
     SettingSpec(
         "tv_pause_on_input_change",
         normalizer=lambda v: normalize_flag_str_01(v, default=True),

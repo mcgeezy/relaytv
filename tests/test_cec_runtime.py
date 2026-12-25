@@ -92,46 +92,34 @@ def test_cec_phys_addr_detected_from_registration_line() -> None:
     assert player._detect_phys_addr_line("TRAFFIC: [ 1]\t>> 0f:82:10:00") is None
 
 
-def test_cec_source_switch_pauses_away_and_resumes_on_return(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mpv_sets: list[tuple[str, object]] = []
-
+@pytest.mark.parametrize("standby", [False, True])
+def test_cec_source_return_resumes_only_an_owned_pause(monkeypatch, standby):
+    commands = []
     monkeypatch.setenv("RELAYTV_CEC_PHYS_ADDR", "1000")
+    monkeypatch.setattr(state, "NOW_PLAYING", {"title": "Movie"})
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", None)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
     monkeypatch.setattr(player, "is_playing", lambda: True)
-    monkeypatch.setattr(player, "mpv_get", lambda name: 12.5)
-    monkeypatch.setattr(player, "mpv_set", lambda name, value: mpv_sets.append((name, value)))
     monkeypatch.setattr(
-        state,
-        "get_settings",
-        lambda: {"tv_pause_on_input_change": "1", "tv_auto_resume_on_return": "1"},
+        player, "mpv_get_many",
+        lambda keys, *, fresh: {"pause": bool(commands), "time-pos": 12.5},
     )
+    monkeypatch.setattr(
+        player, "mpv_set_result", lambda *args: commands.append(args) or {"error": "success"}
+    )
+    monkeypatch.setattr(state, "get_settings", lambda: {"tv_auto_resume_on_return": "1"})
 
+    if standby:
+        player._pause_for_tv_standby()
+    else:
+        player._handle_tv_source_switch("2000", event="active_source")
     player._handle_tv_source_switch("2000", event="active_source")
-    assert mpv_sets == [("pause", True)]
-    assert state.get_pause_reason() == "input_changed"
-
+    assert commands == [("pause", True)]
+    assert state.get_pause_reason() == ("tv_standby" if standby else "input_changed")
+    state.update_session(now_playing=dict(state.NOW_PLAYING, resume_pos=12.6), persist=False)
     player._handle_tv_source_switch("1000", event="set_stream_path")
-    assert mpv_sets == [("pause", True), ("pause", False)]
-    assert state.get_pause_reason() is None
-
-
-def test_cec_source_return_resumes_after_tv_standby_pause(monkeypatch: pytest.MonkeyPatch) -> None:
-    mpv_sets: list[tuple[str, object]] = []
-
-    monkeypatch.setenv("RELAYTV_CEC_PHYS_ADDR", "1000")
-    monkeypatch.setattr(player, "is_playing", lambda: True)
-    monkeypatch.setattr(player, "mpv_set", lambda name, value: mpv_sets.append((name, value)))
-    monkeypatch.setattr(
-        state,
-        "get_settings",
-        lambda: {"tv_auto_resume_on_return": "1"},
-    )
-    state.set_pause_reason("tv_standby")
-
-    player._handle_tv_source_switch("1000", event="set_stream_path")
-
-    assert mpv_sets == [("pause", False)]
+    assert commands == [("pause", True), ("pause", False)]
     assert state.get_pause_reason() is None
 
 
@@ -316,7 +304,7 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
     monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **k: None)
     monkeypatch.setattr(player, "cec_auto_on_switch", lambda cec: True)
     monkeypatch.setattr(player, "cec_available", lambda: False)
-    monkeypatch.setattr(player, "tv_on_and_switch", lambda: takeover_calls.append(True))
+    monkeypatch.setattr(player, "tv_on_and_switch", lambda **kw: takeover_calls.append(True))
     monkeypatch.setattr(player, "validate_user_url", lambda url: url)
     monkeypatch.setattr(player, "provider_from_url", lambda url: "generic")
     monkeypatch.setattr(
@@ -333,7 +321,14 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
     monkeypatch.setattr(player, "_add_history_entry", lambda now: None)
     monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda force=False: False)
     monkeypatch.setattr(
-        state, "get_tv_state", lambda: {"active_source_phys_addr": active, "tv_power_status": power}
+        state,
+        "get_tv_state",
+        lambda: {
+            "active_source_phys_addr": active,
+            "tv_power_status": power,
+            "tv_power_age_sec": 1.0,
+            "active_source_age_sec": 1.0,
+        },
     )
     monkeypatch.setattr(state, "get_settings", lambda: {"tv_takeover_enabled": enabled})
     monkeypatch.setattr(player, "_our_phys_addr", lambda: ours)
@@ -356,6 +351,7 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
         {
             "now_playing": result,
             "session_state": "playing",
+            "new_control": True,
             "pause_reason": None,
             "session_position": 0.0,
         }
@@ -411,12 +407,16 @@ def test_registered_wake_commands(controller, monkeypatch, device, tv, expected)
     if device:
         cec_controller._handle_monitor_line(controller, _registration(device))
     player.tv_on_and_switch()
-    assert controller.get_proc().stdin.getvalue() == f"{expected}\nas\n"
-    assert player.cec_controller_status()["last_command"] == f"{expected}\nas"
+    if expected.startswith("tx "):
+        expected += f"\ntx {expected[3]}f:82:10:00"
+    else:
+        expected += "\nas"
+    assert controller.get_proc().stdin.getvalue() == f"{expected}\n"
+    assert player.cec_controller_status()["last_command"] == expected
 
 
 @pytest.mark.parametrize("failure", ["disabled", "broken_pipe"])
-def test_wake_one_shot_never_reuses_controller_address(controller, monkeypatch, failure):
+def test_wake_never_opens_second_client_while_controller_owns_adapter(controller, monkeypatch, failure):
     cec_controller._handle_monitor_line(controller, _registration("Recorder (1)"))
     if failure == "disabled":
         monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
@@ -430,7 +430,11 @@ def test_wake_one_shot_never_reuses_controller_address(controller, monkeypatch, 
 
     monkeypatch.setattr(player.subprocess, "run", run)
     player.tv_on_and_switch()
-    assert calls == [(["cec-client", "-s", "-d", "1"], "on 0\nas\n")]
+    assert calls == []
+    assert controller.controller_status["last_command_ok"] is False
+    assert controller.controller_status["last_command_state"] == (
+        "skipped" if failure == "disabled" else "failed"
+    )
 
 
 def test_monitor_registration_lifetime(controller):
@@ -556,7 +560,7 @@ def test_queued_wake_uses_replacement_controllers_address(controller):
     worker.join(2)
     assert not worker.is_alive()
     assert old.stdin.getvalue() == ""
-    assert new.stdin.getvalue() == "tx 40:04\nas\n"
+    assert new.stdin.getvalue() == "tx 40:04\ntx 4f:82:10:00\n"
 
 
 def test_explicit_stop_drops_controller_addresses_and_observations(controller):
@@ -631,16 +635,12 @@ def test_obsolete_monitor_cannot_overwrite_replacement(controller, late_line):
 )
 def test_standby_power_and_pause_are_independent(controller, monkeypatch, line, power, pause):
     commands = []
-    monkeypatch.setattr(player, "is_playing", lambda: True)
-    monkeypatch.setattr(player, "mpv_get", lambda key: False if key == "pause" else 12.0)
-    monkeypatch.setattr(player, "mpv_set", lambda *args: commands.append(args))
-    monkeypatch.setattr(player, "_cec_commit_standby_paused", lambda *args: None)
-    monkeypatch.setattr(player, "_cec_notify_timelines", lambda *args: None)
+    controller.on_playback_event = commands.append
     cec_controller._handle_monitor_line(controller, _registration("Recorder (1)"))
     cec_controller._handle_monitor_line(controller, "TRAFFIC: [1] >> 01:90:00")
     cec_controller._handle_monitor_line(controller, line)
     assert routes.tv_status()["tv_power_state"] == power
-    assert commands == ([("pause", True)] if pause else [])
+    assert commands == (["tv_standby"] if pause else [])
 
 
 def test_custom_wake_destination_does_not_identify_tv(controller, monkeypatch):

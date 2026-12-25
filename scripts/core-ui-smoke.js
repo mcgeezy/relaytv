@@ -445,6 +445,45 @@ async function settingsAndLocale(ctx, label) {
   check((await api(BASE, '/settings')).json.clock_format === 'auto', `${label}: clock format not restored`);
 }
 
+async function cecSettings({ page }, label) {
+  // Simulate a registered controller without opening a real host adapter.
+  await page.route('**/tv/status', route => route.fulfill({ json: {
+    cec_controller: {
+      availability: { available: true, devices: ['/dev/cec0'] },
+      logical_addr: '1', phys_addr: '1000', last_wake_tx: '10:04',
+    },
+    tv_power_state: 'on', tv_power_age_sec: 3,
+  }}));
+  await page.route('**/settings', async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    await route.fulfill({ json: { ...await response.json(), cec_enabled: '1' } });
+  });
+  await page.goto(BASE + '/ui', { waitUntil: 'domcontentloaded' });
+  await page.click('#hdrMenuBtn');
+  await page.click('#settingsBtn');
+  await page.click('#settingsTabTv');
+  await page.click('#setTvControlGroup > summary');
+  const mode = page.locator('#setTvTakeoverMode');
+  await page.locator('#setTvTakeoverMode:enabled').waitFor();
+  check(await mode.inputValue() === 'wake_and_switch', label + ' wrong default action');
+  await page.click('label[for="setTvTakeoverEnabled"]');
+  check(await mode.isDisabled(), label + ' master switch did not disable action');
+  await page.click('label[for="setTvTakeoverEnabled"]');
+  await page.click('#setCecDetails > summary');
+  const details = await page.locator('#setCecDiag').innerText();
+  for (const value of ['/dev/cec0', '1 / 1000', 'on · 3 s', '10:04']) {
+    check(details.includes(value), label + ' missing diagnostic ' + value);
+  }
+  await mode.selectOption('switch_only');
+  const saved = page.waitForResponse(r => new URL(r.url()).pathname === '/settings' && r.request().method() === 'POST');
+  await page.click('#settingsSaveBtn');
+  const response = await saved;
+  check(response.ok() && !('cec_enabled' in response.request().postDataJSON()), label + ' changed CEC enablement');
+  check((await api(BASE, '/settings')).json.tv_takeover_mode === 'switch_only', label + ' action not saved');
+  await postJson(BASE, '/settings', { tv_takeover_mode: 'wake_and_switch' });
+}
+
 async function tokenChallenge(ctx, label) {
   const { context, page } = ctx;
   // A token-protected server is simulated: control POSTs answer 401 + Bearer
@@ -473,7 +512,7 @@ async function tokenChallenge(ctx, label) {
 }
 
 async function runViewport(browser, vp) {
-  const steps = [remoteAndNowPlaying, realtimeSync, queueAndAddLink, historyAndNotify, settingsAndLocale, tokenChallenge];
+  const steps = [remoteAndNowPlaying, realtimeSync, queueAndAddLink, historyAndNotify, settingsAndLocale, cecSettings, tokenChallenge];
   const done = [];
   for (const step of steps) {
     await resetServer();

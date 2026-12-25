@@ -55,28 +55,26 @@ def test_cec_standby_commits_session_under_mpv_lock_and_notifies_timelines_outsi
         "jellyfin_item_id": "jf-42",
     }
 
-    monkeypatch.setattr(player, "_CEC_LAST_STANDBY", 0.0)
     monkeypatch.setattr(player, "is_playing", lambda: True)
     monkeypatch.setattr(
-        player,
-        "mpv_get",
-        lambda prop: False if prop == "pause" else (42.5 if prop == "time-pos" else None),
+        player, "mpv_get_many", lambda names, *, fresh: {"pause": False, "time-pos": 42.5}
     )
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", None)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
 
-    def fake_mpv_set(name: str, value: object) -> bool:
+    def fake_mpv_set(name: str, value: object):
         mpv_lock_during_mpv_set.append(player.MPV_LOCK.locked())
         assert (name, value) == ("pause", True)
-        return True
+        return {"error": "success"}
 
     def fake_update_session(**kwargs):
-        # Canonical lock order MPV_LOCK -> SESSION_LOCK prevents stop/play/pause clobber.
         session_commits.append((player.MPV_LOCK.locked(), dict(kwargs)))
         return True
 
     def fail_individual_setter(*_a, **_kw):
         raise AssertionError("standby must use one atomic state.update_session(), not set_*")
 
-    monkeypatch.setattr(player, "mpv_set", fake_mpv_set)
+    monkeypatch.setattr(player, "mpv_set_result", fake_mpv_set)
     monkeypatch.setattr(state, "NOW_PLAYING", dict(now_item), raising=False)
     monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
     monkeypatch.setattr(state, "update_session", fake_update_session)
@@ -134,7 +132,8 @@ def test_cec_source_switch_commits_under_mpv_lock_and_notifies_timelines_outside
     session_commits: list[tuple[bool, dict[str, object]]] = []
     plex_hints: list[tuple[bool, str, float | None]] = []
     jf_lock_states: list[bool] = []
-    pause_reason_box: dict[str, str | None] = {"reason": None}
+    monkeypatch.setattr(state, "SESSION_PAUSE_REASON", None)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
 
     now_item = {
         "url": "https://plex.invalid/item",
@@ -144,11 +143,14 @@ def test_cec_source_switch_commits_under_mpv_lock_and_notifies_timelines_outside
 
     monkeypatch.setenv("RELAYTV_CEC_PHYS_ADDR", "1000")
     monkeypatch.setattr(player, "is_playing", lambda: True)
-    monkeypatch.setattr(player, "mpv_get", lambda prop: 17.25 if prop == "time-pos" else None)
+    monkeypatch.setattr(
+        player, "mpv_get_many",
+        lambda names, *, fresh: {"pause": state.SESSION_STATE == "paused", "time-pos": 17.25},
+    )
     monkeypatch.setattr(
         player,
-        "mpv_set",
-        lambda name, val: mpv_ops.append((name, val, player.MPV_LOCK.locked())) or True,
+        "mpv_set_result",
+        lambda name, val: mpv_ops.append((name, val, player.MPV_LOCK.locked())) or {"error": "success"},
     )
     monkeypatch.setattr(
         state,
@@ -158,13 +160,11 @@ def test_cec_source_switch_commits_under_mpv_lock_and_notifies_timelines_outside
     monkeypatch.setattr(state, "NOW_PLAYING", dict(now_item), raising=False)
     monkeypatch.setattr(state, "SESSION_STATE", "playing", raising=False)
     monkeypatch.setattr(state, "update_tv_state", lambda **_kw: None)
-    monkeypatch.setattr(state, "get_pause_reason", lambda: pause_reason_box["reason"])
+    original_update = state.update_session
 
     def fake_update_session(**kwargs):
         session_commits.append((player.MPV_LOCK.locked(), dict(kwargs)))
-        if "pause_reason" in kwargs:
-            pause_reason_box["reason"] = kwargs["pause_reason"]
-        return True
+        return original_update(**kwargs)
 
     monkeypatch.setattr(state, "update_session", fake_update_session)
     monkeypatch.setattr(
@@ -190,11 +190,11 @@ def test_cec_source_switch_commits_under_mpv_lock_and_notifies_timelines_outside
     assert len(session_commits) == 2
     assert session_commits[0] == (
         True,
-        {"session_state": "paused", "pause_reason": "input_changed", "session_position": 17.25},
+        {"session_state": "paused", "pause_reason": "input_changed", "session_position": 17.25, "persist": False},
     )
     assert session_commits[1] == (
         True,
-        {"session_state": "playing", "pause_reason": None},
+        {"session_state": "playing", "pause_reason": None, "persist": False},
     )
     assert plex_hints == [(False, "paused", 17.25), (False, "playing", None)]
     assert jf_lock_states == [False, False]

@@ -20,6 +20,7 @@ from .. import (
     video_profile,
     ytdlp_update,
 )
+from ..cec_policy import TakeoverMode
 from ..config import (
     JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES,
     SEERR_REQUEST_MODES,
@@ -76,6 +77,7 @@ class SettingsReq(BaseModel):
     sub_lang: str | None = None
     cec_enabled: str | None = None
     tv_takeover_enabled: str | None = None
+    tv_takeover_mode: TakeoverMode | None = None
     tv_pause_on_input_change: str | None = None
     tv_auto_resume_on_return: str | None = None
     volume: float | None = Field(default=None, allow_inf_nan=False)
@@ -985,6 +987,10 @@ def _update_settings_locked(req: SettingsReq):
         and "cec_enabled" not in live_applied
     ):
         live_applied.append("cec_enabled")
+    for key in ("tv_takeover_mode", "tv_takeover_enabled", "tv_pause_on_input_change",
+                "tv_auto_resume_on_return"):
+        if key in requested_keys and key not in live_applied:
+            live_applied.append(key)
 
     now = None
     apply_performed = False

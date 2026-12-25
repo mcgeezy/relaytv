@@ -1572,7 +1572,7 @@ def test_lifespan_shutdown_stops_workers_and_cancels_timer_before_unconditional_
 
     assert "stop_background_workers" in events
     assert "stop_mpv:False" in events
-    assert "stop_cec_monitor" in events
+    assert events.index("stop_cec_monitor") < events.index("stop_mpv:False")
     assert events.index("stop_background_workers") < events.index("stop_mpv:False")
     assert events.index("stop_mpv:False") < events.index("stop_x11_overlay")
     assert events.index("stop_mpv:False") < events.index("stop_splash_screen")
@@ -1609,8 +1609,6 @@ def test_cec_monitor_start_serializes_under_lock_and_stop_escalates_to_kill() ->
         set_proc=lambda p: proc_box.__setitem__(0, p),
         get_monitor_thread=lambda: thread_box[0],
         set_monitor_thread=lambda t: thread_box.__setitem__(0, t),
-        get_last_standby=lambda: 0.0,
-        set_last_standby=lambda _ts: None,
         get_settings=lambda: {"cec_enabled": "1"},
         get_tv_addr=lambda: "0",
         get_monitor_log_level=lambda: "13",
@@ -1619,18 +1617,9 @@ def test_cec_monitor_start_serializes_under_lock_and_stop_escalates_to_kill() ->
         probe_status=lambda force=False: {"available": True},
         start_monitor=lambda: None,
         send_cmds=lambda _c: None,
-        is_playing=lambda: False,
-        mpv_lock=threading.Lock(),
-        mpv_get=lambda _n: None,
-        mpv_set=lambda _n, _v: True,
-        get_pause_reason=lambda: None,
         on_tv_state=lambda **_kw: None,
-        on_standby_paused=lambda _p, _c: None,
-        on_input_away_paused=lambda _p: None,
-        on_input_return_resumed=lambda: None,
-        on_timeline_notify=lambda _n, _s, _p: None,
-        on_standby_event=lambda: None,
-        on_source_switch_event=lambda _ph, _ev: None,
+        on_playback_event=lambda action: None,
+        reset_playback_events=lambda: None,
     )
 
     def synchronized_avail() -> bool:

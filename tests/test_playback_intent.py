@@ -375,7 +375,7 @@ def test_retired_item_preparation_cannot_clear_the_replacement_queue(harness, mo
 
     monkeypatch.setattr(iptv_service, "resolve_queue_item", _slow_item)
     monkeypatch.setattr(player, "cec_auto_on_switch", lambda cec: True)
-    monkeypatch.setattr(player, "tv_on_and_switch", lambda: takeover.append(True))
+    monkeypatch.setattr(player, "tv_on_and_switch", lambda **kw: takeover.append(True))
     monkeypatch.setattr(player, "_our_phys_addr", lambda: "1000")
     monkeypatch.setattr(state, "get_tv_state", lambda: {"active_source_phys_addr": "2000"})
 
