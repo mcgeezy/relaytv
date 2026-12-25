@@ -380,8 +380,8 @@ def send_via_controller(
             return False
 
         # Raw Image View On bypasses libCEC's cached unsupported-opcode check.
-        # Never give a one-shot client another process's logical address.
-        if wake_addr and re.fullmatch("[0-9a-e]", logical):
+        # Other targets need libCEC's device-specific "on" or broadcast wake list.
+        if wake_addr == "0" and re.fullmatch("[0-9a-e]", logical):
             cmds = f"tx {logical}{wake_addr}:04\nas\n"
         normalized = cmds if cmds.endswith("\n") else f"{cmds}\n"
         try:
@@ -476,8 +476,6 @@ def tv_on_and_switch(bindings: CecRuntimeBindings) -> None:
 
 def pause_for_tv_standby(bindings: CecRuntimeBindings) -> None:
     """Pause mpv and commit session atomically under MPV_LOCK; notify timelines outside."""
-    # Power is independent of playback and of the pause debounce.
-    bindings.on_tv_state(tv_power_status="standby", last_event="standby")
     now = time.time()
     if now - bindings.get_last_standby() < 2.0:
         return
@@ -590,6 +588,13 @@ def handle_tv_source_switch(
             bindings.on_timeline_notify(now_for_notify, "playing", None)
 
 
+def _reset_observations_locked(bindings: CecRuntimeBindings) -> None:
+    """Forget registration and TV observations together under controller_lock."""
+    bindings.controller_status.update(logical_addr="", phys_addr="")
+    # update_tv_state ignores None. A new power report must not revive an old input.
+    bindings.on_tv_state(tv_power_status="unknown", active_source_phys_addr="")
+
+
 def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
     line = line.strip()
     low = line.lower()
@@ -601,8 +606,8 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
         logger.warning("cec_client_warning %s", line)
         return
     if "unregistering client:" in low:
-        update_controller_status(bindings, logical_addr="", phys_addr="")
-        bindings.on_tv_state(tv_power_status="unknown")
+        with bindings.controller_lock:
+            _reset_observations_locked(bindings)
         return
     if "cec client registered:" in low:
         logical = detect_logical_addr_line(line) or ""
@@ -629,7 +634,15 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             logger.warning("cec_feature_abort frame=%s", raw)
             return
         if opcode == CEC_OPCODE_STANDBY:
-            bindings.on_standby_event()
+            # Only a TV broadcast implies TV standby. A direct request asks
+            # its recipient to pause, even when sent by another device.
+            with bindings.controller_lock:
+                ours = bindings.controller_status.get("logical_addr")
+            if header == "0f":
+                bindings.on_tv_state(tv_power_status="standby", last_event="standby")
+                bindings.on_standby_event()
+            elif header[1] == ours:
+                bindings.on_standby_event()
             return
 
         if opcode == CEC_OPCODE_ACTIVE_SOURCE and len(operands) >= 2:
@@ -652,11 +665,8 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             bindings.on_tv_state(last_event="routing_change")
             return
 
-        if (
-            opcode == CEC_OPCODE_REPORT_POWER_STATUS
-            and operands
-            and header[0] == (_tv_addr(bindings) or "0")
-        ):
+        # CEC_TV_ADDR customizes the wake destination, not the TV's identity.
+        if opcode == CEC_OPCODE_REPORT_POWER_STATUS and operands and header[0] == "0":
             status_map = {
                 "00": "on",
                 "01": "standby",
@@ -677,7 +687,21 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
 
     if "standby" in low and ("broadcast" in low or "received" in low or "traffic" in low):
         update_controller_status(bindings, last_event="standby_text", last_event_ts=time.time())
-        bindings.on_standby_event()
+
+
+def _release_controller(
+    bindings: CecRuntimeBindings, proc: subprocess.Popen | None, error: str = ""
+) -> bool:
+    """An old monitor or delayed stop must never clear its replacement's state."""
+    with bindings.controller_lock:
+        if bindings.get_proc() is not proc:
+            return False
+        bindings.set_proc(None)
+        bindings.controller_status.update(running=False, pid=None)
+        if error:
+            bindings.controller_status["last_error"] = error
+        _reset_observations_locked(bindings)
+        return True
 
 
 def monitor_loop(bindings: CecRuntimeBindings) -> None:
@@ -686,6 +710,8 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
     restart_count = 0
     while not bindings.monitor_stop.is_set():
         logger.info("cec_controller_start cmd=%s", " ".join(cmd))
+        proc = None
+        error = ""
         try:
             with bindings.popen_subprocess(
                 cmd,
@@ -697,39 +723,28 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
             ) as proc:
                 with bindings.controller_lock:
                     bindings.set_proc(proc)
-                    bindings.controller_status.update(
-                        running=True, pid=proc.pid, last_error="", logical_addr="", phys_addr=""
-                    )
-                bindings.on_tv_state(tv_power_status="unknown")
+                    _reset_observations_locked(bindings)
+                    bindings.controller_status.update(running=True, pid=proc.pid, last_error="")
                 while not bindings.monitor_stop.is_set():
                     line = proc.stdout.readline() if proc.stdout else ""
                     if not line:
-                        if proc.poll() is not None:
+                        break
+                    with bindings.controller_lock:
+                        if bindings.get_proc() is not proc or bindings.monitor_stop.is_set():
                             break
-                        time.sleep(0.1)
-                        continue
-
                     _handle_monitor_line(bindings, line)
 
                 _terminate_cec_proc(proc)
         except FileNotFoundError:
             logger.info("cec_controller_unavailable cec-client_not_installed")
-            update_controller_status(
-                bindings, running=False, pid=None, last_error="cec-client_not_installed"
-            )
+            error = "cec-client_not_installed"
             break
         except Exception as exc:
             logger.warning("cec_controller_crashed error=%s", exc)
-            update_controller_status(bindings, running=False, pid=None, last_error=str(exc))
+            error = str(exc)
         finally:
-            with bindings.controller_lock:
-                cur_proc = bindings.get_proc()
-                if cur_proc is not None and cur_proc.poll() is not None:
-                    bindings.set_proc(None)
-                bindings.controller_status.update(
-                    running=False, pid=None, logical_addr="", phys_addr=""
-                )
-        if bindings.monitor_stop.is_set():
+            released = _release_controller(bindings, proc, error)
+        if not released or bindings.monitor_stop.is_set():
             break
         restart_count += 1
         delay = min(30.0, 1.0 + (restart_count * 2.0))
@@ -796,16 +811,9 @@ def stop_cec_monitor(bindings: CecRuntimeBindings) -> None:
         thread = bindings.get_monitor_thread()
     if proc is not None:
         _terminate_cec_proc(proc)
-        with bindings.controller_lock:
-            poll_fn = getattr(proc, "poll", None)
-            exited = callable(poll_fn) and poll_fn() is not None
-            if bindings.get_proc() is proc and exited:
-                bindings.set_proc(None)
-                bindings.controller_status.update(
-                    running=False, pid=None, logical_addr="", phys_addr=""
-                )
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=2.0)
+    _release_controller(bindings, proc)
     with bindings.controller_lock:
         cur_thread = bindings.get_monitor_thread()
         if cur_thread is not None and not cur_thread.is_alive():
