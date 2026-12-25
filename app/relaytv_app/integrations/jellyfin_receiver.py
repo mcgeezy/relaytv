@@ -750,6 +750,15 @@ def _effective_catalog_user(st: dict[str, object]) -> tuple[str, str, str]:
 def start() -> None:
     with _control_socket_suspended():
         _start_locked()
+    # Launch the worker after _control_socket_suspended() finishes advancing
+    # _CONFIG_GENERATION so its initial authentication is not discarded with
+    # reason=config_changed on startup.
+    _start_worker()
+    if _env_bool("RELAYTV_JELLYFIN_AUTO_REGISTER", False):
+        try:
+            register_receiver_once()
+        except Exception:
+            pass
 
 
 def _start_locked() -> None:
@@ -833,12 +842,6 @@ def _start_locked() -> None:
         _LAST_STOPPED_TS = 0.0
     _catalog_cache_reset_stats()
     _catalog_cache_clear()
-    _start_worker()
-    if _env_bool("RELAYTV_JELLYFIN_AUTO_REGISTER", False):
-        try:
-            register_receiver_once()
-        except Exception:
-            pass
 
 
 def stop() -> None:
@@ -4992,7 +4995,7 @@ def _start_worker() -> None:
         if _THREAD is not None and _THREAD.is_alive():
             return
         with _LOCK:
-            enabled = bool(_STATUS.get("enabled"))
+            enabled = bool(_STATUS.get("enabled")) and bool(_STATUS.get("running"))
         if not enabled:
             return
         stop = threading.Event()

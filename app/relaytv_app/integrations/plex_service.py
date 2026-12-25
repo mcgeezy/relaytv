@@ -1537,6 +1537,10 @@ _TIMELINE_PENDING_EVENTS: dict[int, threading.Event] = {}
 _TIMELINE_RETIRED_BEFORE_SEQ = 0
 
 
+class PlexTimelineDrainTimeout(RuntimeError):
+    """Raised when synchronous Plex stop teardown cannot drain in-flight workers in time."""
+
+
 def flush_pending_timelines(timeout: float = 5.0) -> bool:
     """Wait for previously dispatched async Plex timeline workers to finish.
 
@@ -1583,6 +1587,7 @@ def emit_timeline_hint(
     duration_sec: float | None = None,
     sync: bool = False,
     sync_timeout: float = 5.0,
+    raise_on_drain_timeout: bool = False,
 ) -> bool:
     """Schedule one ordered, throttled Plex watch-state report."""
     if not isinstance(now, dict):
@@ -1637,7 +1642,10 @@ def emit_timeline_hint(
                 _TIMELINE_PENDING_EVENTS[sequence] = done_event
 
     if not should_send:
-        return flush_pending_timelines(timeout=sync_timeout)
+        drained = flush_pending_timelines(timeout=sync_timeout)
+        if not drained and raise_on_drain_timeout:
+            raise PlexTimelineDrainTimeout("pending Plex timeline worker did not drain in time")
+        return drained
 
     def _forget_unsent_stop_locked() -> None:
         if state_name != "stopped":
@@ -1660,6 +1668,10 @@ def emit_timeline_hint(
                 acquired = _TIMELINE_SEND_LOCK.acquire(timeout=max(0.0, float(sync_timeout)))
                 if not acquired:
                     _forget_unsent_stop()
+                    if raise_on_drain_timeout:
+                        raise PlexTimelineDrainTimeout(
+                            "timed out waiting for Plex timeline send lock"
+                        )
                     return False
             else:
                 _TIMELINE_SEND_LOCK.acquire()
@@ -1697,6 +1709,8 @@ def emit_timeline_hint(
     if sync:
         if not flush_pending_timelines(timeout=sync_timeout):
             _forget_unsent_stop()
+            if raise_on_drain_timeout:
+                raise PlexTimelineDrainTimeout("pending Plex timeline worker did not drain in time")
             return False
         return bool(_run())
     try:

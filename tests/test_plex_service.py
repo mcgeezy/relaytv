@@ -1548,6 +1548,57 @@ def test_play_item_blocks_replacement_when_inflight_plex_stop_fails_to_drain(
         orig_flush(timeout=5.0)
 
 
+def test_play_item_allows_replacement_after_completed_plex_timeline_error(
+    service, monkeypatch
+) -> None:
+    from relaytv_app import player, state
+
+    loads: list[str] = []
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-404-old",
+        "history_id": "hist-404-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old",
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-404-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New",
+    }
+
+    def fail_404(now, *, playback_state, position_sec=None, duration_sec=None):
+        raise plex_service.PlexError("plex_not_found", "404", status_code=404)
+
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", fail_404)
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(
+        player, "_load_stream_in_existing_mpv", lambda *a, **kw: loads.append("loaded") or True
+    )
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "note_playback_started", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "update_session", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda *a, **kw: None)
+
+    result = player.play_item(
+        incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play"
+    )
+    assert loads == ["loaded"]
+    assert result["plex_item_id"] == "plex-404-new"
+
+
 def test_play_item_aborts_if_superseded_during_sync_plex_teardown(service, monkeypatch) -> None:
     from relaytv_app import player, state
 

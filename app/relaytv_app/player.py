@@ -8314,18 +8314,19 @@ def _play_item_owned(
             # wait for any already-queued async stops) BEFORE mpv opens the new
             # Plex stream, so a late stop never kills the replacement session.
             if plex_playback:
+                from .integrations import plex_service as _plex_svc
+
                 plex_teardown_drained = True
                 if isinstance(_outgoing_now, dict) and _outgoing_now.get("plex_item_id"):
                     if _accepts_kwarg(_emit_plex_timeline_from_now, "sync"):
-                        res = _emit_plex_timeline_from_now(_outgoing_now, "stopped", sync=True)
-                        if res is False:
+                        try:
+                            _emit_plex_timeline_from_now(_outgoing_now, "stopped", sync=True)
+                        except _plex_svc.PlexTimelineDrainTimeout:
                             plex_teardown_drained = False
                     else:
                         _emit_plex_timeline_from_now(_outgoing_now, "stopped")
                 if plex_teardown_drained:
                     try:
-                        from .integrations import plex_service as _plex_svc
-
                         if _plex_svc.flush_pending_timelines() is False:
                             plex_teardown_drained = False
                     except Exception:
@@ -9434,7 +9435,10 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
         if _worker_wait(ev, 0.25):
             break
         if not _SESSION_RESTORE_ATTEMPTED:
-            if _startup_session_restore_waiting_for_qt_runtime():
+            if (
+                _startup_session_restore_waiting_for_qt_runtime()
+                or _startup_session_restore_waiting_for_jellyfin_auth()
+            ):
                 continue
             _SESSION_RESTORE_ATTEMPTED = True
             if _restore_session_on_startup_if_needed():
@@ -9841,9 +9845,9 @@ def _emit_plex_timeline_from_now(
 ) -> bool:
     if not isinstance(now, dict) or not now.get("plex_item_id"):
         return True
-    try:
-        from .integrations import plex_service
+    from .integrations import plex_service
 
+    try:
         kwargs: dict[str, Any] = {
             "playback_state": playback_state,
             "position_sec": position_sec,
@@ -9851,11 +9855,17 @@ def _emit_plex_timeline_from_now(
         }
         if sync and _accepts_kwarg(plex_service.emit_timeline_hint, "sync"):
             kwargs["sync"] = True
+            if _accepts_kwarg(plex_service.emit_timeline_hint, "raise_on_drain_timeout"):
+                kwargs["raise_on_drain_timeout"] = True
         sent_ok = plex_service.emit_timeline_hint(now, **kwargs)
         if playback_state == "stopped":
             plex_service.stop_transcode_for_now(now)
         if sync:
             return bool(sent_ok)
+    except plex_service.PlexTimelineDrainTimeout:
+        if sync:
+            raise
+        return False
     except Exception:
         pass
     return True
@@ -10066,6 +10076,48 @@ def startup_session_restore_pending() -> bool:
     sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     return bool(sess in ("playing", "paused") and now)
+
+
+_SESSION_RESTORE_JF_AUTH_WAIT_STARTED: float | None = None
+_STARTUP_JELLYFIN_AUTH_WAIT_SEC = 12.0
+
+
+def _startup_session_restore_waiting_for_jellyfin_auth() -> bool:
+    """Keep persisted primary Jellyfin/Emby playback pending until initial auth finishes."""
+    global _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+    if not startup_session_restore_pending():
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+        return False
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if not isinstance(now, dict):
+        return False
+    provider = str(now.get("provider") or "").strip().lower()
+    if provider not in {"jellyfin", "emby"} or not str(now.get("jellyfin_item_id") or "").strip():
+        return False
+    browse_sid = str(now.get("browse_server_id") or "").strip()
+    if browse_sid and browse_sid != "jf_primary":
+        return False
+    try:
+        st = jellyfin_receiver.status() or {}
+    except Exception:
+        return False
+    if (
+        not bool(st.get("enabled"))
+        or not bool(st.get("running"))
+        or not str(st.get("server_url") or "").strip()
+    ):
+        return False
+    if bool(st.get("authenticated")) or bool(st.get("api_key_configured")):
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+        return False
+    if not bool(st.get("auth_user_configured")):
+        return False
+    now_mono = time.monotonic()
+    if _SESSION_RESTORE_JF_AUTH_WAIT_STARTED is None:
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = now_mono
+    if (now_mono - _SESSION_RESTORE_JF_AUTH_WAIT_STARTED) >= _STARTUP_JELLYFIN_AUTH_WAIT_SEC:
+        return False
+    return True
 
 
 def _startup_session_restore_waiting_for_qt_runtime() -> bool:

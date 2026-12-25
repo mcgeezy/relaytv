@@ -2427,3 +2427,171 @@ def test_player_tears_down_custom_jellyfin_when_replaced_by_primary_jellyfin_pla
     assert len(emitted) == 1
     assert emitted[0]["jellyfin_item_id"] == "custom-A"
     assert emitted[0]["jellyfin_play_session_id"] == "ps-custom-A"
+
+
+def test_superseded_playnow_after_publish_still_cleans_up_outgoing_encoding(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    jellyfin_service._reset_user_watch_sync_state()
+    events: list[str] = []
+    deleted_a = threading.Event()
+
+    active_a = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-A",
+        "jellyfin_play_session_id": "ps-A",
+        "jellyfin_transcode_device_id": "dev-client",
+        "url": "http://jf.test/Videos/item-A/master.m3u8?PlaySessionId=ps-A&DeviceId=dev-client",
+        "title": "Movie A",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(active_a))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "status",
+        lambda: {"server_url": "http://jf.test", "enabled": True, "control_token": "tok"},
+    )
+    monkeypatch.setattr(
+        jellyfin_service,
+        "select_playback_url",
+        lambda **kw: {
+            "url": "http://jf.test/Videos/item-B/master.m3u8?PlaySessionId=ps-B&DeviceId=dev-client",
+            "mode": "transcode",
+            "reason": "exceeds_display_cap",
+            "media_source_id": "src-B",
+            "play_session_id": "ps-B",
+            "device_id": "dev-client",
+        },
+    )
+    monkeypatch.setattr(jellyfin_service, "_get_item_detail_for_source", lambda *a, **kw: {})
+    monkeypatch.setattr(jellyfin_receiver, "get_item_metadata", lambda *a, **kw: {"title": "Movie B"})
+    monkeypatch.setattr(jellyfin_service, "should_suppress_duplicate_play", lambda *a, **kw: False)
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get", lambda *a, **kw: 42.0)
+
+    def fake_play_now(item, **kw):
+        # Publish B (skipping player teardown of A because _jellyfin_replaced_item_key is set),
+        # then retire B's intent immediately before _announce_playback() runs.
+        published = dict(item)
+        state.NOW_PLAYING = dict(published)
+        player.retire_playback_intents("stop_before_announce")
+        return published
+
+    monkeypatch.setattr(playback_service, "play_now", fake_play_now)
+    monkeypatch.setattr(
+        playback_service, "update_now_playing", lambda now: setattr(state, "NOW_PLAYING", dict(now))
+    )
+    monkeypatch.setattr(jellyfin_receiver, "send_progress_payload_once", lambda p: {"ok": True})
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "send_playback_stopped_once",
+        lambda p: events.append(f"stopped:{p.get('ItemId')}") or {"ok": True},
+    )
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "delete_active_encodings",
+        lambda psid, **kw: (events.append(f"delete:{psid}"), deleted_a.set(), {"ok": True})[2],
+    )
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "send_playback_start_once",
+        lambda p: events.append(f"start:{p.get('ItemId')}") or {"ok": True},
+    )
+    monkeypatch.setattr(jellyfin_service, "sync_user_watch_stopped", lambda *a, **kw: None)
+
+    req = SimpleNamespace(
+        action="play",
+        url=None,
+        start_pos=None,
+        payload={"ItemIds": ["item-B"], "PlayCommand": "PlayNow"},
+        use_ytdlp=False,
+    )
+    res = jellyfin_service.handle_command(
+        req,
+        controls={},
+        ui={
+            "jellyfin_event": lambda *a, **kw: None,
+            "queue_event": lambda *a, **kw: None,
+            "overlay_toast": lambda *a, **kw: None,
+        },
+    )
+    assert res["superseded"] is True
+    assert deleted_a.wait(5), f"outgoing encoding A was orphaned when B was superseded: {events}"
+    assert "stopped:item-A" in events
+    assert "delete:ps-A" in events
+    assert "start:item-B" not in events
+
+
+def test_jellyfin_receiver_start_launches_worker_after_config_generation_settles(
+    monkeypatch,
+) -> None:
+    worker_gens: list[int] = []
+    saved_status = dict(jellyfin_receiver._STATUS)
+    monkeypatch.setenv("RELAYTV_JELLYFIN_ENABLED", "1")
+    monkeypatch.setenv("RELAYTV_JELLYFIN_SERVER_URL", "http://jf.test")
+    monkeypatch.setenv("RELAYTV_JELLYFIN_AUTO_REGISTER", "0")
+    jellyfin_receiver.runtime_config.refresh_from_env()
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "_start_worker",
+        lambda: worker_gens.append(jellyfin_receiver.config_generation()),
+    )
+    try:
+        jellyfin_receiver.start()
+        gen_after_start = jellyfin_receiver.config_generation()
+        assert worker_gens == [gen_after_start]
+    finally:
+        with jellyfin_receiver._LOCK:
+            jellyfin_receiver._STATUS.clear()
+            jellyfin_receiver._STATUS.update(saved_status)
+
+
+def test_startup_session_restore_waits_for_jellyfin_auth_before_resuming(monkeypatch) -> None:
+    import time
+
+    jf_now = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "22208168ad1d98dc3b9d42fc62122cfe",
+        "url": "https://jellyfin.invalid/item/22208168ad1d98dc3b9d42fc62122cfe",
+        "title": "Harry Potter",
+        "resume_pos": 323.49,
+    }
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(jf_now))
+    monkeypatch.setattr(player, "_SESSION_RESTORE_ATTEMPTED", False)
+    monkeypatch.setattr(player, "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED", None)
+
+    status_box = {
+        "enabled": True,
+        "running": True,
+        "server_url": "http://jf.test",
+        "auth_user_configured": True,
+        "authenticated": False,
+        "api_key_configured": False,
+    }
+    monkeypatch.setattr(jellyfin_receiver, "status", lambda: dict(status_box))
+
+    # While Jellyfin user auth is still pending on startup, defer restore.
+    assert player._startup_session_restore_waiting_for_jellyfin_auth() is True
+
+    # Once authentication finishes, allow startup restore immediately.
+    status_box["authenticated"] = True
+    assert player._startup_session_restore_waiting_for_jellyfin_auth() is False
+
+    # If auth never completes past the bounded timeout, stop waiting.
+    status_box["authenticated"] = False
+    monkeypatch.setattr(
+        player,
+        "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED",
+        time.monotonic() - (player._STARTUP_JELLYFIN_AUTH_WAIT_SEC + 1.0),
+    )
+    assert player._startup_session_restore_waiting_for_jellyfin_auth() is False
+
+    # Non-Jellyfin items never wait for Jellyfin auth.
+    monkeypatch.setattr(
+        state,
+        "NOW_PLAYING",
+        {"provider": "plex", "plex_item_id": "plex-1", "url": "https://plex.invalid/item"},
+    )
+    monkeypatch.setattr(player, "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED", None)
+    assert player._startup_session_restore_waiting_for_jellyfin_auth() is False

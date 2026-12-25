@@ -5618,6 +5618,7 @@ def handle_command(
             # between play_now returning and a read would hand us its own
             # generation, and everything below would then overwrite it.
             play_intent = player.claim_playback_intent()
+            player.clear_last_play_superseded()
             now = playback_service.play_now(
                 play_target,
                 use_resolver=bool(req.use_ytdlp),
@@ -5626,6 +5627,11 @@ def handle_command(
                 mode="jellyfin_play",
                 start_pos=start_sec,
                 playback_intent=play_intent,
+            )
+            published_replacement = (
+                isinstance(now, dict)
+                and bool(now)
+                and not player.last_play_superseded()
             )
             superseded = False
             # Preserve Jellyfin identifiers for progress/session reporting.
@@ -5756,8 +5762,22 @@ def handle_command(
 
             # Both reports advance the shared outbound sequence, so a retired
             # play announcing itself would silence the start or stopped report
-            # of whatever replaced it.
+            # of whatever replaced it. If B already published and superseded
+            # before announcing, still dispatch A's historical stop/encoding
+            # cleanup so A is never orphaned.
             if superseded or not player.apply_playback_intent(play_intent, _announce_playback):
+                if (
+                    published_replacement
+                    and isinstance(stopped_payload, dict)
+                    and stopped_payload
+                    and isinstance(replaced_now, dict)
+                ):
+                    emit_stopped_payload(
+                        stopped_payload,
+                        now=replaced_now,
+                        playback_intent=play_intent,
+                        intent_is_current=False,
+                    )
                 logger.info("jellyfin_play_superseded item_id=%s", item_id)
                 current = state.NOW_PLAYING
                 return {
