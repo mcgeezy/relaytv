@@ -140,6 +140,27 @@ def test__target_cap():
         with patch("relaytv_app.ytdlp_format_policy._user_cap", return_value=1080):
             assert _target_cap({}, {}, "manual") == 1080
 
+    # ARM profiles on 4K displays default to _arm_default_quality_cap() (1080p)
+    # when no explicit user cap is set, while desktop profiles keep 2160p.
+    with patch("relaytv_app.ytdlp_format_policy._user_cap", return_value=None):
+        with patch("relaytv_app.ytdlp_format_policy._arm_default_quality_cap", return_value=1080):
+            assert (
+                _target_cap(
+                    {},
+                    {"arch": "aarch64", "decode_profile": "arm_safe", "pi_generation": 5, "display_cap_height": 2160},
+                    "auto_profile",
+                )
+                == 1080
+            )
+            assert (
+                _target_cap(
+                    {},
+                    {"arch": "x86_64", "decode_profile": "intel_amd64_vaapi", "display_cap_height": 2160},
+                    "auto_profile",
+                )
+                == 2160
+            )
+
 
 @patch.dict(
     os.environ,

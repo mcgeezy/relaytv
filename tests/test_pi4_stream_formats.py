@@ -184,6 +184,55 @@ def test_pi4_twitch_60fps_ladder_prefers_720p60_over_480p30(ydl):
     only_720p60 = [stream("720p60", 720, 60, audio=AAC, protocol="m3u8_native")]
     assert pick(ydl, fmt, only_720p60) == ["720p60"]
 
+    # Unpartnered stream with only 1080p60 H.264 source still plays instead of
+    # failing format selection (relaytv_pi_hls paces it to 30fps on Pi 4),
+    # while 1080p60 VP9/AV1 and 2160p H.264 remain strictly excluded.
+    only_1080p60_h264 = [stream("1080p60__source_", 1080, 60, audio=AAC, protocol="m3u8_native")]
+    assert pick(ydl, fmt, only_1080p60_h264) == ["1080p60__source_"]
+    for rejected in (
+        [stream("1080p60_vp9", 1080, 60, video="vp9", audio=AAC, protocol="m3u8_native")],
+        [stream("1080p60_av1", 1080, 60, video="av01.0.08M.08", audio=AAC, protocol="m3u8_native")],
+        [stream("2160p60_h264", 2160, 60, audio=AAC, protocol="m3u8_native")],
+    ):
+        assert ydl._select_formats(rejected, ydl.build_format_selector(fmt)) == []
+
+
+def test_pi5_arm_4k_display_auto_caps_to_arm_default_quality(ydl, monkeypatch):
+    monkeypatch.setenv("RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT", "0")
+    pi5_4k = {
+        "arch": "aarch64",
+        "decode_profile": "arm_safe",
+        "pi_generation": 5,
+        "display_cap_height": 2160,
+        "av1_allowed": True,
+        "av1_hwdec": False,
+    }
+    catalog = [
+        stream("137", 1080, 30, video=AVC),
+        stream("248", 1080, 30, video="vp9"),
+        stream("315", 2160, 60, video="vp9"),
+        stream("399", 1080, 30, video="av01.0.08M.08"),
+        stream("401", 2160, 60, video="av01.0.12M.08"),
+        AUDIO,
+    ]
+    fmt = policy.effective_ytdlp_format({"quality_mode": "auto_profile"}, provider="youtube", profile=pi5_4k)
+    assert pick(ydl, fmt, catalog) == ["248", "140"]
+    rumble_catalog = [
+        stream("hls-1080", 1080, 30, audio=AAC, protocol="m3u8_native"),
+        stream("hls-2160", 2160, 30, audio=AAC, protocol="m3u8_native"),
+    ]
+    rumble_fmt = policy.effective_ytdlp_format(
+        {"quality_mode": "auto_profile"}, provider="rumble", profile=pi5_4k
+    )
+    assert pick(ydl, rumble_fmt, rumble_catalog) == ["hls-1080"]
+    # Explicit user cap still overrides the ARM auto default on Pi 5.
+    explicit_fmt = policy.effective_ytdlp_format(
+        {"quality_mode": "auto_profile", "quality_cap": "2160"},
+        provider="youtube",
+        profile=pi5_4k,
+    )
+    assert pick(ydl, explicit_fmt, catalog) == ["315", "140"]
+
 
 def test_pi4_env_fallback_and_other_arm_hosts(ydl, monkeypatch):
     monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")

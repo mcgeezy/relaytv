@@ -271,12 +271,38 @@ def test_ytdlp_unchanged_at_1080p_unknown_pi_and_manual(ytdlp_env, monkeypatch):
         "quality_cap": "",
         "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best",
     }
+    no_av1_4k = desktop(dict(ALL_TRUE, av1=False), status="partial")
     fmt_4k_default = ytdlp_format_policy.effective_ytdlp_format(
         default_auto_settings,
         provider="youtube",
-        profile=desktop(dict(ALL_TRUE, av1=False), status="partial"),
+        profile=no_av1_4k,
     )
     assert ydl_pick(fmt_4k_default, YT_FULL) == "313"
+
+    # On a 4K display without AV1 HW decode, a 720p video still prefers HW VP9 over SW AV1.
+    yt_720 = [
+        _yt("298", "avc1.4d4020", 720),
+        _yt("302", "vp9", 720, ext="webm"),
+        _yt("398", "av01.0.05M.08", 720),
+        _yt("140", "none", None, acodec="mp4a.40.2", ext="m4a"),
+    ]
+    assert ydl_pick(fmt_4k_default, yt_720) == "302"
+
+    # At <=1080p without AV1 HW decode, HD AV1 beats 360p H.264 (never degrades to SD),
+    # while 480p H.264 still beats 480p AV1 when no HD track exists.
+    fmt_1080_no_av1 = youtube(desktop(dict(ALL_TRUE, av1=False), status="partial", display_cap_height=1080))
+    yt_sd_h264_hd_av1 = [
+        _yt("134", "avc1.4d401e", 360),
+        _yt("399", "av01.0.08M.08", 1080),
+        _yt("140", "none", None, acodec="mp4a.40.2", ext="m4a"),
+    ]
+    assert ydl_pick(fmt_1080_no_av1, yt_sd_h264_hd_av1) == "399"
+    yt_480_only = [
+        _yt("135", "avc1.4d401f", 480),
+        _yt("397", "av01.0.04M.08", 480),
+        _yt("140", "none", None, acodec="mp4a.40.2", ext="m4a"),
+    ]
+    assert ydl_pick(fmt_1080_no_av1, yt_480_only) == "135"
 
     pi = dict(PI, av1_allowed=True)
     probed_pi = dict(pi, hardware_decode={"backend": "drm", "status": "partial", "codecs": ALL_FALSE})

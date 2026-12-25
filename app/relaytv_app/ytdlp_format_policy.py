@@ -92,6 +92,21 @@ def _user_cap(settings: dict[str, Any] | None) -> int | None:
     return extract_quality_cap_from_format(raw_fmt)
 
 
+def _is_arm_profile(profile: dict[str, Any] | None) -> bool:
+    if isinstance(profile, dict):
+        decode_profile = str(profile.get("decode_profile") or "").strip().lower()
+        if decode_profile in ("arm_safe", "rpi_v4l2m2m"):
+            return True
+        if profile.get("pi_generation") is not None:
+            return True
+        arch = str(profile.get("arch") or "").strip().lower()
+        if arch:
+            return arch.startswith(("arm", "aarch64"))
+        if decode_profile:
+            return False
+    return (platform.machine() or "").strip().lower() in ("aarch64", "arm64")
+
+
 def _target_cap(settings: dict[str, Any] | None, profile: dict[str, Any] | None, mode: str) -> int:
     display_cap = _display_cap_height(profile)
     user_cap = _user_cap(settings)
@@ -99,9 +114,13 @@ def _target_cap(settings: dict[str, Any] | None, profile: dict[str, Any] | None,
         if display_cap and user_cap:
             return min(display_cap, user_cap)
         if display_cap:
+            if _is_arm_profile(profile):
+                return min(display_cap, _arm_default_quality_cap())
             return display_cap
         if user_cap:
             return user_cap
+        if _is_arm_profile(profile):
+            return min(1080, _arm_default_quality_cap())
         return 1080
     return user_cap or 1080
 
@@ -169,17 +188,22 @@ def _pi4_auto_format(provider: str, cap: int, *, muxed_only: bool = False) -> st
     hfr_fps = video_profile.PI4_HIGH_FPS_MAX_FPS
 
     def preferred(kind: str) -> str:
-        codecs = f"({kind}[vcodec~='^(avc|h264)']/{kind}[vcodec!^=?av01])"
+        avc = f"{kind}[vcodec~='^(avc|h264)']"
+        codecs = f"({avc}/{kind}[vcodec!^=?av01])"
         # Prefer known playable rates: >=720p at <=30fps first, then up to
         # 720p60 (whose pixel rate is lower than 1080p30 — essential for Twitch
         # streams whose ladder jumps from 720p60 down to 480p30), then
-        # metadata-incomplete renditions whose known fields fit Pi 4 limits.
+        # metadata-incomplete renditions whose known fields fit Pi 4 limits,
+        # and finally an H.264-only <=cap@60fps last resort (e.g. unpartnered
+        # Twitch streams that only publish 1080p60 source, which relaytv_pi_hls
+        # paces to 30fps without drops).
         if cap >= video_profile.PI4_HIGH_FPS_MAX_HEIGHT:
             branches = (
                 f"{codecs}[height>={hfr_cap}][height<={cap}][fps<={fps}]",
                 f"{codecs}[height<={hfr_cap}][fps<={hfr_fps}]",
                 f"{codecs}[height<=?{cap}][fps<=?{fps}]",
                 f"{codecs}[height<=?{hfr_cap}][fps<=?{hfr_fps}]",
+                f"{avc}[height<=?{cap}][fps<=?{hfr_fps}]",
             )
         else:
             branches = (
@@ -235,10 +259,12 @@ def _auto_provider_format(
             # One grouped video branch: a >=1080p pick without the software-only
             # codecs, else the best <=1080p video in any allowed codec. Grouping
             # keeps the 1080p fallback when post_live splits video from audio, and
-            # the >=1080 floor stops a 360p H.264 rendition beating 1080p VP9/AV1.
-            if av1_hwdec is False and not never_av1 and no_vp9:
+            # the >=1080 / >=720 floors stop a 360p H.264 rendition beating HD VP9/AV1.
+            if av1_hwdec is False and not never_av1:
                 return (
                     f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
+                    f"/bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
+                    f"/bestvideo[height>=720][height<=1080][fps<=60]"
                     f"/bestvideo[vcodec!*=av01][height<=1080][fps<=60]"
                     f"/bestvideo[height<=1080][fps<=60])+bestaudio"
                     f"/best{excl}[height<={cap}]/best"
@@ -249,7 +275,15 @@ def _auto_provider_format(
                 f"/best{excl}[height<={cap}]/best"
             )
         # Prefer hardware-decodable VP9/H.264 over software AV1 even at <=1080p,
-        # while keeping an AV1 fallback for AV1-only videos.
+        # while keeping a >=720p floor so a 360p H.264 rendition never beats HD AV1.
+        if cap >= 720:
+            return (
+                f"(bestvideo[vcodec!*=av01][height>=720][height<={cap}][fps<=60]"
+                f"/bestvideo[height>=720][height<={cap}][fps<=60]"
+                f"/bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
+                f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
+                f"/best[vcodec!*=av01][height<={cap}]/best"
+            )
         return (
             f"(bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
             f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
