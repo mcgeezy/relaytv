@@ -74,7 +74,11 @@ checks, and open product work.
   client and parses HDMI traffic. `devices.py` shares adapter discovery across
   the device and TV endpoints. `cec_policy.py` decides which outbound action
   is needed. `cec_events.py` queues playback events for the transition
-  service. See [HDMI-CEC playback and verification](CEC.md).
+  service. `cec_commands.py` encodes the permitted commands and filters
+  diagnostic traffic. `cec_remote.py` delivers TV keys to the playback
+  service. `cec_automation.py` schedules status requests and idle standby.
+  The monitor owns worker lifetimes and invalidates delayed work on
+  disconnect. See [HDMI-CEC playback and verification](CEC.md).
 - `app/relaytv_app/qt_shell_app.py`, `app/relaytv_app/qt_shell_engine.py`,
   `app/relaytv_app/x11_overlay.py`, `app/relaytv_app/overlay_app.py`, and
   `app/relaytv_app/display_credentials.py`: native Qt TV shell (`qt_shell_app.py`
@@ -287,7 +291,8 @@ RelayTV assumes a trusted LAN by default. Write endpoints
 (POST/PUT/PATCH/DELETE) can be protected with optional bearer auth via
 `RELAYTV_API_TOKEN` (env-only: never persisted to settings, never
 returned by `/settings`, never logged). Reads — health, status, assets,
-UI — stay open. See `app/relaytv_app/api_auth.py` and
+UI — stay open. The private CEC traffic viewer requires the same bearer
+token when configured. See `app/relaytv_app/api_auth.py` and
 `tests/test_api_auth.py` for the contract.
 
 All write requests (`POST`/`PUT`/`PATCH`/`DELETE`) and compatibility mutating

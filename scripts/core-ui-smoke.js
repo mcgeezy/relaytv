@@ -447,8 +447,18 @@ async function settingsAndLocale(ctx, label) {
 
 async function cecSettings({ page }, label) {
   // Simulate a registered controller without opening a real host adapter.
+  const commands = [];
+  await page.route('**/tv/command', route => {
+    const body = route.request().postDataJSON();
+    commands.push(body);
+    return route.fulfill({ json: { ok: true, action: body.action } });
+  });
+  await page.route('**/tv/traffic', route => route.fulfill({ json: {
+    frames: [{ts: 1700000000, direction: 'rx', frame: '01:90:00'}],
+  }}));
   await page.route('**/tv/status', route => route.fulfill({ json: {
     cec_controller: {
+      running: true,
       availability: { available: true, devices: ['/dev/cec0'] },
       logical_addr: '1', phys_addr: '1000', last_wake_tx: '10:04',
     },
@@ -467,6 +477,14 @@ async function cecSettings({ page }, label) {
   const mode = page.locator('#setTvTakeoverMode');
   await page.locator('#setTvTakeoverMode:enabled').waitFor();
   check(await mode.inputValue() === 'wake_and_switch', label + ' wrong default action');
+  page.once('dialog', dialog => dialog.dismiss());
+  await page.click('[data-tv-command="standby"]');
+  const sent = page.waitForResponse(r => new URL(r.url()).pathname === '/tv/command');
+  await page.click('[data-tv-input="2000"]');
+  await sent;
+  check(commands.length === 1 && commands[0].action === 'select_input' &&
+    commands[0].physical_address === '2000', label + ' wrong TV action');
+  check(!await page.locator('#settingsFooter').isVisible(), label + ' command changed settings');
   await page.click('label[for="setTvTakeoverEnabled"]');
   check(await mode.isDisabled(), label + ' master switch did not disable action');
   await page.click('label[for="setTvTakeoverEnabled"]');
@@ -475,13 +493,24 @@ async function cecSettings({ page }, label) {
   for (const value of ['/dev/cec0', '1 / 1000', 'on · 3 s', '10:04']) {
     check(details.includes(value), label + ' missing diagnostic ' + value);
   }
+  await page.click('#setCecTraffic > summary');
+  await page.locator('#setCecTrafficLog').filter({hasText:'01:90:00'}).waitFor({timeout:5000});
+  await page.click('#setCecTraffic > summary');
+  await page.selectOption('#setTvPollInterval', '10');
+  await page.selectOption('#setTvIdleStandby', '15');
+  await page.click('label[for="setTvRemoteEnabled"]');
+  await page.selectOption('#setTvRemoteStop', 'none');
   await mode.selectOption('switch_only');
   const saved = page.waitForResponse(r => new URL(r.url()).pathname === '/settings' && r.request().method() === 'POST');
   await page.click('#settingsSaveBtn');
   const response = await saved;
   check(response.ok() && !('cec_enabled' in response.request().postDataJSON()), label + ' changed CEC enablement');
-  check((await api(BASE, '/settings')).json.tv_takeover_mode === 'switch_only', label + ' action not saved');
-  await postJson(BASE, '/settings', { tv_takeover_mode: 'wake_and_switch' });
+  const tv = (await api(BASE, '/settings')).json;
+  check(tv.tv_takeover_mode === 'switch_only' && tv.tv_poll_interval_sec === 10 &&
+    tv.tv_idle_standby_min === 15 && tv.tv_remote_enabled === '1' &&
+    tv.tv_remote_mapping.stop === 'none', label + ' TV settings not saved');
+  await postJson(BASE, '/settings', { tv_takeover_mode: 'wake_and_switch',
+    tv_poll_interval_sec: 0, tv_idle_standby_min: 0, tv_remote_enabled: '0', tv_remote_mapping: {} });
 }
 
 async function tokenChallenge(ctx, label) {

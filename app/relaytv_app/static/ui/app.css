@@ -3521,6 +3521,76 @@ html[dir="rtl"] .settingsBody select.input{
   border-color: rgba(148, 163, 184, .30);
   background: transparent;
 }
+.cecPanel{
+  margin-inline: 0;
+  min-width: 0;
+}
+.cecPanelHead{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cecPanel:disabled .btn{
+  opacity: .5;
+  cursor: not-allowed;
+}
+.cecBtns{
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.cecBtns3{ grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cecBtns4{ grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.settingsBody .cecBtns .btn{
+  min-height: 44px;
+  padding-inline: 6px;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+#setCecActions .btn[aria-current="true"]{
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, .35);
+}
+.settingsBody .cecPanel .btn:focus-visible,
+.cecTrafficLog:focus-visible{
+  outline: 2px solid rgba(56, 189, 248, .90);
+  outline-offset: 2px;
+}
+.cecCommandStatus{
+  min-height: 1.4em;
+  margin-top: 10px;
+}
+.cecCommandStatus.ok{ color: #a7f3d0; opacity: 1; }
+.cecCommandStatus.err{ color: #fecaca; opacity: 1; }
+#setTvControlGroup .fieldGrid2 > .fieldRow{ align-content: start; }
+#setCecDetails{ margin-top: 18px; }
+.cecRemoteMap{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 10px 18px;
+}
+.cecRemoteMap .settingsSubHead{ grid-column: 1 / -1; margin: 0; }
+.settingsBody .cecRemoteMap .fieldRow{
+  margin-top: 0;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
+}
+.settingsDiagGrid.cecLive .settingsDiagRow{ grid-template-columns: 100px minmax(0, 1fr); }
+.cecTrafficLog{
+  max-height: 240px;
+  overflow: auto;
+  margin-top: 8px;
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.cecFrame{
+  display: grid;
+  grid-template-columns: auto 2.5ch minmax(0, 1fr);
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.cecFrame > :first-child{ color: var(--muted); }
+.cecFrame.is-tx > :nth-child(2){ color: #7dd3fc; }
 @media (max-width: 600px){
   #settingsBackdrop.modalBackdrop{
     padding: max(8px, env(safe-area-inset-top)) 8px max(8px, env(safe-area-inset-bottom));
@@ -3679,6 +3749,9 @@ html[dir="rtl"] .hdrMenuPanel{
   .settingsDirtyStatus.ok{ color: #065f46; }
   .settingsDirtyStatus.warn{ color: #991b1b; }
   .weatherLocMeta.err{ color: #991b1b; }
+  .cecCommandStatus.ok{ color: #065f46; }
+  .cecCommandStatus.err{ color: #991b1b; }
+  .cecFrame.is-tx > :nth-child(2){ color: #0369a1; }
   .settingsDiagVal.is-ok{ color: #065f46; }
   .settingsDiagVal.is-warn{ color: #92400e; }
   .settingsDiagVal.is-err{ color: #991b1b; }

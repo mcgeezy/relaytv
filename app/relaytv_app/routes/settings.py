@@ -5,9 +5,10 @@ import tempfile
 import threading
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .. import (
+    cec_automation,
     devices,
     discovery_mdns,
     drm_qt,
@@ -20,7 +21,7 @@ from .. import (
     video_profile,
     ytdlp_update,
 )
-from ..cec_policy import TakeoverMode
+from ..cec_policy import REMOTE_ACTIONS, REMOTE_DEFAULT_MAPPING, TakeoverMode, poll_seconds
 from ..config import (
     JELLYFIN_CAST_WATCH_ATTRIBUTION_MODES,
     SEERR_REQUEST_MODES,
@@ -78,6 +79,10 @@ class SettingsReq(BaseModel):
     cec_enabled: str | None = None
     tv_takeover_enabled: str | None = None
     tv_takeover_mode: TakeoverMode | None = None
+    tv_poll_interval_sec: int | None = Field(default=None, strict=True)
+    tv_idle_standby_min: int | None = Field(default=None, strict=True, ge=0, le=240)
+    tv_remote_enabled: str | None = Field(default=None, pattern="^[01]$")
+    tv_remote_mapping: dict[str, str] | None = None
     tv_pause_on_input_change: str | None = None
     tv_auto_resume_on_return: str | None = None
     volume: float | None = Field(default=None, allow_inf_nan=False)
@@ -113,6 +118,23 @@ class SettingsReq(BaseModel):
     seerr_request_mode: str | None = None
     seerr_request_user_id: int | None = None
     apply_now: bool = False
+
+    @field_validator("tv_poll_interval_sec")
+    @classmethod
+    def valid_poll_interval(cls, value):
+        if value is not None and poll_seconds(value) != value:
+            raise ValueError("Use 0 to disable polling or 10 to 300 seconds.")
+        return value
+
+    @field_validator("tv_remote_mapping")
+    @classmethod
+    def valid_remote_mapping(cls, value):
+        if value and any(
+            key not in REMOTE_DEFAULT_MAPPING or action not in REMOTE_ACTIONS
+            for key, action in value.items()
+        ):
+            raise ValueError("Unknown TV remote button or action.")
+        return value
 
 
 class YouTubeCookiesUploadReq(BaseModel):
@@ -493,6 +515,11 @@ def _update_settings_locked(req: SettingsReq):
         if patch.pop("video_mode") != "drm":
             raise HTTPException(status_code=400, detail="drm-qt requires video_mode=drm")
     existing = state.get_settings() if hasattr(state, "get_settings") else {}
+    if patch.get("tv_remote_mapping"):
+        patch["tv_remote_mapping"] = {
+            **(existing.get("tv_remote_mapping") or {}),
+            **patch["tv_remote_mapping"],
+        }
     clear_seerr_key = bool(patch.pop("seerr_api_key_clear", False))
     if "seerr_api_key" in patch:
         seerr_key = str(patch.get("seerr_api_key") or "").strip()
@@ -717,6 +744,8 @@ def _update_settings_locked(req: SettingsReq):
                 mod.invalidate_cache()
             except Exception:
                 pass
+    if requested_keys.intersection({"tv_poll_interval_sec", "tv_idle_standby_min", "cec_enabled"}):
+        cec_automation.worker.reset()
     if "cec_enabled" in requested_keys and updated.get("cec_enabled") is not None:
         cec_on = _settings_flag(updated.get("cec_enabled"))
         try:
@@ -987,8 +1016,11 @@ def _update_settings_locked(req: SettingsReq):
         and "cec_enabled" not in live_applied
     ):
         live_applied.append("cec_enabled")
-    for key in ("tv_takeover_mode", "tv_takeover_enabled", "tv_pause_on_input_change",
-                "tv_auto_resume_on_return"):
+    for key in (
+        "tv_takeover_mode", "tv_takeover_enabled", "tv_pause_on_input_change",
+        "tv_auto_resume_on_return", "tv_poll_interval_sec", "tv_idle_standby_min",
+        "tv_remote_enabled", "tv_remote_mapping",
+    ):
         if key in requested_keys and key not in live_applied:
             live_applied.append(key)
 

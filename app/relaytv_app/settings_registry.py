@@ -21,7 +21,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import drm_qt, i18n, url_boundary, ytdlp_format_policy
-from .cec_policy import normalize_takeover_mode
+from .cec_policy import normalize_remote_mapping, normalize_takeover_mode, poll_seconds, standby_minutes
 from .config import (
     RuntimeConfig,
     SettingsSnapshot,
@@ -535,6 +535,10 @@ _SPECS_LIST: tuple[SettingSpec, ...] = (
         normalizer=lambda v: normalize_flag_str_01(v, default=True),
     ),
     SettingSpec("tv_takeover_mode", normalizer=normalize_takeover_mode),
+    SettingSpec("tv_poll_interval_sec", normalizer=poll_seconds),
+    SettingSpec("tv_idle_standby_min", normalizer=standby_minutes),
+    SettingSpec("tv_remote_enabled", normalizer=normalize_flag_str_01),
+    SettingSpec("tv_remote_mapping", normalizer=normalize_remote_mapping),
     SettingSpec(
         "tv_pause_on_input_change",
         normalizer=lambda v: normalize_flag_str_01(v, default=True),
@@ -845,6 +849,7 @@ def redact_settings_for_client(raw: Mapping[str, object] | None) -> dict[str, ob
     for flag_key, flag_default in (
         ("cec_enabled", False),
         ("tv_takeover_enabled", True),
+        ("tv_remote_enabled", False),
         ("tv_pause_on_input_change", True),
         ("tv_auto_resume_on_return", False),
     ):

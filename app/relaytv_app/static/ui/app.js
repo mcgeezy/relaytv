@@ -67,6 +67,11 @@ function _langLabel(code){
 
   const nativeFetch = window.fetch.bind(window);
   window.fetch = async function(input, opts){
+    const onAuthChallenge = opts && opts.onAuthChallenge;
+    if (onAuthChallenge){
+      opts = Object.assign({}, opts);
+      delete opts.onAuthChallenge;
+    }
     const sameOrigin = isSameOrigin(input);
     const token = sameOrigin ? storedToken() : '';
     let res = await nativeFetch(input, token ? withAuth(opts, token) : opts);
@@ -75,6 +80,11 @@ function _langLabel(code){
       try { wantsBearer = ((res.headers.get('www-authenticate') || '').toLowerCase().indexOf('bearer') === 0); } catch(_e) {}
       if (wantsBearer){
         promptedThisLoad = true;
+        if (typeof onAuthChallenge === 'function'){
+          try { onAuthChallenge(); } catch(_e) {}
+          // window.prompt blocks painting, so give the change time to show.
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
         const entered = window.prompt(_t('errors.api_token_prompt', null, 'This RelayTV server requires an API token for control actions.\nEnter the API token (RELAYTV_API_TOKEN):'), '');
         const v = String(entered || '').trim();
         if (v){
@@ -3355,6 +3365,7 @@ function openSettings(trackDefaultId){
   if (typeof __settingsBaseline !== 'undefined') __settingsBaseline = null;
   const room = document.getElementById('settingsRoom');
   if (room) room.textContent = '';
+  if (typeof _setTvCommandStatus === 'function') _setTvCommandStatus('');
   if (typeof _selectSettingsTab === 'function') _selectSettingsTab('device');
   if (typeof _renderSettingsDirtyStatus === 'function') _renderSettingsDirtyStatus();
   const tabs = document.getElementById('settingsTabs');
@@ -3397,6 +3408,8 @@ function closeSettings(opts){
   __settingsDirty = false;
   if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
   bd.classList.add('hidden');
+  if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
+  if (typeof _followTvStatus === 'function') _followTvStatus([]);
   try {
     const lf = (typeof window !== 'undefined' && window) ? window.__settingsLastFocus : null;
     if (typeof window !== 'undefined' && window) window.__settingsLastFocus = null;
@@ -3848,6 +3861,15 @@ const __SETTINGS_PERSISTED_CONTROLS = [
   {id: 'setTvTakeoverMode', kind: 'value'},
   {id: 'setTvPauseOnInputChange', kind: 'checked'},
   {id: 'setTvAutoResumeOnReturn', kind: 'checked'},
+  {id: 'setTvPollInterval', kind: 'value'},
+  {id: 'setTvIdleStandby', kind: 'value'},
+  {id: 'setTvRemoteEnabled', kind: 'checked'},
+  {id: 'setTvRemotePlay', kind: 'value'},
+  {id: 'setTvRemotePause', kind: 'value'},
+  {id: 'setTvRemotePlayPause', kind: 'value'},
+  {id: 'setTvRemoteStop', kind: 'value'},
+  {id: 'setTvRemoteRewind', kind: 'value'},
+  {id: 'setTvRemoteFastForward', kind: 'value'},
   {id: 'setJfEnabled', kind: 'checked'},
   {id: 'setJfServerUrl', kind: 'value'},
   {id: 'setJfUsername', kind: 'value'},
@@ -4098,12 +4120,14 @@ function suspendSettings(trigger){
   if (!bd || bd.classList.contains('hidden')) return;
   settingsChild = trigger;
   bd.classList.add('hidden');
+  if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
 }
 
 function resumeSettings(trigger){
   if (!settingsChild || settingsChild !== trigger) return false;
   settingsChild = null;
   document.getElementById('settingsBackdrop').classList.remove('hidden');
+  if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
   trigger.focus({preventScroll:true});
   return true;
 }
@@ -4111,6 +4135,7 @@ function resumeSettings(trigger){
 function _settingsHome(){
   const bd = document.getElementById('settingsBackdrop');
   bd.classList.remove('editingSettings', 'findingSettings');
+  if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
   const active = document.querySelector?.('.settingsTabBtn.active');
   active?.focus({preventScroll:true});
   active?.scrollIntoView({block:'nearest'});
@@ -4145,6 +4170,7 @@ function _selectSettingsTab(tabName){
     group.classList.toggle('hidden', group.getAttribute('data-settings-cat') !== tabName);
   });
   if (panel) panel.scrollTop = 0;
+  if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
 }
 
 function _openSettingsEditor(tabName){
@@ -4164,7 +4190,7 @@ function _revealSettingsTarget(el, group){
   }
   // Disabled integrations still have searchable preferences. Land on the
   // enabling switch without turning anything on as a side effect of search.
-  if (el.disabled || !el.getClientRects().length) {
+  if (el.disabled || el.matches(':disabled') || !el.getClientRects().length) {
     const prerequisite = el.closest('#setIdleQrSection.hidden, #setIdleWeatherSection.hidden') ? 'setIdleDashboardEnabled'
       : el.closest('#setIdleQrSection') ? 'setIdleQrEnabled'
       : el.closest('#setJfKeyOptions') ? 'setJfSharedCastEnabled'
@@ -4186,6 +4212,7 @@ function _applySettingsSearchFilter(rawQuery){
   document.getElementById('settingsSearchClearBtn').classList.toggle('hidden', !__settingsSearchActive);
   document.getElementById('settingsBackdrop').classList.toggle('hasSettingsResults', __settingsSearchActive);
   results.classList.toggle('hidden', !__settingsSearchActive);
+  if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
   results.replaceChildren();
   if (!__settingsSearchActive) return;
   const matches = text => tokens.every(t => text.toLowerCase().includes(t));
@@ -4276,10 +4303,27 @@ function _syncSettingsProgressiveDisclosure(){
     if (cecChildren && cecChildren.classList) cecChildren.classList.toggle('isDisabled', !childActive);
     const takeoverMode = document.getElementById('setTvTakeoverMode');
     if (takeoverMode) takeoverMode.disabled = !childActive || !document.getElementById('setTvTakeoverEnabled')?.checked;
-    ['setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'].forEach((id) => {
+    ['setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn', 'setTvPollInterval', 'setTvIdleStandby', 'setTvRemoteEnabled'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.disabled = !childActive;
     });
+    const remoteOn = childActive && !!document.getElementById('setTvRemoteEnabled')?.checked;
+    Object.values(_TV_REMOTE_SELECTS).forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = !remoteOn;
+    });
+    document.getElementById('setTvRemoteMap')?.classList.toggle('hidden', !remoteOn);
+    // Commands follow the saved setting. An unsaved toggle has not reached the server.
+    const commandsOn = __cecAdapterAvailable && SETTINGS_TV_CONTROL_BASELINE?.cec_enabled === '1';
+    const actions = document.getElementById('setCecActions');
+    if (actions) {
+      actions.disabled = !commandsOn;
+      actions.classList.toggle('hidden', !__cecAdapterAvailable);
+    }
+    const actionsHint = document.getElementById('setCecActionsHint');
+    if (actionsHint) actionsHint.textContent = commandsOn
+      ? _t('settings.cec_controls_hint', null, 'Buttons act on the TV right away. There is nothing to save.')
+      : _t('settings.cec_controls_off', null, 'Turn on HDMI-CEC and save to use these buttons.');
   }
   const idleDash = document.getElementById('setIdleDashboardEnabled');
   const dashOn = idleDash ? !!idleDash.checked : true;
@@ -4494,6 +4538,428 @@ function _renderDiagRows(hostEl, rows, fallbackText){
     row.appendChild(v);
     hostEl.appendChild(row);
   });
+}
+
+// --- HDMI-CEC controls -------------------------------------------------------
+// Commands act on the TV at once. They stay out of the settings form, so they
+// never mark it dirty and never wait for Save.
+const _TV_REMOTE_SELECTS = {
+  play: 'setTvRemotePlay',
+  pause: 'setTvRemotePause',
+  play_pause: 'setTvRemotePlayPause',
+  stop: 'setTvRemoteStop',
+  rewind: 'setTvRemoteRewind',
+  fast_forward: 'setTvRemoteFastForward',
+};
+const _TV_REMOTE_DEFAULTS = {play: 'play', pause: 'pause', play_pause: 'toggle', stop: 'stop', rewind: 'seek_back', fast_forward: 'seek_forward'};
+const _TV_REMOTE_ACTIONS = ['play', 'pause', 'toggle', 'stop', 'seek_back', 'seek_forward', 'none'];
+const _TV_POLL_SECONDS = ['0', '10', '30', '60', '120', '300'];
+const _TV_IDLE_MINUTES = ['0', '5', '10', '15', '30', '60', '120', '240'];
+const _TV_TRAFFIC_POLL_MS = 2000;
+const _TV_TRAFFIC_RETRY_MS = 5000;
+const _TV_TRAFFIC_MAX_ROWS = 200;
+let __lastTvStatus = null;
+let __tvStatusSeq = 0;
+let __tvStatusTimers = [];
+let __tvPanelTimer = null;
+let __tvCommandInFlight = false;
+let __tvTrafficRun = null;
+
+function _fmtDuration(seconds, unitDisplay){
+  const sec = Math.max(0, Math.round(Number(seconds) || 0));
+  const [value, unit] = sec < 60 ? [sec, 'second'] : (sec < 7200 && sec !== 3600 ? [Math.round(sec / 60), 'minute'] : [Math.round(sec / 360) / 10, 'hour']);
+  const opts = {style: 'unit', unit, unitDisplay: unitDisplay || 'short'};
+  const api = (typeof window !== 'undefined' && window && window.RelayTVI18n) || null;
+  if (api && typeof api.formatNumber === 'function') return api.formatNumber(value, opts);
+  return new Intl.NumberFormat('en', opts).format(value);
+}
+
+function _tvActionLabel(action){
+  switch (action) {
+    case 'play': return _t('settings.cec_act_resume', null, 'Resume');
+    case 'pause': return _t('remote.pause', null, 'Pause');
+    case 'toggle': return _t('remote.play_pause', null, 'Play/Pause');
+    case 'stop': return _t('remote.stop', null, 'Stop');
+    case 'seek_back': return _t('settings.cec_act_back', null, 'Back 10 s');
+    case 'seek_forward': return _t('settings.cec_act_forward', null, 'Forward 10 s');
+    default: return _t('settings.cec_act_none', null, 'Do nothing');
+  }
+}
+
+function _tvDurationLabel(value, secondsPerUnit){
+  return value === '0' ? _t('common.off', null, 'Off') : _fmtDuration(Number(value) * secondsPerUnit, 'long');
+}
+
+function _fillTvSelect(id, values, current, labelOf){
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.replaceChildren(...values.map((value) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = labelOf(value);
+    return option;
+  }));
+  el.value = current;
+}
+
+function _fillTvControlSelects(cur){
+  const duration = (id, presets, raw, unit) => {
+    // The API accepts any value in range. Keep one we have no preset for.
+    const current = String(Number(raw) || 0);
+    const values = [...new Set([...presets, current])].sort((a, b) => a - b);
+    _fillTvSelect(id, values, current, (value) => _tvDurationLabel(value, unit));
+  };
+  duration('setTvPollInterval', _TV_POLL_SECONDS, cur.tv_poll_interval_sec, 1);
+  duration('setTvIdleStandby', _TV_IDLE_MINUTES, cur.tv_idle_standby_min, 60);
+  for (const [button, id] of Object.entries(_TV_REMOTE_SELECTS)) {
+    const saved = cur.tv_remote_mapping?.[button];
+    _fillTvSelect(id, _TV_REMOTE_ACTIONS, _TV_REMOTE_ACTIONS.includes(saved) ? saved : _TV_REMOTE_DEFAULTS[button], _tvActionLabel);
+  }
+}
+
+// Relabel in place, so an unsaved choice survives a language change.
+function _relabelTvControls(){
+  if (!__settingsBaseline) return;
+  const relabel = (id, labelOf) => Array.from(document.getElementById(id)?.options || []).forEach((option) => {
+    option.textContent = labelOf(option.value);
+  });
+  relabel('setTvPollInterval', (value) => _tvDurationLabel(value, 1));
+  relabel('setTvIdleStandby', (value) => _tvDurationLabel(value, 60));
+  Object.values(_TV_REMOTE_SELECTS).forEach((id) => relabel(id, _tvActionLabel));
+  _renderCecStatus(__lastTvStatus);
+  _syncSettingsProgressiveDisclosure();
+}
+
+function _readTvControlExtras(){
+  const read = (id) => document.getElementById(id)?.value;
+  const poll = read('setTvPollInterval');
+  const idle = read('setTvIdleStandby');
+  const remote = document.getElementById('setTvRemoteEnabled');
+  const mapping = {};
+  for (const [button, id] of Object.entries(_TV_REMOTE_SELECTS)) mapping[button] = read(id);
+  return {
+    tv_poll_interval_sec: poll === undefined ? undefined : Number(poll),
+    tv_idle_standby_min: idle === undefined ? undefined : Number(idle),
+    tv_remote_enabled: remote ? (remote.checked ? '1' : '0') : undefined,
+    tv_remote_mapping: Object.values(mapping).includes(undefined) ? undefined : mapping,
+  };
+}
+
+function _dottedCecAddress(address){
+  return String(address || '').split('').join('.');
+}
+
+function _renderCecLive(tvStatus){
+  const own = String(tvStatus.cec_controller?.phys_addr || '').toLowerCase();
+  const source = String(tvStatus.active_source_phys_addr || '').toLowerCase();
+  const reported = (label, fresh, age) => {
+    if (fresh === true) return label + ' · ' + _t('settings.cec_confirmed', null, 'confirmed');
+    return Number.isFinite(age) ? label + ' · ' + _t('settings.cec_reported_ago', {age: _fmtDuration(age)}, `reported ${_fmtDuration(age)} ago`) : _t('common.unknown', null, 'Unknown');
+  };
+  const power = {
+    on: _t('settings.cec_state_on', null, 'On'),
+    standby: _t('settings.cec_standby', null, 'Standby'),
+    in_transition_standby_to_on: _t('settings.cec_state_turning_on', null, 'Turning on'),
+    in_transition_on_to_standby: _t('settings.cec_state_turning_off', null, 'Turning off'),
+  }[tvStatus.tv_power_state];
+  let input = source ? (/^[1-9a-f]000$/.test(source) ? 'HDMI ' + parseInt(source[0], 16) : _dottedCecAddress(source)) : '';
+  if (input && source === own) input += ' (' + _t('settings.cec_this_device', null, 'this device') + ')';
+  const unknown = _t('common.unknown', null, 'Unknown');
+  const rows = [
+    {label: _t('settings.cec_power_row', null, 'TV power'), value: power ? reported(power, tvStatus.tv_power_fresh, tvStatus.tv_power_age_sec) : unknown, tone: tvStatus.tv_power_fresh === true ? '' : 'muted'},
+    {label: _t('settings.cec_input_row', null, 'TV input'), value: input ? reported(input, tvStatus.active_source_fresh, tvStatus.active_source_age_sec) : unknown, tone: tvStatus.active_source_fresh === true ? '' : 'muted'},
+  ];
+  if (Number.isFinite(tvStatus.tv_idle_remaining_sec)) {
+    rows.push({label: _t('settings.cec_idle_left', null, 'Standby in'), value: _fmtDuration(tvStatus.tv_idle_remaining_sec)});
+  }
+  _renderDiagRows(document.getElementById('setCecLive'), rows, '');
+  document.querySelectorAll?.('[data-tv-input]').forEach((button) => {
+    const current = tvStatus.active_source_fresh === true && source[0] === button.getAttribute('data-tv-input')[0];
+    if (current) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  });
+}
+
+function _renderCecStatus(tvStatus){
+  __lastTvStatus = tvStatus;
+  __tvStatusSeq += 1;
+  const cecStatus = document.getElementById('setCecStatus');
+  const cecAvailabilityHint = document.getElementById('setCecAvailabilityHint');
+  const controller = tvStatus?.cec_controller;
+  const availability = controller?.availability || {};
+  const details = document.getElementById('setCecDetails');
+  if (details) details.hidden = !controller;
+  if (controller) {
+    const observed = (value, age) => Number.isFinite(age) ? value + ' · ' + Math.floor(age) + ' s' : '—';
+    const address = [controller.logical_addr, controller.phys_addr].filter(Boolean).join(' / ');
+    const rows = [
+      {label: _t('settings.cec_adapter', null, 'Adapter'), value: availability.selected_adapter || availability.devices?.join(', ') || '—'},
+      {label: _t('settings.cec_addresses', null, 'Logical / physical address'), value: address || '—'},
+      {label: _t('settings.cec_power', null, 'Last TV power report'), value: observed(tvStatus.tv_power_state, tvStatus.tv_power_age_sec)},
+      {label: _t('settings.cec_input', null, 'Last active input'), value: observed(tvStatus.active_source_phys_addr, tvStatus.active_source_age_sec)},
+      {label: _t('settings.cec_decision', null, 'Last decision'), value: controller.last_decision || '—'},
+      {label: _t('settings.cec_attempt', null, 'Last wake attempt'), value: controller.last_wake_tx || '—'},
+    ];
+    if (controller.last_error) rows.push({label: 'cec-client', value: controller.last_error});
+    _renderDiagRows(document.getElementById('setCecDiag'), rows, '');
+    _renderCecLive(tvStatus);
+  }
+  const cecAvailable = availability.available === true;
+  __cecAdapterAvailable = cecAvailable;
+  const cecKnown = !!tvStatus && typeof tvStatus.cec_controller === 'object';
+  if (cecStatus) {
+    cecStatus.classList.remove('up', 'down', 'warn', 'unknown');
+    cecStatus.classList.add(cecAvailable ? 'up' : (cecKnown ? 'down' : 'unknown'));
+    cecStatus.textContent = cecAvailable ? _t('settings.cec_available', null, 'Available') : (cecKnown ? _t('common.unavailable', null, 'Unavailable') : _t('common.unknown', null, 'Unknown'));
+  }
+  if (cecAvailabilityHint) {
+    const devices = Array.isArray(availability.devices) ? availability.devices : [];
+    const adapters = Array.isArray(availability.adapters_reported) ? availability.adapters_reported : [];
+    if (cecAvailable) {
+      cecAvailabilityHint.textContent = devices.length ? _t('settings.cec_adapter_visible', {devices: devices.join(', ')}, `Adapter visible: ${devices.join(', ')}`) : _t('settings.cec_adapter_visible_generic', null, 'CEC adapter is visible to RelayTV.');
+    } else if (cecKnown) {
+      const reason = availability.last_error ? ' ' + _t('settings.cec_last_error', {error: availability.last_error}, `Last error: ${availability.last_error}`) : '';
+      cecAvailabilityHint.textContent = devices.length || adapters.length
+        ? _t('settings.cec_detected_unusable', null, 'CEC adapter is detected but not usable by the running container.') + reason
+        : _t('settings.cec_none_visible', null, 'No CEC adapter is visible to the running container. Enable CEC passthrough during install and recreate the container.') + reason;
+    } else {
+      cecAvailabilityHint.textContent = _t('settings.cec_status_unavailable', null, 'CEC status is unavailable.');
+    }
+  }
+}
+
+async function _refreshTvStatus(){
+  const seq = ++__tvStatusSeq;
+  try {
+    const response = await _fetchWithTimeout('/tv/status', {cache: 'no-store'}, 8000);
+    const status = response.ok ? await response.json() : null;
+    // A settings load or a later refresh already drew something newer.
+    if (!status || seq !== __tvStatusSeq || document.getElementById('settingsBackdrop')?.classList.contains('hidden')) return;
+    _renderCecStatus(status);
+    _syncSettingsProgressiveDisclosure();
+  } catch (_e) {}
+}
+
+function _followTvStatus(delays){
+  __tvStatusTimers.forEach((timer) => clearTimeout(timer));
+  __tvStatusTimers = delays.map((ms) => setTimeout(_refreshTvStatus, ms));
+}
+
+function _setTvCommandStatus(message, kind){
+  const el = document.getElementById('setCecCommandStatus');
+  if (!el) return;
+  el.classList.remove('ok', 'err');
+  if (kind) el.classList.add(kind);
+  el.textContent = message;
+}
+
+function _tvCommandError(status, body){
+  if (status === 401 || status === 403) return _t('errors.not_authorized', null, 'Not authorized — check API token');
+  // Show reason codes only. Other server text could carry details we should not repeat.
+  const detail = body && typeof body.detail === 'string' ? body.detail : '';
+  const reason = /^[a-z0-9_-]{1,64}$/.test(detail) ? detail : `HTTP ${status}`;
+  if (reason === 'cec_disabled' || reason === 'cec_monitor_disabled') return _t('settings.cec_err_off', null, 'HDMI-CEC control is off.');
+  if (reason === 'cec_invalid_physical_address') return _t('settings.cec_address_invalid', null, 'Enter an address such as 2100 or 2.1.0.0.');
+  if (/^cec_(controller|adapter|source_address|write)_/.test(reason)) {
+    return _t('settings.cec_err_not_ready', {reason}, `HDMI-CEC is not ready (${reason}). Check the diagnostics, then try again.`);
+  }
+  return _t('settings.cec_err_failed', {reason}, `The command was not sent (${reason}).`);
+}
+
+async function _sendTvCommand(action, label, physicalAddress){
+  // One at a time, never queued or retried: a volume step sent twice is a bug.
+  if (__tvCommandInFlight) return false;
+  if (action === 'standby' && !window.confirm(_t('settings.cec_standby_confirm', null, 'Put the TV in standby?'))) return false;
+  __tvCommandInFlight = true;
+  const panel = document.getElementById('setCecActions');
+  panel?.setAttribute('aria-busy', 'true');
+  _setTvCommandStatus(_t('settings.cec_sending', null, 'Sending…'));
+  try {
+    const body = action === 'select_input' ? {action, physical_address: physicalAddress} : {action};
+    const response = await _fetchWithTimeout('/tv/command', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    }, 8000);
+    const reply = await response.json().catch(() => null);
+    if (!response.ok || reply?.ok !== true) {
+      _setTvCommandStatus(_tvCommandError(response.status, reply), 'err');
+      return false;
+    }
+    _setTvCommandStatus(_t('settings.cec_sent', {action: label}, `Sent: ${label}`), 'ok');
+    // The reply only confirms the send. Read back what the TV reports.
+    if (!['volume_up', 'volume_down', 'mute'].includes(action)) _followTvStatus([1500, 6000]);
+    return true;
+  } catch (_e) {
+    _setTvCommandStatus(_t('settings.cec_err_no_reply', null, 'No reply from RelayTV. The command may still have reached the TV.'), 'err');
+    return false;
+  } finally {
+    __tvCommandInFlight = false;
+    panel?.setAttribute('aria-busy', 'false');
+  }
+}
+
+function _sendCustomTvInput(){
+  const input = document.getElementById('setCecAddress');
+  const raw = String(input?.value || '').trim().toLowerCase();
+  const address = /^[0-9a-f](\.[0-9a-f]){3}$/.test(raw) ? raw.replace(/\./g, '') : raw;
+  const valid = address.length === 4 && address !== 'ffff' && /^[1-9a-f]+0*$/.test(address);
+  input?.setAttribute('aria-invalid', String(!valid));
+  if (!valid) {
+    _setTvCommandStatus(_t('settings.cec_address_invalid', null, 'Enter an address such as 2100 or 2.1.0.0.'), 'err');
+    input?.focus();
+    return Promise.resolve(false);
+  }
+  return _sendTvCommand('select_input', _dottedCecAddress(address), address);
+}
+
+function _tvSectionVisible(id){
+  const viewer = document.getElementById(id);
+  if (!viewer || document.visibilityState === 'hidden') return false;
+  for (let el = viewer; el; el = el.parentElement) {
+    if ((el.tagName === 'DETAILS' && !el.open) || el.hidden || el.classList?.contains('hidden')) return false;
+  }
+  // Covers panes hidden by a media query, such as the settings list on phones.
+  return typeof viewer.checkVisibility !== 'function' || viewer.checkVisibility();
+}
+
+function _syncTvPanelTimer(){
+  // Keep the countdown and source highlight current using cached observations.
+  // Only POST /tv/command can request a new report from the TV.
+  if (!_tvSectionVisible('setCecLive')) {
+    clearTimeout(__tvPanelTimer);
+    __tvPanelTimer = null;
+  } else if (__tvPanelTimer === null) {
+    const timer = setTimeout(async () => {
+      if (_tvSectionVisible('setCecLive')) await _refreshTvStatus();
+      if (__tvPanelTimer !== timer) return;
+      __tvPanelTimer = null;
+      _syncTvPanelTimer();
+    }, 10000);
+    __tvPanelTimer = timer;
+  }
+}
+
+function _clearTvTrafficLog(){
+  const host = document.getElementById('setCecTrafficLog');
+  if (!host) return;
+  host.replaceChildren();
+  // Otherwise the same frames would count as already drawn next time.
+  host.__signature = null;
+}
+
+function _stopTvTraffic(){
+  const run = __tvTrafficRun;
+  __tvTrafficRun = null;
+  // The next view must earn its frames with a fresh, authorized read.
+  _clearTvTrafficLog();
+  if (!run) return;
+  clearTimeout(run.timer);
+  run.controller.abort();
+}
+
+function _syncTvTraffic(){
+  _syncTvPanelTimer();
+  if (!_tvSectionVisible('setCecTraffic')) {
+    _stopTvTraffic();
+  } else if (!__tvTrafficRun) {
+    __tvTrafficRun = {controller: new AbortController(), timer: 0};
+    _setTvTrafficStatus(_t('common.loading', null, 'Loading…'));
+    _pollTvTraffic(__tvTrafficRun);
+  }
+}
+
+function _setTvTrafficStatus(message){
+  const el = document.getElementById('setCecTrafficStatus');
+  if (el && el.textContent !== message) el.textContent = message;
+}
+
+async function _pollTvTraffic(run){
+  if (run !== __tvTrafficRun) return;
+  if (!_tvSectionVisible('setCecTraffic')) {
+    _stopTvTraffic();
+    return;
+  }
+  let delay = _TV_TRAFFIC_POLL_MS;
+  const onAuthChallenge = () => {
+    if (run !== __tvTrafficRun) return;
+    _clearTvTrafficLog();
+    _setTvTrafficStatus(_t('errors.not_authorized', null, 'Not authorized — check API token'));
+  };
+  try {
+    // This read needs the API token. The shared fetch client adds it, and
+    // reports a refusal before it waits for the user to enter a new one.
+    const response = await _fetchWithTimeout('/tv/traffic', {cache: 'no-store', signal: run.controller.signal, onAuthChallenge}, 8000);
+    const body = response.ok ? await response.json() : null;
+    if (run !== __tvTrafficRun) return;
+    if (response.status === 401 || response.status === 403) {
+      // Asking again would fail the same way. Reopening the viewer retries.
+      onAuthChallenge();
+      return;
+    }
+    if (!body || !Array.isArray(body.frames)) throw new Error('traffic unavailable');
+    _renderTvTraffic(body.frames);
+  } catch (_e) {
+    if (run !== __tvTrafficRun) return;
+    _setTvTrafficStatus(_t('settings.cec_traffic_failed', null, 'Traffic is unavailable. Trying again…'));
+    delay = _TV_TRAFFIC_RETRY_MS;
+  }
+  run.timer = setTimeout(() => _pollTvTraffic(run), delay);
+}
+
+function _renderTvTraffic(frames){
+  const host = document.getElementById('setCecTrafficLog');
+  if (!host) return;
+  const rows = frames.filter((item) => item && Number.isFinite(item.ts)
+    && (item.direction === 'rx' || item.direction === 'tx')
+    && /^[0-9a-f]{2}(:[0-9a-f]{2})*$/.test(item.frame)).slice(-_TV_TRAFFIC_MAX_ROWS);
+  _setTvTrafficStatus(rows.length ? '' : _t('settings.cec_traffic_empty', null, 'No messages yet.'));
+  const signature = JSON.stringify(rows);
+  if (host.__signature === signature) return;
+  // Replacing the rows would drop a selection the user is about to copy.
+  const selection = window.getSelection?.();
+  if (selection && !selection.isCollapsed && host.contains(selection.anchorNode)) return;
+  host.__signature = signature;
+  const top = host.scrollTop;
+  const following = host.scrollHeight - top - host.clientHeight < 24;
+  host.replaceChildren(...rows.map((item) => {
+    const row = document.createElement('div');
+    row.className = 'cecFrame is-' + item.direction;
+    const date = new Date(item.ts * 1000);
+    const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, '0')).join(':');
+    [time, item.direction.toUpperCase(), item.frame].forEach((text) => {
+      const cell = document.createElement('span');
+      cell.textContent = text;
+      row.appendChild(cell);
+    });
+    return row;
+  }));
+  host.scrollTop = following ? host.scrollHeight : top;
+}
+
+function _bindTvControls(){
+  if (typeof document.querySelectorAll !== 'function') return;
+  document.querySelectorAll('#setCecActions [data-tv-command]').forEach((button) => {
+    button.onclick = () => _sendTvCommand(
+      button.getAttribute('data-tv-command'),
+      button.getAttribute('aria-label') || button.textContent.trim(),
+      button.getAttribute('data-tv-input') || undefined,
+    );
+  });
+  const send = document.getElementById('setCecAddressBtn');
+  if (send) send.onclick = _sendCustomTvInput;
+  const address = document.getElementById('setCecAddress');
+  address?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    _sendCustomTvInput();
+  });
+  address?.addEventListener('input', () => address.removeAttribute('aria-invalid'));
+  ['setTvControlGroup', 'setCecDetails', 'setCecTraffic'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('toggle', _syncTvTraffic);
+  });
+  document.addEventListener?.('visibilitychange', _syncTvTraffic);
+  window.RelayTVI18n?.onChange?.(_relabelTvControls);
 }
 
 function _stopPlexAutoPoll(){
@@ -4988,12 +5454,11 @@ async function loadSettingsUi(){
   const subs = document.getElementById('setSubs');
   const subsCustom = document.getElementById('setSubsCustom');
   const cecEnabled = document.getElementById('setCecEnabled');
+  const tvRemoteEnabled = document.getElementById('setTvRemoteEnabled');
   const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled');
   const tvTakeoverMode = document.getElementById('setTvTakeoverMode');
   const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange');
   const tvAutoResumeOnReturn = document.getElementById('setTvAutoResumeOnReturn');
-  const cecStatus = document.getElementById('setCecStatus');
-  const cecAvailabilityHint = document.getElementById('setCecAvailabilityHint');
   const idleDashboardEnabled = document.getElementById('setIdleDashboardEnabled');
   const idleNotificationsEnabled = document.getElementById('setIdleNotificationsEnabled');
   const idleQrEnabled = document.getElementById('setIdleQrEnabled');
@@ -5291,58 +5756,17 @@ async function loadSettingsUi(){
   if (tvTakeoverEnabled) tvTakeoverEnabled.checked = String(cur.tv_takeover_enabled ?? '1').trim() !== '0';
   if (tvPauseOnInputChange) tvPauseOnInputChange.checked = String(cur.tv_pause_on_input_change ?? '1').trim() !== '0';
   if (tvAutoResumeOnReturn) tvAutoResumeOnReturn.checked = ['1', 'true', 'yes', 'on'].includes(String(cur.tv_auto_resume_on_return || '').trim().toLowerCase());
+  _fillTvControlSelects(cur);
+  if (tvRemoteEnabled) tvRemoteEnabled.checked = String(cur.tv_remote_enabled ?? '0').trim() === '1';
   SETTINGS_TV_CONTROL_BASELINE = {
+    ..._readTvControlExtras(),
     cec_enabled: cecEnabled ? (cecEnabled.checked ? '1' : '0') : undefined,
     tv_takeover_mode: tvTakeoverMode?.value,
     tv_takeover_enabled: tvTakeoverEnabled ? (tvTakeoverEnabled.checked ? '1' : '0') : undefined,
     tv_pause_on_input_change: tvPauseOnInputChange ? (tvPauseOnInputChange.checked ? '1' : '0') : undefined,
     tv_auto_resume_on_return: tvAutoResumeOnReturn ? (tvAutoResumeOnReturn.checked ? '1' : '0') : undefined,
   };
-  {
-    const controller = tvStatus?.cec_controller;
-    const availability = controller?.availability || {};
-    const details = document.getElementById('setCecDetails');
-    if (details) details.hidden = !controller;
-    if (controller) {
-      const observed = (value, age) => Number.isFinite(age) ? value + ' · ' + Math.floor(age) + ' s' : '—';
-      const address = [controller.logical_addr, controller.phys_addr].filter(Boolean).join(' / ');
-      const rows = [
-        {label: _tt('settings.cec_adapter', null, 'Adapter'), value: availability.selected_adapter || availability.devices?.join(', ') || '—'},
-        {label: _tt('settings.cec_addresses', null, 'Logical / physical address'), value: address || '—'},
-        {label: _tt('settings.cec_power', null, 'Last TV power report'), value: observed(tvStatus.tv_power_state, tvStatus.tv_power_age_sec)},
-        {label: _tt('settings.cec_input', null, 'Last active input'), value: observed(tvStatus.active_source_phys_addr, tvStatus.active_source_age_sec)},
-        {label: _tt('settings.cec_decision', null, 'Last decision'), value: controller.last_decision || '—'},
-        {label: _tt('settings.cec_attempt', null, 'Last wake attempt'), value: controller.last_wake_tx || '—'},
-      ];
-      if (controller.last_error) rows.push({label: 'cec-client', value: controller.last_error});
-      _renderDiagRows(document.getElementById('setCecDiag'), rows, '');
-    }
-    const cecAvailable = availability.available === true;
-    __cecAdapterAvailable = cecAvailable;
-    const cecKnown = !!tvStatus && typeof tvStatus.cec_controller === 'object';
-    [cecEnabled, tvTakeoverEnabled, tvPauseOnInputChange, tvAutoResumeOnReturn].forEach(el => {
-      if (el) el.disabled = !cecAvailable;
-    });
-    if (cecStatus) {
-      cecStatus.classList.remove('up', 'down', 'warn', 'unknown');
-      cecStatus.classList.add(cecAvailable ? 'up' : (cecKnown ? 'down' : 'unknown'));
-      cecStatus.textContent = cecAvailable ? _tt('settings.cec_available', null, 'Available') : (cecKnown ? _tt('common.unavailable', null, 'Unavailable') : _tt('common.unknown', null, 'Unknown'));
-    }
-    if (cecAvailabilityHint) {
-      const devices = Array.isArray(availability.devices) ? availability.devices : [];
-      const adapters = Array.isArray(availability.adapters_reported) ? availability.adapters_reported : [];
-      if (cecAvailable) {
-        cecAvailabilityHint.textContent = devices.length ? _tt('settings.cec_adapter_visible', {devices: devices.join(', ')}, `Adapter visible: ${devices.join(', ')}`) : _tt('settings.cec_adapter_visible_generic', null, 'CEC adapter is visible to RelayTV.');
-      } else if (cecKnown) {
-        const reason = availability.last_error ? ' ' + _tt('settings.cec_last_error', {error: availability.last_error}, `Last error: ${availability.last_error}`) : '';
-        cecAvailabilityHint.textContent = devices.length || adapters.length
-          ? _tt('settings.cec_detected_unusable', null, 'CEC adapter is detected but not usable by the running container.') + reason
-          : _tt('settings.cec_none_visible', null, 'No CEC adapter is visible to the running container. Enable CEC passthrough during install and recreate the container.') + reason;
-      } else {
-        cecAvailabilityHint.textContent = _tt('settings.cec_status_unavailable', null, 'CEC status is unavailable.');
-      }
-    }
-  }
+  _renderCecStatus(tvStatus);
   if (idleDashboardEnabled) idleDashboardEnabled.checked = (cur.idle_dashboard_enabled !== false);
   if (idleNotificationsEnabled) idleNotificationsEnabled.checked = (cur.idle_notifications_enabled !== false);
   if (idleQrEnabled) idleQrEnabled.checked = (cur.idle_qr_enabled !== false);
@@ -5563,6 +5987,8 @@ function bindSettingsUi(){
       if (typeof _clearSettingsErrorBanner === 'function') _clearSettingsErrorBanner();
     };
   }
+
+  if (typeof _bindTvControls === 'function') _bindTvControls();
 
   const openPeersBtn = document.getElementById('setOpenPeersBtn');
   if (openPeersBtn) {
@@ -6486,11 +6912,18 @@ function bindSettingsUi(){
         tv_takeover_enabled: tvTakeoverEnabled ? '1' : '0',
         tv_pause_on_input_change: tvPauseOnInputChange ? '1' : '0',
         tv_auto_resume_on_return: tvAutoResumeOnReturn ? '1' : '0',
+        ...((typeof _readTvControlExtras === 'function') ? _readTvControlExtras() : {}),
       };
       const tvBaseline = SETTINGS_TV_CONTROL_BASELINE || {};
       Object.entries(tvControl).forEach(([key, value]) => {
-        if (tvBaseline[key] !== undefined && value !== tvBaseline[key]) payload[key] = value;
+        if (key !== 'tv_remote_mapping' && tvBaseline[key] !== undefined && value !== tvBaseline[key]) payload[key] = value;
       });
+      // The server merges this map. Send only edited buttons, so a form opened
+      // earlier cannot undo what another client saved for the rest.
+      const mappingBaseline = tvBaseline.tv_remote_mapping || {};
+      const mappingEdits = Object.entries(tvControl.tv_remote_mapping || {})
+        .filter(([button, action]) => mappingBaseline[button] !== undefined && action !== mappingBaseline[button]);
+      if (mappingEdits.length) payload.tv_remote_mapping = Object.fromEntries(mappingEdits);
       if (jfApiKey || jfClearApiKey) payload.jellyfin_api_key = jfClearApiKey ? '' : jfApiKey;
       if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
       if (seerrApiKey) payload.seerr_api_key = seerrApiKey;

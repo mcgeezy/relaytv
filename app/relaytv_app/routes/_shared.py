@@ -323,8 +323,9 @@ def _qt_runtime_seek_via_time_pos(target_sec: float) -> dict[str, object] | None
         target = min(max(0.0, target), duration)
     else:
         target = max(0.0, target)
-    result = _control_result_or_raise(player.mpv_set_result("time-pos", target), action="seek")
-    player.note_playback_seek(target)
+    with player.seek_command():
+        result = _control_result_or_raise(player.mpv_set_result("time-pos", target), action="seek")
+        player.note_playback_seek(target)
     return result
 
 
@@ -340,9 +341,10 @@ def _seek_live_cache_result(target_sec: float | None = None) -> dict[str, object
     if not math.isfinite(target):
         raise HTTPException(status_code=422, detail="Seek position must be finite")
     target = min(max(start, target), end - 0.5)
-    return _control_result_or_raise(
-        player.mpv_command(["seek", target, "absolute+exact"]), action="seek"
-    )
+    with player.seek_command():
+        return _control_result_or_raise(
+            player.mpv_command(["seek", target, "absolute+exact"]), action="seek"
+        )
 
 
 def _seek_to_live_result() -> dict[str, object]:
@@ -411,11 +413,8 @@ def _seek_relative_result(delta_sec: float) -> dict[str, object]:
             result = qt_seek_fn(current + delta)
             if isinstance(result, dict):
                 return result
-    result = _control_result_or_raise(
-        player.mpv_command(["seek", float(delta_sec), "relative"]), action="seek"
-    )
+    base_pos = None
     if not is_live and math.isfinite(delta):
-        base_pos = None
         for candidate in (
             locals().get("current"),
             getattr(state, "SESSION_POSITION", None),
@@ -428,6 +427,10 @@ def _seek_relative_result(delta_sec: float) -> dict[str, object]:
             if val is not None and math.isfinite(val) and val >= 0.0:
                 base_pos = val
                 break
+    with player.seek_command():
+        result = _control_result_or_raise(
+            player.mpv_command(["seek", float(delta_sec), "relative"]), action="seek"
+        )
         if base_pos is not None:
             player.note_playback_seek(max(0.0, base_pos + delta))
     return result
@@ -443,10 +446,11 @@ def _seek_absolute_result(target_sec: float) -> dict[str, object]:
     result = qt_seek_fn(target_sec)
     if isinstance(result, dict):
         return result
-    result = _control_result_or_raise(
-        player.mpv_command(["seek", float(target_sec), "absolute"]), action="seek_abs"
-    )
-    player.note_playback_seek(max(0.0, float(target_sec)))
+    with player.seek_command():
+        result = _control_result_or_raise(
+            player.mpv_command(["seek", float(target_sec), "absolute"]), action="seek_abs"
+        )
+        player.note_playback_seek(max(0.0, float(target_sec)))
     return result
 
 
