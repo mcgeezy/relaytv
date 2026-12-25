@@ -2804,3 +2804,51 @@ def test_paused_startup_restore_does_not_pause_or_overwrite_when_superseded_duri
     else:
         assert state.NOW_PLAYING is None
         assert state.SESSION_STATE == "idle"
+
+
+def test_manual_intent_reservation_before_first_autoplay_tick_cancels_startup_restore(
+    monkeypatch,
+) -> None:
+    persisted_a = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-persisted-A",
+        "url": "https://jellyfin.invalid/item/item-persisted-A",
+        "title": "Persisted A",
+        "resume_pos": 10.0,
+    }
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(persisted_a))
+    monkeypatch.setattr(player, "_SESSION_RESTORE_ATTEMPTED", False)
+    monkeypatch.setattr(player, "_SESSION_RESTORE_JF_AUTH_WAIT_STARTED", None)
+
+    # A manual playlist reserves an intent BEFORE the autoplay worker's first tick.
+    reserved = player.claim_playback_intent()
+    assert player._SESSION_RESTORE_ATTEMPTED is True
+    assert player.startup_session_restore_pending() is False
+    assert player.playback_intent_current(reserved) is True
+
+
+@pytest.mark.parametrize("bad_pos", ["", "not-a-number", float("nan")])
+def test_startup_restore_handles_malformed_resume_pos_without_crashing(
+    monkeypatch, bad_pos
+) -> None:
+    seen_start_pos: list[object] = []
+    persisted = {
+        "provider": "youtube",
+        "url": "https://example.test/video.mp4",
+        "title": "Malformed Pos",
+        "resume_pos": bad_pos,
+    }
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "SESSION_POSITION", None)
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(persisted))
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+    monkeypatch.setattr(player, "_hydrate_jellyfin_resume_metadata", lambda x: dict(x))
+    monkeypatch.setattr(
+        player,
+        "play_item",
+        lambda item, **kw: (seen_start_pos.append(kw.get("start_pos")), dict(item))[1],
+    )
+
+    assert player._restore_session_on_startup_if_needed() is True
+    assert seen_start_pos == [None]

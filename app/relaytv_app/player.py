@@ -611,10 +611,13 @@ def _parse_mpv_loadfile_opts(option_arg: str) -> list[tuple[str, str]] | None:
     return pairs
 
 
-def claim_playback_intent() -> int:
+def claim_playback_intent(*, _for_startup_restore: bool = False) -> int:
     """Reserve the newest playback intent, retiring any older unresolved one."""
-    global _PLAYBACK_INTENT
+    global _PLAYBACK_INTENT, _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
     with _INTENT_LOCK:
+        if not _for_startup_restore:
+            _SESSION_RESTORE_ATTEMPTED = True
+            _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
         _PLAYBACK_INTENT += 1
         return _PLAYBACK_INTENT
 
@@ -10071,7 +10074,7 @@ def _restore_session_on_startup_if_needed(*, expected_intent: int | None = None)
         if restore_intent is None:
             return False
     else:
-        restore_intent = claim_playback_intent()
+        restore_intent = claim_playback_intent(_for_startup_restore=True)
 
     now_snapshot = dict(now)
     try:
@@ -10095,13 +10098,21 @@ def _restore_session_on_startup_if_needed(*, expected_intent: int | None = None)
     start_pos = getattr(state, "SESSION_POSITION", None)
     if start_pos is None:
         start_pos = now_snapshot.get("resume_pos")
+    start_pos_f: float | None = None
+    if start_pos is not None:
+        try:
+            candidate = float(start_pos)
+            if math.isfinite(candidate):
+                start_pos_f = candidate
+        except (TypeError, ValueError):
+            start_pos_f = None
 
     play_kwargs: dict[str, Any] = {
         "use_resolver": True,
         "cec": None,
         "clear_queue": False,
         "mode": "startup_resume",
-        "start_pos": (float(start_pos) if start_pos is not None else None),
+        "start_pos": start_pos_f,
     }
     if _accepts_kwarg(play_item, "playback_intent"):
         play_kwargs["playback_intent"] = restore_intent
