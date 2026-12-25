@@ -3721,7 +3721,7 @@ def _restart_with_stream_params(
     switched = playback_service.play_now(
         play_payload,
         use_resolver=False,
-        cec=False,
+        cec=None,
         clear_queue=False,
         mode=mode,
         start_pos=start_pos,

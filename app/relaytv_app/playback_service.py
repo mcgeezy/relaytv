@@ -83,7 +83,7 @@ def queue_commit():
 def play_now(
     item_or_text,
     use_resolver: bool,
-    cec: bool,
+    cec: bool | None,
     clear_queue: bool,
     mode: str,
     start_pos: float | None = None,
@@ -171,7 +171,7 @@ def seek_plex_conversion(
         restarted = play_now(
             dict(now),
             use_resolver=False,
-            cec=False,
+            cec=None,
             clear_queue=False,
             mode="plex_seek",
             start_pos=target,
@@ -1758,7 +1758,7 @@ def restore_playback_state(snapshot: dict, *, playback_intent: int | None = None
         resumed = play_now(
             restore_target,
             use_resolver=not is_iptv,
-            cec=False,
+            cec=None,
             clear_queue=False,
             mode="temporary_resume",
             start_pos=(float(start_pos) if start_pos is not None else None),

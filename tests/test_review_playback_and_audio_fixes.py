@@ -620,6 +620,79 @@ def test_atomic_write_permissions_mpv_log_mode_qt_flag_equals_and_log_scrub(
 # --- 4. _INTENT_LOCK Not Held Across Blocking CEC Subprocesses ---------------
 
 
+@pytest.mark.parametrize(
+    "action,wake",
+    [
+        ("plex_seek", False),
+        ("startup", False),
+        ("restore", False),
+        ("restart", False),
+        ("auto_next", False),
+        ("play_next", True),
+    ],
+)
+def test_cec_playback_origin(monkeypatch, action, wake):
+    """Reloading media must not wake the TV, even under automatic takeover."""
+    from relaytv_app.integrations import plex_service
+
+    item = {"url": "https://example.test/movie.mp4", "title": "Movie", "provider": "generic"}
+    _install_memory_playback_state(monkeypatch, now_playing=item, queue_items=[dict(item)])
+    monkeypatch.setattr(state, "_persist_session_payload", lambda *a, **kw: True)
+    monkeypatch.setattr(state, "get_settings", lambda: {"tv_takeover_enabled": "1"})
+    monkeypatch.setattr(
+        state,
+        "get_tv_state",
+        lambda: {
+            "active_source_phys_addr": "1000",
+            "tv_power_status": "standby",
+        },
+    )
+    monkeypatch.setattr(player, "_our_phys_addr", lambda: "1000")
+    monkeypatch.setenv("RELAYTV_CEC", "1")
+    monkeypatch.setenv("RELAYTV_CEC_AUTO_ON_SWITCH", "1")
+    runtime_config.refresh_from_env()
+    calls = []
+    monkeypatch.setattr(player, "tv_on_and_switch", lambda: calls.append("wake"))
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *a, **kw: False)
+    monkeypatch.setattr(player, "_providers_forced_to_resolve", set)
+    monkeypatch.setattr(player, "validate_user_url", lambda url: url)
+    monkeypatch.setattr(player, "make_item", lambda *a, **kw: dict(item))
+    monkeypatch.setattr(player, "mpv_set_result", lambda *a: {"error": "success"})
+    for name in (
+        "start_mpv",
+        "stop_mpv",
+        "_emit_plex_timeline_from_now",
+        "_add_history_entry",
+        "_prime_mpv_up_next_from_queue",
+        "update_history_progress",
+    ):
+        monkeypatch.setattr(player, name, lambda *a, **kw: None)
+    monkeypatch.setenv("RELAYTV_MPV_YTDL", "1")
+    if action == "plex_seek":
+        item.update(provider="plex", plex_item_id="id", plex_stream_mode="transcode")
+        state.update_session(session_state="paused", pause_reason="tv_standby")
+        monkeypatch.setattr(player, "mpv_get_many", lambda *a: {"pause": True})
+        monkeypatch.setattr(
+            plex_service.catalog_service, "resolve_playback_item", lambda item, **kw: dict(item)
+        )
+        assert routes.seek_abs(routes.SeekAbsReq(sec=120))["ack_reason"] == "playback_restarted"
+        assert state.SESSION_STATE == "paused" and state.get_pause_reason() == "tv_standby"
+    elif action == "startup":
+        state.update_session(session_state="paused")
+        assert player._restore_session_on_startup_if_needed()
+        assert state.SESSION_STATE == "paused"
+    elif action == "restore":
+        assert playback_service.restore_playback_state({"now_playing": item, "paused": True})
+    elif action == "restart":
+        assert player.restart_current()
+    else:
+        assert player.advance_queue_playback(mode=action)["method"] == "dequeue_play_item"
+    assert calls == (["wake"] if wake else [])
+
+
 def test_cec_takeover_runs_outside_intent_lock_and_honors_post_cec_retirement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
