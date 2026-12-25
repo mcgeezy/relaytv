@@ -1015,6 +1015,7 @@ const __providerIconPaths = Object.freeze({
   vimeo: '/pwa/providers/vimeo.svg',
   dailymotion: '/pwa/providers/dailymotion.svg',
   peertube: '/pwa/providers/peertube.svg',
+  plex: '/pwa/providers/plex.svg',
   x: '/pwa/providers/x.svg',
   facebook: '/pwa/providers/facebook.svg',
   instagram: '/pwa/providers/instagram.svg',
@@ -1085,7 +1086,24 @@ function faviconUrl(input){
   return _letterFaviconDataUri(host);
 }
 
+function _plexDisplayParts(item){
+  if (String(item?.provider || '').trim().toLowerCase() !== 'plex') return null;
+  // Queue references and loopback stream hosts are internal routing details.
+  const parts = ['Plex'];
+  if (item.type === 'episode' && item.subtitle) parts.push(item.subtitle);
+  else if (item.year) parts.push(item.year);
+  const seconds = Number(item.duration_sec);
+  if (Number.isFinite(seconds) && seconds > 0 && typeof _plexFormatDuration === 'function') {
+    parts.push(_plexFormatDuration(seconds * 1000));
+  }
+  const height = Number(item.plex_video_height);
+  if (Number.isInteger(height) && height > 0) parts.push(height + 'p');
+  return parts.filter(Boolean);
+}
+
 function displaySub(item){
+  const plexParts = _plexDisplayParts(item);
+  if (plexParts) return plexParts.join(' · ');
   if (item && String(item.provider || '').trim().toLowerCase() === 'upload') {
     return _uploadSummary(item);
   }
@@ -2062,7 +2080,22 @@ function renderStatus(st) {
 
     const chan = document.createElement('div');
     chan.className = 'qChan';
-    chan.textContent = displaySub(item) || '';
+    const plexParts = _plexDisplayParts(item);
+    if (plexParts) {
+      chan.classList.add('qPlexMeta');
+      for (const detail of plexParts) {
+        const field = document.createElement('span');
+        if (chan.childElementCount) {
+          const separator = document.createElement('span');
+          separator.textContent = ' · ';
+          field.appendChild(separator);
+        }
+        field.append(String(detail));
+        chan.appendChild(field);
+      }
+    } else {
+      chan.textContent = displaySub(item) || '';
+    }
     if (item && item.available === false){
       const tag = document.createElement('span');
       tag.className = 'qUnavailTag';

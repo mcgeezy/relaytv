@@ -7302,6 +7302,9 @@ def _add_history_entry(now: dict) -> None:
         entry["iptv_channel_id"] = iptv_cid
     elif is_plex:
         entry["url"] = media_identity.build_plex_sentinel_url()
+        for key in ("year", "subtitle", "duration_sec", "plex_video_height"):
+            if now.get(key):
+                entry[key] = now[key]
     elif now.get("_resolved_source_url") == now.get("url") and now.get("_resolved_stream"):
         # Cache resolved streams only for ordinary URL providers.
         entry["_resolved_source_url"] = now.get("_resolved_source_url")
@@ -8652,6 +8655,10 @@ def _play_item_owned(
                 else {}
             ),
         }
+        if plex_playback:
+            for key in ("type", "year", "subtitle", "plex_video_height"):
+                if item.get(key):
+                    now[key] = item[key]
         # Relay URLs are single-use loopback tokens: caching one as a resolved
         # stream would replay a dead token (404) instead of re-resolving.
         if stream and stream != raw and not relay_playback:

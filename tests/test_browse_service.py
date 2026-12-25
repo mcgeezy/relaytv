@@ -971,7 +971,7 @@ def test_custom_plex_action_survives_player_lifecycle_and_reports_to_source(monk
 
     server = {'id': 'srv_custom', 'type': 'plex', 'enabled': True}
     raw = {'key': '/library/metadata/movie', 'type': 'movie', 'title': 'Example',
-           'duration': 6000000, 'Media': [{'container': 'mp4', 'Part': [
+           'year': 2026, 'duration': 6000000, 'Media': [{'container': 'mp4', 'height': 1080, 'Part': [
                {'key': '/library/parts/movie/file.mp4', 'accessible': True, 'exists': True}
            ]}]}
     reports = []
@@ -1008,12 +1008,19 @@ def test_custom_plex_action_survives_player_lifecycle_and_reports_to_source(monk
     with plex_service._TIMELINE_LOCK:
         plex_service._TIMELINE_LAST.clear()
     iid = browse_service.encode_item_id('srv_custom', '/library/metadata/movie')
-    response = TestClient(create_app(testing=True)).post('/browse/action', json={
+    client = TestClient(create_app(testing=True))
+    queued = client.post('/browse/action', json={'item_id': iid, 'command': 'play_last'})
+    assert queued.status_code == 200, queued.text
+    assert state.QUEUE[0]['year'] == 2026
+    assert state.QUEUE[0]['plex_video_height'] == 1080
+    assert state.QUEUE[0]['duration_sec'] == 6000
+    response = client.post('/browse/action', json={
         'item_id': iid, 'command': 'resume', 'resume_pos': 100,
     })
     assert response.status_code == 200, response.text
     now = response.json()['now_playing']
     assert now['plex_item_id'] == iid
+    assert now['year'] == 2026 and now['plex_video_height'] == 1080
     assert streams and '/browse/stream/srv_custom' in streams[0]
     assert reported.wait(2), 'Real player start did not emit a custom Plex timeline report'
     assert reports[-1]['ratingKey'] == 'movie'

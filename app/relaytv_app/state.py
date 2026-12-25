@@ -650,7 +650,7 @@ def _persistable_queue_item(item: dict) -> dict | None:
     if jf_controlling_uid:
         out["jellyfin_controlling_user_id"] = jf_controlling_uid
 
-    for key in ("season_number", "episode_number", "year"):
+    for key in ("season_number", "episode_number", "year", "plex_video_height"):
         val = item.get(key)
         if val is None:
             continue

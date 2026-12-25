@@ -84,6 +84,7 @@ class _CatalogClient:
                             "type": "movie",
                             "title": "A Movie",
                             "summary": "A safe summary.",
+                            "year": 2026,
                             "Genre": [{"tag": "Drama"}],
                             "audienceRating": 8.2,
                             "duration": 7200000,
@@ -139,6 +140,7 @@ class _CatalogClient:
                                 {
                                     "container": "mp4",
                                     "videoResolution": "720",
+                                    "height": 720,
                                     "videoCodec": "h264",
                                     "audioCodec": "aac",
                                     "Part": [
@@ -650,6 +652,11 @@ def test_selected_media_version_is_kept_separate_and_revalidated(service) -> Non
     resolved = catalog.resolve_playback_item(durable)
 
     assert durable["plex_part_id"] == second_version["id"]
+    assert durable["year"] == 2026
+    assert durable["plex_video_height"] == 720
+    assert resolved["plex_video_height"] == 720
+    saved = plex_service.state._persistable_queue_item(durable)
+    assert saved["year"] == 2026 and saved["plex_video_height"] == 720
     assert resolved["plex_container"] == "mp4"
     stream_id = resolved["url"].rsplit("/", 1)[-1]
     reference = catalog._resolve(_auth.session, stream_id, expected_kind="stream")

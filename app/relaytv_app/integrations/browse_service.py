@@ -3086,28 +3086,29 @@ def perform_unified_action(
         clean_version_id = str(version_id or "").strip()
         clean_audio_id = str(audio_id or "").strip()
         clean_subtitle_id = str(subtitle_id or "").strip()
-        if clean_version_id or clean_audio_id or clean_subtitle_id:
-            versions_avail = detail.get("versions") if isinstance(detail.get("versions"), list) else []
-            if versions_avail:
-                selected_ver = _select_custom_plex_version_entry(sid, versions_avail, clean_version_id)
-                if clean_audio_id and not any(
-                    isinstance(tr, dict) and str(tr.get("id") or "") == clean_audio_id
-                    for tr in (selected_ver.get("audio_tracks") or [])
-                ):
-                    raise PlexError(
-                        "plex_track_unavailable",
-                        "The selected Plex media track is no longer available",
-                        status_code=409,
-                    )
-                if clean_subtitle_id and clean_subtitle_id not in {"-1", "0", "off"} and not any(
-                    isinstance(tr, dict) and str(tr.get("id") or "") == clean_subtitle_id
-                    for tr in (selected_ver.get("subtitle_tracks") or [])
-                ):
-                    raise PlexError(
-                        "plex_track_unavailable",
-                        "The selected Plex media track is no longer available",
-                        status_code=409,
-                    )
+        versions_avail = detail.get("versions") if isinstance(detail.get("versions"), list) else []
+        selected_ver = _select_custom_plex_version_entry(
+            sid, versions_avail, clean_version_id
+        ) if versions_avail else {}
+        if selected_ver:
+            if clean_audio_id and not any(
+                isinstance(tr, dict) and str(tr.get("id") or "") == clean_audio_id
+                for tr in (selected_ver.get("audio_tracks") or [])
+            ):
+                raise PlexError(
+                    "plex_track_unavailable",
+                    "The selected Plex media track is no longer available",
+                    status_code=409,
+                )
+            if clean_subtitle_id and clean_subtitle_id not in {"-1", "0", "off"} and not any(
+                isinstance(tr, dict) and str(tr.get("id") or "") == clean_subtitle_id
+                for tr in (selected_ver.get("subtitle_tracks") or [])
+            ):
+                raise PlexError(
+                    "plex_track_unavailable",
+                    "The selected Plex media track is no longer available",
+                    status_code=409,
+                )
         # Keep a server-aware durable reference so the normal player lifecycle
         # can resolve this source again and send its watch-state reports.
         queue_entry = {
@@ -3116,6 +3117,7 @@ def perform_unified_action(
             "provider": "plex",
             "thumbnail": thumb,
             "plex_item_id": encode_item_id(sid, raw_id),
+            **plex_service.display_metadata(detail, selected_ver),
             "browse_server_id": sid,
             "browse_server_type": "plex",
             **({"plex_part_id": clean_version_id} if clean_version_id else {}),
@@ -4011,6 +4013,7 @@ def resolve_custom_plex_playback_item(
     )
     resolved: dict[str, Any] = {
         **item,
+        **plex_service.display_metadata(records[0], media),
         "url": url,
         "browse_server_id": sid,
         "browse_server_type": "plex",

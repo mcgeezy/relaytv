@@ -865,6 +865,9 @@ def preserve_current_to_queue_front(
         preserved["iptv_channel_id"] = iptv_cid
     elif is_plex:
         preserved["plex_item_id"] = plex_item_id
+        for key in ("year", "subtitle", "duration_sec", "plex_video_height"):
+            if now.get(key):
+                preserved[key] = now[key]
         for key in (
             "plex_part_id",
             "plex_audio_id",

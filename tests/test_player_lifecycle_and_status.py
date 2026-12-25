@@ -1170,6 +1170,9 @@ def test_plex_history_and_interrupt_preserve_opaque_item_reference(
         "plex_server_machine_id": "server-1",
         "plex_stream_mode": "direct",
         "type": "movie",
+        "year": 2026,
+        "duration_sec": 8736.292,
+        "plex_video_height": 1080,
     }
     history: list[dict] = []
     persisted: list[dict] = []
@@ -1199,6 +1202,10 @@ def test_plex_history_and_interrupt_preserve_opaque_item_reference(
     assert preserved["plex_audio_id"] == "opaque-audio-reference"
     assert preserved["plex_subtitle_id"] == "opaque-subtitle-reference"
     assert preserved["resume_pos"] == 41.0
+    for entry in (history[0], preserved):
+        assert entry["year"] == 2026
+        assert entry["duration_sec"] == 8736.292
+        assert entry["plex_video_height"] == 1080
     assert "temporary-stream" not in repr(history + persisted)
 
 

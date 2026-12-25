@@ -13,7 +13,7 @@ const APP_JS = fs.readFileSync(
 
 function fixture(serverType = 'jellyfin'){
   const start = APP_JS.indexOf('function _safeUrlHost(');
-  const end = APP_JS.indexOf('function displaySub(', start);
+  const end = APP_JS.indexOf('function _uploadKind(', start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
   const context = vm.createContext({
@@ -106,4 +106,20 @@ test('RTSP and RTSPS camera URLs render local SVG badges without external reques
     vm.runInContext("_looksLikeJellyfinMediaUrl('/Videos/123/stream')", context),
     true,
   );
+});
+
+test('Plex queue, history and now playing use catalog labels instead of internal hosts', () => {
+  const context = fixture();
+  const plex = fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/static/ui/plex.js'), 'utf8');
+  context._t = (_key, _vars, fallback) => fallback;
+  vm.runInContext(plex.slice(plex.indexOf('function _plexFormatDuration('), plex.indexOf('function _plexPoster(')), context);
+  const item = {provider: 'plex', url: 'https://plex.invalid/item', duration_sec: 8736.292};
+  assert.equal(context.displaySub(item), 'Plex · 2h 26m');
+  assert.equal(context.faviconUrl(item), '/pwa/providers/plex.svg');
+  const movie = {...item, year: 2026, plex_video_height: 1080};
+  assert.equal(context.displaySub(movie), 'Plex · 2026 · 2h 26m · 1080p');
+  assert.deepEqual(Array.from(context._plexDisplayParts(movie)), ['Plex', 2026, '2h 26m', '1080p']);
+  assert.equal(context.displaySub({provider: 'plex', url: 'http://127.0.0.1:8787/plex/stream/id'}), 'Plex');
+  assert.equal(context.displaySub({...item, subtitle: 'Example · S01 E03', type: 'episode'}), 'Plex · Example · S01 E03 · 2h 26m');
+  assert.equal(context.displaySub({url: 'https://media.example/a'}), 'media.example');
 });

@@ -104,6 +104,20 @@ def _integer(value: object, default: int = 0) -> int:
         return default
 
 
+def display_metadata(record: dict, media: dict) -> dict[str, object]:
+    """Catalog fields for the selected source, independent of the playback URL."""
+    out: dict[str, object] = {}
+    if record.get("type") in ("movie", "episode"):
+        out["type"] = record["type"]
+    year = _integer(record.get("year"))
+    if year > 0:
+        out["year"] = year
+    height = _integer(media.get("height")) or _integer(media.get("videoResolution"))
+    if height > 0:
+        out["plex_video_height"] = height
+    return out
+
+
 def _number(value: object) -> float | None:
     try:
         return float(value)
@@ -374,7 +388,7 @@ class PlexCatalogService:
                 expected_kind="part",
             )
             selected_part_path = selected_reference["path"]
-        selected_part, _selected_media = self._select_direct_part(
+        selected_part, selected_media = self._select_direct_part(
             raw,
             part_path=selected_part_path,
         )
@@ -433,7 +447,8 @@ class PlexCatalogService:
             "title": str(item.get("title") or "Plex item"),
             "plex_item_id": item_id,
             "plex_server_machine_id": session.machine_id,
-            "type": str(item.get("type") or ""),
+            **display_metadata(item, selected_media),
+            **({"subtitle": item["subtitle"]} if item["type"] == "episode" and item["subtitle"] else {}),
             **({"plex_part_id": selected_part_id} if selected_part_id else {}),
             **({"plex_audio_id": selected_audio_id} if selected_audio_id else {}),
             **({"plex_subtitle_id": selected_subtitle_id} if selected_subtitle_id else {}),
@@ -609,6 +624,7 @@ class PlexCatalogService:
                 logger.info("plex_transcode_refs_swept count=%d", len(dropped))
         return {
             **item,
+            **display_metadata(raw, media),
             "url": f"http://127.0.0.1:{config.server_port()}/plex/stream/{stream_id}",
             "provider": "plex",
             "plex_server_machine_id": session.machine_id,
