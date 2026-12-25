@@ -763,6 +763,16 @@ def finish_playback_intent(intent: int, effect: Callable[[], None]) -> bool:
         return True
 
 
+def _claim_playback_intent_if_current(expected_intent: int) -> int | None:
+    """Atomically claim a new playback intent only if ``expected_intent`` is still current."""
+    global _PLAYBACK_INTENT
+    with _INTENT_LOCK:
+        if _PLAYBACK_INTENT != expected_intent:
+            return None
+        _PLAYBACK_INTENT += 1
+        return _PLAYBACK_INTENT
+
+
 def retire_playback_intents(reason: str = "") -> int:
     """Retire every unresolved play. Called by Stop, Close, and resume-clear.
 
@@ -9464,7 +9474,7 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
                 _SESSION_RESTORE_ATTEMPTED = True
                 continue
             _SESSION_RESTORE_ATTEMPTED = True
-            if _restore_session_on_startup_if_needed():
+            if _restore_session_on_startup_if_needed(expected_intent=restore_bound_intent):
                 continue
         if time.time() < state.AUTO_NEXT_SUPPRESS_UNTIL:
             continue
@@ -10048,34 +10058,67 @@ def _hydrate_jellyfin_resume_metadata(now: dict) -> dict:
     return out
 
 
-def _restore_session_on_startup_if_needed() -> bool:
+def _restore_session_on_startup_if_needed(*, expected_intent: int | None = None) -> bool:
     """Best-effort: resume the persisted now-playing item before auto-next queue."""
     sess = getattr(state, "SESSION_STATE", "idle")
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if sess not in ("playing", "paused") or not now:
         return False
+    # Reserve startup ownership before any blocking metadata or stream I/O so a
+    # competing Play or Stop cleanly supersedes this restore at every step.
+    if expected_intent is not None:
+        restore_intent = _claim_playback_intent_if_current(expected_intent)
+        if restore_intent is None:
+            return False
+    else:
+        restore_intent = claim_playback_intent()
+
+    now_snapshot = dict(now)
     try:
-        now = _hydrate_jellyfin_resume_metadata(now)
-        state.set_now_playing(now)
+        hydrated = _hydrate_jellyfin_resume_metadata(now_snapshot)
+        if isinstance(hydrated, dict):
+            now_snapshot = hydrated
+            if not apply_playback_intent(
+                restore_intent, lambda: state.set_now_playing(now_snapshot)
+            ):
+                return False
     except Exception:
-        pass
-    inp = (now.get("input") or now.get("url") or "").strip()
+        if not playback_intent_current(restore_intent):
+            return False
+    if not playback_intent_current(restore_intent):
+        return False
+
+    inp = (now_snapshot.get("input") or now_snapshot.get("url") or "").strip()
     if not inp:
         return False
 
     start_pos = getattr(state, "SESSION_POSITION", None)
     if start_pos is None:
-        start_pos = now.get("resume_pos")
+        start_pos = now_snapshot.get("resume_pos")
+
+    play_kwargs: dict[str, Any] = {
+        "use_resolver": True,
+        "cec": None,
+        "clear_queue": False,
+        "mode": "startup_resume",
+        "start_pos": (float(start_pos) if start_pos is not None else None),
+    }
+    if _accepts_kwarg(play_item, "playback_intent"):
+        play_kwargs["playback_intent"] = restore_intent
+    if _accepts_kwarg(play_item, "raise_on_superseded"):
+        play_kwargs["raise_on_superseded"] = True
+    if _accepts_kwarg(play_item, "pause"):
+        play_kwargs["pause"] = sess == "paused"
 
     try:
-        resumed = play_item(
-            now,
-            use_resolver=True,
-            cec=None,
-            clear_queue=False,
-            mode="startup_resume",
-            start_pos=(float(start_pos) if start_pos is not None else None),
-        )
+        resumed = play_item(now_snapshot, **play_kwargs)
+    except _PlaybackSuperseded:
+        return False
+    except Exception as e:
+        logger.warning("startup_session_restore_failed error=%s", e)
+        return False
+
+    def _finalize_restore() -> None:
         if sess == "paused":
             try:
                 mpv_set("pause", True)
@@ -10086,10 +10129,8 @@ def _restore_session_on_startup_if_needed() -> bool:
             state.set_session_state("playing")
             state.set_pause_reason(None)
         state.set_now_playing(resumed)
-        return True
-    except Exception as e:
-        logger.warning("startup_session_restore_failed error=%s", e)
-        return False
+
+    return bool(apply_playback_intent(restore_intent, _finalize_restore))
 
 
 def startup_session_restore_pending() -> bool:

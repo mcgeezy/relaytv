@@ -2668,3 +2668,139 @@ def test_main_starts_jellyfin_receiver_before_autoplay_worker() -> None:
     jf_idx = text.index("jellyfin_receiver.start()")
     autoplay_idx = text.index("start_autoplay_worker()")
     assert jf_idx < autoplay_idx
+
+
+@pytest.mark.parametrize("competing", ["play_b", "stop"])
+def test_startup_restore_aborts_when_interleaved_during_metadata_lookup(
+    monkeypatch, competing: str
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    play_calls: list[dict] = []
+    persisted_a = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-A",
+        "url": "https://jellyfin.invalid/item/item-A",
+        "title": "Persisted A",
+        "resume_pos": 50.0,
+    }
+    item_b = {
+        "provider": "youtube",
+        "url": "https://example.test/b.mp4",
+        "title": "Manual B",
+    }
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(persisted_a))
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+
+    def blocking_hydrate(item):
+        entered.set()
+        release.wait(5)
+        return dict(item, title="Hydrated A")
+
+    monkeypatch.setattr(player, "_hydrate_jellyfin_resume_metadata", blocking_hydrate)
+    monkeypatch.setattr(
+        player,
+        "play_item",
+        lambda item, **kw: (play_calls.append(dict(item)), dict(item))[1],
+    )
+
+    bound = player.current_playback_intent()
+    results: list[bool] = []
+
+    def _run_restore() -> None:
+        results.append(player._restore_session_on_startup_if_needed(expected_intent=bound))
+
+    t = threading.Thread(target=_run_restore, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(5)
+        if competing == "play_b":
+            player.claim_playback_intent()
+            state.NOW_PLAYING = dict(item_b)
+            state.SESSION_STATE = "playing"
+        else:
+            player.retire_playback_intents("user_stop")
+            state.NOW_PLAYING = None
+            state.SESSION_STATE = "idle"
+        release.set()
+        t.join(5)
+        assert not t.is_alive()
+    finally:
+        release.set()
+
+    assert results == [False]
+    assert play_calls == []
+    if competing == "play_b":
+        assert state.NOW_PLAYING["title"] == "Manual B"
+        assert state.SESSION_STATE == "playing"
+    else:
+        assert state.NOW_PLAYING is None
+        assert state.SESSION_STATE == "idle"
+
+
+@pytest.mark.parametrize("competing", ["play_b", "stop"])
+def test_paused_startup_restore_does_not_pause_or_overwrite_when_superseded_during_resolution(
+    monkeypatch, competing: str
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    mpv_sets: list[tuple[str, object]] = []
+    persisted_a = {
+        "provider": "youtube",
+        "url": "https://www.youtube.com/watch?v=abcdefghijk",
+        "title": "Paused A",
+        "resume_pos": 80.0,
+    }
+    item_b = {
+        "provider": "youtube",
+        "url": "https://www.youtube.com/watch?v=zzzzzzzzzzz",
+        "title": "Playing B",
+    }
+    monkeypatch.setattr(state, "SESSION_STATE", "paused")
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(persisted_a))
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+    monkeypatch.setattr(player, "_hydrate_jellyfin_resume_metadata", lambda x: dict(x))
+    monkeypatch.setattr(player, "mpv_set", lambda k, v: mpv_sets.append((k, v)))
+
+    def blocking_resolve(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        return ("https://example.test/a-resolved.mp4", None)
+
+    monkeypatch.setattr(player, "resolve_streams", blocking_resolve)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+
+    bound = player.current_playback_intent()
+    results: list[bool] = []
+
+    def _run_restore() -> None:
+        results.append(player._restore_session_on_startup_if_needed(expected_intent=bound))
+
+    t = threading.Thread(target=_run_restore, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(5)
+        if competing == "play_b":
+            player.claim_playback_intent()
+            state.NOW_PLAYING = dict(item_b)
+            state.SESSION_STATE = "playing"
+        else:
+            player.retire_playback_intents("user_stop")
+            state.NOW_PLAYING = None
+            state.SESSION_STATE = "idle"
+        release.set()
+        t.join(5)
+        assert not t.is_alive()
+    finally:
+        release.set()
+
+    assert results == [False]
+    assert ("pause", True) not in mpv_sets
+    if competing == "play_b":
+        assert state.NOW_PLAYING["title"] == "Playing B"
+        assert state.SESSION_STATE == "playing"
+    else:
+        assert state.NOW_PLAYING is None
+        assert state.SESSION_STATE == "idle"
