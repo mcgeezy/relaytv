@@ -1455,7 +1455,9 @@ def test_jellyfin_retarget_and_restart_renegotiate_transcode_on_static_streams(
     monkeypatch.setattr(
         playback_service,
         "play_now",
-        lambda payload, **kw: restarted_payloads.append(dict(payload)) or dict(payload),
+        lambda payload, **kw: (
+            restarted_payloads.append({**payload, "cec": kw["cec"]}) or dict(payload)
+        ),
     )
     detail_h264 = {
         "item_id": "item-pgs",
@@ -1487,6 +1489,7 @@ def test_jellyfin_retarget_and_restart_renegotiate_transcode_on_static_streams(
         mode="jellyfin_audio_switch",
     )
     assert len(restarted_payloads) == 1
+    assert restarted_payloads[0]["cec"] is None
     assert "master.m3u8" in str(restarted_payloads[0]["url"])
     assert now_out["jellyfin_stream_mode"] == "transcode"
 

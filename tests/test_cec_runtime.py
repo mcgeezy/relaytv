@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """HDMI-CEC controller, physical address, TV standby/source transitions, and active-source policy."""
 
+from contextlib import nullcontext
+from io import StringIO
+from types import SimpleNamespace
+import threading
+
 import pytest
+from relaytv_app import cec_controller
 from relaytv_app.config import runtime_config
 from relaytv_app import player
 from relaytv_app import routes
@@ -48,9 +54,10 @@ def test_cec_send_uses_running_controller(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_cec_monitor_log_level_includes_traffic_and_notice() -> None:
-    # ERROR(1) | NOTICE(4) | TRAFFIC(8): the monitor parses ">>" traffic lines
+    # ERROR(1) | WARNING(2) | NOTICE(4) | TRAFFIC(8): the monitor parses ">>" traffic lines
     # and learns our physical address from the NOTICE registration line.
     level = int(player.CEC_MONITOR_LOG_LEVEL)
+    assert level & 1 and level & 2, "ERROR and WARNING required for diagnostics"
     assert level & 8, "TRAFFIC bit required to see standby/source events"
     assert level & 4, "NOTICE bit required to auto-detect physical address"
 
@@ -279,8 +286,28 @@ def test_update_settings_syncs_cec_env_and_stops_monitor(monkeypatch: pytest.Mon
     assert "cec_enabled" in response["live_applied"]
 
 
+@pytest.mark.parametrize(
+    "ours,active,power,enabled,expected",
+    [
+        ("1000", "2000", "on", "1", True),
+        ("1000", "1000", "standby", "1", True),
+        ("1000", "1000", None, "1", True),
+        ("1000", "1000", "unknown", "1", True),
+        ("1000", "1000", "in_transition_on_to_standby", "1", True),
+        ("1000", "1000", "in_transition_standby_to_on", "1", True),
+        ("1000", "1000", "on", "1", False),
+        (None, None, "on", "1", True),
+        ("1000", "1000", "standby", "0", False),
+        ("1000", "2000", None, "0", False),
+    ],
+)
 def test_play_item_attempts_cec_takeover_without_probe_gate(
     monkeypatch: pytest.MonkeyPatch,
+    ours,
+    active,
+    power,
+    enabled,
+    expected,
 ) -> None:
     takeover_calls: list[bool] = []
     session_updates: list[dict[str, object]] = []
@@ -305,8 +332,11 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
     monkeypatch.setattr(player, "start_mpv", lambda *a, **k: None)
     monkeypatch.setattr(player, "_add_history_entry", lambda now: None)
     monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda force=False: False)
-    monkeypatch.setattr(player.state, "get_tv_state", lambda: {"active_source_phys_addr": "2000"})
-    monkeypatch.setattr(player, "_our_phys_addr", lambda: "1000")
+    monkeypatch.setattr(
+        state, "get_tv_state", lambda: {"active_source_phys_addr": active, "tv_power_status": power}
+    )
+    monkeypatch.setattr(state, "get_settings", lambda: {"tv_takeover_enabled": enabled})
+    monkeypatch.setattr(player, "_our_phys_addr", lambda: ours)
     monkeypatch.setattr(player.state, "persist_queue", lambda: None)
     monkeypatch.setattr(
         player.state, "update_session", lambda **values: session_updates.append(values) or True
@@ -320,7 +350,7 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
         mode="share",
     )
 
-    assert takeover_calls == [True]
+    assert takeover_calls == ([True] if expected else [])
     assert result["url"] == "https://example.test/video"
     assert session_updates == [
         {
@@ -330,3 +360,295 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
             "session_position": 0.0,
         }
     ]
+
+
+@pytest.fixture
+def controller(monkeypatch):
+    monkeypatch.setenv("RELAYTV_CEC", "1")
+    monkeypatch.setenv("RELAYTV_CEC_MONITOR", "1")
+    runtime_config.refresh_from_env()
+    monkeypatch.setattr(player, "CEC_TV_ADDR", "0")
+    monkeypatch.setattr(
+        player, "_CEC_CONTROLLER_STATUS", cec_controller.default_controller_status()
+    )
+    monkeypatch.setattr(player, "_CEC_MONITOR_STOP", threading.Event())
+    monkeypatch.setattr(player, "_CEC_MONITOR_THREAD", None)
+    monkeypatch.setattr(player, "_CEC_LAST_STANDBY", 0.0)
+    monkeypatch.setattr(state, "TV_STATE", state.get_tv_state())
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "cec_probe_status", lambda force=False: {"available": True})
+    proc = SimpleNamespace(pid=42, stdin=StringIO(), poll=lambda: None)
+    monkeypatch.setattr(player, "_CEC_CONTROLLER_PROC", proc)
+    return player._cec_bindings()
+
+
+def _registration(device):
+    return (
+        "NOTICE: [ 424] CEC client registered: libCEC version = 7.0.0, "
+        f"logical address(es) = {device} , base device: TV (0), physical address: 1.0.0.0"
+    )
+
+
+@pytest.mark.parametrize(
+    "device,tv,expected",
+    [
+        ("Recording Device 1 (1)", "0", "tx 10:04"),
+        ("Recording Device 1 (1)", "5", "on 5"),
+        ("Playback 1 (4)", " 0xA ", "on a"),
+        ("Playback 3 (B) Tuner 1 (3)", "0", "tx b0:04"),
+        ("Free use (E)", "F", "on f"),
+        ("TV (0)", "4", "on 4"),
+        ("Unregistered (F)", "0", "on 0"),
+        ("Invalid (10)", "0", "on 0"),
+        ("Unknown", "B", "on b"),
+        ("Playback 1 (4)", "10", "on 0"),
+        ("Playback 1 (4)", "0\nstandby 0", "on 0"),
+        (None, "0", "on 0"),
+    ],
+)
+def test_registered_wake_commands(controller, monkeypatch, device, tv, expected):
+    monkeypatch.setattr(player, "CEC_TV_ADDR", tv)
+    if device:
+        cec_controller._handle_monitor_line(controller, _registration(device))
+    player.tv_on_and_switch()
+    assert controller.get_proc().stdin.getvalue() == f"{expected}\nas\n"
+    assert player.cec_controller_status()["last_command"] == f"{expected}\nas"
+
+
+@pytest.mark.parametrize("failure", ["disabled", "broken_pipe"])
+def test_wake_one_shot_never_reuses_controller_address(controller, monkeypatch, failure):
+    cec_controller._handle_monitor_line(controller, _registration("Recorder (1)"))
+    if failure == "disabled":
+        monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
+    else:
+        controller.get_proc().stdin.close()
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs["input"]))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(player.subprocess, "run", run)
+    player.tv_on_and_switch()
+    assert calls == [(["cec-client", "-s", "-d", "1"], "on 0\nas\n")]
+
+
+def test_monitor_registration_lifetime(controller):
+    controller.controller_status.update(logical_addr="e", phys_addr="2000")
+    state.update_tv_state(tv_power_status="on", active_source_phys_addr="1000")
+    snapshots = []
+    lines = iter(
+        [
+            _registration("Recorder (1)"),
+            "TRAFFIC: [2] >> 0f:86:10:00",
+            "TRAFFIC: [3] >> 01:90:00",
+            "NOTICE: [5] unregistering client: logical address(es) = Recorder (1), physical address: 1.0.0.0",
+            _registration("Playback 1 (4)"),
+            _registration("Unregistered (F)"),
+            _registration("Recorder (1)"),
+            "TRAFFIC: [6] >> 01:90:00",
+            "TRAFFIC: [7] >> 0f:86:10:00",
+        ]
+    )
+
+    def read():
+        status = routes.tv_status()
+        cec = status["cec_controller"]
+        snapshots.append(
+            (
+                cec["logical_addr"],
+                cec["phys_addr"],
+                status["tv_power_state"],
+                status["active_source_phys_addr"],
+            )
+        )
+        line = next(lines, "")
+        if not line:
+            controller.monitor_stop.set()
+        return line
+
+    proc = SimpleNamespace(pid=7, stdout=SimpleNamespace(readline=read), poll=lambda: 0)
+    controller.popen_subprocess = lambda *a, **kw: nullcontext(proc)
+    cec_controller.monitor_loop(controller)
+    assert snapshots == [
+        ("", "", "unknown", ""),
+        ("1", "1000", "unknown", ""),
+        ("1", "1000", "unknown", "1000"),
+        ("1", "1000", "on", "1000"),
+        ("", "", "unknown", ""),
+        ("4", "1000", "unknown", ""),
+        ("", "1000", "unknown", ""),
+        ("1", "1000", "unknown", ""),
+        ("1", "1000", "on", ""),  # fresh On cannot revive the old input
+        ("1", "1000", "on", "1000"),
+    ]
+    assert controller.get_proc() is None
+    assert routes.tv_status()["tv_power_state"] == "unknown"
+    assert routes.tv_status()["active_source_phys_addr"] == ""
+    assert controller.controller_status["logical_addr"] == ""
+    assert controller.controller_status["phys_addr"] == ""
+
+
+def test_monitor_diagnostics_survive_followup_traffic(controller, caplog):
+    for line in (
+        "TRAFFIC: [5] << 10:04",
+        "TRAFFIC: [6] >> 01:00:04:00",
+        "TRAFFIC: [7] << 1F:82:10:00",
+        "ERROR:   [8] failed to transmit",
+        "WARNING: [9] received standby timeout",
+    ):
+        cec_controller._handle_monitor_line(controller, line)
+    player.tv_on_and_switch()
+    status = routes.tv_status()["cec_controller"]
+    assert status["last_tx"] == "1f:82:10:00"
+    assert status["last_wake_tx"] == "10:04"
+    assert status["last_feature_abort"] == "01:00:04:00"
+    assert status["last_event"] == "00"
+    assert 0 < status["last_wake_tx_ts"] <= status["last_feature_abort_ts"] <= status["last_tx_ts"]
+    assert "failed to transmit" in status["last_error"]
+    assert "cec_client_error" in caplog.text and "failed to transmit" in caplog.text
+    assert "cec_client_warning" in caplog.text and "received standby timeout" in caplog.text
+    assert "cec_feature_abort" in caplog.text and "01:00:04:00" in caplog.text
+
+
+def test_idle_standby_and_source_events_preserve_power_independently(controller):
+    def receive(frame):
+        cec_controller._handle_monitor_line(controller, f"TRAFFIC: [5] >> {frame}")
+        return routes.tv_status()["tv_power_state"]
+
+    assert receive("01:90:00") == "on"
+    assert receive("0f:36") == "standby"
+    assert receive("0f:86:10:00") == "standby"
+    assert receive("1f:82:10:00") == "standby"
+    assert routes.tv_status()["active_source_phys_addr"] == "1000"
+    assert receive("51:90:00") == "standby"  # audio system, not TV
+    assert receive("01:90:00") == "on"
+    assert receive("0f:36") == "standby"  # even during the pause debounce
+    assert receive("01:90:02") == "in_transition_standby_to_on"
+    assert receive("01:90:03") == "in_transition_on_to_standby"
+    assert receive("01:90:01") == "standby"
+    assert receive("01:90:ff") == "unknown"
+
+
+def test_queued_wake_uses_replacement_controllers_address(controller):
+    old = controller.get_proc()
+    cec_controller._handle_monitor_line(controller, _registration("Recorder (1)"))
+    waiting = threading.Event()
+    lock = controller.write_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    controller.write_lock = ObservedLock()
+    new = SimpleNamespace(pid=43, stdin=StringIO(), poll=lambda: None)
+    with lock:
+        worker = threading.Thread(target=cec_controller.tv_on_and_switch, args=(controller,))
+        worker.start()
+        assert waiting.wait(2)
+        with controller.controller_lock:
+            controller.set_proc(new)
+            cec_controller._handle_monitor_line(controller, _registration("Playback 1 (4)"))
+    worker.join(2)
+    assert not worker.is_alive()
+    assert old.stdin.getvalue() == ""
+    assert new.stdin.getvalue() == "tx 40:04\nas\n"
+
+
+def test_explicit_stop_drops_controller_addresses_and_observations(controller):
+    cec_controller._handle_monitor_line(controller, _registration("Recorder (1)"))
+    cec_controller._handle_monitor_line(controller, "TRAFFIC: [1] >> 0f:86:10:00")
+    cec_controller._handle_monitor_line(controller, "TRAFFIC: [2] >> 01:90:00")
+    assert routes.tv_status()["tv_power_state"] == "on"
+    assert routes.tv_status()["active_source_phys_addr"] == "1000"
+    controller.get_proc().poll = lambda: 0
+    cec_controller.stop_cec_monitor(controller)
+    assert controller.get_proc() is None
+    assert routes.tv_status()["tv_power_state"] == "unknown"
+    assert routes.tv_status()["active_source_phys_addr"] == ""
+    assert controller.controller_status["logical_addr"] == ""
+    assert controller.controller_status["phys_addr"] == ""
+
+
+@pytest.mark.parametrize("late_line", ["", "TRAFFIC: [10] >> 0f:36"])
+def test_obsolete_monitor_cannot_overwrite_replacement(controller, late_line):
+    reading = threading.Event()
+    release = threading.Event()
+
+    def read():
+        if reading.is_set():
+            return ""
+        reading.set()
+        assert release.wait(3)
+        return late_line
+
+    old = SimpleNamespace(pid=7, stdout=SimpleNamespace(readline=read), poll=lambda: 0)
+    controller.popen_subprocess = lambda *a, **kw: nullcontext(old)
+    worker = threading.Thread(target=cec_controller.monitor_loop, args=(controller,))
+    worker.start()
+    new = SimpleNamespace(pid=8, poll=lambda: None)
+    try:
+        assert reading.wait(2)
+        with controller.controller_lock:
+            controller.set_proc(new)
+            controller.controller_status.update(running=True, pid=new.pid)
+            cec_controller._handle_monitor_line(controller, _registration("Playback 1 (4)"))
+            cec_controller._handle_monitor_line(controller, "TRAFFIC: [8] >> 0f:86:20:00")
+            cec_controller._handle_monitor_line(controller, "TRAFFIC: [9] >> 04:90:00")
+    finally:
+        release.set()
+        worker.join(2)
+        if worker.is_alive():
+            controller.monitor_stop.set()
+            worker.join(2)
+            pytest.fail("obsolete monitor tried to restart")
+    assert not worker.is_alive()
+    assert controller.get_proc() is new
+    assert controller.controller_status["running"] is True
+    assert controller.controller_status["pid"] == new.pid
+    assert controller.controller_status["logical_addr"] == "4"
+    assert controller.controller_status["phys_addr"] == "1000"
+    assert routes.tv_status()["tv_power_state"] == "on"
+    assert routes.tv_status()["active_source_phys_addr"] == "2000"
+
+
+@pytest.mark.parametrize(
+    "line,power,pause",
+    [
+        ("TRAFFIC: [2] >> 0f:36", "standby", True),
+        ("TRAFFIC: [2] >> 51:36", "on", True),  # audio system to us
+        ("TRAFFIC: [2] >> 01:36", "on", True),  # TV to us
+        ("TRAFFIC: [2] >> 04:36", "on", False),
+        ("TRAFFIC: [2] >> 54:36", "on", False),
+        ("TRAFFIC: [2] >> 5f:36", "on", False),
+        ("TRAFFIC: [2] >> 01:90:01", "standby", False),
+        ("NOTICE: [2] received standby broadcast", "on", False),
+    ],
+)
+def test_standby_power_and_pause_are_independent(controller, monkeypatch, line, power, pause):
+    commands = []
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get", lambda key: False if key == "pause" else 12.0)
+    monkeypatch.setattr(player, "mpv_set", lambda *args: commands.append(args))
+    monkeypatch.setattr(player, "_cec_commit_standby_paused", lambda *args: None)
+    monkeypatch.setattr(player, "_cec_notify_timelines", lambda *args: None)
+    cec_controller._handle_monitor_line(controller, _registration("Recorder (1)"))
+    cec_controller._handle_monitor_line(controller, "TRAFFIC: [1] >> 01:90:00")
+    cec_controller._handle_monitor_line(controller, line)
+    assert routes.tv_status()["tv_power_state"] == power
+    assert commands == ([("pause", True)] if pause else [])
+
+
+def test_custom_wake_destination_does_not_identify_tv(controller, monkeypatch):
+    monkeypatch.setattr(player, "CEC_TV_ADDR", "5")
+    state.update_tv_state(tv_power_status="unknown")
+    cec_controller._handle_monitor_line(controller, "TRAFFIC: [1] >> 01:90:00")
+    assert routes.tv_status()["tv_power_state"] == "on"
+    cec_controller._handle_monitor_line(controller, "TRAFFIC: [2] >> 51:90:01")
+    assert routes.tv_status()["tv_power_state"] == "on"
+    cec_controller._handle_monitor_line(controller, "TRAFFIC: [3] >> 0f:36")
+    assert routes.tv_status()["tv_power_state"] == "standby"

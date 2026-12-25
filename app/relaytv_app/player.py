@@ -6652,7 +6652,7 @@ def advance_queue_playback(
                 now = play_item(
                     next_item,
                     use_resolver=True,
-                    cec=False,
+                    cec=None if mode == "auto_next" else False,
                     clear_queue=False,
                     mode=mode,
                     start_pos=(float(start_pos) if start_pos is not None else None),
@@ -7668,7 +7668,7 @@ def last_play_superseded() -> bool:
 def play_item(
     item_or_text,
     use_resolver: bool,
-    cec: bool,
+    cec: bool | None,
     clear_queue: bool,
     mode: str,
     start_pos: float | None = None,
@@ -7678,7 +7678,11 @@ def play_item(
     video_mode: str | None = None,
     pause: bool | None = False,
 ):
-    """Play a queue item dict or a raw shared URL/text."""
+    """Play a queue item dict or a raw shared URL/text.
+
+    Public CEC booleans request takeover (True) or follow automatic policy
+    (False). Internal reloads use None to leave TV power and input alone.
+    """
     # Claim before any resolving, IPTV lookup, relay preparation, or
     # availability wait, so this play both supersedes older ones and can be
     # superseded itself.
@@ -7775,7 +7779,7 @@ def _play_item_owned(
     intent: int,
     *,
     use_resolver: bool,
-    cec: bool,
+    cec: bool | None,
     clear_queue: bool,
     mode: str,
     start_pos: float | None = None,
@@ -7933,14 +7937,14 @@ def _play_item_owned(
     else:
         safe_raw = public_media.sanitize_public_url(raw) or "<media-url>"
         debug_log("player", f"raw_url={safe_raw!r}")
-    # CEC auto on/switch with active-source awareness.
+    # A TV can retain our input while in standby. Only skip a known-on match.
     tv_state = state.get_tv_state() if hasattr(state, "get_tv_state") else {}
     active_src = str(tv_state.get("active_source_phys_addr") or "")
     ours = _our_phys_addr() or ""
     should_take_over = _setting_enabled("tv_takeover_enabled", True) and (
-        not ours or active_src != ours
+        not ours or active_src != ours or tv_state.get("tv_power_status") != "on"
     )
-    if cec_auto_on_switch(cec) and should_take_over:
+    if cec is not None and cec_auto_on_switch(cec) and should_take_over:
         _require_owned(
             "pre_cec_takeover",
             relay_stream=prepared_relay_stream,
@@ -9781,7 +9785,7 @@ def _restore_session_on_startup_if_needed() -> bool:
         resumed = play_item(
             now,
             use_resolver=True,
-            cec=False,
+            cec=None,
             clear_queue=False,
             mode="startup_resume",
             start_pos=(float(start_pos) if start_pos is not None else None),
@@ -11053,7 +11057,7 @@ def restart_current(apply_mode: str | None = None) -> dict | None:
             return None
         play_kwargs: dict[str, Any] = {
             "use_resolver": not iptv_restart,
-            "cec": False,
+            "cec": None,
             "clear_queue": False,
             "mode": "resume",
             "start_pos": (float(pos) if pos is not None else None),
