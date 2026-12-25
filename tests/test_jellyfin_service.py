@@ -2429,7 +2429,104 @@ def test_player_tears_down_custom_jellyfin_when_replaced_by_primary_jellyfin_pla
     assert emitted[0]["jellyfin_play_session_id"] == "ps-custom-A"
 
 
-def test_superseded_playnow_after_publish_still_cleans_up_outgoing_encoding(monkeypatch) -> None:
+def _stub_playback_runtime(monkeypatch, tmp_path):
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
+    for key in (
+        "SESSION_POSITION", "SESSION_PAUSE_REASON", "SESSION_CONTROL_REVISION",
+        "SESSION_PAUSE_REVISION", "AUTO_NEXT_SUPPRESS_UNTIL",
+    ):
+        monkeypatch.setattr(state, key, getattr(state, key))
+    for key in ("_PLAYBACK_LOAD_STARTED_INTENT", "_PLAYBACK_PUBLISHED_INTENT"):
+        monkeypatch.setattr(player, key, None)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get", lambda *a, **kw: 42.0)
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {"time-pos": 42.0})
+    loads = []
+
+    def load(url, **kw):
+        loads.append((url, kw.get("start_pos")))
+        return True
+
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", load)
+    for name in (
+        "_add_history_entry", "update_history_progress", "_arm_playback_start_watchdog",
+        "_prime_mpv_up_next_from_queue", "prefetch_now_playing_metadata", "mpv_set",
+        "_mark_playback_transition", "note_playback_started",
+    ):
+        monkeypatch.setattr(player, name, lambda *a, **kw: None)
+    return loads
+
+
+def test_interrupted_jellyfin_discards_session_found_only_in_stream(monkeypatch, tmp_path):
+    _stub_playback_runtime(monkeypatch, tmp_path)
+    monkeypatch.setattr(state, "NOW_PLAYING", {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "A",
+        "url": "http://jf.test/Videos/A/stream",
+        "stream": "http://jf.test/Videos/A/master.m3u8?PlaySessionId=old",
+    })
+
+    item = playback_service.preserve_current_to_queue_front(capture_only=True)
+
+    assert item["url"] == "https://jellyfin.invalid/item/A"
+    assert "_resolved_stream" not in item
+
+
+@pytest.mark.parametrize("interrupt", ["temporary", "queue"])
+@pytest.mark.parametrize("server_id", ["jf_primary", "custom"])
+def test_interrupted_jellyfin_renews_encoding(monkeypatch, tmp_path, interrupt, server_id):
+    from relaytv_app.integrations import browse_service
+
+    loads = _stub_playback_runtime(monkeypatch, tmp_path)
+    old = "http://jf.test/Videos/A/master.m3u8?PlaySessionId=old"
+    new = old.replace("=old", "=new")
+    active = {
+        "url": old, "stream": old, "input": old, "provider": "jellyfin", "title": "A",
+        "jellyfin_item_id": "A", "jellyfin_media_source_id": "src",
+        "jellyfin_play_session_id": "old", "jellyfin_stream_mode": "transcode",
+        "jellyfin_audio_stream_index": "1", "jellyfin_subtitle_stream_index": "2",
+        "browse_server_id": server_id,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", active)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    stopped = []
+    monkeypatch.setattr(player, "_emit_jellyfin_stopped_from_now", lambda now: stopped.append(now))
+    monkeypatch.setattr(jellyfin_service, "apply_startup_stream_tracks", lambda **kw: None)
+
+    def resolve(item, **kwargs):
+        assert "old" not in repr(item)
+        assert item["jellyfin_media_source_id"] == "src"
+        assert item["jellyfin_audio_stream_index"] == "1"
+        assert item["jellyfin_subtitle_stream_index"] == "2"
+        return dict(item, url=new, jellyfin_play_session_id="new")
+
+    service = jellyfin_service if server_id == "jf_primary" else browse_service
+    monkeypatch.setattr(service, "resolve_playback_item", resolve)
+    if interrupt == "temporary":
+        snapshot = playback_service.capture_current_playback_state()
+    else:
+        preserved = playback_service.preserve_current_to_queue_front(capture_only=True)
+        state.QUEUE.append(preserved)
+    playback_service.play_now(
+        {"url": "https://example.test/clip.mp4", "title": "Clip"},
+        use_resolver=False, cec=False, clear_queue=False, mode="play_temporary",
+    )
+    assert stopped[0]["jellyfin_play_session_id"] == "old"
+    if interrupt == "temporary":
+        assert playback_service.restore_playback_state(snapshot)
+    else:
+        player.advance_queue_playback(mode="next")
+    assert loads[-1] == (new, 42.0)
+    assert state.NOW_PLAYING["jellyfin_play_session_id"] == "new"
+
+
+def test_superseded_playnow_after_publish_still_cleans_up_outgoing_encoding(
+    monkeypatch, tmp_path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
     from types import SimpleNamespace
 
     jellyfin_service._reset_user_watch_sync_state()
@@ -2466,21 +2563,15 @@ def test_superseded_playnow_after_publish_still_cleans_up_outgoing_encoding(monk
     monkeypatch.setattr(jellyfin_service, "_get_item_detail_for_source", lambda *a, **kw: {})
     monkeypatch.setattr(jellyfin_receiver, "get_item_metadata", lambda *a, **kw: {"title": "Movie B"})
     monkeypatch.setattr(jellyfin_service, "should_suppress_duplicate_play", lambda *a, **kw: False)
-    monkeypatch.setattr(player, "is_playing", lambda: True)
-    monkeypatch.setattr(player, "mpv_get", lambda *a, **kw: 42.0)
+    _stub_playback_runtime(monkeypatch, tmp_path)
+    published = threading.Event()
+    release = threading.Event()
 
-    def fake_play_now(item, **kw):
-        # Publish B (skipping player teardown of A because _jellyfin_replaced_item_key is set),
-        # then retire B's intent immediately before _announce_playback() runs.
-        published = dict(item)
-        state.NOW_PLAYING = dict(published)
-        player.retire_playback_intents("stop_before_announce")
-        return published
+    def blocked_after_publish(**kwargs):
+        published.set()
+        assert release.wait(5)
 
-    monkeypatch.setattr(playback_service, "play_now", fake_play_now)
-    monkeypatch.setattr(
-        playback_service, "update_now_playing", lambda now: setattr(state, "NOW_PLAYING", dict(now))
-    )
+    monkeypatch.setattr(jellyfin_service, "apply_startup_stream_tracks", blocked_after_publish)
     monkeypatch.setattr(jellyfin_receiver, "send_progress_payload_once", lambda p: {"ok": True})
     monkeypatch.setattr(
         jellyfin_receiver,
@@ -2506,15 +2597,15 @@ def test_superseded_playnow_after_publish_still_cleans_up_outgoing_encoding(monk
         payload={"ItemIds": ["item-B"], "PlayCommand": "PlayNow"},
         use_ytdlp=False,
     )
-    res = jellyfin_service.handle_command(
-        req,
-        controls={},
-        ui={
-            "jellyfin_event": lambda *a, **kw: None,
-            "queue_event": lambda *a, **kw: None,
-            "overlay_toast": lambda *a, **kw: None,
-        },
-    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(jellyfin_service.handle_command, req, controls={}, ui=_noop_ui())
+        try:
+            assert published.wait(5)
+            assert state.NOW_PLAYING["jellyfin_item_id"] == "item-B"
+            player.retire_playback_intents("stop_before_announce")
+        finally:
+            release.set()
+        res = result.result(timeout=5)
     assert res["superseded"] is True
     assert deleted_a.wait(5), f"outgoing encoding A was orphaned when B was superseded: {events}"
     assert "stopped:item-A" in events

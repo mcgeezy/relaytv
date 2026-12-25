@@ -7835,6 +7835,12 @@ _PLAY_ITEM_LOCAL = threading.local()
 def clear_last_play_superseded() -> None:
     """Reset the current thread's superseded-play marker before a new attempt."""
     _PLAY_ITEM_LOCAL.superseded = False
+    _PLAY_ITEM_LOCAL.published = False
+
+
+def last_play_published() -> bool:
+    """A play can publish successfully and still lose ownership before returning."""
+    return bool(getattr(_PLAY_ITEM_LOCAL, "published", False))
 
 
 def last_play_superseded() -> bool:
@@ -8692,6 +8698,7 @@ def _play_item_owned(
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )
+            _PLAY_ITEM_LOCAL.published = True
             _arm_playback_start_watchdog(now)
 
         # Replacing an item is a stop for whatever was on screen. Auto-advance

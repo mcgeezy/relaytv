@@ -5633,10 +5633,12 @@ def handle_command(
                 start_pos=start_sec,
                 playback_intent=play_intent,
             )
+            # A superseded call returns the current owner's item, which may be
+            # empty or belong to a third play. Use this call's publication record.
             published_replacement = (
-                isinstance(now, dict)
-                and bool(now)
-                and not player.last_play_superseded()
+                player.last_play_published()
+                if player.last_play_superseded()
+                else isinstance(now, dict) and bool(now)
             )
             superseded = False
             # Preserve Jellyfin identifiers for progress/session reporting.
