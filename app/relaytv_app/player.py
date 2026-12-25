@@ -7933,12 +7933,12 @@ def _play_item_owned(
     else:
         safe_raw = public_media.sanitize_public_url(raw) or "<media-url>"
         debug_log("player", f"raw_url={safe_raw!r}")
-    # CEC auto on/switch with active-source awareness.
+    # A TV can retain our input while in standby. Only skip a known-on match.
     tv_state = state.get_tv_state() if hasattr(state, "get_tv_state") else {}
     active_src = str(tv_state.get("active_source_phys_addr") or "")
     ours = _our_phys_addr() or ""
     should_take_over = _setting_enabled("tv_takeover_enabled", True) and (
-        not ours or active_src != ours
+        not ours or active_src != ours or tv_state.get("tv_power_status") != "on"
     )
     if cec_auto_on_switch(cec) and should_take_over:
         _require_owned(
