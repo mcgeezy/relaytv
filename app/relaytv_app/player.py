@@ -4407,9 +4407,6 @@ def _load_stream_in_existing_mpv(
     if _YTDL_FORMAT_GENERATION != ytdl_format_gen:
         ytdl_format_gen = _YTDL_FORMAT_GENERATION
         lang_settings = getattr(state, "get_settings", lambda: {})()
-    # A persistent Qt or mpv instance can outlive changes to the quality cap.
-    if (cap := _pi_hls_height(lang_settings)) is not None:
-        load_options["pi_hls_height"] = cap
 
     now = getattr(state, "NOW_PLAYING", None)
     # Resume reloads the current item without a pending provider, and a Jellyfin
@@ -4433,6 +4430,10 @@ def _load_stream_in_existing_mpv(
     if _YTDL_FORMAT_GENERATION != ytdl_format_gen:
         ytdl_format_gen = _YTDL_FORMAT_GENERATION
         lang_settings = getattr(state, "get_settings", lambda: {})()
+    # A persistent Qt or mpv instance can outlive changes to the quality cap;
+    # compute pi_hls_height and ytdl_format from the same settings snapshot.
+    if (cap := _pi_hls_height(lang_settings)) is not None:
+        load_options["pi_hls_height"] = cap
     if ytdl_format_override is not None or ytdl_raw_options_override is not None:
         next_ytdl_overrides = {
             "ytdl-format": ytdl_format_override or "",
@@ -8313,17 +8314,31 @@ def _play_item_owned(
             # wait for any already-queued async stops) BEFORE mpv opens the new
             # Plex stream, so a late stop never kills the replacement session.
             if plex_playback:
+                plex_teardown_drained = True
                 if isinstance(_outgoing_now, dict) and _outgoing_now.get("plex_item_id"):
                     if _accepts_kwarg(_emit_plex_timeline_from_now, "sync"):
-                        _emit_plex_timeline_from_now(_outgoing_now, "stopped", sync=True)
+                        res = _emit_plex_timeline_from_now(_outgoing_now, "stopped", sync=True)
+                        if res is False:
+                            plex_teardown_drained = False
                     else:
                         _emit_plex_timeline_from_now(_outgoing_now, "stopped")
-                try:
-                    from .integrations import plex_service as _plex_svc
+                if plex_teardown_drained:
+                    try:
+                        from .integrations import plex_service as _plex_svc
 
-                    _plex_svc.flush_pending_timelines()
-                except Exception:
-                    pass
+                        if _plex_svc.flush_pending_timelines() is False:
+                            plex_teardown_drained = False
+                    except Exception:
+                        pass
+                if not plex_teardown_drained:
+                    _cleanup_superseded_streams(
+                        relay_stream=stream if relay_playback else "",
+                        plex_stream=stream if plex_playback else "",
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Previous Plex playback stop is still in flight; retry shortly",
+                    )
                 # Recheck ownership after synchronous teardown so a Stop that
                 # landed during the network wait aborts before loading media.
                 _require_owned(
@@ -8682,20 +8697,27 @@ def _play_item_owned(
                         )
                 except Exception:
                     pass
-            if outgoing_jf_id and (
-                provider not in {"jellyfin", "emby"}
-                or (
-                    mode != "jellyfin_play"
-                    and (
-                        outgoing_jf_id != incoming_jf_id
-                        or (outgoing_jf_psid and outgoing_jf_psid != incoming_jf_psid)
-                    )
-                )
-                or (
-                    mode == "jellyfin_play"
-                    and outgoing_jf_id == incoming_jf_id
-                    and outgoing_jf_psid
-                    and outgoing_jf_psid != incoming_jf_psid
+            handled_replace_key = (
+                item.get("_jellyfin_replaced_item_key") if isinstance(item, dict) else None
+            )
+            if isinstance(now, dict):
+                now.pop("_jellyfin_replaced_item_key", None)
+            outgoing_replace_key = (
+                outgoing_jf_id,
+                outgoing_jf_psid,
+                str(_outgoing_now.get("browse_server_id") or "").strip(),
+            )
+            replacement_already_handled = (
+                isinstance(handled_replace_key, tuple)
+                and handled_replace_key == outgoing_replace_key
+            )
+            if (
+                outgoing_jf_id
+                and not replacement_already_handled
+                and (
+                    provider not in {"jellyfin", "emby"}
+                    or outgoing_jf_id != incoming_jf_id
+                    or (outgoing_jf_psid and outgoing_jf_psid != incoming_jf_psid)
                 )
             ):
                 _emit_jellyfin_stopped_from_now(_outgoing_now)
@@ -9816,9 +9838,9 @@ def _emit_plex_timeline_from_now(
     position_sec: float | None = None,
     duration_sec: float | None = None,
     sync: bool = False,
-) -> None:
+) -> bool:
     if not isinstance(now, dict) or not now.get("plex_item_id"):
-        return
+        return True
     try:
         from .integrations import plex_service
 
@@ -9829,11 +9851,14 @@ def _emit_plex_timeline_from_now(
         }
         if sync and _accepts_kwarg(plex_service.emit_timeline_hint, "sync"):
             kwargs["sync"] = True
-        plex_service.emit_timeline_hint(now, **kwargs)
+        sent_ok = plex_service.emit_timeline_hint(now, **kwargs)
         if playback_state == "stopped":
             plex_service.stop_transcode_for_now(now)
+        if sync:
+            return bool(sent_ok)
     except Exception:
         pass
+    return True
 
 
 def _configured_primary_jellyfin_url() -> str:

@@ -4370,7 +4370,11 @@ def stopped_snapshot(
 
 
 def emit_stopped_payload(
-    payload: dict | None, *, now: dict | None = None, playback_intent: int | None = None
+    payload: dict | None,
+    *,
+    now: dict | None = None,
+    playback_intent: int | None = None,
+    intent_is_current: bool = False,
 ) -> None:
     global _OUTBOUND_REPORT_SEQ, _OUTBOUND_STOPPED_SEQ, _OUTBOUND_STOPPED_INTENT, _OUTBOUND_STOPPED_TARGET
     if not isinstance(payload, dict) or not payload:
@@ -4401,14 +4405,19 @@ def emit_stopped_payload(
     )
     stopped_generation = jellyfin_receiver.config_generation()
     # The intent lock is not reentrant: a caller reporting from inside an owned
-    # playback effect already holds it and must say which intent it owns.
-    current_intent = _current_playback_intent_safe()
-    stopped_intent = current_intent if playback_intent is None else playback_intent
-    is_historical_stop = (
-        playback_intent is not None
-        and current_intent is not None
-        and playback_intent < current_intent
-    )
+    # playback effect (player.apply_playback_intent) already holds it and passes
+    # intent_is_current=True so we never re-enter _INTENT_LOCK.
+    if intent_is_current and playback_intent is not None:
+        stopped_intent = playback_intent
+        is_historical_stop = False
+    else:
+        current_intent = _current_playback_intent_safe()
+        stopped_intent = current_intent if playback_intent is None else playback_intent
+        is_historical_stop = (
+            playback_intent is not None
+            and current_intent is not None
+            and playback_intent < current_intent
+        )
     with _OUTBOUND_REPORT_STATE_LOCK:
         if not is_historical_stop:
             _OUTBOUND_REPORT_SEQ += 1
@@ -5589,6 +5598,22 @@ def handle_command(
                     play_target["jellyfin_audio_stream_index"] = audio_stream_index
                 if subtitle_stream_index is not None:
                     play_target["jellyfin_subtitle_stream_index"] = subtitle_stream_index
+                if (
+                    isinstance(stopped_payload, dict)
+                    and stopped_payload
+                    and isinstance(replaced_now, dict)
+                ):
+                    replaced_psid = _first_nonempty_str(
+                        [
+                            replaced_now.get("jellyfin_play_session_id"),
+                            _extract_play_session_id_from_url(str(replaced_now.get("url") or "")),
+                        ]
+                    )
+                    play_target["_jellyfin_replaced_item_key"] = (
+                        str(replaced_now.get("jellyfin_item_id") or "").strip(),
+                        replaced_psid,
+                        str(replaced_now.get("browse_server_id") or "").strip(),
+                    )
             # Claimed here rather than read back afterwards: a Stop landing
             # between play_now returning and a read would hand us its own
             # generation, and everything below would then overwrite it.
@@ -5722,7 +5747,10 @@ def handle_command(
             def _announce_playback() -> None:
                 if isinstance(stopped_payload, dict) and stopped_payload:
                     emit_stopped_payload(
-                        stopped_payload, now=replaced_now, playback_intent=play_intent
+                        stopped_payload,
+                        now=replaced_now,
+                        playback_intent=play_intent,
+                        intent_is_current=True,
                     )
                 emit_playback_start_hint()
 

@@ -2249,10 +2249,181 @@ def test_mark_jellyfin_stopped_emitted_atomic_under_session_lock(monkeypatch) ->
     monkeypatch.setattr(state, "NOW_PLAYING", dict(item_a))
     monkeypatch.setattr(state, "persist_session", lambda: None)
 
+    # Real contention test: hold SESSION_LOCK while NOW_PLAYING is still item_a,
+    # start a competing marker thread, verify it blocks on SESSION_LOCK, swap to
+    # item_b before releasing, and confirm item_b is NOT reverted or marked.
+    marker_results: list[bool] = []
+    marker_done = threading.Event()
+
+    def _run_marker() -> None:
+        marker_results.append(playback_service.mark_jellyfin_stopped_emitted_if_current(item_a))
+        marker_done.set()
+
+    with state.SESSION_LOCK:
+        worker = threading.Thread(target=_run_marker, daemon=True)
+        worker.start()
+        assert not marker_done.wait(0.1), "marker bypassed state.SESSION_LOCK"
+        state.NOW_PLAYING = dict(item_b)
+    assert marker_done.wait(5)
+    worker.join(5)
+    assert marker_results == [False]
+    assert state.NOW_PLAYING["jellyfin_item_id"] == "item-B"
+    assert "jellyfin_stopped_emitted" not in state.NOW_PLAYING
+
+    # When current item still matches, marking succeeds cleanly.
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(item_a))
     assert playback_service.mark_jellyfin_stopped_emitted_if_current(item_a) is True
     assert state.NOW_PLAYING["jellyfin_stopped_emitted"] is True
 
-    monkeypatch.setattr(state, "NOW_PLAYING", dict(item_b))
-    assert playback_service.mark_jellyfin_stopped_emitted_if_current(item_a) is False
-    assert state.NOW_PLAYING["jellyfin_item_id"] == "item-B"
-    assert "jellyfin_stopped_emitted" not in state.NOW_PLAYING
+
+def test_handle_command_playnow_replacing_active_jellyfin_does_not_deadlock(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    jellyfin_service._reset_user_watch_sync_state()
+    events: list[str] = []
+    deleted_event = threading.Event()
+    started_event = threading.Event()
+
+    active_a = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-A",
+        "jellyfin_play_session_id": "ps-A",
+        "jellyfin_transcode_device_id": "dev-client",
+        "url": "http://jf.test/Videos/item-A/master.m3u8?PlaySessionId=ps-A&DeviceId=dev-client",
+        "title": "Movie A",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(active_a))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "status",
+        lambda: {"server_url": "http://jf.test", "enabled": True, "control_token": "tok"},
+    )
+    monkeypatch.setattr(
+        jellyfin_service,
+        "select_playback_url",
+        lambda **kw: {
+            "url": "http://jf.test/Videos/item-B/master.m3u8?PlaySessionId=ps-B&DeviceId=dev-client",
+            "mode": "transcode",
+            "reason": "exceeds_display_cap",
+            "media_source_id": "src-B",
+            "play_session_id": "ps-B",
+            "device_id": "dev-client",
+        },
+    )
+    monkeypatch.setattr(jellyfin_service, "_get_item_detail_for_source", lambda *a, **kw: {})
+    monkeypatch.setattr(jellyfin_receiver, "get_item_metadata", lambda *a, **kw: {"title": "Movie B"})
+    monkeypatch.setattr(jellyfin_service, "should_suppress_duplicate_play", lambda *a, **kw: False)
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get", lambda *a, **kw: 42.0)
+    monkeypatch.setattr(
+        playback_service,
+        "play_now",
+        lambda item, **kw: dict(item) if isinstance(item, dict) else {"url": str(item)},
+    )
+    monkeypatch.setattr(
+        playback_service, "update_now_playing", lambda now: setattr(state, "NOW_PLAYING", dict(now))
+    )
+    monkeypatch.setattr(
+        jellyfin_service,
+        "progress_snapshot",
+        lambda *a, **kw: {"ItemId": "item-B", "PlaySessionId": "ps-B"},
+    )
+    monkeypatch.setattr(jellyfin_receiver, "send_progress_payload_once", lambda p: {"ok": True})
+    monkeypatch.setattr(jellyfin_receiver, "send_playback_stopped_once", lambda p: {"ok": True})
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "delete_active_encodings",
+        lambda psid, **kw: (events.append(f"delete:{psid}"), deleted_event.set(), {"ok": True})[2],
+    )
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "send_playback_start_once",
+        lambda p: (events.append(f"start:{p.get('ItemId')}"), started_event.set(), {"ok": True})[2],
+    )
+    monkeypatch.setattr(jellyfin_service, "sync_user_watch_stopped", lambda *a, **kw: None)
+    monkeypatch.setattr(jellyfin_service, "sync_user_watch_progress", lambda *a, **kw: None)
+
+    req = SimpleNamespace(
+        action="play",
+        url=None,
+        start_pos=None,
+        payload={"ItemIds": ["item-B"], "PlayCommand": "PlayNow"},
+        use_ytdlp=False,
+    )
+    result_box: list[dict] = []
+    err_box: list[BaseException] = []
+
+    def _run_cmd() -> None:
+        try:
+            result_box.append(
+                jellyfin_service.handle_command(
+                    req,
+                    controls={},
+                    ui={
+                        "jellyfin_event": lambda *a, **kw: None,
+                        "queue_event": lambda *a, **kw: None,
+                        "overlay_toast": lambda *a, **kw: None,
+                    },
+                )
+            )
+        except BaseException as exc:
+            err_box.append(exc)
+
+    worker = threading.Thread(target=_run_cmd, daemon=True)
+    worker.start()
+    worker.join(3.0)
+    assert not worker.is_alive(), "PlayNow cross-item replacement deadlocked on _INTENT_LOCK"
+    assert err_box == []
+    assert result_box and result_box[0]["ok"] is True
+    assert deleted_event.wait(5)
+    assert started_event.wait(5)
+    assert "delete:ps-A" in events
+    assert "start:item-B" in events
+
+
+def test_player_tears_down_custom_jellyfin_when_replaced_by_primary_jellyfin_play(
+    monkeypatch,
+) -> None:
+    emitted: list[dict] = []
+    outgoing_custom = {
+        "provider": "jellyfin",
+        "browse_server_id": "custom_jf_1",
+        "jellyfin_item_id": "custom-A",
+        "jellyfin_play_session_id": "ps-custom-A",
+        "url": "http://custom.jf/Videos/custom-A/master.m3u8?PlaySessionId=ps-custom-A",
+        "title": "Custom A",
+    }
+    incoming_primary = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "primary-B",
+        "jellyfin_play_session_id": "ps-primary-B",
+        "url": "http://jf.test/Videos/primary-B/master.m3u8?PlaySessionId=ps-primary-B",
+        "title": "Primary B",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing_custom))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *a, **kw: True)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "note_playback_started", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "update_session", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda *a, **kw: None)
+    monkeypatch.setattr(jellyfin_service, "apply_startup_stream_tracks", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        player,
+        "_emit_jellyfin_stopped_from_now",
+        lambda now: emitted.append(dict(now)),
+    )
+
+    player.play_item(
+        incoming_primary, use_resolver=False, cec=False, clear_queue=True, mode="jellyfin_play"
+    )
+    assert len(emitted) == 1
+    assert emitted[0]["jellyfin_item_id"] == "custom-A"
+    assert emitted[0]["jellyfin_play_session_id"] == "ps-custom-A"

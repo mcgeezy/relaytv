@@ -1469,6 +1469,85 @@ def test_flush_pending_timelines_retires_stale_worker_on_timeout(
         allow_worker.set()
 
 
+def test_play_item_blocks_replacement_when_inflight_plex_stop_fails_to_drain(
+    service, monkeypatch
+) -> None:
+    import threading
+    from fastapi import HTTPException
+    from relaytv_app import player, state
+
+    in_report = threading.Event()
+    release_report = threading.Event()
+    loads: list[str] = []
+    stopped_prepared: list[str] = []
+
+    def stuck_report(now, *, playback_state, position_sec=None, duration_sec=None):
+        in_report.set()
+        release_report.wait(5)
+        return True
+
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-stuck-old",
+        "history_id": "hist-stuck-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old",
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-stuck-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", stuck_report)
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(
+        plex_service,
+        "stop_transcode_stream",
+        lambda url: stopped_prepared.append(str(url)) or True,
+    )
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(
+        player, "_load_stream_in_existing_mpv", lambda *a, **kw: loads.append("loaded") or True
+    )
+    monkeypatch.setattr(player, "start_mpv", lambda *a, **kw: loads.append("started"))
+
+    # Use a short timeout so the test runs fast while driving the real send-lock stall.
+    orig_emit = plex_service.emit_timeline_hint
+    orig_flush = plex_service.flush_pending_timelines
+    monkeypatch.setattr(
+        plex_service,
+        "emit_timeline_hint",
+        lambda now, **kw: orig_emit(now, **{**kw, "sync_timeout": 0.05}),
+    )
+    monkeypatch.setattr(
+        plex_service,
+        "flush_pending_timelines",
+        lambda timeout=5.0: orig_flush(timeout=0.05),
+    )
+
+    # Start an async stop for A and wait until it ALREADY holds _TIMELINE_SEND_LOCK.
+    assert orig_emit(outgoing, playback_state="stopped") is True
+    assert in_report.wait(5)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            player.play_item(
+                incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play"
+            )
+        assert exc_info.value.status_code == 503
+        assert loads == []
+        assert incoming["url"] in stopped_prepared
+    finally:
+        release_report.set()
+        orig_flush(timeout=5.0)
+
+
 def test_play_item_aborts_if_superseded_during_sync_plex_teardown(service, monkeypatch) -> None:
     from relaytv_app import player, state
 

@@ -1582,6 +1582,7 @@ def emit_timeline_hint(
     position_sec: float | None = None,
     duration_sec: float | None = None,
     sync: bool = False,
+    sync_timeout: float = 5.0,
 ) -> bool:
     """Schedule one ordered, throttled Plex watch-state report."""
     if not isinstance(now, dict):
@@ -1636,8 +1637,7 @@ def emit_timeline_hint(
                 _TIMELINE_PENDING_EVENTS[sequence] = done_event
 
     if not should_send:
-        flush_pending_timelines()
-        return False
+        return flush_pending_timelines(timeout=sync_timeout)
 
     def _forget_unsent_stop_locked() -> None:
         if state_name != "stopped":
@@ -1654,16 +1654,23 @@ def emit_timeline_hint(
         with _TIMELINE_LOCK:
             _forget_unsent_stop_locked()
 
-    def _run() -> None:
+    def _run() -> bool:
         try:
-            with _TIMELINE_SEND_LOCK:
+            if sync:
+                acquired = _TIMELINE_SEND_LOCK.acquire(timeout=max(0.0, float(sync_timeout)))
+                if not acquired:
+                    _forget_unsent_stop()
+                    return False
+            else:
+                _TIMELINE_SEND_LOCK.acquire()
+            try:
                 with _TIMELINE_LOCK:
                     if not sync and sequence <= _TIMELINE_RETIRED_BEFORE_SEQ:
                         _forget_unsent_stop_locked()
-                        return
+                        return False
                     latest = _TIMELINE_LAST.get(identity)
                     if latest is None or latest[3] != sequence:
-                        return
+                        return True
                 sent = False
                 try:
                     catalog_service.report_timeline(
@@ -1673,11 +1680,14 @@ def emit_timeline_hint(
                         duration_sec=duration,
                     )
                     sent = True
+                    return True
                 except (PlexError, ValueError):
-                    return
+                    return False
                 finally:
                     if not sent:
                         _forget_unsent_stop()
+            finally:
+                _TIMELINE_SEND_LOCK.release()
         finally:
             done_event.set()
             with _TIMELINE_LOCK:
@@ -1685,9 +1695,10 @@ def emit_timeline_hint(
                     _TIMELINE_PENDING_EVENTS.pop(sequence, None)
 
     if sync:
-        flush_pending_timelines()
-        _run()
-        return True
+        if not flush_pending_timelines(timeout=sync_timeout):
+            _forget_unsent_stop()
+            return False
+        return bool(_run())
     try:
         threading.Thread(
             target=_run,
