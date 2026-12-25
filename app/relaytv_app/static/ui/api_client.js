@@ -193,6 +193,7 @@
       if (hasTimeoutProp) {
         delete out.timeoutMs;
       }
+      delete out.onAuthChallenge;
       if (attemptSignal) {
         out.signal = attemptSignal;
       }
@@ -588,6 +589,11 @@
       if (res && res.status === 401 && sameOrigin && wantsBearerChallenge(res)) {
         if (callerSignal && callerSignal.aborted) {
           throw makeAbortError();
+        }
+        // The prompt below can stay open indefinitely. Let a caller hide data
+        // this session may no longer read before it appears.
+        if (init && typeof init.onAuthChallenge === 'function') {
+          try { init.onAuthChallenge(); } catch (_e) {}
         }
         const nextToken = await raceWithAbortSignal(acquireTokenAfter401(token), callerSignal);
         if (callerSignal && callerSignal.aborted) {

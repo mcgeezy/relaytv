@@ -898,6 +898,49 @@
                 <span class="toggleTrack" aria-hidden="true"></span>
               </label>
             </div>
+            <fieldset id="setCecActions" class="settingsSubSection cecPanel hidden" aria-labelledby="setCecActionsTitle" aria-describedby="setCecActionsHint" disabled>
+              <div class="cecPanelHead">
+                <div class="settingsSubHead" id="setCecActionsTitle" data-i18n="settings.cec_controls">TV controls</div>
+                <button type="button" class="btn sm" data-tv-command="refresh" data-i18n="settings.cec_refresh">Refresh status</button>
+              </div>
+              <div id="setCecActionsHint" class="hint">Buttons act on the TV right away. There is nothing to save.</div>
+              <div id="setCecLive" class="settingsDiagGrid cecLive"></div>
+              <div class="fieldGrid2">
+                <div class="fieldRow" role="group" aria-labelledby="setCecPowerLbl">
+                  <span class="fieldLbl" id="setCecPowerLbl" data-i18n="settings.cec_power_row">TV power</span>
+                  <div class="cecBtns">
+                    <button type="button" class="btn" data-tv-command="wake" data-i18n="settings.cec_wake_now">Turn on</button>
+                    <button type="button" class="btn" data-tv-command="standby" data-i18n="settings.cec_standby">Standby</button>
+                  </div>
+                </div>
+                <div class="fieldRow" role="group" aria-labelledby="setCecVolumeLbl">
+                  <span class="fieldLbl" id="setCecVolumeLbl" data-i18n="settings.cec_volume_row">TV volume</span>
+                  <div class="cecBtns cecBtns3">
+                    <button type="button" class="btn" data-tv-command="volume_down" aria-label="TV volume down" title="TV volume down" data-i18n-aria-label="settings.cec_volume_down" data-i18n-title="settings.cec_volume_down">−</button>
+                    <button type="button" class="btn" data-tv-command="mute" data-i18n="remote.mute">Mute</button>
+                    <button type="button" class="btn" data-tv-command="volume_up" aria-label="TV volume up" title="TV volume up" data-i18n-aria-label="settings.cec_volume_up" data-i18n-title="settings.cec_volume_up">+</button>
+                  </div>
+                </div>
+              </div>
+              <div class="fieldRow" role="group" aria-labelledby="setCecInputLbl">
+                <span class="fieldLbl" id="setCecInputLbl" data-i18n="settings.cec_input_row">TV input</span>
+                <div class="cecBtns cecBtns4" dir="ltr">
+                  <button type="button" class="btn" data-tv-command="select_input" data-tv-input="1000">HDMI 1</button>
+                  <button type="button" class="btn" data-tv-command="select_input" data-tv-input="2000">HDMI 2</button>
+                  <button type="button" class="btn" data-tv-command="select_input" data-tv-input="3000">HDMI 3</button>
+                  <button type="button" class="btn" data-tv-command="select_input" data-tv-input="4000">HDMI 4</button>
+                </div>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setCecAddress" data-i18n="settings.cec_address">Other input address</label>
+                <div class="weatherLocRow">
+                  <input id="setCecAddress" class="input" type="text" dir="ltr" maxlength="7" placeholder="2.1.0.0" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="setCecAddressHint" />
+                  <button type="button" id="setCecAddressBtn" class="btn" data-i18n="settings.cec_address_switch">Switch</button>
+                </div>
+                <div id="setCecAddressHint" class="hint" data-i18n="settings.cec_address_hint">For a device behind a receiver or switch, such as 2100 or 2.1.0.0.</div>
+              </div>
+              <div id="setCecCommandStatus" class="hint cecCommandStatus" role="status"></div>
+            </fieldset>
             <div id="setCecChildOptions" class="settingsDependentGroup">
               <div class="toggleRow">
                 <div class="toggleCopy">
@@ -937,10 +980,65 @@
                   <span class="toggleTrack" aria-hidden="true"></span>
                 </label>
               </div>
+              <div class="fieldGrid2">
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvPollInterval" data-i18n="settings.cec_polling">Check TV status every</label>
+                  <select id="setTvPollInterval" class="input" aria-describedby="setTvPollHint"></select>
+                  <div id="setTvPollHint" class="hint" data-i18n="settings.cec_polling_hint">Regularly asks the TV for its power and input.</div>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvIdleStandby" data-i18n="settings.cec_idle_standby">TV standby when idle</label>
+                  <select id="setTvIdleStandby" class="input" aria-describedby="setTvIdleHint"></select>
+                  <div id="setTvIdleHint" class="hint" data-i18n="settings.cec_idle_standby_hint">Waits until nothing has been playing, paused or queued for the full time. The TV must then report that it is on and showing this input. RelayTV asks it when needed, even with status checks off.</div>
+                </div>
+              </div>
+              <div class="toggleRow">
+                <div class="toggleCopy">
+                  <div class="toggleTitle" data-i18n="settings.cec_remote">Use the TV remote</div>
+                  <div class="toggleHint" data-i18n="settings.cec_remote_hint">Lets playback buttons on the TV remote control RelayTV. The TV must pass them on over HDMI-CEC.</div>
+                </div>
+                <label class="toggleSwitch" for="setTvRemoteEnabled" title="Use the TV remote" data-i18n-title="settings.cec_remote">
+                  <input type="checkbox" id="setTvRemoteEnabled" />
+                  <span class="toggleTrack" aria-hidden="true"></span>
+                </label>
+              </div>
+              <div id="setTvRemoteMap" class="cecRemoteMap hidden" role="group" aria-labelledby="setTvRemoteMapTitle">
+                <div class="settingsSubHead" id="setTvRemoteMapTitle" data-i18n="settings.cec_remote_buttons">Remote buttons</div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvRemotePlay" data-i18n="remote.play">Play</label>
+                  <select id="setTvRemotePlay" class="input"></select>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvRemotePause" data-i18n="remote.pause">Pause</label>
+                  <select id="setTvRemotePause" class="input"></select>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvRemotePlayPause" data-i18n="remote.play_pause">Play/Pause</label>
+                  <select id="setTvRemotePlayPause" class="input"></select>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvRemoteStop" data-i18n="remote.stop">Stop</label>
+                  <select id="setTvRemoteStop" class="input"></select>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvRemoteRewind" data-i18n="settings.cec_btn_rewind">Rewind</label>
+                  <select id="setTvRemoteRewind" class="input"></select>
+                </div>
+                <div class="fieldRow">
+                  <label class="fieldLbl" for="setTvRemoteFastForward" data-i18n="settings.cec_btn_forward">Fast forward</label>
+                  <select id="setTvRemoteFastForward" class="input"></select>
+                </div>
+              </div>
             </div>
             <details id="setCecDetails">
               <summary data-i18n="settings.cec_details">HDMI-CEC diagnostics</summary>
               <div id="setCecDiag" class="settingsDiagGrid hint"></div>
+              <details id="setCecTraffic" class="settingsDiag">
+                <summary id="setCecTrafficTitle" data-i18n="settings.cec_traffic">Live CEC traffic</summary>
+                <div class="hint" data-i18n="settings.cec_traffic_hint">RX is received, TX is sent. Updates stop when you close or leave this view.</div>
+                <div id="setCecTrafficStatus" class="hint" role="status"></div>
+                <div id="setCecTrafficLog" class="cecTrafficLog" role="log" aria-live="off" aria-labelledby="setCecTrafficTitle" dir="ltr" tabindex="0"></div>
+              </details>
             </details>
           </div>
         </details>

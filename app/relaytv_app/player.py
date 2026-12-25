@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from copy import deepcopy
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import inspect
 import math
 import importlib.util
@@ -37,9 +37,11 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from . import (
+    cec_automation,
     cec_controller,
     cec_events,
     cec_policy,
+    cec_remote,
     device_identity,
     devices,
     drm_idle_qr,
@@ -276,6 +278,12 @@ def _set_cec_monitor_thread(thread: threading.Thread | None) -> None:
     _CEC_MONITOR_THREAD = thread
 
 
+def _reset_cec_connection() -> None:
+    _CEC_EVENTS.reset()
+    cec_remote.reset()
+    cec_automation.worker.reset()
+
+
 def _cec_bindings(
     *, intent_current: Callable[[], bool] | None = None
 ) -> cec_controller.CecRuntimeBindings:
@@ -299,7 +307,8 @@ def _cec_bindings(
         send_cmds=lambda cmds: cec_send(cmds),
         on_tv_state=lambda **kw: state.update_tv_state(**kw),
         on_playback_event=_CEC_EVENTS.submit,
-        reset_playback_events=_CEC_EVENTS.reset,
+        reset_playback_events=_reset_cec_connection,
+        on_remote_key=cec_remote.submit,
         intent_current=intent_current,
     )
 
@@ -435,11 +444,15 @@ def _handle_tv_source_switch(phys: str, *, event: str) -> None:
 
 
 def _cec_monitor_loop() -> None:
-    """Own one playback consumer across controller reconnects."""
+    """Keep CEC workers scoped to the lifetime of this monitor."""
     _CEC_EVENTS.start()
     try:
+        cec_remote.start()
+        cec_automation.worker.start()
         cec_controller.monitor_loop(_cec_bindings())
     finally:
+        cec_automation.worker.stop()
+        cec_remote.stop()
         _CEC_EVENTS.stop()
 
 
@@ -7290,6 +7303,29 @@ def _history_item_completed(now: dict | None) -> bool:
     if position is None or position < 0:
         return False
     return position >= (duration * 0.98) or (duration - position) <= 10.0
+
+
+# Serialize local seek writes and their baseline updates, never the slow
+# position sample or a Plex restart. The baseline lock stays IPC-free.
+_SEEK_COMMAND_LOCK = threading.Lock()
+_SEEK_COMMAND_REVISION = 0
+
+
+@contextmanager
+def seek_command(expected_revision: int | None = None):
+    """An older TV key must yield to a pending or completed HTTP seek."""
+    global _SEEK_COMMAND_REVISION
+    if not _SEEK_COMMAND_LOCK.acquire(blocking=expected_revision is None):
+        yield False
+        return
+    current = expected_revision is None or expected_revision == _SEEK_COMMAND_REVISION
+    try:
+        yield current
+    finally:
+        # A timed-out command may still have taken effect.
+        if current:
+            _SEEK_COMMAND_REVISION += 1
+        _SEEK_COMMAND_LOCK.release()
 
 
 _PLAYBACK_SEEK_LOCK = threading.Lock()

@@ -10,7 +10,7 @@ import platform
 import tempfile
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from . import drm_qt
+from . import cec_policy, drm_qt
 from .config import (
     env_bool as _env_bool,
     normalize_drm_connector as _normalize_drm_connector,
@@ -1561,7 +1561,12 @@ def update_tv_state(**patch) -> dict:
         # Routing traffic must never refresh a power reading (or vice versa).
         observed = time.monotonic()
         if patch.get("active_source_phys_addr") is not None:
-            known = bool(patch["active_source_phys_addr"])
+            # Preserve the TV's requested path as a playback hint, but
+            # never treat an unconfirmed request as a fresh input report.
+            known = (
+                bool(patch["active_source_phys_addr"])
+                and patch.get("last_event") != "set_stream_path"
+            )
             TV_STATE["source_observed_mono"] = observed if known else None
             TV_STATE["confidence"]["active_source_phys_addr"] = 0.9 if known else 0.0
         if patch.get("tv_power_status") is not None:
@@ -1573,8 +1578,11 @@ def update_tv_state(**patch) -> dict:
         return dict(TV_STATE)
 
 
-def get_tv_state() -> dict:
-    with TV_STATE_LOCK:
+def get_tv_state(*, blocking: bool = True) -> dict:
+    """A nonblocking safety check treats a concurrent observation as unknown."""
+    if not TV_STATE_LOCK.acquire(blocking=blocking):
+        return {}
+    try:
         out = dict(TV_STATE)
         now = time.monotonic()
         power_ts = out.pop("power_observed_mono", None)
@@ -1583,6 +1591,8 @@ def get_tv_state() -> dict:
         out["active_source_age_sec"] = now - source_ts if source_ts is not None else None
         out["confidence"] = dict(TV_STATE.get("confidence") or {})
         return out
+    finally:
+        TV_STATE_LOCK.release()
 
 
 def history_add(entry: dict) -> None:
@@ -1642,6 +1652,10 @@ def _default_settings() -> dict:
         ),
         "tv_takeover_enabled": "1",
         "tv_takeover_mode": "wake_and_switch",
+        "tv_poll_interval_sec": 0,
+        "tv_idle_standby_min": 0,
+        "tv_remote_enabled": "0",
+        "tv_remote_mapping": dict(cec_policy.REMOTE_DEFAULT_MAPPING),
         "tv_pause_on_input_change": "1",
         "tv_auto_resume_on_return": "0",
         "volume": default_volume,

@@ -4377,8 +4377,16 @@ def emit_stopped_payload(
         _abandon_outbound_ticket(ticket)
 
 
-def emit_stopped_hint(position_sec: float | None = None, duration_sec: float | None = None) -> None:
-    now_snapshot = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+def emit_stopped_hint(
+    position_sec: float | None = None,
+    duration_sec: float | None = None,
+    *,
+    now: dict | None = None,
+    playback_intent: int | None = None,
+) -> None:
+    """Use the stopping command's snapshot when playback can change before reporting."""
+    item = state.NOW_PLAYING if now is None else now
+    now_snapshot = dict(item) if isinstance(item, dict) else None
     try:
         player.remember_recent_jellyfin_stop(now_snapshot)
     except Exception:
@@ -4390,6 +4398,7 @@ def emit_stopped_hint(position_sec: float | None = None, duration_sec: float | N
     emit_stopped_payload(
         stopped_payload,
         now=now_snapshot,
+        playback_intent=playback_intent,
     )
 
 

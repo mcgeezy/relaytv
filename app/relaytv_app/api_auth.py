@@ -5,8 +5,8 @@ The API is local-first and unauthenticated by default (trusted LAN,
 docs/ARCHITECTURE.md, API Trust Boundary). Setting ``RELAYTV_API_TOKEN``
 turns on bearer auth for write requests (``POST``/``PUT``/``PATCH``/
 ``DELETE``) across the whole app via middleware, so future write routes
-are covered by default. Reads (``GET``/``HEAD``/``OPTIONS``) — health,
-status, ``/ui``, static assets — are never guarded.
+are covered by default. Health, status, ``/ui`` and static assets stay
+open. The private TV traffic endpoint checks its own read credentials.
 
 Guarding by method is the right default because a GET is *supposed* to be
 safe, but a handful of compatibility aliases predate the guard and are
@@ -258,6 +258,15 @@ def overlay_client_state_allowed(
     )
 
 
+def api_token_matches(authorization: str | None) -> bool:
+    """Check credentials for a protected operation, including private diagnostics."""
+    token = configured_api_token()
+    if not token:
+        return True
+    presented = bearer_token_from_header(authorization)
+    return bool(presented) and hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8"))
+
+
 def write_request_allowed(
     method: str,
     authorization: str | None,
@@ -268,13 +277,9 @@ def write_request_allowed(
     testing: bool = False,
 ) -> bool:
     """Return True when a request may proceed under the token policy."""
-    token = configured_api_token()
-    if not token:
-        return True
     if not is_write_request(method, path):
         return True
-    presented = bearer_token_from_header(authorization)
-    if presented and hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8")):
+    if api_token_matches(authorization):
         return True
     return overlay_client_state_allowed(
         method,
