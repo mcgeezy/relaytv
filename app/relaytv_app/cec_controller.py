@@ -67,6 +67,7 @@ _DEFAULT_AVAILABILITY_STATUS: dict[str, Any] = {
     "devices": [],
     "adapters_reported": [],
     "selected_adapter": "",
+    "client_port": "",
     "permission_ok": False,
     "last_probe_ts": 0.0,
     "last_error": "",
@@ -293,7 +294,7 @@ def _client_command(
         if not status.get("available") or status.get("selected_adapter") != requested:
             _skip_command(bindings, status.get("last_error") or "cec_adapter_not_found")
             return None
-        cmd.append(requested)
+        cmd.append(status.get("client_port") or requested)
     return cmd
 
 
@@ -364,7 +365,8 @@ def send_via_controller(
             _skip_command(bindings, "cec_controller_unavailable")
             return False
         requested = devices.configured_cec_adapter()
-        if requested and getattr(proc, "args", [])[-1:] != [requested]:
+        port = getattr(proc, "args", [])[-1:]
+        if requested and port != [requested] and not (requested == "/dev/cec0" and port == ["Linux"]):
             _skip_command(bindings, "cec_adapter_mismatch")
             return False
 

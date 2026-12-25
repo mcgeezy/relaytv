@@ -174,6 +174,7 @@ def _cec_client_probe_uncached() -> dict[str, Any]:
         "devices": nodes,
         "adapters_reported": [],
         "selected_adapter": "",
+        "client_port": "",
         "permission_ok": False,
         "last_probe_ts": time.time(),
         "last_error": "",
@@ -191,6 +192,8 @@ def _cec_client_probe_uncached() -> dict[str, Any]:
 
     txt = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
     ports = list(nodes)
+    linux_port = False
+    reported_ports = set()
     for line in txt.splitlines():
         match = re.fullmatch(r"(com port|device|adapter)\s*:\s*(.+)", line.strip(), re.I)
         if not match:
@@ -198,13 +201,16 @@ def _cec_client_probe_uncached() -> dict[str, Any]:
         out["adapters_reported"].append(line.strip()[:256])
         # Only exact port identifiers may reach argv, never a switch or a label.
         kind, port = match.groups()
-        # The kernel backend reports "com port: Linux" for every connector.
-        # Expose its device nodes as selectable ports, never the backend label.
+        # libCEC 7 maps the virtual port "Linux" to /dev/cec0. Passing
+        # the literal device path selects the USB backend on that build.
         if port.lower() == "linux":
+            linux_port |= kind.lower() == "com port" and port == "Linux"
             continue
         if port.startswith("/dev/") or kind.lower() == "com port":
-            if re.fullmatch(r"(?:/dev/)?[a-zA-Z0-9][a-zA-Z0-9._-]*", port) and port not in ports:
-                ports.append(port)
+            if re.fullmatch(r"(?:/dev/)?[a-zA-Z0-9][a-zA-Z0-9._-]*", port):
+                reported_ports.add(port)
+                if port not in ports:
+                    ports.append(port)
     out["adapters_reported"] = out["adapters_reported"][:20]
     out["devices"] = ports
     out["cec_client_available"] = p.returncode == 0
@@ -214,8 +220,14 @@ def _cec_client_probe_uncached() -> dict[str, Any]:
         ).strip()[:500]
     elif requested and requested not in ports:
         out["last_error"] = "cec_adapter_not_found"
+    elif (
+        linux_port and re.fullmatch(r"/dev/cec[0-9]+", requested)
+        and requested != "/dev/cec0" and requested not in reported_ports
+    ):
+        out["last_error"] = "cec_adapter_unsupported"
     else:
         out["selected_adapter"] = requested  # Empty keeps libCEC's automatic selection.
+        out["client_port"] = "Linux" if linux_port and requested == "/dev/cec0" else requested
         candidates = [requested] if requested else ports
         out["permission_ok"] = any(
             not port.startswith("/dev/") or os.access(port, os.R_OK | os.W_OK)

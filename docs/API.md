@@ -905,7 +905,8 @@ native Qt control surface.
     and `active_source_age_sec`. Unknown ages are `null`. Losing the controller
     clears both observations. Reading status sends no TV command.
   - `cec_controller.availability` includes detected ports, `selected_adapter`
-    (empty for automatic selection) and probe errors. The controller reports
+    (empty for automatic selection), the libCEC argument `client_port` and
+    probe errors. The controller reports
     `logical_addr`, `phys_addr`, `last_decision`, `last_decision_ts`,
     `last_command_state`, `last_wake_tx`, `last_feature_abort` and `last_error`.
     A decision records what RelayTV intended. A transmitted frame alone cannot

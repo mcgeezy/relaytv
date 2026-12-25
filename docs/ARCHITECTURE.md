@@ -57,8 +57,9 @@ checks, and open product work.
   `/queue`, `/history`, and realtime snapshots, paired with the bounded,
   SSRF-guarded local thumbnail cache.
 - `app/relaytv_app/playback_service.py`: playback transition commands
-  (play-now, queue, close, advance, resume, natural end, stop) — the
-  only writer of playback session state outside `state.py`. Also owns the
+  (play-now, queue, close, advance, resume, natural end, stop) and CEC
+  pause ownership. The [writer inventory](TRANSITION_INVENTORY.md) tracks
+  remaining adapter-side publications. The service also owns the
   read-only handoff snapshot (what is playing, and where) that device transfer
   sends to a peer, and generation-conditional handoff completion. Local teardown
   holds the runtime lock before the playback-intent lock; peer I/O and media

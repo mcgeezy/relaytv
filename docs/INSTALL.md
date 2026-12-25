@@ -712,6 +712,13 @@ your TV) and recreate the container. Leave it unset for libCEC's automatic
 selection. A missing or inaccessible configured port disables commands
 until it is available. Selecting a port does not grant device access.
 
+When `cec-client -l` reports only `com port: Linux`, libCEC 7 uses the
+[Linux backend](https://github.com/Pulse-Eight/libcec/blob/libcec-7.0.0/src/libcec/adapter/AdapterFactory.cpp#L210-L213)
+for `/dev/cec0`. RelayTV translates that device path to the virtual port.
+A second kernel device visible in the container needs an explicitly reported
+port or a device mapping that exposes the desired connector as `/dev/cec0`.
+An unsupported selection returns `cec_adapter_unsupported` and sends nothing.
+
 In **Settings → TV & Idle → TV Control** and enable **Control the TV on playback** to
 choose a **TV action**. The default wakes the TV and selects RelayTV's input.
 Use **Wake TV only** to omit the input announcement, or **Switch input only**

@@ -136,7 +136,7 @@ def ports(monkeypatch):
         assert args == ["cec-client", "-l"]
         calls.append(args)
         return SimpleNamespace(
-            stdout="adapter: Kernel\ncom port: Linux\ncom port: /dev/cec8\ncom port: /dev/ttyACM0\ncom port: -s",
+            stdout="adapter: Kernel\ncom port: /dev/cec8\ncom port: /dev/ttyACM0\ncom port: -s",
             stderr="",
             returncode=0,
         )
@@ -488,3 +488,37 @@ def test_inflight_cec_io_does_not_hold_playback_locks(paused, monkeypatch, fallb
             release.set()
         assert resume.result(timeout=2)["ok"]
     assert paused.controller_status["last_command_ok"] is True
+
+
+def test_linux_virtual_port_preserves_pinned_device_and_rejects_second_node(bus, monkeypatch):
+    monkeypatch.setattr(devices, "list_cec_devices", lambda: ["/dev/cec0", "/dev/cec1"])
+    monkeypatch.setattr(devices.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(
+        devices.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            stdout="device: 1\ncom port: Linux\n", stderr="", returncode=0
+        ),
+    )
+    monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec0")
+    info = cec.cec_probe_status(bus)
+    assert info["selected_adapter"] == "/dev/cec0" and info["available"]
+    assert "Linux" not in info["devices"]
+    commands = []
+    bus.run_subprocess = lambda cmd, **kw: commands.append(cmd) or SimpleNamespace(returncode=0)
+    cec.tv_on_and_switch(bus)
+    _monitor_once(bus, commands)
+    assert [cmd[-1] for cmd in commands] == ["Linux", "Linux"]
+    pipe = _connect(bus)
+    bus.get_proc().args = commands[-1]
+    bus.controller_status.update(logical_addr="1", phys_addr="1000")
+    cec.tv_on_and_switch(bus)
+    assert pipe.getvalue() == "tx 10:04\ntx 1f:82:10:00\n"
+
+    monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec1")
+    assert cec.cec_probe_status(bus)["last_error"] == "cec_adapter_unsupported"
+    cec.tv_on_and_switch(bus)
+    assert bus.controller_status["last_error"] == "cec_adapter_mismatch"
+    bus.set_proc(None)
+    cec.tv_on_and_switch(bus)
+    assert len(commands) == 2
