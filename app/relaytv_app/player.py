@@ -38,6 +38,8 @@ from fastapi import HTTPException
 
 from . import (
     cec_controller,
+    cec_events,
+    cec_policy,
     device_identity,
     devices,
     drm_idle_qr,
@@ -173,13 +175,13 @@ def _native_sidecar_health_snapshot(require_qt_shell: bool = False):
 #
 # Transport, subprocess lifecycle, probe caching, and traffic/registration
 # parsers live in ``cec_controller.py``; ``player.py`` retains thin delegating
-# wrappers, monkeypatch seams, and atomic session-state commits outside MPV_LOCK.
+# wrappers. The playback service owns CEC pause and resume transitions.
 
 CEC_TV_ADDR = cec_controller.CEC_TV_ADDR
 
 _CEC_MONITOR_THREAD: threading.Thread | None = None
 _CEC_MONITOR_STOP = threading.Event()
-_CEC_LAST_STANDBY = 0.0
+_CEC_LAST_STANDBY = 0.0  # Legacy diagnostic seam for controller replay tools.
 _CEC_CONTROLLER_PROC: subprocess.Popen | None = None
 _CEC_CONTROLLER_LOCK = threading.RLock()
 _CEC_CONTROLLER_WRITE_LOCK = threading.Lock()
@@ -250,44 +252,18 @@ def _cec_notify_timelines(
     _notify_jellyfin_progress_from_cec(now)
 
 
-def _cec_commit_standby_paused(pos: float | None, _cur_paused: bool) -> dict[str, Any] | None:
-    """Atomically persist standby pause under MPV_LOCK -> SESSION_LOCK."""
-    if getattr(state, "SESSION_STATE", None) == "closed":
-        return None
-    session_kwargs: dict[str, Any] = {
-        "session_state": "paused",
-        "pause_reason": "tv_standby",
-    }
-    now_for_notify = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
-    if pos is not None:
-        session_kwargs["session_position"] = float(pos)
-        if isinstance(now_for_notify, dict):
-            now_for_notify["resume_pos"] = float(pos)
-            session_kwargs["now_playing"] = dict(now_for_notify)
-    state.update_session(**session_kwargs)
-    return now_for_notify
+def _apply_cec_event(event: cec_events.CecEvent) -> None:
+    from . import playback_service
+
+    if cec_monitor_enabled():
+        playback_service.apply_cec_event(event)
 
 
-def _cec_commit_input_away_paused(pos: float | None) -> dict[str, Any] | None:
-    """Atomically persist input-change pause under MPV_LOCK -> SESSION_LOCK."""
-    if getattr(state, "SESSION_STATE", None) == "closed":
-        return None
-    session_kwargs: dict[str, Any] = {
-        "session_state": "paused",
-        "pause_reason": "input_changed",
-    }
-    if pos is not None:
-        session_kwargs["session_position"] = float(pos)
-    state.update_session(**session_kwargs)
-    return dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
-
-
-def _cec_commit_input_return_resumed() -> dict[str, Any] | None:
-    """Atomically persist input-return resume under MPV_LOCK -> SESSION_LOCK."""
-    if getattr(state, "SESSION_STATE", None) == "closed":
-        return None
-    state.update_session(session_state="playing", pause_reason=None)
-    return dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+# The reader samples counters without waiting on a playback lock. The consumer
+# verifies both under their respective locks before it can commit.
+_CEC_EVENTS = cec_events.CecEvents(
+    lambda: (_PLAYBACK_INTENT, state.SESSION_CONTROL_REVISION), _apply_cec_event
+)
 
 
 def _set_cec_controller_proc(proc: subprocess.Popen | None) -> None:
@@ -298,11 +274,6 @@ def _set_cec_controller_proc(proc: subprocess.Popen | None) -> None:
 def _set_cec_monitor_thread(thread: threading.Thread | None) -> None:
     global _CEC_MONITOR_THREAD
     _CEC_MONITOR_THREAD = thread
-
-
-def _set_cec_last_standby(ts: float) -> None:
-    global _CEC_LAST_STANDBY
-    _CEC_LAST_STANDBY = float(ts)
 
 
 def _cec_bindings() -> cec_controller.CecRuntimeBindings:
@@ -316,8 +287,6 @@ def _cec_bindings() -> cec_controller.CecRuntimeBindings:
         set_proc=_set_cec_controller_proc,
         get_monitor_thread=lambda: _CEC_MONITOR_THREAD,
         set_monitor_thread=_set_cec_monitor_thread,
-        get_last_standby=lambda: _CEC_LAST_STANDBY,
-        set_last_standby=_set_cec_last_standby,
         get_settings=_cec_get_settings,
         get_tv_addr=lambda: CEC_TV_ADDR,
         get_monitor_log_level=lambda: CEC_MONITOR_LOG_LEVEL,
@@ -326,18 +295,9 @@ def _cec_bindings() -> cec_controller.CecRuntimeBindings:
         probe_status=lambda force=False: cec_probe_status(force=force),
         start_monitor=lambda: start_cec_monitor(),
         send_cmds=lambda cmds: cec_send(cmds),
-        is_playing=lambda: is_playing(),
-        mpv_lock=MPV_LOCK,
-        mpv_get=lambda name: mpv_get(name),
-        mpv_set=lambda name, value: mpv_set(name, value),
-        get_pause_reason=lambda: state.get_pause_reason(),
         on_tv_state=lambda **kw: state.update_tv_state(**kw),
-        on_standby_paused=_cec_commit_standby_paused,
-        on_input_away_paused=_cec_commit_input_away_paused,
-        on_input_return_resumed=_cec_commit_input_return_resumed,
-        on_timeline_notify=_cec_notify_timelines,
-        on_standby_event=lambda: _pause_for_tv_standby(),
-        on_source_switch_event=lambda phys, event: _handle_tv_source_switch(phys, event=event),
+        on_playback_event=_CEC_EVENTS.submit,
+        reset_playback_events=_CEC_EVENTS.reset,
     )
 
 
@@ -420,21 +380,57 @@ def tv_on_and_switch() -> None:
     cec_controller.tv_on_and_switch(_cec_bindings())
 
 
+def maybe_take_over_tv(request: bool | None, *, intent: int) -> None:
+    """Apply the same policy on fresh loads and explicit in-place resumes.
+
+    Never wait for controller I/O while holding playback or intent locks.
+    """
+    if request is None or not cec_auto_on_switch(request):
+        return
+    settings = _cec_get_settings()
+    mode = cec_policy.normalize_takeover_mode(settings.get("tv_takeover_mode"))
+    if not cec_controller.setting_enabled("tv_takeover_enabled", True, get_settings=lambda: settings):
+        decision = "disabled"
+    else:
+        decision = cec_policy.takeover_action(mode, state.get_tv_state(), _our_phys_addr())
+    if not playback_intent_current(intent):
+        return
+    _update_cec_controller_status(
+        last_decision=decision or "already_satisfied", last_decision_ts=time.time()
+    )
+    if decision == "wake_and_switch":
+        tv_on_and_switch()
+    elif decision in ("wake_only", "switch_only"):
+        cec_controller.tv_on_and_switch(
+            _cec_bindings(), wake=decision == "wake_only", switch=decision == "switch_only"
+        )
+
+
 def _pause_for_tv_standby() -> None:
-    """Pause mpv and persist resume position when TV goes to standby."""
-    cec_controller.pause_for_tv_standby(_cec_bindings())
+    """Synchronous compatibility entry point for an addressed standby."""
+    from . import playback_service
+
+    playback_service.apply_cec_event(_CEC_EVENTS.capture("tv_standby"))
 
 
 def _handle_tv_source_switch(phys: str, *, event: str) -> None:
-    """Pause/resume playback when the TV's active input moves away from or back to us."""
-    cec_controller.handle_tv_source_switch(
-        _cec_bindings(), phys, event=event, our_phys_fn=_our_phys_addr
+    """Synchronous compatibility entry point through the same observation path."""
+    from . import playback_service
+
+    bindings = _cec_bindings()
+    bindings.on_playback_event = lambda action: playback_service.apply_cec_event(
+        _CEC_EVENTS.capture(action)
     )
+    cec_controller.handle_tv_source_switch(bindings, phys, event=event)
 
 
 def _cec_monitor_loop() -> None:
-    """Own cec-client for both event monitoring and command writes."""
-    cec_controller.monitor_loop(_cec_bindings())
+    """Own one playback consumer across controller reconnects."""
+    _CEC_EVENTS.start()
+    try:
+        cec_controller.monitor_loop(_cec_bindings())
+    finally:
+        _CEC_EVENTS.stop()
 
 
 def stop_cec_monitor() -> None:
@@ -7063,9 +7059,10 @@ def _consume_mpv_queued_next_if_started(
         pass
 
     _add_history_entry(now_item)
-    state.set_now_playing(now_item)
-    state.set_session_state("playing")
-    state.set_pause_reason(None)
+    # mpv can advance its own playlist without claiming a playback intent.
+    state.update_session(
+        now_playing=now_item, session_state="playing", pause_reason=None, new_control=True
+    )
     _reset_mpv_up_next_state()
     if str(now_item.get("provider") or "").strip().lower() in ("jellyfin", "emby") and now_item.get(
         "jellyfin_item_id"
@@ -7937,25 +7934,12 @@ def _play_item_owned(
     else:
         safe_raw = public_media.sanitize_public_url(raw) or "<media-url>"
         debug_log("player", f"raw_url={safe_raw!r}")
-    # A TV can retain our input while in standby. Only skip a known-on match.
-    tv_state = state.get_tv_state() if hasattr(state, "get_tv_state") else {}
-    active_src = str(tv_state.get("active_source_phys_addr") or "")
-    ours = _our_phys_addr() or ""
-    should_take_over = _setting_enabled("tv_takeover_enabled", True) and (
-        not ours or active_src != ours or tv_state.get("tv_power_status") != "on"
+    maybe_take_over_tv(cec, intent=intent)
+    _require_owned(
+        "post_cec_takeover",
+        relay_stream=prepared_relay_stream,
+        plex_stream=prepared_plex_stream,
     )
-    if cec is not None and cec_auto_on_switch(cec) and should_take_over:
-        _require_owned(
-            "pre_cec_takeover",
-            relay_stream=prepared_relay_stream,
-            plex_stream=prepared_plex_stream,
-        )
-        tv_on_and_switch()
-        _require_owned(
-            "post_cec_takeover",
-            relay_stream=prepared_relay_stream,
-            plex_stream=prepared_plex_stream,
-        )
 
     if clear_queue:
 
@@ -8487,6 +8471,7 @@ def _play_item_owned(
             state.update_session(
                 now_playing=now,
                 session_state=target_session_state,
+                new_control=True,
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )
@@ -9931,6 +9916,7 @@ def _session_tracker_tick() -> None:
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
         return
+    pause_revision = state.SESSION_PAUSE_REVISION
     sampled_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     sampled_identity = (
         (
@@ -9985,7 +9971,6 @@ def _session_tracker_tick() -> None:
             or _telemetry_matches_active_playback_path(runtime_path, now)
         )
         pos = props.get("time-pos") if path_matches_now else None
-        paused = bool(props.get("pause"))
         updated = None
         if pos is not None:
             pos_f = float(pos)
@@ -9998,18 +9983,27 @@ def _session_tracker_tick() -> None:
                         updated["duration_sec"] = duration_f
                 except Exception:
                     pass
-            session_update = {
-                "now_playing": updated,
-                "session_position": pos_f,
-                "session_state": "paused" if paused else "playing",
-            }
-            if not paused:
-                session_update["pause_reason"] = None
-            state.update_session(**session_update, persist=False)
-            persist_session = True
-        elif not paused:
-            state.update_session(pause_reason=None, persist=False)
-            persist_session = True
+        # A pause can land while the sample is in flight, or the tracker can
+        # see its mpv effect just before the command records the pause reason.
+        with state.SESSION_LOCK:
+            if not consumed and (MPV_LOCK.locked() or state.SESSION_PAUSE_REVISION != pause_revision):
+                return
+            paused = props.get("pause")
+            if paused is None:
+                paused = state.SESSION_STATE == "paused"
+            if updated is not None:
+                session_update = {
+                    "now_playing": updated,
+                    "session_position": pos_f,
+                    "session_state": "paused" if paused else "playing",
+                }
+                if not paused:
+                    session_update["pause_reason"] = None
+                state.update_session(**session_update, persist=False)
+                persist_session = True
+            elif not paused:
+                state.update_session(pause_reason=None, persist=False)
+                persist_session = True
     if persist_session:
         state.persist_session()
     if updated is not None:
@@ -10546,6 +10540,7 @@ def _restart_active_qt_shell_playback(reason: str, *, playback_intent: int | Non
                     session_kwargs: dict[str, Any] = {
                         "now_playing": updated,
                         "session_state": "paused" if paused else "playing",
+                        "new_control": True,
                         "persist": False,
                     }
                     if pos is not None:

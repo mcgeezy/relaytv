@@ -3845,6 +3845,7 @@ const __SETTINGS_PERSISTED_CONTROLS = [
   {id: 'setWeatherCity', kind: 'value'},
   {id: 'setCecEnabled', kind: 'checked'},
   {id: 'setTvTakeoverEnabled', kind: 'checked'},
+  {id: 'setTvTakeoverMode', kind: 'value'},
   {id: 'setTvPauseOnInputChange', kind: 'checked'},
   {id: 'setTvAutoResumeOnReturn', kind: 'checked'},
   {id: 'setJfEnabled', kind: 'checked'},
@@ -4273,6 +4274,8 @@ function _syncSettingsProgressiveDisclosure(){
     cecEnabled.disabled = !__cecAdapterAvailable;
     const childActive = __cecAdapterAvailable && !!cecEnabled.checked;
     if (cecChildren && cecChildren.classList) cecChildren.classList.toggle('isDisabled', !childActive);
+    const takeoverMode = document.getElementById('setTvTakeoverMode');
+    if (takeoverMode) takeoverMode.disabled = !childActive || !document.getElementById('setTvTakeoverEnabled')?.checked;
     ['setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.disabled = !childActive;
@@ -4986,6 +4989,7 @@ async function loadSettingsUi(){
   const subsCustom = document.getElementById('setSubsCustom');
   const cecEnabled = document.getElementById('setCecEnabled');
   const tvTakeoverEnabled = document.getElementById('setTvTakeoverEnabled');
+  const tvTakeoverMode = document.getElementById('setTvTakeoverMode');
   const tvPauseOnInputChange = document.getElementById('setTvPauseOnInputChange');
   const tvAutoResumeOnReturn = document.getElementById('setTvAutoResumeOnReturn');
   const cecStatus = document.getElementById('setCecStatus');
@@ -5283,17 +5287,36 @@ async function loadSettingsUi(){
     _syncMediaLangField(subs, subsCustom, cur.sub_lang, __SUB_LANG_PRESETS);
   }
   if (cecEnabled) cecEnabled.checked = ['1', 'true', 'yes', 'on'].includes(String(cur.cec_enabled || '').trim().toLowerCase());
+  if (tvTakeoverMode) tvTakeoverMode.value = cur.tv_takeover_mode || 'wake_and_switch';
   if (tvTakeoverEnabled) tvTakeoverEnabled.checked = String(cur.tv_takeover_enabled ?? '1').trim() !== '0';
   if (tvPauseOnInputChange) tvPauseOnInputChange.checked = String(cur.tv_pause_on_input_change ?? '1').trim() !== '0';
   if (tvAutoResumeOnReturn) tvAutoResumeOnReturn.checked = ['1', 'true', 'yes', 'on'].includes(String(cur.tv_auto_resume_on_return || '').trim().toLowerCase());
   SETTINGS_TV_CONTROL_BASELINE = {
     cec_enabled: cecEnabled ? (cecEnabled.checked ? '1' : '0') : undefined,
+    tv_takeover_mode: tvTakeoverMode?.value,
     tv_takeover_enabled: tvTakeoverEnabled ? (tvTakeoverEnabled.checked ? '1' : '0') : undefined,
     tv_pause_on_input_change: tvPauseOnInputChange ? (tvPauseOnInputChange.checked ? '1' : '0') : undefined,
     tv_auto_resume_on_return: tvAutoResumeOnReturn ? (tvAutoResumeOnReturn.checked ? '1' : '0') : undefined,
   };
   {
-    const availability = tvStatus?.cec_controller?.availability || {};
+    const controller = tvStatus?.cec_controller;
+    const availability = controller?.availability || {};
+    const details = document.getElementById('setCecDetails');
+    if (details) details.hidden = !controller;
+    if (controller) {
+      const observed = (value, age) => Number.isFinite(age) ? value + ' · ' + Math.floor(age) + ' s' : '—';
+      const address = [controller.logical_addr, controller.phys_addr].filter(Boolean).join(' / ');
+      const rows = [
+        {label: _tt('settings.cec_adapter', null, 'Adapter'), value: availability.selected_adapter || availability.devices?.join(', ') || '—'},
+        {label: _tt('settings.cec_addresses', null, 'Logical / physical address'), value: address || '—'},
+        {label: _tt('settings.cec_power', null, 'Last TV power report'), value: observed(tvStatus.tv_power_state, tvStatus.tv_power_age_sec)},
+        {label: _tt('settings.cec_input', null, 'Last active input'), value: observed(tvStatus.active_source_phys_addr, tvStatus.active_source_age_sec)},
+        {label: _tt('settings.cec_decision', null, 'Last decision'), value: controller.last_decision || '—'},
+        {label: _tt('settings.cec_attempt', null, 'Last wake attempt'), value: controller.last_wake_tx || '—'},
+      ];
+      if (controller.last_error) rows.push({label: 'cec-client', value: controller.last_error});
+      _renderDiagRows(document.getElementById('setCecDiag'), rows, '');
+    }
     const cecAvailable = availability.available === true;
     __cecAdapterAvailable = cecAvailable;
     const cecKnown = !!tvStatus && typeof tvStatus.cec_controller === 'object';
@@ -6459,6 +6482,7 @@ function bindSettingsUi(){
       };
       const tvControl = {
         cec_enabled: cecEnabled ? '1' : '0',
+        tv_takeover_mode: document.getElementById('setTvTakeoverMode')?.value,
         tv_takeover_enabled: tvTakeoverEnabled ? '1' : '0',
         tv_pause_on_input_change: tvPauseOnInputChange ? '1' : '0',
         tv_auto_resume_on_return: tvAutoResumeOnReturn ? '1' : '0',

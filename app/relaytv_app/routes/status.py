@@ -29,6 +29,8 @@ def tv_status():
     )
     return {
         "tv_power_state": tv.get("tv_power_status"),
+        "tv_power_age_sec": tv.get("tv_power_age_sec"),
+        "active_source_age_sec": tv.get("active_source_age_sec"),
         "active_source_phys_addr": tv.get("active_source_phys_addr"),
         "last_cec_event_ts": tv.get("last_event_ts"),
         "last_cec_event": tv.get("last_event"),

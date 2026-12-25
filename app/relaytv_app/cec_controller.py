@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from . import devices
 from .config import runtime_config
 from .debug import get_logger
 
@@ -63,6 +64,7 @@ _DEFAULT_AVAILABILITY_STATUS: dict[str, Any] = {
     "cec_client_available": False,
     "devices": [],
     "adapters_reported": [],
+    "selected_adapter": "",
     "permission_ok": False,
     "last_probe_ts": 0.0,
     "last_error": "",
@@ -185,12 +187,7 @@ def normalize_phys_addr(a: str, b: str) -> str:
 
 
 def cec_device_nodes() -> list[str]:
-    out: list[str] = []
-    for idx in range(8):
-        p = f"/dev/cec{idx}"
-        if os.path.exists(p):
-            out.append(p)
-    return out
+    return devices.list_cec_devices()
 
 
 def _coerce_pos(pos: object) -> float | None:
@@ -215,8 +212,6 @@ class CecRuntimeBindings:
     set_proc: Callable[[subprocess.Popen | None], None]
     get_monitor_thread: Callable[[], threading.Thread | None]
     set_monitor_thread: Callable[[threading.Thread | None], None]
-    get_last_standby: Callable[[], float]
-    set_last_standby: Callable[[float], None]
     get_settings: Callable[[], dict[str, Any]]
     get_tv_addr: Callable[[], str]
     get_monitor_log_level: Callable[[], str]
@@ -225,18 +220,9 @@ class CecRuntimeBindings:
     probe_status: Callable[..., dict[str, Any]]
     start_monitor: Callable[[], None]
     send_cmds: Callable[[str], None]
-    is_playing: Callable[[], bool]
-    mpv_lock: threading.Lock
-    mpv_get: Callable[[str], Any]
-    mpv_set: Callable[[str, Any], Any]
-    get_pause_reason: Callable[[], str | None]
     on_tv_state: Callable[..., None]
-    on_standby_paused: Callable[[float | None, bool], dict[str, Any] | None]
-    on_input_away_paused: Callable[[float | None], dict[str, Any] | None]
-    on_input_return_resumed: Callable[[], dict[str, Any] | None]
-    on_timeline_notify: Callable[[dict[str, Any] | None, str, float | None], None]
-    on_standby_event: Callable[[], None]
-    on_source_switch_event: Callable[[str, str], None]
+    on_playback_event: Callable[[str], None]
+    reset_playback_events: Callable[[], None]
 
 
 def our_phys_addr(bindings: CecRuntimeBindings) -> str | None:
@@ -285,56 +271,22 @@ def cec_monitor_enabled(bindings: CecRuntimeBindings) -> bool:
 
 
 def cec_probe_status(bindings: CecRuntimeBindings, force: bool = False) -> dict[str, Any]:
-    now = time.time()
-    with bindings.controller_lock:
-        cached = dict(bindings.availability_status)
-    if (
-        not force
-        and cached.get("last_probe_ts")
-        and (now - float(cached.get("last_probe_ts") or 0.0)) < 10.0
-    ):
-        return cached
-
-    nodes = cec_device_nodes()
-    permission_ok = any(os.access(p, os.R_OK | os.W_OK) for p in nodes)
-    status: dict[str, Any] = {
-        "available": False,
-        "cec_client_available": False,
-        "devices": nodes,
-        "adapters_reported": [],
-        "permission_ok": bool(permission_ok),
-        "last_probe_ts": now,
-        "last_error": "",
-    }
-    try:
-        p = bindings.run_subprocess(
-            ["cec-client", "-l"], text=True, capture_output=True, timeout=3
-        )
-    except FileNotFoundError:
-        status["last_error"] = "cec-client_not_installed"
-    except Exception as exc:
-        status["last_error"] = str(exc)
-    else:
-        txt = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
-        status["cec_client_available"] = p.returncode == 0
-        adapters: list[str] = []
-        for ln in txt.splitlines():
-            if "adapter:" in ln.lower() or "device:" in ln.lower():
-                adapters.append(ln.strip())
-        status["adapters_reported"] = adapters[:20]
-        if p.returncode != 0:
-            status["last_error"] = (
-                p.stderr or p.stdout or f"cec-client -l exited {p.returncode}"
-            ).strip()[:500]
-
-    status["available"] = bool(
-        status["cec_client_available"]
-        and (status["adapters_reported"] or nodes)
-        and (permission_ok or not nodes)
-    )
+    status = devices.cec_client_probe(force_refresh=force)
     with bindings.controller_lock:
         bindings.availability_status.update(status)
-    return dict(status)
+    return status
+
+
+def _client_command(bindings: CecRuntimeBindings, *options: str) -> list[str] | None:
+    cmd = ["cec-client", *options]
+    requested = devices.configured_cec_adapter()
+    if requested:
+        status = bindings.probe_status()
+        if not status.get("available") or status.get("selected_adapter") != requested:
+            _skip_command(bindings, status.get("last_error") or "cec_adapter_not_found")
+            return None
+        cmd.append(requested)
+    return cmd
 
 
 def update_controller_status(bindings: CecRuntimeBindings, **patch: Any) -> None:
@@ -368,21 +320,54 @@ def wait_for_controller(bindings: CecRuntimeBindings, timeout_sec: float = 2.0) 
     return controller_running(bindings)
 
 
+def _skip_command(bindings: CecRuntimeBindings, reason: str) -> None:
+    update_controller_status(
+        bindings,
+        last_command="",
+        last_command_ok=False,
+        last_command_state="skipped",
+        last_command_ts=time.time(),
+        last_error=reason,
+    )
+
+
 def send_via_controller(
-    bindings: CecRuntimeBindings, cmds: str, *, wake_addr: str | None = None
+    bindings: CecRuntimeBindings,
+    cmds: str,
+    *,
+    wake_addr: str | None = None,
+    switch_only: bool = False,
 ) -> bool:
     with bindings.write_lock:
-        # Snapshot the address with its owner after waiting for any earlier write.
+        # Snapshot both addresses with their owner after waiting for earlier writes.
         with bindings.controller_lock:
             proc = bindings.get_proc()
             logical = bindings.controller_status.get("logical_addr") or ""
+            phys = normalize_phys_value(bindings.controller_status.get("phys_addr"))
         if proc is None or proc.poll() is not None or proc.stdin is None:
+            _skip_command(bindings, "cec_controller_unavailable")
+            return False
+        requested = devices.configured_cec_adapter()
+        if requested and getattr(proc, "args", [])[-1:] != [requested]:
+            _skip_command(bindings, "cec_adapter_mismatch")
             return False
 
-        # Raw Image View On bypasses libCEC's cached unsupported-opcode check.
-        # Other targets need libCEC's device-specific "on" or broadcast wake list.
-        if wake_addr == "0" and re.fullmatch("[0-9a-e]", logical):
-            cmds = f"tx {logical}{wake_addr}:04\nas\n"
+        if switch_only:
+            # libCEC's "as" can wake the TV. Broadcast Active Source directly
+            # only from a registered source with a valid, non-root HDMI path.
+            if (
+                not re.fullmatch("[1-9a-e]", logical)
+                or not phys
+                or phys in ("0000", "ffff")
+                or "0" in phys.rstrip("0")
+            ):
+                _skip_command(bindings, "cec_source_address_unavailable")
+                return False
+            cmds = f"tx {logical}f:82:{phys[:2]}:{phys[2:]}\n"
+        elif wake_addr == "0" and re.fullmatch("[0-9a-e]", logical):
+            # Only the TV needs the raw Image View On workaround. Preserve
+            # the caller's choice of whether to follow it with "as".
+            cmds = f"tx {logical}0:04\n" + cmds.partition("\n")[2]
         normalized = cmds if cmds.endswith("\n") else f"{cmds}\n"
         try:
             proc.stdin.write(normalized)
@@ -409,10 +394,30 @@ def send_via_controller(
 
 
 def send_one_shot(bindings: CecRuntimeBindings, cmds: str) -> None:
+    # Serialize short-lived clients with each other and with monitor startup.
+    # Never hold controller_lock across the probe or the subprocess.
+    with bindings.write_lock:
+        with bindings.controller_lock:
+            proc = bindings.get_proc()
+            thread = bindings.get_monitor_thread()
+        if (proc is not None and proc.poll() is None) or (thread and thread.is_alive()):
+            _skip_command(bindings, "cec_controller_busy")
+            return
+        _run_one_shot(bindings, cmds)
+
+
+def _run_one_shot(bindings: CecRuntimeBindings, cmds: str) -> None:
+    # -s exits after one command. Multi-command sessions need an explicit quit.
+    payload = cmds.rstrip("\n") + "\n"
+    single = payload.count("\n") == 1
+    options = ["-s"] if single else []
+    cmd = _client_command(bindings, *options, "-d", "1")
+    if cmd is None:
+        return
     try:
         p = bindings.run_subprocess(
-            ["cec-client", "-s", "-d", "1"],
-            input=cmds,
+            cmd,
+            input=payload if single else payload + "q\n",
             text=True,
             capture_output=True,
             timeout=6,
@@ -453,143 +458,49 @@ def send_one_shot(bindings: CecRuntimeBindings, cmds: str) -> None:
         )
 
 
-def cec_send(bindings: CecRuntimeBindings, cmds: str) -> None:
-    """Send commands to cec-client stdin. Example cmds: "on 0\\nas\\n"."""
+def cec_send(
+    bindings: CecRuntimeBindings, cmds: str, *, wake_addr: str | None = None
+) -> None:
+    """Send high-level commands, reserving raw wake for the controller."""
     if cec_monitor_enabled(bindings):
         if not controller_running(bindings):
             bindings.start_monitor()
-            wait_for_controller(bindings)
-        if send_via_controller(bindings, cmds):
+            if bindings.get_monitor_thread() is not None:
+                wait_for_controller(bindings)
+        if controller_running(bindings):
+            send_via_controller(bindings, cmds, wake_addr=wake_addr)
             return
     send_one_shot(bindings, cmds)
 
 
-def tv_on_and_switch(bindings: CecRuntimeBindings) -> None:
-    """Power on the TV (best-effort) and switch to this source."""
-    tv = _tv_addr(bindings)
-    fallback = f"on {tv or '0'}\nas\n"
-    if not cec_monitor_enabled(bindings) or not controller_running(bindings):
-        bindings.send_cmds(fallback)
-    elif not send_via_controller(bindings, fallback, wake_addr=tv):
-        send_one_shot(bindings, fallback)
-
-
-def pause_for_tv_standby(bindings: CecRuntimeBindings) -> None:
-    """Pause mpv and commit session atomically under MPV_LOCK; notify timelines outside."""
-    now = time.time()
-    if now - bindings.get_last_standby() < 2.0:
-        return
-    bindings.set_last_standby(now)
-
-    try:
-        if not bindings.is_playing():
-            return
-
-        now_for_notify: dict[str, Any] | None = None
-        pos_f: float | None = None
-        cur_paused = False
-        committed = False
-        with bindings.mpv_lock:
-            if not bindings.is_playing():
-                return
-            try:
-                cur_paused = bool(bindings.mpv_get("pause"))
-            except Exception:
-                cur_paused = False
-
-            pos = None
-            try:
-                pos = bindings.mpv_get("time-pos")
-            except Exception:
-                pos = None
-
-            try:
-                bindings.mpv_set("pause", True)
-            except Exception as exc:
-                logger.warning("cec_standby_pause_failed error=%s", exc)
-                return
-
-            pos_f = _coerce_pos(pos)
-            now_for_notify = bindings.on_standby_paused(pos_f, cur_paused)
-            committed = True
-
-        if committed:
-            bindings.on_timeline_notify(now_for_notify, "paused", pos_f)
-            if not cur_paused:
-                logger.info("cec_tv_standby_paused position=%s", pos)
-    except Exception as exc:
-        logger.warning("cec_standby_handler_error error=%s", exc)
+def tv_on_and_switch(
+    bindings: CecRuntimeBindings, *, wake: bool = True, switch: bool = True
+) -> None:
+    """Wake and/or select this input without implicitly waking on switch-only."""
+    if wake:
+        tv = _tv_addr(bindings)
+        cmds = f"on {tv or '0'}\n" + ("as\n" if switch else "")
+        cec_send(bindings, cmds, wake_addr=tv)
+    elif switch:
+        if cec_monitor_enabled(bindings):
+            send_via_controller(bindings, "", switch_only=True)
+        else:
+            _skip_command(bindings, "cec_monitor_disabled")
 
 
 def handle_tv_source_switch(
-    bindings: CecRuntimeBindings,
-    phys: str,
-    *,
-    event: str,
-    our_phys_fn: Callable[[], str | None] | None = None,
+    bindings: CecRuntimeBindings, phys: str, *, event: str
 ) -> None:
-    """Pause/resume playback when the TV's active input moves away from or back to us."""
+    """Publish the observation immediately, even when playback is idle or busy."""
     bindings.on_tv_state(active_source_phys_addr=phys, last_event=event)
-    ours = our_phys_fn() if callable(our_phys_fn) else our_phys_addr(bindings)
-    if not ours:
-        return
-    if phys != ours:
-        if (
-            setting_enabled(
-                "tv_pause_on_input_change", True, get_settings=bindings.get_settings
-            )
-            and bindings.is_playing()
-        ):
-            pos_f: float | None = None
-            paused_ok = False
-            now_for_notify: dict[str, Any] | None = None
-            with bindings.mpv_lock:
-                if not bindings.is_playing():
-                    return
-                try:
-                    pos = bindings.mpv_get("time-pos")
-                except Exception:
-                    pos = None
-                try:
-                    bindings.mpv_set("pause", True)
-                    paused_ok = True
-                except Exception:
-                    paused_ok = False
-                if paused_ok:
-                    pos_f = _coerce_pos(pos)
-                    now_for_notify = bindings.on_input_away_paused(pos_f)
-            if paused_ok:
-                bindings.on_timeline_notify(now_for_notify, "paused", pos_f)
-        return
-
-    if (
-        setting_enabled(
-            "tv_auto_resume_on_return", False, get_settings=bindings.get_settings
-        )
-        and bindings.get_pause_reason() in ("input_changed", "tv_standby")
-        and bindings.is_playing()
-    ):
-        resumed_ok = False
-        now_for_notify = None
-        with bindings.mpv_lock:
-            if (
-                not bindings.is_playing()
-                or bindings.get_pause_reason() not in ("input_changed", "tv_standby")
-            ):
-                return
-            try:
-                bindings.mpv_set("pause", False)
-                resumed_ok = True
-            except Exception:
-                resumed_ok = False
-            if resumed_ok:
-                now_for_notify = bindings.on_input_return_resumed()
-        if resumed_ok:
-            bindings.on_timeline_notify(now_for_notify, "playing", None)
+    ours = our_phys_addr(bindings)
+    if ours:
+        bindings.on_playback_event("returned" if phys == ours else "input_changed")
 
 
 def _reset_observations_locked(bindings: CecRuntimeBindings) -> None:
     """Forget registration and TV observations together under controller_lock."""
+    bindings.reset_playback_events()
     bindings.controller_status.update(logical_addr="", phys_addr="")
     # update_tv_state ignores None. A new power report must not revive an old input.
     bindings.on_tv_state(tv_power_status="unknown", active_source_phys_addr="")
@@ -612,6 +523,7 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
     if "cec client registered:" in low:
         logical = detect_logical_addr_line(line) or ""
         phys = detect_phys_addr_line(line) or ""
+        bindings.reset_playback_events()
         update_controller_status(bindings, logical_addr=logical, phys_addr=phys)
         logger.info("cec_registered logical_addr=%s phys_addr=%s", logical, phys)
         return
@@ -640,24 +552,17 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
                 ours = bindings.controller_status.get("logical_addr")
             if header == "0f":
                 bindings.on_tv_state(tv_power_status="standby", last_event="standby")
-                bindings.on_standby_event()
+                bindings.on_playback_event("tv_standby")
             elif header[1] == ours:
-                bindings.on_standby_event()
+                bindings.on_playback_event("tv_standby")
             return
 
-        if opcode == CEC_OPCODE_ACTIVE_SOURCE and len(operands) >= 2:
-            bindings.on_source_switch_event(
+        # Set Stream Path often signals return before a new Active Source.
+        if opcode in (CEC_OPCODE_ACTIVE_SOURCE, CEC_OPCODE_SET_STREAM_PATH) and len(operands) >= 2:
+            handle_tv_source_switch(
+                bindings,
                 normalize_phys_addr(operands[0], operands[1]),
-                "active_source",
-            )
-            return
-
-        # TVs announce a return to an input with <Set Stream Path>
-        # more reliably than a fresh <Active Source> broadcast.
-        if opcode == CEC_OPCODE_SET_STREAM_PATH and len(operands) >= 2:
-            bindings.on_source_switch_event(
-                normalize_phys_addr(operands[0], operands[1]),
-                "set_stream_path",
+                event="active_source" if opcode == CEC_OPCODE_ACTIVE_SOURCE else "set_stream_path",
             )
             return
 
@@ -706,9 +611,13 @@ def _release_controller(
 
 def monitor_loop(bindings: CecRuntimeBindings) -> None:
     """Own cec-client for both event monitoring and command writes."""
-    cmd = ["cec-client", "-d", bindings.get_monitor_log_level()]
     restart_count = 0
     while not bindings.monitor_stop.is_set():
+        # A fallback already in flight must release the port before we open it.
+        with bindings.write_lock:
+            cmd = _client_command(bindings, "-d", bindings.get_monitor_log_level())
+        if cmd is None or bindings.monitor_stop.is_set():
+            break
         logger.info("cec_controller_start cmd=%s", " ".join(cmd))
         proc = None
         error = ""
@@ -732,8 +641,11 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
                     with bindings.controller_lock:
                         if bindings.get_proc() is not proc or bindings.monitor_stop.is_set():
                             break
-                    _handle_monitor_line(bindings, line)
+                        _handle_monitor_line(bindings, line)
 
+                with bindings.controller_lock:
+                    if bindings.get_proc() is proc:
+                        bindings.reset_playback_events()
                 _terminate_cec_proc(proc)
         except FileNotFoundError:
             logger.info("cec_controller_unavailable cec-client_not_installed")
@@ -807,6 +719,7 @@ def _terminate_cec_proc(
 def stop_cec_monitor(bindings: CecRuntimeBindings) -> None:
     with bindings.controller_lock:
         bindings.monitor_stop.set()
+        bindings.reset_playback_events()
         proc = bindings.get_proc()
         thread = bindings.get_monitor_thread()
     if proc is not None:

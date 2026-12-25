@@ -901,13 +901,21 @@
             <div id="setCecChildOptions" class="settingsDependentGroup">
               <div class="toggleRow">
                 <div class="toggleCopy">
-                  <div class="toggleTitle" data-i18n="settings.switch_to_this_hdmi_input">Switch to this HDMI input on playback</div>
-                  <div class="toggleHint" data-i18n="settings.when_playback_starts_from_a">When playback starts from a share or play request, announce RelayTV as the active source.</div>
+                  <div class="toggleTitle" data-i18n="settings.switch_to_this_hdmi_input">Control the TV on playback</div>
+                  <div class="toggleHint" data-i18n="settings.when_playback_starts_from_a">Choose what happens when you play, share or resume media.</div>
                 </div>
-                <label class="toggleSwitch" for="setTvTakeoverEnabled" title="Switch to this HDMI input on playback" data-i18n-title="settings.switch_to_this_hdmi_input">
+                <label class="toggleSwitch" for="setTvTakeoverEnabled" title="Control the TV on playback" data-i18n-title="settings.switch_to_this_hdmi_input">
                   <input type="checkbox" id="setTvTakeoverEnabled" />
                   <span class="toggleTrack" aria-hidden="true"></span>
                 </label>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLbl" for="setTvTakeoverMode" data-i18n="settings.cec_action">TV action</label>
+                <select id="setTvTakeoverMode" class="input">
+                  <option value="wake_and_switch" data-i18n="settings.cec_both">Wake TV and switch input</option>
+                  <option value="wake_only" data-i18n="settings.cec_wake">Wake TV only</option>
+                  <option value="switch_only" data-i18n="settings.cec_switch">Switch input only</option>
+                </select>
               </div>
               <div class="toggleRow">
                 <div class="toggleCopy">
@@ -922,7 +930,7 @@
               <div class="toggleRow">
                 <div class="toggleCopy">
                   <div class="toggleTitle" data-i18n="settings.resume_when_tv_returns">Resume when TV returns</div>
-                  <div class="toggleHint" data-i18n="settings.resume_playback_when_cec_reports">Resume playback when CEC reports this RelayTV input as active again.</div>
+                  <div class="toggleHint" data-i18n="settings.resume_playback_when_cec_reports">Resume only if HDMI-CEC paused this session.</div>
                 </div>
                 <label class="toggleSwitch" for="setTvAutoResumeOnReturn" title="Resume when TV returns" data-i18n-title="settings.resume_when_tv_returns">
                   <input type="checkbox" id="setTvAutoResumeOnReturn" />
@@ -930,6 +938,10 @@
                 </label>
               </div>
             </div>
+            <details id="setCecDetails">
+              <summary data-i18n="settings.cec_details">HDMI-CEC diagnostics</summary>
+              <div id="setCecDiag" class="settingsDiagGrid hint"></div>
+            </details>
           </div>
         </details>
 

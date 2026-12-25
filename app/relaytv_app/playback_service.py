@@ -39,6 +39,7 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from . import player, public_media, resolver, state
+from .cec_events import CecEvent
 from .debug import get_logger
 
 logger = get_logger("playback")
@@ -1068,6 +1069,7 @@ def resume_paused_in_place() -> dict[str, Any] | None:
         if sess != "paused" or not isinstance(now, dict):
             return None
 
+        intent = player.current_playback_intent()
         try:
             result = player.mpv_set_result("pause", False)
         except Exception:
@@ -1080,7 +1082,9 @@ def resume_paused_in_place() -> dict[str, Any] | None:
         suppress_auto_next(2.0)
         # One mutation, one write: the three-setter form persisted twice through
         # combinations the session was never conceptually in.
-        state.update_session(now_playing=resumed, session_state="playing", pause_reason=None)
+        state.update_session(now_playing=resumed, session_state="playing", pause_reason=None, new_control=True)
+    if result.get("ack_observed") is not False:
+        player.maybe_take_over_tv(False, intent=intent)
     player._emit_plex_timeline_from_now(resumed, "playing")
     return result
 
@@ -1318,6 +1322,7 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
                             now_playing=resumed,
                             session_state="playing",
                             pause_reason=None,
+                            new_control=True,
                             persist=False,
                         )
                         player._arm_playback_start_watchdog(resumed)
@@ -1343,6 +1348,8 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
                     player._end_playback_load(intent)
         if published:
             state.persist_session()
+            # Re-resolved sessions already went through play_item.
+            player.maybe_take_over_tv(False, intent=intent)
         else:
             current = state.NOW_PLAYING
             if isinstance(current, dict):
@@ -1405,9 +1412,126 @@ def clear_session() -> None:
         pass
 
 
+# Only a confirmed CEC pause authorizes resume. The persisted reason alone
+# cannot establish that this connection paused this playback instance.
+_CEC_PAUSE_OWNER: tuple[int, int, int, int] | None = None
+
+
+def _cec_owner(event: CecEvent) -> tuple[int, int, int, int]:
+    return event.connection, event.intent, event.control, state.SESSION_PAUSE_REVISION
+
+
+def _cec_allowed(event: CecEvent) -> bool:
+    if event.action == "returned":
+        return player._setting_enabled("tv_auto_resume_on_return", False)
+    return event.action == "tv_standby" or player._setting_enabled("tv_pause_on_input_change", True)
+
+
+def _cec_target_current(event: CecEvent) -> bool:
+    return (
+        player._CEC_EVENTS.current(event)
+        and event.control == state.SESSION_CONTROL_REVISION
+        and player.playback_intent_current(event.intent)
+    )
+
+
+def apply_cec_event(event: CecEvent) -> None:
+    """Serialize mpv control, then publish only to the captured playback.
+
+    Never hold the intent lock across IPC. Stop retires playback *before*
+    waiting for MPV_LOCK. A delayed read must not send a command after that,
+    and a delayed write must not publish its result over the winning intent.
+    """
+    if not _cec_target_current(event) or not _cec_allowed(event):
+        return
+    pause = event.action != "returned"
+    with player.MPV_LOCK:
+        if not _cec_target_current(event):
+            return
+        with state.SESSION_LOCK:
+            if not isinstance(state.NOW_PLAYING, dict) or state.NOW_PLAYING.get("closed"):
+                return
+            if pause:
+                if state.SESSION_STATE != "playing" or state.SESSION_PAUSE_REASON:
+                    return
+            elif (
+                state.SESSION_STATE != "paused"
+                or state.SESSION_PAUSE_REASON not in ("tv_standby", "input_changed")
+                or _CEC_PAUSE_OWNER != _cec_owner(event)
+            ):
+                return
+            revision = state.SESSION_PAUSE_REVISION
+
+        if not player.is_playing():
+            return
+        props = player.mpv_get_many(["pause", "time-pos", "path"], fresh=True)
+        # Unknown pause state cannot establish who paused the player.
+        if props.get("pause") is not (event.action == "returned"):
+            return
+        if props.get("path") and not player._telemetry_matches_active_playback_path(
+            props["path"], state.NOW_PLAYING
+        ):
+            return
+        if (
+            not _cec_allowed(event)
+            or revision != state.SESSION_PAUSE_REVISION
+            or not _cec_target_current(event)
+        ):
+            return
+        result = player.mpv_set_result("pause", pause)
+        if result.get("error") != "success" or result.get("ack_observed") is False:
+            return
+
+        position = None
+        if pause:
+            try:
+                sampled = float(props.get("time-pos"))
+                if math.isfinite(sampled) and sampled >= 0:
+                    position = sampled
+            except (TypeError, ValueError):
+                pass
+        now = None
+        committed_revision = None
+        target = "paused" if pause else "playing"
+
+        def commit() -> None:
+            global _CEC_PAUSE_OWNER
+            nonlocal now, committed_revision
+            with state.SESSION_LOCK:
+                if (
+                    revision != state.SESSION_PAUSE_REVISION
+                    or not player._CEC_EVENTS.current(event, issued=True)
+                    or not isinstance(state.NOW_PLAYING, dict)
+                ):
+                    return
+                now = dict(state.NOW_PLAYING)
+                patch = {}
+                if position is not None:
+                    patch["session_position"] = position
+                    if event.action == "tv_standby":
+                        now["resume_pos"] = position
+                        patch["now_playing"] = now
+                state.update_session(
+                    session_state=target,
+                    pause_reason=event.action if pause else None,
+                    persist=False,
+                    **patch,
+                )
+                committed_revision = state.SESSION_PAUSE_REVISION
+                _CEC_PAUSE_OWNER = _cec_owner(event) if pause else None
+
+        player.run_if_playback_intent_current(event.intent, commit)
+
+    if now is not None:
+        state.persist_session()
+        if committed_revision == state.SESSION_PAUSE_REVISION and _cec_target_current(event):
+            player._cec_notify_timelines(now, target, position)
+
+
 def set_paused(paused: bool | None = None) -> tuple[dict[str, Any], bool]:
     """Apply pause/resume (or toggle) and its session update across restarts."""
     with player.MPV_LOCK:
+        intent = player.current_playback_intent()
         target = not bool(player.mpv_get("pause")) if paused is None else bool(paused)
         result = player.mpv_set_result("pause", target)
         success = isinstance(result, dict) and result.get("error") == "success"
@@ -1416,6 +1540,8 @@ def set_paused(paused: bool | None = None) -> tuple[dict[str, Any], bool]:
             _record_paused(target)
     # Server timeline I/O must not hold the player lock and delay Stop/Play.
     if success:
+        if not target and now and result.get("ack_observed") is not False:
+            player.maybe_take_over_tv(False, intent=intent)
         player._emit_plex_timeline_from_now(now, "paused" if target else "playing")
     return result, target
 
@@ -1429,6 +1555,7 @@ def _record_paused(
     state.update_session(
         session_state="paused" if paused else "playing",
         pause_reason=(reason if reason is not None else "user") if paused else None,
+        new_control=True,
         persist=persist,
     )
 
@@ -1461,7 +1588,7 @@ def update_now_playing(now: dict, *, persist: bool = True) -> None:
 
 def mark_resumed_now_playing(resumed: dict) -> None:
     """Record a successfully resumed item as the playing session."""
-    state.update_session(now_playing=resumed, session_state="playing", pause_reason=None)
+    state.update_session(now_playing=resumed, session_state="playing", pause_reason=None, new_control=True)
     player._emit_plex_timeline_from_now(resumed, "playing")
 
 

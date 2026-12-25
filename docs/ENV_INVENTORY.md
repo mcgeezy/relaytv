@@ -75,6 +75,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_AUTO_STREAM_PROFILE` | `ytdlp_format_policy.py` | - | static env |
 | `RELAYTV_BANNER_PATH` | `qt_shell_app.py`<br>`routes/assets.py` | - | child process input |
 | `RELAYTV_CEC` | `cec_controller.py`<br>`config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
+| `RELAYTV_CEC_ADAPTER` | `devices.py` | - | static env |
 | `RELAYTV_CEC_ALLOW_REQUEST_OVERRIDE` | `cec_controller.py` | - | static env |
 | `RELAYTV_CEC_AUTO_ON_SWITCH` | `cec_controller.py` | - | static env |
 | `RELAYTV_CEC_ENABLED` | `cec_controller.py`<br>`config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |

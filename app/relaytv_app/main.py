@@ -130,6 +130,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
             yield
         finally:
             cancel_scheduled_play_at_timers()
+            try:
+                stop_cec_monitor()
+            except Exception:
+                pass
             stop_player_workers = getattr(player, "stop_background_workers", None)
             if callable(stop_player_workers):
                 try:
@@ -151,10 +155,6 @@ def create_app(*, testing: bool = False) -> FastAPI:
                 pass
             stop_x11_overlay()
             stop_splash_screen()
-            try:
-                stop_cec_monitor()
-            except Exception:
-                pass
             postlive_relay.close_all(reason="server shutdown")
             plex_service.stop_all_transcodes()
 

@@ -149,7 +149,7 @@ function createSettingsHarness(initialServerSettings = {}) {
     setSyncGroup: ['setJfSyncDiag'],
     setPlaybackGroup: ['setDeviceName', 'setOpenPeersBtn', 'setAudioDev', 'setAudioRefreshBtn', 'setQuality', 'setAudioLang', 'setAudioLangCustom', 'setSubs', 'setSubsCustom'],
     setIdleGroup: ['setDeviceLocale', 'setClockFormat', 'setIdleDashboardEnabled', 'setIdleNotificationsEnabled', 'setIdleQrSection', 'setIdleQrEnabled', 'setIdleQrSize', 'setIdleWeatherSection', 'setWeatherDays', 'setWeatherCity', 'setWeatherFindBtn', 'setWeatherCandidates', 'setWeatherLocationMeta'],
-    setTvControlGroup: ['setCecEnabled', 'setCecChildOptions', 'setTvTakeoverEnabled', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'],
+    setTvControlGroup: ['setCecEnabled', 'setCecChildOptions', 'setTvTakeoverEnabled', 'setTvTakeoverMode', 'setTvPauseOnInputChange', 'setTvAutoResumeOnReturn'],
     setJfGroup: ['setJfEnabled', 'setJfConfigBody', 'setJfServerUrl', 'setJfUsername', 'setJfPassword', 'setJfClearPassword', 'setJfPasswordState', 'setJfUserId', 'setJfSharedCastEnabled', 'setJfApiKey', 'setJfClearApiKey', 'setJfApiKeyState', 'setJfCastWatchAttribution', 'setJfCastWatchAttributionRow', 'setJfAudioLangPreset', 'setJfAudioLang', 'setJfSubLangPreset', 'setJfSubLang', 'setJfPlaybackMode', 'setJfApplyBtn', 'setJfApplyResult'],
     setPlexGroup: ['setPlexEnabled', 'setPlexConfigBody', 'setPlexServer', 'setPlexPlaybackMode', 'setPlexMaxBitrate', 'setPlexApplyBtn', 'setPlexLinkBtn', 'setPlexPollBtn', 'setPlexCancelBtn', 'setPlexUnlinkBtn', 'setPlexTestBtn', 'setPlexApplyResult'],
     setSeerrGroup: ['setSeerrEnabled', 'setSeerrConfigBody', 'setSeerrServerUrl', 'setSeerrApiKey', 'setSeerrClearApiKey', 'setSeerrApiKeyState', 'setSeerrRequestMode', 'setSeerrRequestUser', 'setSeerrApplyBtn'],
@@ -410,6 +410,7 @@ function createSettingsHarness(initialServerSettings = {}) {
     localStore,
     setGeocode: (q, results) => geocodeResponses.set(q, results),
     setJellyfin: next => { jfStatus = {...jfStatus, ...next}; },
+    setTvStatus: next => { tvStatus = next; },
     setHealth: (next) => { healthBody = {...healthBody, ...next}; },
     getServerSettings: () => serverSettings,
   };
@@ -772,4 +773,34 @@ test('testing a saved Seerr server never sends the draft settings', async () => 
   assert.deepEqual(requests, [['/integrations/seerr/test','POST',undefined]]);
   assert.match(h.el('setSeerrApplyResult').textContent, /Example/);
   assert.equal(h.el('setSeerrApiKey').value, 'draft');
+});
+
+test('CEC diagnostics and playback mode reflect device state and save only edits', async () => {
+  const h = createSettingsHarness({jellyfin_enabled: false, tv_takeover_enabled: '0'});
+  h.setTvStatus({
+    cec_controller: {
+      availability: {available: true, selected_adapter: '/dev/cec1'},
+      logical_addr: '4', phys_addr: '2000', last_wake_tx: '40:04', last_decision: 'wake_only',
+    },
+    tv_power_state: 'on', tv_power_age_sec: 3.8,
+  });
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+  const mode = h.el('setTvTakeoverMode');
+  assert.equal(mode.value, 'wake_and_switch');
+  assert.equal(mode.disabled, true);
+  assert.match(h.el('setCecDiag').textContent, /cec1.*4 \/ 2000.*on · 3 s.*wake_only.*40:04/);
+  h.el('setTvTakeoverEnabled').checked = true;
+  h.el('settingsBackdrop').dispatchEvent('change', {target: h.el('setTvTakeoverEnabled')});
+  assert.equal(mode.disabled, false);
+  mode.value = 'switch_only';
+  h.el('settingsBackdrop').dispatchEvent('change', {target: mode});
+  await h.el('settingsSaveBtn').onclick();
+  assert.equal(h.posts[0].tv_takeover_mode, 'switch_only');
+  assert.equal(h.posts[0].tv_takeover_enabled, '1');
+  assert.equal(h.posts[0].apply_now, false);
+  assert.equal(h.posts[0].cec_enabled, undefined);
+  h.context.openSettings();
+  await h.context.loadSettingsUi();
+  assert.equal(mode.value, 'switch_only');
 });

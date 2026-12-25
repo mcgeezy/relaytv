@@ -957,6 +957,11 @@ SESSION_STATE: str = "idle"  # idle|playing|paused|closed
 SESSION_POSITION: float | None = None  # last known position (sec) for resume
 SESSION_PAUSE_REASON: str | None = None  # user|tv_standby|input_changed
 
+# In-memory fences. A control or media publication retires queued external
+# commands. The second counter also retires samples across pause changes.
+SESSION_CONTROL_REVISION = 0
+SESSION_PAUSE_REVISION = 0
+
 # Explicit playback runtime-state diagnostics.
 PLAYBACK_RUNTIME_STATE: str = "idle"  # idle|buffering|playing|paused|closed|degraded
 PLAYBACK_RUNTIME_STATE_REASON: str = "startup_default"
@@ -1122,6 +1127,7 @@ def update_session(
     pause_reason=_SESSION_UNSET,
     session_position=_SESSION_UNSET,
     now_playing=_SESSION_UNSET,
+    new_control: bool = False,
     persist: bool = True,
 ) -> bool:
     """Apply several session fields as one mutation and persist once.
@@ -1133,6 +1139,7 @@ def update_session(
     landing between them restored one of those intermediate combinations.
     """
     global SESSION_STATE, SESSION_PAUSE_REASON, SESSION_POSITION, NOW_PLAYING
+    global SESSION_CONTROL_REVISION, SESSION_PAUSE_REVISION
     with SESSION_LOCK:
         changed = False
         if session_state is not _SESSION_UNSET and session_state != SESSION_STATE:
@@ -1141,6 +1148,10 @@ def update_session(
         if pause_reason is not _SESSION_UNSET and pause_reason != SESSION_PAUSE_REASON:
             SESSION_PAUSE_REASON = pause_reason
             changed = True
+        if new_control or (changed and SESSION_STATE in ("closed", "idle")):
+            SESSION_CONTROL_REVISION += 1
+        if new_control or changed:
+            SESSION_PAUSE_REVISION += 1
         if session_position is not _SESSION_UNSET and session_position != SESSION_POSITION:
             SESSION_POSITION = session_position
             changed = True
@@ -1547,10 +1558,16 @@ def get_overlay_delivery_state_info(*, now_ts: float | None = None) -> dict:
 def update_tv_state(**patch) -> dict:
     with TV_STATE_LOCK:
         TV_STATE.update({k: v for k, v in patch.items() if v is not None})
+        # Routing traffic must never refresh a power reading (or vice versa).
+        observed = time.monotonic()
         if patch.get("active_source_phys_addr") is not None:
-            TV_STATE["confidence"]["active_source_phys_addr"] = 0.9
+            known = bool(patch["active_source_phys_addr"])
+            TV_STATE["source_observed_mono"] = observed if known else None
+            TV_STATE["confidence"]["active_source_phys_addr"] = 0.9 if known else 0.0
         if patch.get("tv_power_status") is not None:
-            TV_STATE["confidence"]["tv_power_status"] = 0.7
+            known = patch["tv_power_status"] not in ("", "unknown")
+            TV_STATE["power_observed_mono"] = observed if known else None
+            TV_STATE["confidence"]["tv_power_status"] = 0.7 if known else 0.0
         if patch.get("last_event"):
             TV_STATE["last_event_ts"] = int(time.time())
         return dict(TV_STATE)
@@ -1559,6 +1576,11 @@ def update_tv_state(**patch) -> dict:
 def get_tv_state() -> dict:
     with TV_STATE_LOCK:
         out = dict(TV_STATE)
+        now = time.monotonic()
+        power_ts = out.pop("power_observed_mono", None)
+        source_ts = out.pop("source_observed_mono", None)
+        out["tv_power_age_sec"] = now - power_ts if power_ts is not None else None
+        out["active_source_age_sec"] = now - source_ts if source_ts is not None else None
         out["confidence"] = dict(TV_STATE.get("confidence") or {})
         return out
 
@@ -1619,6 +1641,7 @@ def _default_settings() -> dict:
             default=False,
         ),
         "tv_takeover_enabled": "1",
+        "tv_takeover_mode": "wake_and_switch",
         "tv_pause_on_input_change": "1",
         "tv_auto_resume_on_return": "0",
         "volume": default_volume,
