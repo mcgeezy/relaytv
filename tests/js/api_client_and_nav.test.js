@@ -472,6 +472,37 @@ test('RelayTvApi separates per-attempt timeoutMs from modal wait and caller Abor
   assert.equal(attempts.length, callsBeforeAbort + 1, 'aborted caller signal must not retry');
 });
 
+test('RelayTvApi reports a bearer challenge once, before the prompt, without changing the request', async () => {
+  let respond;
+  const seen = [];
+  const env = loadApiClient({fetch: async (url, init) => { seen.push(init); return respond(init); }});
+  const reply = (status, headers = {}) => ({ok: status < 400, status, headers: new Headers(headers), json: async () => ({})});
+  const challenge = () => reply(401, {'www-authenticate': 'Bearer realm="relaytv"'});
+  const modal = () => env.dom.byId.get('relaytvApiTokenModal');
+  const modalAtCall = [];
+  const onAuthChallenge = () => { modalAtCall.push(!!modal()); throw new Error('caller bug'); };
+
+  // Only a bearer challenge counts.
+  for (const answer of [reply(200), reply(401), reply(403)]) {
+    respond = () => answer;
+    assert.equal((await env.client.fetch('/tv/traffic', {timeoutMs: 5000, onAuthChallenge})).status, answer.status);
+  }
+  assert.deepEqual(modalAtCall, []);
+
+  respond = (init) => (init.headers && init.headers.get('Authorization') === 'Bearer good' ? reply(200) : challenge());
+  const pending = env.client.fetch('/tv/traffic', {cache: 'no-store', timeoutMs: 5000, onAuthChallenge});
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(modal(), 'a throwing callback does not stop the prompt');
+  assert.deepEqual(modalAtCall, [false], 'told before the prompt opened');
+  env.dom.byId.get('relaytvApiTokenModalInput').value = 'good';
+  env.dom.byId.get('relaytvApiTokenSubmitBtn').dispatchEvent('click');
+  assert.equal((await pending).status, 200);
+  assert.equal(modalAtCall.length, 1);
+  assert.equal(seen.at(-1).cache, 'no-store');
+  assert.ok(seen.every((init) => !('onAuthChallenge' in init)), 'the option stays inside the client');
+});
+
 test('RelayTvApi preserves newer concurrent token on retry 401 and stops Escape propagation in modal', async () => {
   // 1. Concurrent token update must not be wiped if an older retry returns 401
   let releaseRetry;
@@ -1183,4 +1214,29 @@ test('Enter on the API token Cancel button cancels instead of saving', async () 
 
   assert.equal(env.client.getToken(), '');
   assert.equal(calls.length, 1, 'a cancelled prompt must not retry');
+});
+
+test('a bearer challenge above an open native remote dialog is modal and cancellable', async () => {
+  const env = loadApiClient({fetch: async () => ({
+    ok: false, status: 401, headers: new Headers({'www-authenticate': 'Bearer'}),
+  })});
+  const {doc, byId} = env.dom;
+  const create = doc.createElement;
+  const remote = create('dialog');
+  doc.body.appendChild(remote);
+  doc.querySelector = selector => selector === 'dialog[open]' ? remote : null;
+  let top;
+  doc.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'dialog') node.showModal = () => { top = node; };
+    return node;
+  };
+  const pending = env.client.fetch('/tv/command', {method: 'POST'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(top);
+  assert.equal(top, byId.get('relaytvApiTokenModal'));
+  assert.equal(doc.activeElement, byId.get('relaytvApiTokenModalInput'));
+  top.dispatchEvent('cancel');
+  assert.ok(!byId.has('relaytvApiTokenModal'));
+  assert.equal((await pending).status, 401);
 });

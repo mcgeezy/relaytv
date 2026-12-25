@@ -719,13 +719,23 @@ A second kernel device visible in the container needs an explicitly reported
 port or a device mapping that exposes the desired connector as `/dev/cec0`.
 An unsupported selection returns `cec_adapter_unsupported` and sends nothing.
 
-In **Settings → TV & Idle → TV Control** and enable **Control the TV on playback** to
+In **Settings → TV & Idle → TV Control**, enable **Control the TV on playback** to
 choose a **TV action**. The default wakes the TV and selects RelayTV's input.
 Use **Wake TV only** to omit the input announcement, or **Switch input only**
 to omit the wake request. Switch-only requires a registered monitor. TVs can
 react to either command by changing both power and input. Expand **HDMI-CEC
 diagnostics** to inspect the controller and last reports. See the
 [verification guide](CEC.md) for troubleshooting.
+
+Once the monitor registers, **TV remote** below the main volume slider
+provides power, input and TV volume controls. The settings panel can also
+send manual power, input and volume commands, even if
+automatic takeover is off. It also offers optional status polling, idle
+standby and TV remote playback controls. Each is off by default. Save
+settings to enable them. Manual commands take effect immediately. These
+controls require the registered CEC monitor. A TV or receiver can ignore
+commands it does not support. See [button mapping and examples](CEC.md)
+and the [optional Home Assistant package](home-assistant/README.md).
 
 ### TV Language, Clock Format, and Custom Fonts
 

@@ -218,6 +218,31 @@ function createRefreshHarness(fetchImpl) {
   return { context, elements, rendered, connSignals, peersCloseCalls, mutationObservers };
 }
 
+test('fast playback events preserve transitions and clear them again on Close', () => {
+  const {context, rendered} = createRefreshHarness();
+  context.__lastStatus = {state:'idle', playing:false, paused:false, playback_runtime_state:'idle'};
+  for (const state of ['buffering', 'closed']) {
+    const transition = state === 'buffering';
+    context._applyUiPlaybackEvent({
+      playback_runtime_state:state, transition_in_progress:transition,
+      transitioning_between_items:transition, state:transition ? 'idle' : 'closed',
+    });
+    const update = rendered.at(-1);
+    assert.equal(update.playback_runtime_state, state);
+    assert.equal(update.transition_in_progress, transition);
+    assert.equal(update.transitioning_between_items, transition);
+  }
+});
+
+test('Back closes the remote without cancelling a shared token challenge', () => {
+  const {context, elements} = createRefreshHarness();
+  let cancelled = false;
+  context.window.RelayTVRemote = {back: () => true};
+  elements.set('relaytvApiTokenCancelBtn', {click: () => { cancelled = true; }});
+  assert.equal(context._uiCloseTopLayerFromNav(), true);
+  assert.equal(cancelled, false);
+});
+
 test('refresh keeps authoritative full status when full is fetched after fast', async () => {
   const fetchCalls = [];
   const olderFast = {

@@ -8,15 +8,17 @@ session-state persistence back to explicit hooks supplied by the caller.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import os
 import re
 import subprocess
 import threading
 import time
+from time import monotonic_ns
 from typing import Any, Callable
 
-from . import devices
+from . import cec_commands, devices
 from .config import runtime_config
 from .debug import get_logger
 
@@ -31,11 +33,13 @@ CEC_OPCODE_ROUTING_INFORMATION = "81"
 CEC_OPCODE_ACTIVE_SOURCE = "82"
 CEC_OPCODE_SET_STREAM_PATH = "86"
 CEC_OPCODE_REPORT_POWER_STATUS = "90"
+CEC_OPCODE_INACTIVE_SOURCE = "9d"
 
 # cec-client -d is a log-level bitmask (ERROR=1 WARNING=2 NOTICE=4 TRAFFIC=8). The
 # monitor needs TRAFFIC lines (">> ..") to see standby/source events and the
 # NOTICE registration line to learn our logical and physical addresses.
 CEC_MONITOR_LOG_LEVEL = "15"
+_TRAFFIC_LIMIT = 100
 
 _DEFAULT_CONTROLLER_STATUS: dict[str, Any] = {
     "running": False,
@@ -227,10 +231,16 @@ class CecRuntimeBindings:
     on_playback_event: Callable[[str], None]
     reset_playback_events: Callable[[], None]
     intent_current: Callable[[], bool] | None = None
+    # Like on_playback_event, this is a nonblocking enqueue hook on the reader.
+    on_remote_key: Callable[[int | None], None] | None = None
+
+
+def _phys_addr_override() -> str | None:
+    return normalize_phys_value(os.getenv("RELAYTV_CEC_PHYS_ADDR"))
 
 
 def our_phys_addr(bindings: CecRuntimeBindings) -> str | None:
-    explicit = normalize_phys_value(os.getenv("RELAYTV_CEC_PHYS_ADDR"))
+    explicit = _phys_addr_override()
     if explicit:
         return explicit
     with bindings.controller_lock:
@@ -306,6 +316,8 @@ def update_controller_status(bindings: CecRuntimeBindings, **patch: Any) -> None
 def cec_controller_status(bindings: CecRuntimeBindings) -> dict[str, Any]:
     with bindings.controller_lock:
         status = dict(bindings.controller_status)
+        status.pop("_traffic", None)
+        status.pop("_registration", None)
         proc = bindings.get_proc()
     if proc is not None:
         status["running"] = proc.poll() is None
@@ -348,6 +360,110 @@ def _superseded(bindings: CecRuntimeBindings) -> bool:
     return True
 
 
+def _adapter_matches(proc: subprocess.Popen) -> bool:
+    requested = devices.configured_cec_adapter()
+    port = getattr(proc, "args", [])[-1:]
+    return not requested or port == [requested] or (requested == "/dev/cec0" and port == ["Linux"])
+
+
+def send_tv_command(
+    bindings: CecRuntimeBindings,
+    action: str,
+    *,
+    physical_address: str | None = None,
+    ready_to_write: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Submit a fixed command to this registration. Success means stdin flushed."""
+
+    def failed(reason: str) -> dict[str, Any]:
+        return {"ok": False, "reason": reason}
+
+    with bindings.controller_lock:
+        proc = bindings.get_proc()
+        status = bindings.controller_status
+        registration = status.get("_registration")
+        logical = status.get("logical_addr") or ""
+        phys = normalize_phys_value(status.get("phys_addr"))
+        ours = _phys_addr_override() or phys
+
+    def current_locked() -> bool:
+        return (
+            bindings.get_proc() is proc
+            and not bindings.monitor_stop.is_set()
+            and status.get("_registration") is registration
+            and status.get("logical_addr") == logical
+            and normalize_phys_value(status.get("phys_addr")) == phys
+            and (action != "select_input" or (_phys_addr_override() or phys) == ours)
+        )
+
+    if not cec_monitor_enabled(bindings):
+        return failed("cec_monitor_disabled")
+    if (
+        proc is None
+        or proc.stdin is None
+        or proc.poll() is not None
+        or bindings.monitor_stop.is_set()
+    ):
+        return failed("cec_controller_unavailable")
+    if not isinstance(logical, str) or not re.fullmatch("[1-9a-e]", logical):
+        return failed("cec_source_address_unavailable")
+    cmds = cec_commands.encode(action, logical, ours, physical_address)
+    if cmds is None:
+        return failed(
+            "cec_invalid_physical_address" if action == "select_input" else "cec_invalid_action"
+        )
+
+    # Avoid queueing stale work, then check again after any waits. The hook
+    # may consult playback state and must run outside controller_lock.
+    if bindings.intent_current is not None and not bindings.intent_current():
+        return failed("cec_intent_superseded")
+    with bindings.write_lock:
+        if not cec_monitor_enabled(bindings):
+            return failed("cec_monitor_disabled")
+        if not _adapter_matches(proc):
+            return failed("cec_adapter_mismatch")
+        if proc.poll() is not None:
+            return failed("cec_controller_unavailable")
+        if bindings.intent_current is not None and not bindings.intent_current():
+            return failed("cec_intent_superseded")
+        # Re-registration can reuse the same process and both addresses.
+        with bindings.controller_lock:
+            if not current_locked():
+                return failed("cec_controller_changed")
+
+        # Only nonblocking checks here. Acquiring controller_lock can itself
+        # wait behind the reader after the last full intent check.
+        if ready_to_write is not None and not ready_to_write():
+            return failed("cec_intent_superseded")
+
+        # Never block the reader or stop path on a full subprocess pipe.
+        try:
+            proc.stdin.write(cmds)
+            proc.stdin.flush()
+            ok = True
+        except Exception:
+            ok = False
+        with bindings.controller_lock:
+            if not current_locked():
+                return failed("cec_controller_changed")
+            status.update(
+                last_command=cmds.strip(),
+                last_command_ok=ok,
+                last_command_state="sent" if ok else "failed",
+                last_command_ts=time.time(),
+            )
+            if not ok:
+                status["last_error"] = "cec_write_failed"
+                return failed("cec_write_failed")
+            # Retire pre-command evidence before the next writer can use it.
+            # Only the monitor can confirm what the TV actually did.
+            if action in ("select_input", "wake", "standby"):
+                bindings.on_tv_state(
+                    invalidate_source=True, invalidate_power=action != "select_input"
+                )
+    return {"ok": True}
+
+
 def send_via_controller(
     bindings: CecRuntimeBindings,
     cmds: str,
@@ -364,21 +480,14 @@ def send_via_controller(
         if proc is None or proc.poll() is not None or proc.stdin is None:
             _skip_command(bindings, "cec_controller_unavailable")
             return False
-        requested = devices.configured_cec_adapter()
-        port = getattr(proc, "args", [])[-1:]
-        if requested and port != [requested] and not (requested == "/dev/cec0" and port == ["Linux"]):
+        if not _adapter_matches(proc):
             _skip_command(bindings, "cec_adapter_mismatch")
             return False
 
         # libCEC's "as" also sends Image View On. Where both addresses
         # are registered, issue each requested opcode exactly once.
         active_source = ""
-        if (
-            re.fullmatch("[1-9a-e]", logical)
-            and phys
-            and phys not in ("0000", "ffff")
-            and "0" not in phys.rstrip("0")
-        ):
+        if re.fullmatch("[1-9a-e]", logical) and phys and cec_commands.valid_path(phys):
             active_source = f"tx {logical}f:82:{phys[:2]}:{phys[2:]}\n"
         if switch_only:
             if not active_source:
@@ -517,10 +626,10 @@ def tv_on_and_switch(
 
 
 def handle_tv_source_switch(
-    bindings: CecRuntimeBindings, phys: str, *, event: str
+    bindings: CecRuntimeBindings, phys: str, *, event: str, received_ns: int | None = None
 ) -> None:
     """Publish the observation immediately, even when playback is idle or busy."""
-    bindings.on_tv_state(active_source_phys_addr=phys, last_event=event)
+    bindings.on_tv_state(active_source_phys_addr=phys, last_event=event, received_ns=received_ns)
     ours = our_phys_addr(bindings)
     if ours:
         bindings.on_playback_event("returned" if phys == ours else "input_changed")
@@ -530,11 +639,58 @@ def _reset_observations_locked(bindings: CecRuntimeBindings) -> None:
     """Forget registration and TV observations together under controller_lock."""
     bindings.reset_playback_events()
     bindings.controller_status.update(logical_addr="", phys_addr="")
+    bindings.controller_status.pop("_traffic", None)
+    bindings.controller_status.pop("_registration", None)
     # update_tv_state ignores None. A new power report must not revive an old input.
     bindings.on_tv_state(tv_power_status="unknown", active_source_phys_addr="")
 
 
+def recent_traffic(bindings: CecRuntimeBindings) -> list[dict[str, Any]]:
+    """Return independent copies of observed frames, oldest first."""
+    with bindings.controller_lock:
+        return [dict(entry) for entry in bindings.controller_status.get("_traffic", ())]
+
+
+def _observe_frame(
+    bindings: CecRuntimeBindings,
+    direction: str,
+    raw: str,
+    now: float,
+    header: str,
+    opcode: str,
+    operands: list[str],
+) -> None:
+    with bindings.controller_lock:
+        status = bindings.controller_status
+        if cec_commands.safe_for_history(opcode, operands):
+            if "_traffic" not in status:
+                status["_traffic"] = deque(maxlen=_TRAFFIC_LIMIT)
+            status["_traffic"].append(
+                {"ts": now, "direction": "rx" if direction == ">>" else "tx", "frame": raw}
+            )
+        if (
+            bindings.on_remote_key is None
+            or direction != ">>"
+            or header[0] != "0"
+            or header[1] in "0f"
+            or header[1] != status.get("logical_addr")
+            or bindings.monitor_stop.is_set()
+        ):
+            return
+        if opcode == "44" and len(operands) == 1:
+            key = int(operands[0], 16)
+        elif opcode == "45" and not operands:
+            key = None
+        else:
+            return
+        try:
+            bindings.on_remote_key(key)
+        except Exception as exc:
+            logger.warning("cec_remote_key_failed error=%s", type(exc).__name__)
+
+
 def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
+    received_ns = monotonic_ns()
     line = line.strip()
     low = line.lower()
     if low.startswith("error:"):
@@ -551,8 +707,11 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
     if "cec client registered:" in low:
         logical = detect_logical_addr_line(line) or ""
         phys = detect_phys_addr_line(line) or ""
-        bindings.reset_playback_events()
-        update_controller_status(bindings, logical_addr=logical, phys_addr=phys)
+        with bindings.controller_lock:
+            _reset_observations_locked(bindings)
+            bindings.controller_status.update(
+                logical_addr=logical, phys_addr=phys, _registration=object()
+            )
         logger.info("cec_registered logical_addr=%s phys_addr=%s", logical, phys)
         return
 
@@ -561,6 +720,10 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
         direction, raw = frame
         header, opcode, *operands = raw.split(":")
         now = time.time()
+        # Ignore strings embedded in free-form log messages.
+        if not re.fullmatch(r"(?:traffic:\s*(?:\[\s*\d+\s*\]\s*)?)?(?:>>|<<)\s*[0-9a-f:]+", low):
+            return
+        _observe_frame(bindings, direction, raw, now, header, opcode, operands)
         if direction == "<<":
             tx = {"last_tx": raw, "last_tx_ts": now}
             if opcode == "04":
@@ -574,32 +737,68 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             logger.warning("cec_feature_abort frame=%s", raw)
             return
         if opcode == CEC_OPCODE_STANDBY:
+            if operands or header[0] == "f":
+                return
             # Only a TV broadcast implies TV standby. A direct request asks
             # its recipient to pause, even when sent by another device.
             with bindings.controller_lock:
                 ours = bindings.controller_status.get("logical_addr")
             if header == "0f":
-                bindings.on_tv_state(tv_power_status="standby", last_event="standby")
+                bindings.on_tv_state(
+                    tv_power_status="standby", last_event="standby", received_ns=received_ns
+                )
                 bindings.on_playback_event("tv_standby")
             elif header[1] == ours:
                 bindings.on_playback_event("tv_standby")
             return
 
-        # Set Stream Path often signals return before a new Active Source.
-        if opcode in (CEC_OPCODE_ACTIVE_SOURCE, CEC_OPCODE_SET_STREAM_PATH) and len(operands) >= 2:
+        # A TV's Set Stream Path is an early playback hint. Only a source
+        # report or the TV's Routing Information confirms the selected path.
+        if opcode in (CEC_OPCODE_ACTIVE_SOURCE, CEC_OPCODE_SET_STREAM_PATH):
+            if len(operands) != 2 or header[1] != "f" or header[0] == "f":
+                return
+            path = normalize_phys_addr(*operands)
+            if opcode == CEC_OPCODE_SET_STREAM_PATH:
+                if header != "0f" or not cec_commands.valid_path(path):
+                    return
+            elif (header[0] == "0" and path != "0000") or (
+                header[0] != "0" and not cec_commands.valid_path(path)
+            ):
+                return
             handle_tv_source_switch(
                 bindings,
-                normalize_phys_addr(operands[0], operands[1]),
+                path,
                 event="active_source" if opcode == CEC_OPCODE_ACTIVE_SOURCE else "set_stream_path",
+                received_ns=received_ns,
             )
             return
 
-        if opcode in (CEC_OPCODE_ROUTING_CHANGE, CEC_OPCODE_ROUTING_INFORMATION):
-            bindings.on_tv_state(last_event="routing_change")
+        if opcode in (
+            CEC_OPCODE_ROUTING_CHANGE, CEC_OPCODE_ROUTING_INFORMATION, CEC_OPCODE_INACTIVE_SOURCE,
+        ):
+            if opcode == CEC_OPCODE_ROUTING_INFORMATION and header == "0f" and len(operands) == 2:
+                path = normalize_phys_addr(*operands)
+                if cec_commands.valid_path(path):
+                    bindings.on_tv_state(
+                        active_source_phys_addr=path,
+                        last_event="routing_information",
+                        received_ns=received_ns,
+                    )
+                    return
+            # The previous input may no longer be selected. Wait for a
+            # source report before trusting it for idle standby or takeover.
+            bindings.on_tv_state(
+                active_source_phys_addr="", last_event="routing_change", received_ns=received_ns
+            )
             return
 
         # CEC_TV_ADDR customizes the wake destination, not the TV's identity.
-        if opcode == CEC_OPCODE_REPORT_POWER_STATUS and operands and header[0] == "0":
+        if (
+            opcode == CEC_OPCODE_REPORT_POWER_STATUS
+            and len(operands) == 1
+            and header[0] == "0"
+            and header[1] != "0"
+        ):
             status_map = {
                 "00": "on",
                 "01": "standby",
@@ -609,6 +808,7 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             bindings.on_tv_state(
                 tv_power_status=status_map.get(operands[0], "unknown"),
                 last_event="power_status",
+                received_ns=received_ns,
             )
             return
 
@@ -691,7 +891,8 @@ def monitor_loop(bindings: CecRuntimeBindings) -> None:
 
                 with bindings.controller_lock:
                     if bindings.get_proc() is proc:
-                        bindings.reset_playback_events()
+                        # EOF retires registration before potentially slow termination.
+                        _reset_observations_locked(bindings)
                 _terminate_cec_proc(proc)
         except FileNotFoundError:
             logger.info("cec_controller_unavailable cec-client_not_installed")

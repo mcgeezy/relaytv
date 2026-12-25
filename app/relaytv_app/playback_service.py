@@ -33,13 +33,14 @@ import math
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable
 
 from fastapi import HTTPException
 
 from . import player, public_media, resolver, state
 from .cec_events import CecEvent
+from .cec_remote import Press as RemotePress
 from .debug import get_logger
 
 logger = get_logger("playback")
@@ -1134,12 +1135,13 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
             session_update["session_position"] = None
 
         try:
-            if isinstance(state.NOW_PLAYING, dict) and (pos is not None or is_rtsp):
+            # A retained live stream can be resumed even without a seek position.
+            if isinstance(state.NOW_PLAYING, dict):
                 np = dict(state.NOW_PLAYING)
                 if is_rtsp:
                     np.pop("resume_pos", None)
-                elif pos is not None:
-                    np["resume_pos"] = float(pos)
+                elif session_update["session_position"] is not None:
+                    np["resume_pos"] = session_update["session_position"]
                 np["closed"] = True
                 np["closed_at"] = int(time.time())
                 session_update["now_playing"] = np
@@ -1524,6 +1526,169 @@ def apply_cec_event(event: CecEvent) -> None:
         state.persist_session()
         if committed_revision == state.SESSION_PAUSE_REVISION and _cec_target_current(event):
             player._cec_notify_timelines(now, target, position)
+
+
+def _remote_seek_target(
+    now: dict, props: dict, position: float | None, delta: int
+) -> float | None:
+    """Seek only within playable media or the newest decodable live cache."""
+    if (
+        position is None
+        or props.get("seekable") is False
+        or player._is_progressive_postlive_item(now)
+        or now.get("provider") == "rtsp"
+        or now.get("plex_stream_mode") in ("remux", "transcode")
+    ):
+        return None
+    if now.get("is_live") or player._item_looks_like_live_stream(now):
+        dvr = player.extract_dvr_status(props.get("demuxer-cache-state"), is_live=True)
+        if not dvr or not dvr["seekable"]:
+            return None
+        return max(dvr["buffer_start"], min(position + delta, dvr["buffer_end"] - 0.5))
+    duration = props.get("duration")
+    if type(duration) not in (int, float) or not math.isfinite(duration) or position >= duration:
+        return None
+    return max(0.0, min(position + delta, duration))
+
+
+def _remote_stop(press: RemotePress, now: dict, position: float | None) -> bool:
+    """Caller holds MPV_LOCK. Retire once, never cancel a newer Play during teardown."""
+    closed = dict(now, closed=True, closed_at=int(time.time()))
+    if now.get("provider") == "rtsp":
+        closed.pop("resume_pos", None)
+    elif position is not None:
+        closed["resume_pos"] = position
+    if not player.retire_playback_intent_if_current(press.intent):
+        return False
+    if not press.matches_session() or not _apply_status_patch_if_unchanged(
+        press.intent + 1,
+        state.SESSION_STATE,
+        now,
+        dict(now_playing=closed, session_position=position, session_state="closed", pause_reason=None),
+    ):
+        return False
+    suppress_auto_next(3600 * 24)
+    discard_interrupted_playback_state("stop")
+    # The public stop wrappers would retire playback a second time.
+    if not player.stop_playback_keep_qt_shell():
+        player.stop_mpv()
+    return True
+
+
+def apply_cec_remote(press: RemotePress) -> None:
+    """Apply a user control only to the sampled playback, never load or wake."""
+    action = press.action()
+    if not action or not press.fresh():
+        return
+    with player.MPV_LOCK:
+        if (
+            not player.playback_intent_current(press.intent)
+            or player.playback_any_intent_active()
+            or player.has_uncommitted_playback_load()
+        ):
+            return
+        with state.SESSION_LOCK:
+            if not press.matches_session():
+                return
+            now = state.NOW_PLAYING
+            paused = state.SESSION_STATE == "paused"
+            if action == "stop":
+                stop_item = dict(now)
+                last_position = now.get("resume_pos")
+                if last_position is None:
+                    last_position = state.SESSION_POSITION or 0.0
+        if not player.is_playing():
+            return
+        seeking = action in ("seek_back", "seek_forward")
+        keys = ["pause", "time-pos", "duration", "path", "playlist-pos", "eof-reached"]
+        if seeking:
+            keys.extend(["seekable", "demuxer-cache-state"])
+        props = player.mpv_get_many(keys, fresh=True)
+        if (
+            props.get("pause") is not paused
+            or props.get("eof-reached") is True
+            or not str(props.get("path") or "").strip()
+            or not player.cec_sample_matches_playback(props, now)
+        ):
+            return
+        position = props.get("time-pos")
+        if type(position) not in (int, float) or not math.isfinite(position) or position < 0:
+            position = None
+        if seeking:
+            target = _remote_seek_target(now, props, position, -10 if action == "seek_back" else 10)
+            if target is None:
+                return
+        elif action in ("play", "pause", "toggle"):
+            # An explicit Pause also takes ownership from an automatic TV
+            # pause. A subsequent source return must not resume a user pause.
+            if action == "play" and not paused:
+                return
+            target = action == "pause" or (action == "toggle" and not paused)
+        elif action != "stop":
+            return
+
+        if (
+            press.action() != action
+            or not player.playback_intent_current(press.intent)
+            or not press.matches_session()
+            or not press.fresh()
+        ):
+            return
+        if action == "stop":
+            if now.get("provider") == "rtsp":
+                position = None
+            if not _remote_stop(press, now, position):
+                return
+        else:
+            command = player.seek_command(press.seek_revision) if seeking else nullcontext(True)
+            with command as current:
+                if not current:
+                    return
+                # set_paused() may initiate TV takeover. Issue only the local
+                # command and publish after a confirmed acknowledgement.
+                result = player.mpv_set_result("time-pos" if seeking else "pause", target)
+                if not player.cec_control_confirmed(result) or press.action() != action:
+                    return
+                committed_revision = None
+
+                def commit() -> None:
+                    nonlocal committed_revision
+                    with state.SESSION_LOCK:
+                        if not press.matches_session():
+                            return
+                        if seeking:
+                            player.note_playback_seek(target)
+                        else:
+                            _record_paused(target, persist=False)
+                        committed_revision = state.SESSION_PAUSE_REVISION
+
+                player.run_if_playback_intent_current(press.intent, commit)
+                if seeking or committed_revision is None:
+                    return
+
+    state.persist_session()
+    if action == "stop":
+        player.close_postlive_relay_for_item(now, reason="session stopped")
+        duration = None if player._is_progressive_postlive_item(now) else props.get("duration")
+        if stop_item.get("jellyfin_item_id"):
+            from .integrations import jellyfin_service
+
+            jellyfin_service.emit_stopped_hint(
+                position if position is not None else last_position,
+                duration,
+                now=stop_item,
+                playback_intent=press.intent + 1,
+            )
+        player.update_history_progress(now, position_sec=position, duration_sec=duration, force=True)
+        player._emit_plex_timeline_from_now(
+            now, "stopped", position_sec=position, duration_sec=duration
+        )
+    elif (
+        committed_revision == state.SESSION_PAUSE_REVISION
+        and player.playback_intent_current(press.intent)
+        and press.action() == action
+    ):
+        player._cec_notify_timelines(now, "paused" if target else "playing", position)
 
 
 def set_paused(paused: bool | None = None) -> tuple[dict[str, Any], bool]:
@@ -1971,10 +2136,14 @@ def _frame_has_restore_target(frame: dict) -> bool:
     )
 
 
-def temporary_restore_pending() -> bool:
-    """A temporary clip with a predecessor owns the next media transition."""
-    with _TEMP_PLAYBACK_LOCK:
+def temporary_restore_pending(*, blocking: bool = True) -> bool:
+    """Treat a busy restore stack as pending when the caller cannot wait."""
+    if not _TEMP_PLAYBACK_LOCK.acquire(blocking=blocking):
+        return True
+    try:
         return bool(_TEMP_PLAYBACK_STACK and _frame_has_restore_target(_TEMP_PLAYBACK_STACK[-1]))
+    finally:
+        _TEMP_PLAYBACK_LOCK.release()
 
 
 def complete_temporary_playback(frame_id: str, reason: str) -> bool:

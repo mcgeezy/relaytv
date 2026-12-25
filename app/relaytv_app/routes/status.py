@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import os
 import time
+from typing import Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, StrictBool, model_validator
 
+from .. import api_auth, cec_automation, cec_commands, cec_controller, cec_policy
 from .. import discovery_mdns, playback_service, player, public_media, state
 from ..integrations import browse_service, iptv_service, jellyfin_receiver, jellyfin_service
 from ._shared import _annotate_queue_items, _annotate_upload_item, _routes_seam
@@ -23,21 +26,75 @@ def discovery_status():
 
 @router.get("/tv/status")
 def tv_status():
-    tv = state.get_tv_state() if hasattr(state, "get_tv_state") else {}
-    cec_controller = (
-        player.cec_controller_status() if hasattr(player, "cec_controller_status") else {}
-    )
+    controller = player.cec_controller_status()
+    controller["effective_phys_addr"] = player._our_phys_addr()
+    # Controller probing may block while a command invalidates an observation.
+    tv = state.get_tv_state()
     return {
         "tv_power_state": tv.get("tv_power_status"),
         "tv_power_age_sec": tv.get("tv_power_age_sec"),
         "active_source_age_sec": tv.get("active_source_age_sec"),
+        "tv_power_fresh": cec_policy.fresh(tv.get("tv_power_age_sec")),
+        "active_source_fresh": cec_policy.fresh(tv.get("active_source_age_sec")),
+        "tv_idle_remaining_sec": cec_automation.worker.remaining(),
         "active_source_phys_addr": tv.get("active_source_phys_addr"),
         "last_cec_event_ts": tv.get("last_event_ts"),
         "last_cec_event": tv.get("last_event"),
         "tv_control_method": tv.get("control_method", "cec-client"),
-        "cec_controller": cec_controller,
+        "cec_monitor_enabled": player.cec_monitor_enabled(),
+        "cec_controller": controller,
         "confidence": tv.get("confidence", {}),
     }
+
+
+class TvCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal[
+        "wake", "standby", "select_input", "volume_up", "volume_down", "mute", "refresh"
+    ]
+    physical_address: str | None = None
+    shortcut: StrictBool = False
+
+    @model_validator(mode="after")
+    def validate_command(self):
+        if self.shortcut and self.action not in ("wake", "standby"):
+            raise ValueError("Only wake and standby support shortcuts.")
+        if self.action == "select_input":
+            address = (self.physical_address or "").lower()
+            if not cec_commands.valid_path(address):
+                raise ValueError("Provide a four-digit HDMI input path such as 2000.")
+            self.physical_address = address
+        elif self.physical_address is not None:
+            raise ValueError("Only select_input accepts a physical address.")
+        return self
+
+
+@router.post("/tv/command")
+def tv_command(req: TvCommand):
+    """Submit one explicit TV control without changing local playback state."""
+    if req.shortcut:
+        result = cec_automation.worker.send_shortcut(req.action)
+        if not result["ok"] and result["reason"] != "cec_write_failed":
+            raise HTTPException(status_code=409, detail="cec_shortcut_unavailable")
+    else:
+        if req.action != "refresh":
+            cec_automation.worker.manual_control()
+        result = cec_controller.send_tv_command(
+            player._cec_bindings(), req.action, physical_address=req.physical_address
+        )
+    if not result["ok"]:
+        reason = result["reason"]
+        code = 409 if reason in ("cec_monitor_disabled", "cec_controller_changed") else 503
+        raise HTTPException(status_code=code, detail=reason)
+    return {"ok": True, "action": req.action}
+
+
+@router.get("/tv/traffic")
+def tv_traffic(request: Request, response: Response):
+    if not api_auth.api_token_matches(request.headers.get("authorization")):
+        raise HTTPException(401, "API token required", headers={"WWW-Authenticate": "Bearer"})
+    response.headers["Cache-Control"] = "no-store"
+    return {"frames": cec_controller.recent_traffic(player._cec_bindings())}
 
 
 def _session_playing_fast() -> tuple[str, bool, bool]:

@@ -1,0 +1,112 @@
+# Install as a Home Assistant package. See README.md for secrets and setup.
+rest:
+  - resource: !secret relaytv_cec_status_url
+    method: GET
+    scan_interval: 10
+    timeout: 5
+    sensor:
+      - name: RelayTV TV Power
+        unique_id: relaytv_cec_tv_power
+        icon: mdi:television
+        value_template: >-
+          {% set report = value_json if value_json is mapping else {} %}
+          {% set power = report.get('tv_power_state') %}
+          {{ power if report.get('tv_power_fresh') is true and power in
+             ('on', 'standby', 'in_transition_standby_to_on', 'in_transition_on_to_standby')
+             else 'unknown' }}
+      - name: RelayTV TV Active Input
+        unique_id: relaytv_cec_tv_active_input
+        icon: mdi:video-input-hdmi
+        value_template: >-
+          {% set report = value_json if value_json is mapping else {} %}
+          {% set path = report.get('active_source_phys_addr') %}
+          {% if report.get('active_source_fresh') is true and path is string
+             and path | lower != 'ffff' and path is match('^[1-9a-f]+0*\\Z', ignorecase=true)
+             and path | length == 4 %}
+            HDMI {{ path[0] | int(base=16) }}
+          {% else %}
+            unknown
+          {% endif %}
+
+rest_command:
+  relaytv_cec_command:
+    url: !secret relaytv_cec_command_url
+    method: post
+    timeout: 5
+    headers:
+      Authorization: !secret relaytv_cec_authorization
+    content_type: application/json
+    payload: >-
+      {% set body = {'action': command} %}
+      {% if command == 'select_input' %}
+        {% set body = dict(body, physical_address=physical_address | string) %}
+      {% endif %}
+      {{ body | to_json }}
+
+script:
+  relaytv_cec_send:
+    alias: RelayTV CEC Send Command
+    mode: queued
+    sequence:
+      - action: rest_command.relaytv_cec_command
+        data:
+          command: "{{ command }}"
+          physical_address: "{{ physical_address | default('') }}"
+        response_variable: response
+      - if:
+          - condition: template
+            value_template: >-
+              {{ response.status != 200 or response.content is not mapping
+                 or response.content.get('ok') is not true }}
+        then:
+          - stop: "RelayTV rejected the command. Inspect the response in the script trace."
+            error: true
+
+template:
+  - button:
+      - name: RelayTV TV Power On
+        unique_id: relaytv_cec_tv_power_on
+        icon: mdi:power-on
+        press:
+          - action: script.relaytv_cec_send
+            data:
+              command: wake
+      - name: RelayTV TV Standby
+        unique_id: relaytv_cec_tv_standby
+        icon: mdi:power-standby
+        press:
+          - action: script.relaytv_cec_send
+            data:
+              command: standby
+      - name: RelayTV TV Select HDMI 1
+        unique_id: relaytv_cec_tv_select_hdmi_1
+        icon: mdi:video-input-hdmi
+        press:
+          - action: script.relaytv_cec_send
+            data:
+              command: select_input
+              physical_address: "1000"
+      - name: RelayTV TV Select HDMI 2
+        unique_id: relaytv_cec_tv_select_hdmi_2
+        icon: mdi:video-input-hdmi
+        press:
+          - action: script.relaytv_cec_send
+            data:
+              command: select_input
+              physical_address: "2000"
+      - name: RelayTV TV Select HDMI 3
+        unique_id: relaytv_cec_tv_select_hdmi_3
+        icon: mdi:video-input-hdmi
+        press:
+          - action: script.relaytv_cec_send
+            data:
+              command: select_input
+              physical_address: "3000"
+      - name: RelayTV TV Select HDMI 4
+        unique_id: relaytv_cec_tv_select_hdmi_4
+        icon: mdi:video-input-hdmi
+        press:
+          - action: script.relaytv_cec_send
+            data:
+              command: select_input
+              physical_address: "4000"

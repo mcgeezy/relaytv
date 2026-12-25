@@ -39,11 +39,9 @@ With the token enabled:
     -H "Authorization: Bearer use-a-long-random-value"
   ```
 
-- Reads stay open: `GET` endpoints (`/health`, `/status`, `/ui`, static
-  assets, SSE/WebSocket streams, library browse) behave as before, so
-  dashboards and health checks keep working. The sole exception is the legacy
-  mutating compatibility alias `GET /snapshot`, which is classified as a write
-  and requires the bearer token when set.
+- Health, status, UI assets, SSE/WebSocket streams and library browsing stay
+  open. When a token is configured, the private diagnostic `GET /tv/traffic`
+  requires it. The legacy mutating alias `GET /snapshot` is classified as a write.
 - Browser cross-site write protection: all write requests (`POST`/`PUT`/`PATCH`/
   `DELETE` and `GET /snapshot`) reject cross-site browser requests (`Sec-Fetch-Site`,
   `Origin`, and `Referer` authority checks, including cross-port mismatches) even
@@ -900,9 +898,24 @@ native Qt control surface.
     `av1_hwdec` flag stays boolean. Inside `video_profile`, a manual decoder
     choice or incomplete probe can leave `av1_hwdec` unknown (`null`).
 - `GET /tv/status`
+  - `cec_monitor_enabled` is the effective monitor setting, including
+    environment overrides. Check `cec_controller.availability.available`,
+    `running` and the registered `logical_addr` before offering controls.
+    These are independent of the TV's last known power or selected input.
+    Use `cec_controller.effective_phys_addr` for RelayTV's input. It
+    accounts for `RELAYTV_CEC_PHYS_ADDR` when the operator overrides the
+    detected `phys_addr`.
+  - `tv_power_fresh` and `active_source_fresh` indicate whether each report
+    is under 30 seconds old and still valid. Sending an input command
+    invalidates the previous source report. A power command invalidates
+    both reports until the TV or another source supplies new evidence.
+    `tv_idle_remaining_sec` is a countdown in whole
+    seconds, or `null` while no standby countdown is running.
   - `tv_power_state` and `active_source_phys_addr` are the latest HDMI-CEC
     observations. Their independent ages in seconds are `tv_power_age_sec`
-    and `active_source_age_sec`. Unknown ages are `null`. Losing the controller
+    and `active_source_age_sec`. Unknown ages are `null`. A TV Set Stream Path
+    request can supply a path with a null age. Require `active_source_fresh`
+    for a recently confirmed selection. Losing the controller
     clears both observations. Reading status sends no TV command.
   - `cec_controller.availability` includes detected ports, `selected_adapter`
     (empty for automatic selection), the libCEC argument `client_port` and
@@ -911,6 +924,34 @@ native Qt control surface.
     `last_command_state`, `last_wake_tx`, `last_feature_abort` and `last_error`.
     A decision records what RelayTV intended. A transmitted frame alone cannot
     establish the TV's resulting power state.
+- `POST /tv/command`
+  - Send a JSON object with an `action` of `wake`, `standby`, `volume_up`,
+    `volume_down`, `mute`, `select_input` or `refresh`. Volume commands go to
+    the TV. Mute toggles the TV's mute state. Refresh asks for power and
+    active source asynchronously. Read `/tv/status` for the latest replies.
+  - Only input selection requires a second field. For HDMI 2, send
+    `{"action":"select_input","physical_address":"2000"}`. Use four hex
+    digits with trailing zero padding, e.g. `2100` for 2.1.0.0. The root
+    `0000`, unregistered `ffff`, invalid topologies and extra fields fail validation.
+  - To request power from a contextual idle shortcut, include the boolean
+    `"shortcut":true` with `wake` or `standby`. The server rechecks idle or
+    closed playback, an empty queue, no pending transition and fresh CEC
+    reports before writing. Wake needs reported standby. Standby needs
+    reported On and RelayTV's input. An unavailable shortcut returns
+    `409 cec_shortcut_unavailable`. Refresh the UI and let the user decide
+    again. Never retry a rejected shortcut as an explicit command.
+    The flag defaults to false for manual controls and integrations.
+  - A successful response such as `{"ok":true,"action":"wake"}` confirms
+    submission to the registered controller. The TV can ignore the request.
+    Invalid bodies return 422. An inactive monitor or a changed controller
+    returns 409. Unavailable hardware or failed submission returns 503.
+- `GET /tv/traffic`
+  - Returns `{"frames":[{"ts":1700000000.25,"direction":"rx","frame":"01:90:00"}]}`.
+    Up to 100 observed control frames are kept in memory, oldest first.
+    Times are Unix seconds. Directions are `rx` (received) and `tx` (sent).
+    Registration loss clears the history. Vendor payloads, device names
+    and numeric remote keys are excluded. Responses use `Cache-Control: no-store`.
+    Supply the bearer token when configured.
 - `GET /devices`
   - discovered device/runtime capability helpers
 - `GET /discovery/status`
@@ -968,6 +1009,17 @@ native Qt control surface.
     - `tv_pause_on_input_change`
     - `tv_auto_resume_on_return` applies only to a confirmed CEC pause on the
       same playback and controller connection. A manual pause cancels it.
+    - `tv_poll_interval_sec` is an integer from 10 to 300, or 0 (default, off).
+    - `tv_idle_standby_min` is an integer from 1 to 240, or 0 (default, off).
+      This timer also requests status while idle to confirm the TV is on
+      the RelayTV input. See [TV controls](CEC.md#idle-standby).
+    - `tv_remote_enabled` is `"1"` or `"0"` (default, off).
+    - `tv_remote_mapping` accepts button names `play`, `pause`, `play_pause`,
+      `stop`, `rewind`, `fast_forward`. Map each to `play`, `pause`, `toggle`,
+      `stop`, `seek_back`, `seek_forward` or `none`. Partial maps update only
+      supplied buttons. An empty object restores all defaults. For example,
+      `{"tv_remote_enabled":"1","tv_remote_mapping":{"stop":"none"}}` enables
+      the remote and ignores Stop.
     - `volume`
     - `idle_dashboard_enabled`
     - `idle_notifications_enabled`

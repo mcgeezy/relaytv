@@ -69,6 +69,9 @@ function createSettingsFixture(initialSettings) {
   const alerts = [];
 
   const context = vm.createContext({
+    _t: (_key, _vars, fallback) => fallback,
+    setTimeout: () => 1,
+    clearTimeout() {},
     __settingsDirty: false,
     __activeSettingsTab: 'playback',
     SETTINGS_TV_CONTROL_BASELINE: {},
