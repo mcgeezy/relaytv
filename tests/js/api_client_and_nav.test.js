@@ -1215,3 +1215,28 @@ test('Enter on the API token Cancel button cancels instead of saving', async () 
   assert.equal(env.client.getToken(), '');
   assert.equal(calls.length, 1, 'a cancelled prompt must not retry');
 });
+
+test('a bearer challenge above an open native remote dialog is modal and cancellable', async () => {
+  const env = loadApiClient({fetch: async () => ({
+    ok: false, status: 401, headers: new Headers({'www-authenticate': 'Bearer'}),
+  })});
+  const {doc, byId} = env.dom;
+  const create = doc.createElement;
+  const remote = create('dialog');
+  doc.body.appendChild(remote);
+  doc.querySelector = selector => selector === 'dialog[open]' ? remote : null;
+  let top;
+  doc.createElement = tag => {
+    const node = create(tag);
+    if (tag === 'dialog') node.showModal = () => { top = node; };
+    return node;
+  };
+  const pending = env.client.fetch('/tv/command', {method: 'POST'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(top);
+  assert.equal(top, byId.get('relaytvApiTokenModal'));
+  assert.equal(doc.activeElement, byId.get('relaytvApiTokenModalInput'));
+  top.dispatchEvent('cancel');
+  assert.ok(!byId.has('relaytvApiTokenModal'));
+  assert.equal((await pending).status, 401);
+});

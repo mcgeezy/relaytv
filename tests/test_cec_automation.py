@@ -2,6 +2,7 @@
 """TV controls exercised through the registered controller and the HTTP boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from io import StringIO
 import threading
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 import pytest
 
-from relaytv_app import cec_automation, cec_controller, player, state
+from relaytv_app import cec_automation, cec_controller, playback_service, player, state
 from relaytv_app.config import runtime_config
 from relaytv_app.main import create_app
 
@@ -33,8 +34,9 @@ def tv(monkeypatch, tmp_path):
     monkeypatch.setattr(player, "_CEC_MONITOR_STOP", threading.Event())
     monkeypatch.setattr(player, "cec_probe_status", lambda **kw: {"available": True})
     monkeypatch.setattr(player, "is_playing", lambda: False)
-    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
-    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "_PLAYBACK_TRANSITION_UNTIL", 0.0)
+    monkeypatch.setattr(player, "_AUTO_NEXT_TRANSITION", False)
+    monkeypatch.setattr(playback_service, "_TEMP_PLAYBACK_STACK", [])
     monkeypatch.setattr(player, "_PLAYBACK_ACTIVE_INTENTS", set())
     monkeypatch.setattr(player, "_PLAYBACK_INFLIGHT_LOAD_INTENT", 0)
     monkeypatch.setattr(player, "_PLAYBACK_INTENT", 123)
@@ -100,6 +102,10 @@ def test_unsafe_commands_rejected_and_controller_loss_reported(tv, monkeypatch):
     client = TestClient(create_app(testing=True))
     for payload in [
         {"action": "tx 10:36"},
+        *[{"action": "wake", "shortcut": value} for value in (1, 0, "true", "false", None)],
+        {"action": "select_input", "physical_address": "1000", "shortcut": True},
+        {"action": "refresh", "shortcut": True},
+        {"action": "mute", "shortcut": True},
         {"action": "select_input"},
         {"action": "wake", "physical_address": "1000"},
         {"action": "volume_up", "cmd": "q"},
@@ -112,6 +118,272 @@ def test_unsafe_commands_rejected_and_controller_loss_reported(tv, monkeypatch):
     assert not tv.pipe.getvalue()
     monkeypatch.setattr(player, "_CEC_CONTROLLER_PROC", None)
     assert client.post("/tv/command", json={"action": "wake"}).status_code == 503
+
+
+def assert_unavailable(response):
+    assert response.status_code == 409
+    assert response.json() == {"detail": "cec_shortcut_unavailable"}
+
+
+def test_status_reports_live_monitor_setting_and_disabled_shortcuts_fail_closed(tv, monkeypatch):
+    client = TestClient(create_app(testing=True))
+    assert client.get("/tv/status").json()["cec_monitor_enabled"] is True
+    monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
+    assert client.get("/tv/status").json()["cec_monitor_enabled"] is False
+    observe()
+    assert_unavailable(client.post("/tv/command", json={"action": "standby", "shortcut": True}))
+    assert not tv.pipe.getvalue()
+
+
+def test_shortcuts_require_recent_tv_evidence_but_explicit_power_does_not(tv):
+    client = TestClient(create_app(testing=True))
+    wake = {"action": "wake", "shortcut": True}
+    standby = {"action": "standby", "shortcut": True}
+    assert_unavailable(client.post("/tv/command", json=wake))
+    state.update_tv_state(tv_power_status="standby")
+    assert client.post("/tv/command", json=wake).json() == {"ok": True, "action": "wake"}
+    assert_unavailable(client.post("/tv/command", json=standby))
+    state.update_tv_state(tv_power_status="standby")
+    tv.clock.t += 30
+    assert_unavailable(client.post("/tv/command", json=wake))
+    observe("2000")
+    assert_unavailable(client.post("/tv/command", json=wake))
+    assert_unavailable(client.post("/tv/command", json=standby))
+    observe()
+    tv.clock.t += 30
+    state.update_tv_state(tv_power_status="on")
+    assert_unavailable(client.post("/tv/command", json=standby))
+    tv.clock.t += 30
+    state.update_tv_state(active_source_phys_addr="1000")
+    assert_unavailable(client.post("/tv/command", json=standby))
+    observe()
+    state.SESSION_STATE = "closed"
+    state.NOW_PLAYING = {"closed": True, "url": "saved"}
+    assert client.post("/tv/command", json=standby).json() == {"ok": True, "action": "standby"}
+    assert state.NOW_PLAYING == {"closed": True, "url": "saved"}
+    observe("2000")
+    state.SESSION_STATE = "playing"
+    assert client.post("/tv/command", json={"action": "standby", "shortcut": False}).is_success
+    assert tv.pipe.getvalue() == "tx 10:04\n" + OFF * 2
+
+
+@pytest.mark.parametrize("action", ["wake", "standby"])
+def test_shortcuts_require_idle_playback(tv, monkeypatch, action):
+    client = TestClient(create_app(testing=True))
+    observe(power="standby" if action == "wake" else "on")
+    for module, key, value in [
+        (state, "SESSION_STATE", "paused"),
+        (state, "SESSION_STATE", "playing"),
+        (state, "NOW_PLAYING", {"url": "open"}),
+        (state, "QUEUE", [{"url": "next"}]),
+        (player, "_PLAYBACK_ACTIVE_INTENTS", {123}),
+        (player, "_PLAYBACK_INFLIGHT_LOAD_INTENT", 123),
+        (player, "playback_transitioning", lambda: True),
+        (player, "playback_queue_handoff_active", lambda: True),
+        (player, "auto_next_transitioning", lambda: True),
+        (playback_service, "temporary_restore_pending", lambda: True),
+        (player, "is_playing", lambda: True),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(module, key, value)
+            response = client.post("/tv/command", json={"action": action, "shortcut": True})
+            assert response.status_code == 409, key
+            assert_unavailable(response)
+    assert not tv.pipe.getvalue()
+
+
+@pytest.mark.parametrize(
+    "phase,action,change",
+    [
+        ("writer", "wake", "transition"),
+        ("writer", "standby", "expired"),
+        ("writer", "standby", "returned"),
+        ("registration", "wake", "renewed"),
+        ("registration", "standby", "handoff"),
+        ("writer", "standby", "restore"),
+        ("registration", "wake", "power"),
+        ("registration", "wake", "loading"),
+        ("registration", "standby", "transition"),
+        ("registration", "standby", "temporary"),
+        ("registration", "standby", "restore_busy"),
+        ("registration", "wake", "intent"),
+        ("registration", "standby", "queue"),
+        ("registration", "standby", "input"),
+        ("registration", "standby", "stale"),
+    ],
+)
+def test_shortcut_rechecks_after_controller_wait(tv, monkeypatch, phase, action, change):
+    client = TestClient(create_app(testing=True))
+    observe(power="standby" if action == "wake" else "on")
+    if change == "renewed":
+        tv.clock.t += 29
+    monkeypatch.setenv("RELAYTV_CEC_PHYS_ADDR", "1000")
+    entered, release = threading.Event(), threading.Event()
+    writer = player._CEC_CONTROLLER_WRITE_LOCK
+    name = "_CEC_CONTROLLER_WRITE_LOCK" if phase == "writer" else "_CEC_CONTROLLER_LOCK"
+    lock = getattr(player, name)
+
+    class Gate:
+        def __enter__(self):
+            if phase == "writer" or writer.locked():
+                entered.set()
+                assert release.wait(3)
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    def probe():
+        assert not writer.locked()
+        return False
+
+    monkeypatch.setattr(player, "is_playing", probe)
+    monkeypatch.setattr(player, name, Gate())
+    with ThreadPoolExecutor(1) as pool, ExitStack() as stack:
+        request = pool.submit(client.post, "/tv/command", json={"action": action, "shortcut": True})
+        try:
+            assert entered.wait(2)
+            if change == "handoff":
+                stack.enter_context(player.playback_queue_handoff())
+            elif change == "returned":
+                observe("2000")
+                observe()
+            elif change == "expired":
+                tv.clock.t += 60
+                observe()
+            elif change == "renewed":
+                tv.clock.t += 1
+                observe(power="standby")
+            elif change == "transition":
+                player._mark_playback_transition(5)
+            elif change == "loading":
+                monkeypatch.setattr(player, "_PLAYBACK_INFLIGHT_LOAD_INTENT", 123)
+            elif change == "temporary":
+                playback_service._TEMP_PLAYBACK_STACK.append(
+                    {"resume": True, "snapshot": {"now_playing": {"url": "saved"}}}
+                )
+            elif change == "restore_busy":
+                stack.enter_context(playback_service._TEMP_PLAYBACK_LOCK)
+            elif change == "restore":
+                monkeypatch.setattr(playback_service, "temporary_restore_pending", lambda: True)
+            elif change == "intent":
+                player.claim_playback_intent()
+            elif change == "queue":
+                state.QUEUE.append({"url": "next"})
+            elif change == "power":
+                observe(power="on")
+            elif change == "input":
+                observe("2000")
+            else:
+                tv.clock.t += 30
+        finally:
+            release.set()
+        assert_unavailable(request.result(timeout=3))
+    assert not tv.pipe.getvalue()
+
+
+@pytest.mark.parametrize("change", ["manual", "volume", "expired"])
+def test_shortcut_reserved_before_address_lookup(tv, monkeypatch, change):
+    client = TestClient(create_app(testing=True))
+    entered, release = threading.Event(), threading.Event()
+    lookup = player._our_phys_addr
+    observe()
+
+    def delayed_address():
+        entered.set()
+        assert release.wait(3)
+        return lookup()
+
+    monkeypatch.setattr(player, "_our_phys_addr", delayed_address)
+    standby = {"action": "standby", "shortcut": True}
+    with ThreadPoolExecutor(1) as pool:
+        request = pool.submit(client.post, "/tv/command", json=standby)
+        try:
+            assert entered.wait(2)
+            if change == "manual":
+                select = {"action": "select_input", "physical_address": "2000"}
+                assert client.post("/tv/command", json=select).is_success
+            elif change == "volume":
+                assert client.post("/tv/command", json={"action": "volume_up"}).is_success
+            else:
+                tv.clock.t += 60
+            observe()
+        finally:
+            release.set()
+        assert_unavailable(request.result(timeout=3))
+    assert OFF not in tv.pipe.getvalue()
+
+
+def test_effective_address_drives_both_status_and_input_selection(tv, monkeypatch):
+    client = TestClient(create_app(testing=True))
+    assert client.get("/tv/status").json()["cec_controller"]["effective_phys_addr"] == "1000"
+    monkeypatch.setenv("RELAYTV_CEC_PHYS_ADDR", "2.A.0.0")
+    controller = client.get("/tv/status").json()["cec_controller"]
+    assert controller["phys_addr"] == "1000"
+    assert controller["effective_phys_addr"] == "2a00"
+    for path in ("2a00", "1000"):
+        select = {"action": "select_input", "physical_address": path}
+        assert client.post("/tv/command", json=select).is_success
+    assert tv.pipe.getvalue() == "tx 1f:82:2a:00\ntx 1f:86:10:00\n"
+
+
+@pytest.mark.parametrize("action", ["select_input", "wake", "standby", "shortcut"])
+def test_commands_retire_old_reports_for_every_client(tv, action):
+    app = create_app(testing=True)
+    sender, viewer = TestClient(app), TestClient(app)
+    bus = player._cec_bindings()
+    bus.on_playback_event = lambda event: None
+    standby = {"action": "standby", "shortcut": True}
+    observe()
+    command = {"action": action}
+    if action == "select_input":
+        command["physical_address"] = "2000"
+    elif action == "shortcut":
+        command = standby
+    assert sender.post("/tv/command", json=command).is_success
+    status = viewer.get("/tv/status").json()
+    assert status["tv_power_state"] == "on" and status["active_source_phys_addr"] == "1000"
+    assert not status["active_source_fresh"] and status["active_source_age_sec"] is None
+    assert status["tv_power_fresh"] is (action == "select_input")
+    assert_unavailable(viewer.post("/tv/command", json=standby))
+    # Neither our outbound announcement nor a request confirms the input.
+    for frame in ("<< 1f:82:10:00", ">> 0f:86:10:00"):
+        cec_controller._handle_monitor_line(bus, frame)
+        assert_unavailable(viewer.post("/tv/command", json=standby))
+    cec_controller._handle_monitor_line(bus, ">> 0f:81:10:00")
+    if action != "select_input":
+        assert status["tv_power_age_sec"] is None
+        assert_unavailable(viewer.post("/tv/command", json=standby))
+        cec_controller._handle_monitor_line(bus, ">> 01:90:00")
+    assert viewer.post("/tv/command", json=standby).is_success
+    assert not sender.get("/tv/status").json()["tv_power_fresh"]
+
+
+@pytest.mark.parametrize("frame", [">> 01:90:00", ">> 0f:81:10:00", ">> 1f:82:10:00"])
+def test_pre_command_monitor_line_cannot_restore_confirmation(tv, frame):
+    client = TestClient(create_app(testing=True))
+    bus = player._cec_bindings()
+    bus.on_playback_event = lambda event: None
+    entered, release = threading.Event(), threading.Event()
+    publish = bus.on_tv_state
+
+    def delayed_publish(**patch):
+        entered.set()
+        assert release.wait(3)
+        publish(**patch)
+
+    bus.on_tv_state = delayed_publish
+    observe()
+    with ThreadPoolExecutor(1) as pool:
+        monitor = pool.submit(cec_controller._handle_monitor_line, bus, frame)
+        try:
+            assert entered.wait(2)
+            assert client.post("/tv/command", json={"action": "standby"}).is_success
+        finally:
+            release.set()
+        monitor.result(timeout=3)
+    status = client.get("/tv/status").json()
+    assert not status["tv_power_fresh"] and not status["active_source_fresh"]
 
 
 def test_settings_opt_in_live_and_validated(tv):

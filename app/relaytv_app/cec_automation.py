@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""One optional scheduler for TV observations and guarded idle standby."""
+"""TV observation scheduler and guarded idle power commands."""
 
 from __future__ import annotations
 
@@ -14,28 +14,45 @@ from .debug import get_logger
 logger = get_logger("cec_automation")
 
 
+@dataclass(frozen=True)
+class _IdleTarget:
+    intent: int
+    control: int
+    minutes: int | None  # None for a manual power shortcut.
+
+
 @dataclass
 class _Cycle:
     next_query: float = 0
     interval: int = 0
-    target: tuple[int, int, int] | None = None
+    target: _IdleTarget | None = None
     deadline: float | None = None
     awaiting_source: bool = False
     sent: bool = False
 
 
-def _idle_target(minutes: int) -> tuple[int, int, int] | None:
+def _session_idle() -> bool:
+    from . import player
+
+    now = state.NOW_PLAYING
+    return (
+        state.SESSION_STATE in ("idle", "closed")
+        and (not now or bool(now.get("closed")))
+        and not state.QUEUE
+        and not player.playback_queue_handoff_active()
+        and not player.MPV_LOCK.locked()
+    )
+
+
+def _idle_target(minutes: int | None = None) -> _IdleTarget | None:
     """Sample counters before checking idleness, then recheck at dispatch."""
     from . import playback_service, player
 
-    if not minutes:
+    if minutes == 0:
         return None
-    target = player.current_playback_intent(), state.SESSION_CONTROL_REVISION, minutes
+    target = _IdleTarget(player.current_playback_intent(), state.SESSION_CONTROL_REVISION, minutes)
     if (
-        state.SESSION_STATE not in ("idle", "closed")
-        or (state.NOW_PLAYING and not state.NOW_PLAYING.get("closed"))
-        or state.QUEUE
-        or player.MPV_LOCK.locked()
+        not _session_idle()
         or player.playback_transitioning()
         or player.auto_next_transitioning()
         or player.playback_any_intent_active()
@@ -58,6 +75,14 @@ def _source_age_while_on(ours: str | None, tv: dict) -> float | None:
     return None
 
 
+def _power_allowed(action: str, ours: str | None, tv: dict) -> bool:
+    if action == "wake":
+        return tv.get("tv_power_status") == "standby" and cec_policy.fresh(
+            tv.get("tv_power_age_sec")
+        )
+    return action == "standby" and cec_policy.fresh(_source_age_while_on(ours, tv))
+
+
 class TvAutomation:
     """The monitor owns start/stop. Reset never waits on the writer or player."""
 
@@ -70,10 +95,34 @@ class TvAutomation:
         # A delayed command keeps the old cycle and loses permission to send.
         self._cycle = _Cycle()
 
-    def manual_control(self) -> None:
+    def manual_control(self) -> _Cycle:
         # Start a new idle period, without polling on every volume step.
         old = self._cycle
-        self._cycle = _Cycle(next_query=old.next_query, interval=old.interval)
+        cycle = _Cycle(next_query=old.next_query, interval=old.interval)
+        self._cycle = cycle
+        return cycle
+
+    def send_shortcut(self, action: str) -> dict:
+        from . import player
+
+        # Reserve this request before any player or address lookup can wait.
+        # Later reports may confirm the same state but cannot extend its life.
+        cycle = self.manual_control()
+        started = time.monotonic()
+        tv = state.get_tv_state(blocking=False)
+        ages = [tv.get("tv_power_age_sec")]
+        if action == "standby":
+            ages.append(tv.get("active_source_age_sec"))
+        if not all(cec_policy.fresh(age) for age in ages):
+            return {"ok": False, "reason": "cec_shortcut_unavailable"}
+        cutoff = started + cec_policy.OBSERVATION_TTL_SEC - max(ages)
+        target = _idle_target()
+        ours = player._our_phys_addr() if action == "standby" else None
+        if target is None or not _power_allowed(action, ours, tv):
+            return {"ok": False, "reason": "cec_shortcut_unavailable"}
+        return self._send_idle_power(
+            action, target, ours, cycle, cutoff=cutoff, revision=tv.get("observation_revision", 0)
+        )
 
     def remaining(self) -> int | None:
         cycle = self._cycle
@@ -167,43 +216,69 @@ class TvAutomation:
         if now < cycle.deadline:
             return
         cutoff = cycle.deadline + cec_policy.OBSERVATION_TTL_SEC
-        # IPC can block. Perform it before acquiring the controller write lock.
-        if player.is_playing():
-            cycle.deadline = None
-            return
+        cycle.deadline = None
+        result = self._send_idle_power("standby", target, ours, cycle, cutoff=cutoff)
+        cycle.sent = result["ok"]
 
-        def can_standby() -> bool:
+    def _send_idle_power(
+        self,
+        action: str,
+        target: _IdleTarget,
+        ours: str | None,
+        cycle: _Cycle,
+        *,
+        cutoff: float,
+        revision: int | None = None,
+    ) -> dict:
+        from . import playback_service, player
+
+        def current() -> bool:
+            return self._cycle is cycle and not self._stop.is_set()
+
+        def tv_allowed(*, blocking: bool) -> bool:
+            tv = state.get_tv_state(blocking=blocking)
+            return (
+                revision is None or tv.get("observation_revision", 0) == revision
+            ) and _power_allowed(action, ours, tv)
+
+        def can_send() -> bool:
             return (
                 current()
-                and state.get_settings().get("tv_idle_standby_min") == minutes
-                and player._our_phys_addr() == ours
-                and cec_policy.fresh(_source_age_while_on(ours, state.get_tv_state()))
-                and _idle_target(minutes) == target
+                and (
+                    target.minutes is None
+                    or state.get_settings().get("tv_idle_standby_min") == target.minutes
+                )
+                and (action != "standby" or player._our_phys_addr() == ours)
+                and tv_allowed(blocking=True)
+                and _idle_target(target.minutes) == target
                 and current()
             )
 
         def ready_to_write() -> bool:
-            # The transport may have waited on the monitor since can_standby.
-            # Read counters directly as the remote key reader does.
+            # Registration can wait behind the reader. Only nonblocking
+            # observations and direct counter reads at this last boundary.
             return (
-                cec_policy.fresh(_source_age_while_on(ours, state.get_tv_state(blocking=False)))
+                tv_allowed(blocking=False)
                 and current()
-                and player._PLAYBACK_INTENT == target[0]
-                and state.SESSION_CONTROL_REVISION == target[1]
-                and state.SESSION_STATE in ("idle", "closed")
-                and not state.QUEUE
-                and not player.MPV_LOCK.locked()
-                and time.monotonic() <= cutoff
+                and player._PLAYBACK_INTENT == target.intent
+                and state.SESSION_CONTROL_REVISION == target.control
+                and _session_idle()
+                and target.intent not in player._PLAYBACK_ACTIVE_INTENTS
+                and not (target.intent and player._PLAYBACK_INFLIGHT_LOAD_INTENT == target.intent)
+                and not player._AUTO_NEXT_TRANSITION
+                and time.time() >= player._PLAYBACK_TRANSITION_UNTIL
+                and not playback_service.temporary_restore_pending(blocking=False)
+                and time.monotonic() < cutoff
             )
 
-        cycle.deadline = None
-        if can_standby():
-            result = cec_controller.send_tv_command(
-                player._cec_bindings(intent_current=can_standby),
-                "standby",
-                ready_to_write=ready_to_write,
-            )
-            cycle.sent = result["ok"]
+        # The player probe may use IPC. Never call it in either writer hook.
+        if player.is_playing() or not can_send():
+            return {"ok": False, "reason": "cec_intent_superseded"}
+        return cec_controller.send_tv_command(
+            player._cec_bindings(intent_current=can_send),
+            action,
+            ready_to_write=ready_to_write,
+        )
 
 
 worker = TvAutomation()

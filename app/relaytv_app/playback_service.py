@@ -1135,12 +1135,13 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
             session_update["session_position"] = None
 
         try:
-            if isinstance(state.NOW_PLAYING, dict) and (pos is not None or is_rtsp):
+            # A retained live stream can be resumed even without a seek position.
+            if isinstance(state.NOW_PLAYING, dict):
                 np = dict(state.NOW_PLAYING)
                 if is_rtsp:
                     np.pop("resume_pos", None)
-                elif pos is not None:
-                    np["resume_pos"] = float(pos)
+                elif session_update["session_position"] is not None:
+                    np["resume_pos"] = session_update["session_position"]
                 np["closed"] = True
                 np["closed_at"] = int(time.time())
                 session_update["now_playing"] = np
@@ -2135,10 +2136,14 @@ def _frame_has_restore_target(frame: dict) -> bool:
     )
 
 
-def temporary_restore_pending() -> bool:
-    """A temporary clip with a predecessor owns the next media transition."""
-    with _TEMP_PLAYBACK_LOCK:
+def temporary_restore_pending(*, blocking: bool = True) -> bool:
+    """Treat a busy restore stack as pending when the caller cannot wait."""
+    if not _TEMP_PLAYBACK_LOCK.acquire(blocking=blocking):
+        return True
+    try:
         return bool(_TEMP_PLAYBACK_STACK and _frame_has_restore_target(_TEMP_PLAYBACK_STACK[-1]))
+    finally:
+        _TEMP_PLAYBACK_LOCK.release()
 
 
 def complete_temporary_playback(frame_id: str, reason: str) -> bool:

@@ -727,7 +727,9 @@ react to either command by changing both power and input. Expand **HDMI-CEC
 diagnostics** to inspect the controller and last reports. See the
 [verification guide](CEC.md) for troubleshooting.
 
-The same panel sends manual power, input and volume commands, even if
+Once the monitor registers, **TV remote** below the main volume slider
+provides power, input and TV volume controls. The settings panel can also
+send manual power, input and volume commands, even if
 automatic takeover is off. It also offers optional status polling, idle
 standby and TV remote playback controls. Each is off by default. Save
 settings to enable them. Manual commands take effect immediately. These

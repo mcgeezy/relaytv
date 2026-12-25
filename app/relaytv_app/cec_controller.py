@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 import time
+from time import monotonic_ns
 from typing import Any, Callable
 
 from . import cec_commands, devices
@@ -234,8 +235,12 @@ class CecRuntimeBindings:
     on_remote_key: Callable[[int | None], None] | None = None
 
 
+def _phys_addr_override() -> str | None:
+    return normalize_phys_value(os.getenv("RELAYTV_CEC_PHYS_ADDR"))
+
+
 def our_phys_addr(bindings: CecRuntimeBindings) -> str | None:
-    explicit = normalize_phys_value(os.getenv("RELAYTV_CEC_PHYS_ADDR"))
+    explicit = _phys_addr_override()
     if explicit:
         return explicit
     with bindings.controller_lock:
@@ -379,6 +384,7 @@ def send_tv_command(
         registration = status.get("_registration")
         logical = status.get("logical_addr") or ""
         phys = normalize_phys_value(status.get("phys_addr"))
+        ours = _phys_addr_override() or phys
 
     def current_locked() -> bool:
         return (
@@ -387,6 +393,7 @@ def send_tv_command(
             and status.get("_registration") is registration
             and status.get("logical_addr") == logical
             and normalize_phys_value(status.get("phys_addr")) == phys
+            and (action != "select_input" or (_phys_addr_override() or phys) == ours)
         )
 
     if not cec_monitor_enabled(bindings):
@@ -400,7 +407,7 @@ def send_tv_command(
         return failed("cec_controller_unavailable")
     if not isinstance(logical, str) or not re.fullmatch("[1-9a-e]", logical):
         return failed("cec_source_address_unavailable")
-    cmds = cec_commands.encode(action, logical, phys, physical_address)
+    cmds = cec_commands.encode(action, logical, ours, physical_address)
     if cmds is None:
         return failed(
             "cec_invalid_physical_address" if action == "select_input" else "cec_invalid_action"
@@ -448,6 +455,12 @@ def send_tv_command(
             if not ok:
                 status["last_error"] = "cec_write_failed"
                 return failed("cec_write_failed")
+            # Retire pre-command evidence before the next writer can use it.
+            # Only the monitor can confirm what the TV actually did.
+            if action in ("select_input", "wake", "standby"):
+                bindings.on_tv_state(
+                    invalidate_source=True, invalidate_power=action != "select_input"
+                )
     return {"ok": True}
 
 
@@ -613,10 +626,10 @@ def tv_on_and_switch(
 
 
 def handle_tv_source_switch(
-    bindings: CecRuntimeBindings, phys: str, *, event: str
+    bindings: CecRuntimeBindings, phys: str, *, event: str, received_ns: int | None = None
 ) -> None:
     """Publish the observation immediately, even when playback is idle or busy."""
-    bindings.on_tv_state(active_source_phys_addr=phys, last_event=event)
+    bindings.on_tv_state(active_source_phys_addr=phys, last_event=event, received_ns=received_ns)
     ours = our_phys_addr(bindings)
     if ours:
         bindings.on_playback_event("returned" if phys == ours else "input_changed")
@@ -677,6 +690,7 @@ def _observe_frame(
 
 
 def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
+    received_ns = monotonic_ns()
     line = line.strip()
     low = line.lower()
     if low.startswith("error:"):
@@ -730,7 +744,9 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             with bindings.controller_lock:
                 ours = bindings.controller_status.get("logical_addr")
             if header == "0f":
-                bindings.on_tv_state(tv_power_status="standby", last_event="standby")
+                bindings.on_tv_state(
+                    tv_power_status="standby", last_event="standby", received_ns=received_ns
+                )
                 bindings.on_playback_event("tv_standby")
             elif header[1] == ours:
                 bindings.on_playback_event("tv_standby")
@@ -753,6 +769,7 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
                 bindings,
                 path,
                 event="active_source" if opcode == CEC_OPCODE_ACTIVE_SOURCE else "set_stream_path",
+                received_ns=received_ns,
             )
             return
 
@@ -762,11 +779,17 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             if opcode == CEC_OPCODE_ROUTING_INFORMATION and header == "0f" and len(operands) == 2:
                 path = normalize_phys_addr(*operands)
                 if cec_commands.valid_path(path):
-                    bindings.on_tv_state(active_source_phys_addr=path, last_event="routing_information")
+                    bindings.on_tv_state(
+                        active_source_phys_addr=path,
+                        last_event="routing_information",
+                        received_ns=received_ns,
+                    )
                     return
             # The previous input may no longer be selected. Wait for a
             # source report before trusting it for idle standby or takeover.
-            bindings.on_tv_state(active_source_phys_addr="", last_event="routing_change")
+            bindings.on_tv_state(
+                active_source_phys_addr="", last_event="routing_change", received_ns=received_ns
+            )
             return
 
         # CEC_TV_ADDR customizes the wake destination, not the TV's identity.
@@ -785,6 +808,7 @@ def _handle_monitor_line(bindings: CecRuntimeBindings, line: str) -> None:
             bindings.on_tv_state(
                 tv_power_status=status_map.get(operands[0], "unknown"),
                 last_event="power_status",
+                received_ns=received_ns,
             )
             return
 

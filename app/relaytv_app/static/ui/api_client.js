@@ -194,6 +194,7 @@
         delete out.timeoutMs;
       }
       delete out.onAuthChallenge;
+      delete out.retryAfterAuth;
       if (attemptSignal) {
         out.signal = attemptSignal;
       }
@@ -245,7 +246,10 @@
           } catch (_e) {}
         }
 
-        const backdrop = doc.createElement('div');
+        // A body-level overlay is inert behind a native modal (TV remote).
+        // Put the token prompt on the same browser dialog stack in that case.
+        const nested = !!doc.querySelector?.('dialog[open]');
+        const backdrop = doc.createElement(nested ? 'dialog' : 'div');
         backdrop.id = 'relaytvApiTokenModal';
         backdrop.className = 'modalBackdrop relaytvAuthModalBackdrop';
         backdrop.setAttribute('role', 'dialog');
@@ -260,6 +264,12 @@
           backdrop.style.justifyContent = 'center';
           backdrop.style.padding = '16px';
           backdrop.style.background = 'rgba(5, 7, 13, 0.78)';
+          if (nested) {
+            Object.assign(backdrop.style, {
+              width: '100%', height: '100%', maxWidth: 'none', maxHeight: 'none',
+              margin: '0', border: '0', boxSizing: 'border-box',
+            });
+          }
         }
 
         const dialog = doc.createElement('div');
@@ -395,6 +405,10 @@
         }
 
         body.appendChild(backdrop);
+        if (nested && typeof backdrop.showModal === 'function') {
+          backdrop.addEventListener('cancel', onCancel);
+          backdrop.showModal();
+        }
         try {
           if (typeof input.focus === 'function') input.focus();
         } catch (_e) {}
@@ -599,7 +613,7 @@
         if (callerSignal && callerSignal.aborted) {
           throw makeAbortError();
         }
-        if (nextToken) {
+        if (nextToken && init?.retryAfterAuth !== false) {
           const retryRes = await executeSingleAttempt(input, init, nextToken, callerSignal, perAttemptTimeoutMs);
           if (retryRes && retryRes.status === 401 && getToken() === nextToken) {
             clearToken();

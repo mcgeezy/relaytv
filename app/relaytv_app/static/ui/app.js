@@ -68,9 +68,11 @@ function _langLabel(code){
   const nativeFetch = window.fetch.bind(window);
   window.fetch = async function(input, opts){
     const onAuthChallenge = opts && opts.onAuthChallenge;
-    if (onAuthChallenge){
+    const retryAfterAuth = opts?.retryAfterAuth !== false;
+    if (onAuthChallenge || opts?.retryAfterAuth !== undefined){
       opts = Object.assign({}, opts);
       delete opts.onAuthChallenge;
+      delete opts.retryAfterAuth;
     }
     const sameOrigin = isSameOrigin(input);
     const token = sameOrigin ? storedToken() : '';
@@ -89,6 +91,10 @@ function _langLabel(code){
         const v = String(entered || '').trim();
         if (v){
           storeToken(v);
+          if (!retryAfterAuth) {
+            promptedThisLoad = false;
+            return res;
+          }
           const retryOpts = Object.assign({}, opts || {});
           delete retryOpts.signal;
           res = await nativeFetch(input, withAuth(retryOpts, v));
@@ -550,6 +556,9 @@ function _mergePlaybackStateIntoStatus(base, fast){
     'playing',
     'paused',
     'queue_length',
+    'transition_in_progress',
+    'transitioning_between_items',
+    'playback_runtime_state',
     'playback_telemetry_source',
     'playback_telemetry_freshness',
     'dvr',
@@ -856,10 +865,19 @@ function _uiPushLayer(){
   try {
     history.pushState({relaytv_ui: 1, t: Date.now()}, '');
     __uiNavDepth += 1;
-  } catch (_e) {}
+    return true;
+  } catch (_e) { return false; }
+}
+
+function _popTvRemoteLayer(){
+  if (__uiNavDepth < 1) return;
+  __uiNavDepth -= 1;
+  __uiNavPendingForcePops += 1;
+  try { history.back(); } catch (_e) { __uiNavPendingForcePops -= 1; }
 }
 
 function _uiCloseTopLayerFromNav(){
+  if (window.RelayTVRemote?.back?.()) return true;
   if (__queueMenuEl) {
     closeQueueMenu();
     return true;
@@ -1762,6 +1780,7 @@ function _updateNowCardClasses(card, opts){
 
 function renderStatus(st) {
   if (!st) return;
+  window.RelayTVRemote?.playback(st);
   if (_uiRefreshInteractionLockActive()) {
     if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = true;
     return;
@@ -3348,7 +3367,7 @@ function bindNowSubtitleUi(){
   });
 }
 
-function openSettings(trackDefaultId){
+function openSettings(trackDefaultId, reuseLayer = false){
   closeHeaderMenu();
   const bd = document.getElementById('settingsBackdrop');
   if (!bd || !bd.classList.contains('hidden')) return;
@@ -3372,14 +3391,15 @@ function openSettings(trackDefaultId){
   if (tabs) tabs.scrollTop = 0;
   // A link from the track picker replaces its existing history layer.
   const fromTrack = trackDefaultId === 'setJfAudioLangPreset' || trackDefaultId === 'setJfSubLangPreset';
-  if (!fromTrack) _uiPushLayer();
+  const fromTv = trackDefaultId === 'setCecEnabled';
+  if (!fromTrack && !(fromTv && reuseLayer)) _uiPushLayer();
   const loading = loadSettingsUi();
-  if (fromTrack) {
+  if (fromTrack || fromTv) {
     const seq = __settingsLoadSeq;
     loading.then(() => {
       if (seq !== __settingsLoadSeq || !__settingsBaseline || bd.classList.contains('hidden')) return;
       if (document.activeElement !== document.getElementById('settingsCloseBtn')) return;
-      _revealSettingsTarget(document.getElementById(trackDefaultId), document.getElementById('setJfGroup'));
+      _revealSettingsTarget(document.getElementById(trackDefaultId), document.getElementById(fromTv ? 'setTvControlGroup' : 'setJfGroup'));
     }).catch(console.warn);
   } else loading.catch(console.warn);
   try {
@@ -4758,6 +4778,7 @@ function _tvCommandError(status, body){
   // Show reason codes only. Other server text could carry details we should not repeat.
   const detail = body && typeof body.detail === 'string' ? body.detail : '';
   const reason = /^[a-z0-9_-]{1,64}$/.test(detail) ? detail : `HTTP ${status}`;
+  if (reason === 'cec_shortcut_unavailable') return _t('remote.tv_shortcut_unavailable', null, 'TV or playback changed. Check the current status and try again.');
   if (reason === 'cec_disabled' || reason === 'cec_monitor_disabled') return _t('settings.cec_err_off', null, 'HDMI-CEC control is off.');
   if (reason === 'cec_invalid_physical_address') return _t('settings.cec_address_invalid', null, 'Enter an address such as 2100 or 2.1.0.0.');
   if (/^cec_(controller|adapter|source_address|write)_/.test(reason)) {
@@ -4766,32 +4787,45 @@ function _tvCommandError(status, body){
   return _t('settings.cec_err_failed', {reason}, `The command was not sent (${reason}).`);
 }
 
-async function _sendTvCommand(action, label, physicalAddress){
+async function _sendTvCommand(action, label, physicalAddress, options){
   // One at a time, never queued or retried: a volume step sent twice is a bug.
   if (__tvCommandInFlight) return false;
-  if (action === 'standby' && !window.confirm(_t('settings.cec_standby_confirm', null, 'Put the TV in standby?'))) return false;
+  // The remote supplies its own confirmation and feedback. Settings uses the
+  // existing confirmation and must not update a hidden remote panel.
+  const feedback = options?.feedback || _setTvCommandStatus;
+  if (!options && action === 'standby' && !window.confirm(_t('settings.cec_standby_confirm', null, 'Put the TV in standby?'))) return false;
   __tvCommandInFlight = true;
-  const panel = document.getElementById('setCecActions');
-  panel?.setAttribute('aria-busy', 'true');
-  _setTvCommandStatus(_t('settings.cec_sending', null, 'Sending…'));
+  const panel = options ? null : document.getElementById('setCecActions');
   try {
+    panel?.setAttribute('aria-busy', 'true');
+    feedback(_t('settings.cec_sending', null, 'Sending…'));
     const body = action === 'select_input' ? {action, physical_address: physicalAddress} : {action};
+    if (options?.shortcut) body.shortcut = true;
     const response = await _fetchWithTimeout('/tv/command', {
       method: 'POST',
+      // A power decision may be obsolete by the time the token is entered.
+      retryAfterAuth: action !== 'standby' && action !== 'wake',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
     }, 8000);
     const reply = await response.json().catch(() => null);
-    if (!response.ok || reply?.ok !== true) {
-      _setTvCommandStatus(_tvCommandError(response.status, reply), 'err');
+    if (response.status === 401 && (action === 'standby' || action === 'wake')) {
+      feedback(_t('remote.tv_auth_retry', null, 'Power command not sent. Check your API token and TV status, then try again.'), 'err');
       return false;
     }
-    _setTvCommandStatus(_t('settings.cec_sent', {action: label}, `Sent: ${label}`), 'ok');
+    if (!response.ok || reply?.ok !== true) {
+      feedback(_tvCommandError(response.status, reply), 'err');
+      return false;
+    }
+    feedback(_t('settings.cec_sent', {action: label}, `Sent: ${label}`), 'ok');
     // The reply only confirms the send. Read back what the TV reports.
-    if (!['volume_up', 'volume_down', 'mute'].includes(action)) _followTvStatus([1500, 6000]);
+    if (!options && !['volume_up', 'volume_down', 'mute'].includes(action)) {
+      if (action !== 'refresh') window.RelayTVRemote?.refresh();
+      _followTvStatus([1500, 6000]);
+    }
     return true;
   } catch (_e) {
-    _setTvCommandStatus(_t('settings.cec_err_no_reply', null, 'No reply from RelayTV. The command may still have reached the TV.'), 'err');
+    feedback(_t('settings.cec_err_no_reply', null, 'No reply from RelayTV. The command may still have reached the TV.'), 'err');
     return false;
   } finally {
     __tvCommandInFlight = false;
@@ -6943,6 +6977,7 @@ function bindSettingsUi(){
         return failValidation(_settingsErrorMessage(settingsBody, r.status));
       }
       __settingsDirty = false;
+      window.RelayTVRemote?.refresh();
       if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
       // Server-type detection runs during apply; rebrand right away instead of
       // waiting for the next status poll.
@@ -7277,6 +7312,12 @@ window.addEventListener('DOMContentLoaded', () => {
   bindNowLanguageUi();
   bindNowSubtitleUi();
   bindSettingsUi();
+  window.RelayTVRemote?.init({
+    send: _sendTvCommand,
+    openSettings: (reuseLayer) => openSettings('setCecEnabled', reuseLayer),
+    pushLayer: _uiPushLayer,
+    popLayer: _popTvRemoteLayer,
+  });
   bindAddUrlUi();
   bindPeersCloseFlush();
   bindSeerrUi();

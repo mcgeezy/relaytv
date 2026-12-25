@@ -742,6 +742,7 @@ def queue_remove(req: QueueRemoveReq):
 
 
 @router.post("/queue/play")
+@player.playback_queue_handoff()
 def queue_play(req: QueueRemoveReq):
     """Play a queued item immediately by stable id or legacy index.
 

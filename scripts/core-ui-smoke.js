@@ -513,6 +513,88 @@ async function cecSettings({ page }, label) {
     tv_poll_interval_sec: 0, tv_idle_standby_min: 0, tv_remote_enabled: '0', tv_remote_mapping: {} });
 }
 
+async function tvRemote({page, mock}, label) {
+  // Exercise the real remote, auth modal and history stack without touching HDMI.
+  const commands = [];
+  const tv = {
+    cec_monitor_enabled: true,
+    cec_controller: {running: true, logical_addr: '1', phys_addr: '1000', availability: {available: true}},
+    tv_power_state: 'on', tv_power_fresh: true, tv_power_age_sec: 1,
+    active_source_phys_addr: '1000', active_source_fresh: true, active_source_age_sec: 1,
+  };
+  const idle = {state: 'idle', playing: false, paused: false, playback_runtime_state: 'idle',
+    has_now_playing: false, now_playing: null, queue: [], queue_length: 0};
+  mock.state = idle;
+  await page.route('**/tv/status', route => route.fulfill({json: tv}));
+  await page.route('**/tv/command', route => {
+    if (route.request().headers().authorization !== 'Bearer remote-test') {
+      return route.fulfill({status: 401, headers: {'WWW-Authenticate': 'Bearer'}, json: {}});
+    }
+    const body = route.request().postDataJSON();
+    commands.push(body);
+    return route.fulfill({json: {ok: true, action: body.action}});
+  });
+  await page.goto(BASE + '/ui', {waitUntil: 'domcontentloaded'});
+  const power = page.locator('#tvPowerShortcut[data-power="standby"]');
+  const remote = page.locator('#tvRemoteBtn');
+  const dialog = page.locator('#tvRemoteDialog');
+  const waitForGuard = () => page.waitForTimeout(700); // Prevent a second tap on Close from powering off the TV.
+  await power.waitFor({timeout: 7000});
+  const muteBox = await page.locator('#muteBtn').boundingBox();
+  const powerBox = await power.boundingBox();
+  check(Math.abs(muteBox.y - powerBox.y) < 2, label + ' TV power is not beside Mute');
+  await waitForGuard();
+  await power.click();
+  await page.click('#tvRemoteCancel');
+  await dialog.waitFor({state: 'hidden'});
+  check(!commands.length && !mock.actions.length, label + ' cancelling standby issued an action');
+  await remote.click();
+  await page.locator('[data-remote-input="1000"][aria-current="true"]').waitFor({timeout: 3000});
+  await page.click('[data-remote-action="standby"]');
+  await waitForGuard();
+  await page.click('#tvRemoteStandbyYes');
+  const token = page.locator('#relaytvApiTokenModalInput');
+  await token.waitFor({timeout: 4000});
+  check(await token.evaluate(el => el === document.activeElement), label + ' remote blocked token prompt');
+  await applyState(page, mock, VOD);
+  await token.fill('remote-test');
+  await page.click('#relaytvApiTokenSubmitBtn');
+  await page.locator('#tvRemoteFeedback.err').waitFor({timeout: 4000});
+  check(!commands.length, label + ' authentication replayed standby');
+  await applyState(page, mock, idle);
+  await page.click('[data-remote-action="volume_up"]');
+  await page.locator('#tvRemoteFeedback.ok').waitFor({timeout: 4000});
+  check(commands.length === 1 && commands[0].action === 'volume_up' && !mock.actions.length,
+    label + ' TV volume must leave player volume alone');
+  await page.goBack();
+  await dialog.waitFor({state: 'hidden', timeout: 3000});
+  await power.waitFor();
+  await waitForGuard();
+  await power.click();
+  await waitForGuard();
+  await page.click('#tvRemoteStandbyYes');
+  await page.locator('#tvRemoteNote.ok').waitFor({timeout: 3000});
+  check(commands.length === 2 && commands[1].action === 'standby' && commands[1].shortcut === true,
+    label + ' missing guarded standby');
+  await applyState(page, mock, {...VOD, state: 'paused', paused: true, playback_runtime_state: 'paused'});
+  await page.locator('#closeBtn:enabled').click({timeout: 5000});
+  await lastAction(page, mock, '/close', 0);
+  check(commands.length === 2, label + ' Close changed the TV');
+  await remote.click();
+  await page.click('#tvRemoteSettings');
+  await page.locator('#setTvControlGroup[open] #setCecEnabled').waitFor({timeout: 5000});
+  check(!await dialog.isVisible(), label + ' remote still open behind settings');
+  if (page.viewportSize().width < 500) {
+    await page.setViewportSize({width:320, height:690});
+    await page.goto(BASE + '/ui?lang=de', {waitUntil:'domcontentloaded'});
+    await remote.waitFor();
+    check(await page.evaluate(() => {
+      const hint = document.getElementById('tvRemoteHint');
+      return document.documentElement.scrollWidth <= innerWidth && hint.scrollWidth <= hint.clientWidth;
+    }), label + ' small-screen TV status clipped');
+  }
+}
+
 async function tokenChallenge(ctx, label) {
   const { context, page } = ctx;
   // A token-protected server is simulated: control POSTs answer 401 + Bearer
@@ -541,11 +623,11 @@ async function tokenChallenge(ctx, label) {
 }
 
 async function runViewport(browser, vp) {
-  const steps = [remoteAndNowPlaying, realtimeSync, queueAndAddLink, historyAndNotify, settingsAndLocale, cecSettings, tokenChallenge];
+  const steps = [remoteAndNowPlaying, realtimeSync, queueAndAddLink, historyAndNotify, settingsAndLocale, cecSettings, tvRemote, tokenChallenge];
   const done = [];
   for (const step of steps) {
     await resetServer();
-    const ctx = await openPage(browser, vp, { realtime: step !== remoteAndNowPlaying });
+    const ctx = await openPage(browser, vp, { realtime: step !== remoteAndNowPlaying && step !== tvRemote });
     const label = `${vp.name}/${step.name}`;
     try {
       await step(ctx, label);

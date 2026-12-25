@@ -12,6 +12,41 @@ registered controller handles immediate commands. The existing playback
 takeover setting controls only automatic actions on Play, Share and Resume.
 Polling, idle standby and remote buttons are independent and all start off.
 
+### Control the TV from the main remote
+
+With CEC enabled and a usable adapter, tap **TV remote** below player
+volume. The controls open in a bottom sheet on phones and a compact panel
+on larger screens. Change TV volume without affecting the player slider,
+select HDMI 1–4, or use **Switch to RelayTV** for RelayTV's HDMI input.
+Use **Refresh status** to ask for new reports. **TV settings** opens the
+configuration panel where you can enter other HDMI addresses.
+
+The main remote keeps **Close** while an item is starting, playing, paused
+or stalled. It closes playback and preserves the queue and any available
+resume position.
+When idle or closed, with nothing queued or starting, that space can
+offer a power shortcut.
+
+| Current report | Shortcut |
+| --- | --- |
+| Standby | **TV on** |
+| On and RelayTV's input selected | **TV off**, with confirmation |
+| Different input, unknown power or missing confirmation | No power shortcut. Open **TV remote** for manual controls. |
+
+The server rechecks the shortcut when sending. If another viewer starts
+playback or changes inputs, a stale shortcut may be rejected. The panel
+also asks before sending standby and warns when the selected input is
+different or unknown. On phones, swipe down from the panel heading to
+dismiss it. Back, Escape and the close button also dismiss the panel.
+If a power command prompts for an API token, check the TV status and
+choose the command again after entering the token.
+
+The browser periodically reads cached reports while visible. These reads
+send no HDMI commands. TV remote button mapping below is a separate,
+optional feature for using the TV's physical remote to control playback.
+
+### Controls and diagnostics
+
 | Goal | What to do | What to expect |
 | --- | --- | --- |
 | Wake the TV or put it in standby | Use the power buttons and confirm standby | Commands target the TV at logical address 0. A standby request can affect other devices through the TV. |
@@ -135,6 +170,9 @@ the adapter and restore the original deployment and TV state afterward.
 | Disconnect while paused | Power and input become unknown and reconnect cannot resume the old pause |
 | Seek a paused Plex transcode | No wake or input selection during the stream restart |
 | Press and hold a mapped remote key | One action until release or the repeat timeout, no takeover |
+| Tap Close during playback, then tap the same spot again | Playback closes. The second tap cannot put the TV in standby. |
+| Confirm idle TV off after starting playback on another remote | No standby command. The shortcut expires or the server rejects it. |
+| Open TV remote, change TV volume and use Back | The player volume stays unchanged and the panel closes. |
 | Observe TV status and then disconnect | Missing or stale reports become unknown in Home Assistant |
 | Change TV volume and route to a spare input | Inspect transmitted frames and verify actual response independently |
 | Start playback or leave the input as idle standby expires | No standby after ownership changes |

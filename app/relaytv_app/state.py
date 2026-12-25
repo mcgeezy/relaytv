@@ -9,6 +9,7 @@ import re
 import platform
 import tempfile
 import uuid
+from time import monotonic_ns
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from . import cec_policy, drm_qt
 from .config import (
@@ -1555,8 +1556,46 @@ def get_overlay_delivery_state_info(*, now_ts: float | None = None) -> dict:
         return _overlay_delivery_state_info_locked(now_val)
 
 
-def update_tv_state(**patch) -> dict:
+def update_tv_state(
+    *,
+    invalidate_source: bool = False,
+    invalidate_power: bool = False,
+    received_ns: int | None = None,
+    **patch,
+) -> dict:
     with TV_STATE_LOCK:
+        # A monitor line can be waiting on the controller when a write
+        # completes. Processing it later does not make it a new report.
+        if received_ns is not None and (
+            (
+                "active_source_phys_addr" in patch
+                and received_ns <= TV_STATE.get("source_cutoff_ns", 0)
+            )
+            or ("tv_power_status" in patch and received_ns <= TV_STATE.get("power_cutoff_ns", 0))
+        ):
+            return dict(TV_STATE)
+        # Keep the last reported values for diagnostics. A command invalidates
+        # their authority without pretending the TV acted on it.
+        if invalidate_source:
+            TV_STATE["source_cutoff_ns"] = monotonic_ns()
+            TV_STATE["source_observed_mono"] = None
+            TV_STATE["confidence"]["active_source_phys_addr"] = 0.0
+        if invalidate_power:
+            TV_STATE["power_cutoff_ns"] = monotonic_ns()
+            TV_STATE["power_observed_mono"] = None
+            TV_STATE["confidence"]["tv_power_status"] = 0.0
+        # Repeated identical reports do not supersede a pending shortcut,
+        # but a change away and back (or an unconfirmed path) does.
+        if (
+            invalidate_source
+            or invalidate_power
+            or patch.get("last_event") == "set_stream_path"
+            or any(
+                patch.get(key) is not None and patch[key] != TV_STATE.get(key)
+                for key in ("active_source_phys_addr", "tv_power_status")
+            )
+        ):
+            TV_STATE["observation_revision"] = TV_STATE.get("observation_revision", 0) + 1
         TV_STATE.update({k: v for k, v in patch.items() if v is not None})
         # Routing traffic must never refresh a power reading (or vice versa).
         observed = time.monotonic()

@@ -8,7 +8,7 @@ import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, StrictBool, model_validator
 
 from .. import api_auth, cec_automation, cec_commands, cec_controller, cec_policy
 from .. import discovery_mdns, playback_service, player, public_media, state
@@ -26,10 +26,10 @@ def discovery_status():
 
 @router.get("/tv/status")
 def tv_status():
-    tv = state.get_tv_state() if hasattr(state, "get_tv_state") else {}
-    controller = (
-        player.cec_controller_status() if hasattr(player, "cec_controller_status") else {}
-    )
+    controller = player.cec_controller_status()
+    controller["effective_phys_addr"] = player._our_phys_addr()
+    # Controller probing may block while a command invalidates an observation.
+    tv = state.get_tv_state()
     return {
         "tv_power_state": tv.get("tv_power_status"),
         "tv_power_age_sec": tv.get("tv_power_age_sec"),
@@ -41,6 +41,7 @@ def tv_status():
         "last_cec_event_ts": tv.get("last_event_ts"),
         "last_cec_event": tv.get("last_event"),
         "tv_control_method": tv.get("control_method", "cec-client"),
+        "cec_monitor_enabled": player.cec_monitor_enabled(),
         "cec_controller": controller,
         "confidence": tv.get("confidence", {}),
     }
@@ -52,9 +53,12 @@ class TvCommand(BaseModel):
         "wake", "standby", "select_input", "volume_up", "volume_down", "mute", "refresh"
     ]
     physical_address: str | None = None
+    shortcut: StrictBool = False
 
     @model_validator(mode="after")
-    def validate_address(self):
+    def validate_command(self):
+        if self.shortcut and self.action not in ("wake", "standby"):
+            raise ValueError("Only wake and standby support shortcuts.")
         if self.action == "select_input":
             address = (self.physical_address or "").lower()
             if not cec_commands.valid_path(address):
@@ -68,11 +72,16 @@ class TvCommand(BaseModel):
 @router.post("/tv/command")
 def tv_command(req: TvCommand):
     """Submit one explicit TV control without changing local playback state."""
-    if req.action != "refresh":
-        cec_automation.worker.manual_control()
-    result = cec_controller.send_tv_command(
-        player._cec_bindings(), req.action, physical_address=req.physical_address
-    )
+    if req.shortcut:
+        result = cec_automation.worker.send_shortcut(req.action)
+        if not result["ok"] and result["reason"] != "cec_write_failed":
+            raise HTTPException(status_code=409, detail="cec_shortcut_unavailable")
+    else:
+        if req.action != "refresh":
+            cec_automation.worker.manual_control()
+        result = cec_controller.send_tv_command(
+            player._cec_bindings(), req.action, physical_address=req.physical_address
+        )
     if not result["ok"]:
         reason = result["reason"]
         code = 409 if reason in ("cec_monitor_disabled", "cec_controller_changed") else 503

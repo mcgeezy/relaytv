@@ -529,6 +529,8 @@ _PLAYBACK_ACTIVE_INTENTS: set[int] = set()
 _ACTIVE_PLAY_TARGET_URLS: dict[int, str] = {}
 _PLAYBACK_PUBLISHED_INTENT: int | None = None
 _PENDING_PLAYBACK_START: tuple[tuple, float] | None = None
+_QUEUE_HANDOFF_LOCK = threading.Lock()
+_QUEUE_HANDOFFS = 0
 
 
 def _canonical_play_target_url(item_or_text: object) -> str:
@@ -654,6 +656,26 @@ def playback_any_intent_loading() -> bool:
 def playback_any_intent_active() -> bool:
     with _INTENT_LOCK:
         return _PLAYBACK_INTENT in _PLAYBACK_ACTIVE_INTENTS
+
+
+@contextmanager
+def playback_queue_handoff():
+    """Keep the session busy from before dequeue through play or rollback."""
+    # /queue/play can overlap another selection or an advance. Serialize only
+    # counter changes so a finishing request cannot clear another's guard.
+    global _QUEUE_HANDOFFS
+    with _QUEUE_HANDOFF_LOCK:
+        _QUEUE_HANDOFFS += 1
+    try:
+        yield
+    finally:
+        with _QUEUE_HANDOFF_LOCK:
+            _QUEUE_HANDOFFS -= 1
+
+
+def playback_queue_handoff_active() -> bool:
+    """Read without locking for the CEC writer's final idle check."""
+    return _QUEUE_HANDOFFS > 0
 
 
 def _begin_playback_load(intent: int) -> bool:
@@ -6678,7 +6700,7 @@ def advance_queue_playback(
     allow_skip_unplayable = mode in {"next", "play_next"}
     skipped_unplayable = 0
 
-    with state.ADVANCE_LOCK:
+    with state.ADVANCE_LOCK, playback_queue_handoff():
         if mode == "auto_next" and _auto_next_suppressed():
             raise QueueAdvanceSuppressedError("auto-next suppressed while session is closed")
         if prefer_playlist_next:

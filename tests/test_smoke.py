@@ -49,6 +49,14 @@ def test_ui_smoke() -> None:
     assert re.search(r'<script src="/static/ui/playlist_queue\.js\?v=\d+" defer></script>', response.text)
     assert playlist_js_response.status_code == 200
     assert "javascript" in playlist_js_response.headers["content-type"]
+    scripts = re.findall(r'<script src="/static/ui/([\w.]+)\?v=\d+" defer></script>', response.text)
+    previous = scripts.index("api_client.js")
+    for asset in ("tv_remote_state.js", "tv_remote.js"):
+        assert previous < scripts.index(asset) < scripts.index("app.js")
+        previous = scripts.index(asset)
+        script = client.get(f"/static/ui/{asset}")
+        assert script.status_code == 200
+        assert "javascript" in script.headers["content-type"]
     assert 'id="addPlaylistBtn"' in response.text
     assert re.search(r'<script src="/static/ui/jellyfin\.js\?v=\d+" defer></script>', response.text)
     assert re.search(r'<script src="/static/ui/plex\.js\?v=\d+" defer></script>', response.text)

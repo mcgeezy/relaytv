@@ -898,8 +898,18 @@ native Qt control surface.
     `av1_hwdec` flag stays boolean. Inside `video_profile`, a manual decoder
     choice or incomplete probe can leave `av1_hwdec` unknown (`null`).
 - `GET /tv/status`
+  - `cec_monitor_enabled` is the effective monitor setting, including
+    environment overrides. Check `cec_controller.availability.available`,
+    `running` and the registered `logical_addr` before offering controls.
+    These are independent of the TV's last known power or selected input.
+    Use `cec_controller.effective_phys_addr` for RelayTV's input. It
+    accounts for `RELAYTV_CEC_PHYS_ADDR` when the operator overrides the
+    detected `phys_addr`.
   - `tv_power_fresh` and `active_source_fresh` indicate whether each report
-    is under 30 seconds old. `tv_idle_remaining_sec` is a countdown in whole
+    is under 30 seconds old and still valid. Sending an input command
+    invalidates the previous source report. A power command invalidates
+    both reports until the TV or another source supplies new evidence.
+    `tv_idle_remaining_sec` is a countdown in whole
     seconds, or `null` while no standby countdown is running.
   - `tv_power_state` and `active_source_phys_addr` are the latest HDMI-CEC
     observations. Their independent ages in seconds are `tv_power_age_sec`
@@ -923,6 +933,14 @@ native Qt control surface.
     `{"action":"select_input","physical_address":"2000"}`. Use four hex
     digits with trailing zero padding, e.g. `2100` for 2.1.0.0. The root
     `0000`, unregistered `ffff`, invalid topologies and extra fields fail validation.
+  - To request power from a contextual idle shortcut, include the boolean
+    `"shortcut":true` with `wake` or `standby`. The server rechecks idle or
+    closed playback, an empty queue, no pending transition and fresh CEC
+    reports before writing. Wake needs reported standby. Standby needs
+    reported On and RelayTV's input. An unavailable shortcut returns
+    `409 cec_shortcut_unavailable`. Refresh the UI and let the user decide
+    again. Never retry a rejected shortcut as an explicit command.
+    The flag defaults to false for manual controls and integrations.
   - A successful response such as `{"ok":true,"action":"wake"}` confirms
     submission to the registered controller. The TV can ignore the request.
     Invalid bodies return 422. An inactive monitor or a changed controller

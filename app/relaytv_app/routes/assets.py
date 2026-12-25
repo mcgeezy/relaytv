@@ -394,6 +394,8 @@ def ui_static_asset(asset_name: str):
     safe_name = os.path.basename(asset_name)
     if safe_name != asset_name or safe_name not in {
         "api_client.js",
+        "tv_remote_state.js",
+        "tv_remote.js",
         "app.css",
         "app.js",
         "i18n.js",

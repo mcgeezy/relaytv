@@ -3777,3 +3777,259 @@ html[dir="rtl"] .hdrMenuPanel{
     background: transparent;
   }
 }
+
+/* --- HDMI-CEC TV remote: power tile, opener and dialog --- */
+.remoteCard:has(.tvRemoteBtn:not(.hidden)){
+  container-type: inline-size;
+}
+.remoteCard:has(.tvRemoteBtn:not(.hidden)) .rWide{
+  grid-column: auto;
+  padding-inline: 8px;
+  gap: 8px;
+}
+.remoteCard:has(.tvRemoteBtn:not(.hidden)) :is(.rWide, .rBig) .rLabel{
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  letter-spacing: .06em;
+}
+@container (max-width: 370px){
+  .rWide .rRing{ width: 40px; }
+  .rWide .rLabel{ font-size: 11.5px; }
+}
+@container (max-width: 315px){
+  .rWide{ flex-direction: column; }
+  .tvRemoteBtn:not(.hidden){
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 3px;
+    text-align: start;
+  }
+  .tvRemoteBtn:not(.hidden) > .tvRemoteHint{ grid-column: 2; text-align: start; }
+  .tvRemoteGlyph, .tvRemoteChevron{ grid-row: 1 / 3; }
+  .tvRemoteChevron{ grid-column: 3; }
+}
+.rClose:disabled{
+  opacity: .45;
+  cursor: default;
+  pointer-events: none;
+}
+.rPower[data-power="wake"]{
+  color: #a5f3e0;
+  border-color: rgba(52, 211, 153, .45);
+  background: linear-gradient(180deg, rgb(14, 58, 56), rgb(9, 34, 38));
+}
+.rPower[data-power="standby"]{
+  color: #ffc2c8;
+  border-color: rgba(255, 130, 150, .42);
+  background: linear-gradient(180deg, rgb(60, 32, 48), rgb(35, 19, 32));
+}
+.rPower .rRing{ border-color: currentColor; }
+.rPower[aria-busy="true"]{ opacity: .6; }
+.tvRemoteBtn{
+  width: 100%;
+  min-height: 48px;
+  margin-top: 14px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  border-color: rgba(120, 180, 255, .32);
+  background: rgba(56, 122, 246, .16);
+  color: #dceaff;
+  box-shadow: none;
+}
+.tvRemoteBtn:hover{
+  background: rgba(56, 122, 246, .26);
+  box-shadow: none;
+}
+.tvRemoteBtn:disabled{
+  opacity: .6;
+  cursor: default;
+  transform: none;
+}
+.tvRemoteGlyph{ width: 22px; height: 22px; flex: 0 0 auto; }
+.tvRemoteName{ flex: 0 1 auto; overflow-wrap: anywhere; }
+.tvRemoteBtn > .tvRemoteHint{
+  flex: 1 1 auto;
+  text-align: end;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 500;
+  color: #9fd0ff;
+}
+.tvRemoteChevron{ width: 18px; height: 18px; flex: 0 0 auto; opacity: .7; }
+[dir="rtl"] .tvRemoteChevron{ transform: scaleX(-1); }
+.tvRemoteStatus{
+  font-size: 13px;
+  line-height: 1.4;
+  color: #b6c9e6;
+}
+.tvRemoteStatus.ok{ color: #a7f3d0; }
+.tvRemoteStatus.err{ color: #fecaca; }
+.tvRemoteNote{ margin: 10px 4px 0; }
+
+.tvRemoteDialog{
+  width: min(400px, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: #eaf3ff;
+  border: 1px solid rgba(120, 180, 255, .36);
+  border-radius: 24px;
+  background: linear-gradient(165deg, rgb(17, 28, 54), rgb(7, 12, 26));
+  box-shadow: 0 0 36px rgba(56, 130, 246, .16), 0 24px 80px rgba(0, 0, 0, .6);
+}
+.tvRemoteDialog::backdrop{
+  background: rgba(2, 6, 18, .62);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
+.tvRemoteBody{ padding: 18px; }
+.tvRemoteHead{
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tvRemoteHeading{ min-width: 0; }
+.tvRemoteHeading h2{ margin: 0; font-size: 19px; line-height: 1.25; }
+.tvRemoteHeading p{ margin: 3px 0 0; font-size: 14px; color: #9fd0ff; }
+.tvRemoteControls{ margin: 0; padding: 0; min-width: 0; border: 0; }
+.tvRemoteControls h3{
+  margin: 16px 0 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #b6c9e6;
+}
+.tvKeys{ display: grid; gap: 8px; }
+.tvKeys2{ grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tvKeys3{ grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tvKeys4{ grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tvKey{
+  min-height: 48px;
+  padding: 8px 6px;
+  border-radius: 14px;
+  border-color: rgba(148, 180, 230, .26);
+  background: rgba(120, 165, 250, .13);
+  color: inherit;
+  font-size: 14px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+  touch-action: manipulation;
+}
+.tvKey:hover{ background: rgba(120, 165, 250, .24); box-shadow: none; }
+.tvKey:disabled{ opacity: .4; cursor: default; transform: none; }
+.tvKey.isStep{ font-size: 22px; }
+.tvKey.isPrimary{
+  color: #fff;
+  border-color: rgba(96, 170, 255, .6);
+  background: linear-gradient(180deg, rgb(43, 104, 220), rgb(28, 70, 170));
+}
+.tvKey.isWake{
+  color: #a5f3e0;
+  border-color: rgba(52, 211, 153, .42);
+  background: rgba(16, 185, 129, .16);
+}
+.tvKey.isStandby{
+  color: #ffc2c8;
+  border-color: rgba(255, 130, 150, .42);
+  background: rgba(239, 68, 68, .16);
+}
+.tvKey.isQuiet{ min-height: 44px; font-size: 13px; background: transparent; }
+.tvKey[aria-current="true"]{
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, .4);
+}
+.tvRemoteDismiss{
+  flex: 0 0 auto;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+.tvRemoteDismiss svg{ width: 22px; height: 22px; }
+.tvRemoteDialog .tvRemoteStatus{ min-height: 2.8em; margin: 12px 0 6px; }
+.tvRemoteFoot{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.tvRemoteWarning{ margin: 0 0 18px; font-size: 15px; line-height: 1.45; }
+#tvRemoteMain[aria-busy="true"] .tvKey{ cursor: progress; }
+#tvRemoteMain[aria-busy="true"] .tvRemoteControls{ opacity: .75; }
+.tvKey:focus-visible,
+.tvRemoteBtn:focus-visible,
+.rPower:focus-visible{
+  outline: 3px solid #7dd3fc;
+  outline-offset: 2px;
+}
+
+@media (max-width: 680px){
+  .tvRemoteDialog{
+    width: 100%;
+    max-height: calc(100vh - 24px - var(--safe-top));
+    max-height: calc(100dvh - 24px - var(--safe-top));
+    margin: auto 0 0;
+    border-width: 1px 0 0;
+    border-radius: 24px 24px 0 0;
+  }
+  .tvRemoteBody{ padding: 20px 16px calc(16px + env(safe-area-inset-bottom, 0px)); }
+  .tvRemoteHead::before{
+    content: '';
+    position: absolute;
+    top: -12px;
+    left: 50%;
+    width: 40px;
+    height: 4px;
+    margin-left: -20px;
+    border-radius: 99px;
+    background: currentColor;
+    opacity: .3;
+  }
+}
+@media (prefers-reduced-motion: no-preference){
+  .tvRemoteDialog[open]{ animation: tvRemoteIn .18s ease-out; }
+  @keyframes tvRemoteIn{ from{ opacity: 0; translate: 0 24px; } }
+}
+@media (prefers-color-scheme: light){
+  .rPower[data-power]{ text-shadow: none; }
+  .rPower[data-power="standby"]{ color: #991b1b; background: #ffe6eb; border-color: #ee9ba7; }
+  .rPower[data-power="wake"]{ color: #065f46; background: #d5f7ed; border-color: #73cdb5; }
+  .rPower .rRing{ background: transparent; box-shadow: none; }
+  .tvRemoteBtn{
+    color: #14295e;
+    border-color: rgba(37, 99, 235, .28);
+    background: rgba(219, 232, 255, .6);
+  }
+  .tvRemoteBtn:hover{ background: rgba(199, 220, 255, .85); }
+  .tvRemoteBtn > .tvRemoteHint{ color: #1d4ed8; }
+  .tvRemoteStatus{ color: #475569; }
+  .tvRemoteStatus.ok{ color: #065f46; }
+  .tvRemoteStatus.err{ color: #991b1b; }
+  .tvRemoteDialog{
+    color: #0c1324;
+    border-color: rgba(37, 99, 235, .22);
+    background: linear-gradient(165deg, #fff, #e9f1ff);
+    box-shadow: 0 24px 80px rgba(15, 23, 42, .3);
+  }
+  .tvRemoteDialog::backdrop{ background: rgba(15, 23, 42, .42); }
+  .tvRemoteHeading p{ color: #1d4ed8; }
+  .tvRemoteControls h3{ color: #475569; }
+  .tvKey{
+    border-color: rgba(37, 99, 235, .22);
+    background: rgba(219, 232, 255, .7);
+  }
+  .tvKey:hover{ background: rgba(199, 220, 255, .95); }
+  .tvKey.isWake{ color: #065f46; border-color: rgba(5, 150, 105, .4); background: rgba(16, 185, 129, .14); }
+  .tvKey.isStandby{ color: #991b1b; border-color: rgba(220, 38, 38, .34); background: rgba(239, 68, 68, .1); }
+  .tvKey.isPrimary{ color: #fff; background: linear-gradient(180deg, #2b68dc, #1c46aa); }
+  .tvKey[aria-current="true"]{ border-color: #0284c7; box-shadow: 0 0 0 2px rgba(2, 132, 199, .35); }
+  .tvKey:focus-visible,
+  .tvRemoteBtn:focus-visible,
+  .rPower:focus-visible{ outline-color: #0369a1; }
+}

@@ -756,3 +756,82 @@ test('a slow status read across a hide and reopen cannot start a second timer', 
   await h.advance(10000);
   assert.equal(h.sent('/tv/status').length, 2);
 });
+
+test('TV remote shortcuts use guarded commands with their own confirmation and feedback', async () => {
+  const h = await setup({token: 'test-remote'});
+  const notices = [];
+  const shortcut = {shortcut: true, feedback: (...args) => notices.push(args)};
+  const send = h.context._sendTvCommand;
+  assert.equal(await send('standby', 'TV off', undefined, shortcut), true);
+  assert.deepEqual(h.confirms, [], 'remote already confirmed standby');
+  assert.deepEqual(h.sent('/tv/command')[0].body, {action: 'standby', shortcut: true});
+  assert.equal(h.sent('/tv/command')[0].auth, 'Bearer test-remote');
+  assert.equal(notices.at(-1)[1], 'ok');
+  assert.equal(h.feedback(), '', 'no hidden Settings feedback');
+  await h.advance(7000);
+  assert.equal(h.sent('/tv/status').length, 0, 'the remote owns follow-up updates');
+  h.replies.set('/tv/command', () => h.json(409, {detail: 'cec_shortcut_unavailable'}));
+  assert.equal(await send('wake', 'TV on', undefined, shortcut), false);
+  assert.equal(notices.at(-1)[1], 'err');
+  assert.match(notices.at(-1)[0], /TV or playback changed/);
+  assert.equal(h.sent('/tv/command').length, 2, 'a stale shortcut cannot become an explicit command');
+});
+
+for (const sharedClient of [true, false]) {
+  test(`token entry never replays a TV power command (shared client ${sharedClient})`, async () => {
+    for (const [action, shortcut] of [['standby', false], ['standby', true], ['wake', true]]) {
+      const h = await setup({sharedClient});
+      const notices = [];
+      h.replies.set('/tv/command', req => req.auth === 'Bearer new-token'
+        ? h.json(200, {ok:true}) : h.json(401, {}, {'WWW-Authenticate':'Bearer'}));
+      h.context.prompt = () => 'new-token';
+      const options = {shortcut, feedback: msg => notices.push(msg)};
+      const pending = h.context._sendTvCommand(action, 'Power', undefined, options);
+      await h.settle();
+      if (sharedClient) {
+        await h.advance(60000);
+        h.document.body.querySelector('#relaytvApiTokenModalInput').value = 'new-token';
+        h.document.body.querySelector('#relaytvApiTokenSubmitBtn').onclick();
+      }
+      assert.equal(await pending, false);
+      assert.equal(h.sent('/tv/command').length, 1);
+      assert.match(notices.at(-1), /try again/i);
+      assert.equal(await h.context._sendTvCommand(action, 'Power', undefined, options), true);
+      assert.equal(h.sent('/tv/command').length, 2);
+      assert.ok(h.sent('/tv/command').every(req => !('retryAfterAuth' in req.init)));
+    }
+  });
+}
+
+test('Settings invalidates the main remote display after power and input commands', async () => {
+  const h = await setup();
+  let reads = 0;
+  h.context.RelayTVRemote = {refresh: () => { reads++; }};
+  await h.command('volume_up').onclick();
+  assert.equal(reads, 0);
+  await h.context._sendTvCommand('select_input', 'HDMI 2', '2000');
+  assert.equal(reads, 1);
+  await h.command('wake').onclick();
+  assert.equal(reads, 2);
+});
+
+test('Settings and the TV remote share one in-flight command', async () => {
+  const h = await setup();
+  let release;
+  h.replies.set('/tv/command', () => new Promise(resolve => { release = () => resolve(h.json(200, {ok: true})); }));
+  const pending = h.command('volume_down').onclick();
+  await h.settle();
+  assert.equal(typeof release, 'function');
+  h.replies.delete('/tv/command');
+  const remote = {shortcut: false, feedback: () => {}};
+  try {
+    assert.equal(await h.context._sendTvCommand('mute', 'Mute', undefined, remote), false);
+  } finally {
+    release();
+  }
+  await pending;
+  assert.equal(await h.context._sendTvCommand('select_input', 'HDMI 2', '2000', remote), true);
+  assert.deepEqual(h.sent('/tv/command').map(r => r.body), [
+    {action: 'volume_down'}, {action: 'select_input', physical_address: '2000'},
+  ]);
+});
