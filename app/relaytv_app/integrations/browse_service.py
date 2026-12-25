@@ -3407,8 +3407,12 @@ def _resolve_custom_jf_playback_url(
         rel_url, audio_stream_index=aidx, subtitle_stream_index=sidx
     )
     rel_url = jellyfin_service.apply_media_source_param(rel_url, media_source_id=out_mid)
-    if video_profile.is_pi4(profile):
-        rel_url = jellyfin_service.apply_pi4_transcode_limits(rel_url, max_height=cap_height)
+    if cap_height > 0:
+        rel_url = jellyfin_service.apply_transcode_url_limits(
+            rel_url,
+            max_height=cap_height,
+            pi4=video_profile.is_pi4(profile),
+        )
     return {
         "url": rel_url,
         "mode": "transcode",

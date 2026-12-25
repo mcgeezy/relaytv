@@ -50,6 +50,72 @@ def test_plex_uses_available_fps(monkeypatch, stream, media):
     assert not check(media, part)
 
 
+@pytest.mark.parametrize(
+    "profile,expected_res,expected_fps",
+    [
+        (PI4, "1920x1080", "30"),
+        (dict(PI4, display_cap_height=720), "1280x720", "30"),
+        ({"decode_profile": "intel_amd64_vaapi", "display_cap_height": 1080}, "1920x1080", None),
+        (
+            {
+                "arch": "x86_64",
+                "decode_profile": "intel_amd64_vaapi",
+                "display_cap_height": 2160,
+                "hardware_decode": {"status": "partial", "codecs": {"h264": False}},
+            },
+            "1920x1080",
+            None,
+        ),
+        (PI5, "3840x2160", None),
+    ],
+)
+def test_plex_transcode_query_caps_resolution_and_pi4_fps(
+    monkeypatch, profile, expected_res, expected_fps
+):
+    monkeypatch.setattr(video_profile, "get_profile", lambda: profile)
+    query = plex_service.catalog_service._transcode_query(
+        "/library/metadata/160",
+        media_index=0,
+        part_index=0,
+        session_id="sess-1",
+        start_pos=None,
+        direct_play=False,
+        media={"container": "mkv", "videoCodec": "hevc", "audioCodec": "aac"},
+        max_bitrate=0,
+        audio_stream_id="",
+        subtitle_stream_id="",
+    )
+    assert query["videoResolution"] == expected_res
+    w, h = expected_res.split("x")
+    extra = str(query.get("X-Plex-Client-Profile-Extra") or "")
+    assert f"name=video.width&value={w}&isRequired=true&replace=true" in extra
+    assert f"name=video.height&value={h}&isRequired=true&replace=true" in extra
+    if expected_fps:
+        assert f"name=video.frameRate&value={expected_fps}&replace=true" in extra
+    else:
+        assert "video.frameRate" not in extra
+
+    # Direct-play queries keep videoResolution for fallback transcodes without
+    # adding restrictive width/height profile limits that could block 1088p files.
+    dp_query = plex_service.catalog_service._transcode_query(
+        "/library/metadata/6",
+        media_index=0,
+        part_index=0,
+        session_id="sess-2",
+        start_pos=None,
+        direct_play=True,
+        media={"container": "mkv", "videoCodec": "hevc", "audioCodec": "eac3"},
+        max_bitrate=0,
+        audio_stream_id="",
+        subtitle_stream_id="",
+    )
+    assert dp_query["videoResolution"] == expected_res
+    dp_extra = str(dp_query.get("X-Plex-Client-Profile-Extra") or "")
+    assert "add-direct-play-profile(" in dp_extra
+    assert "video.width" not in dp_extra
+    assert "video.frameRate" not in dp_extra
+
+
 @pytest.fixture(params=["primary", "custom"])
 def jellyfin(request, monkeypatch):
     monkeypatch.delenv("RELAYTV_JELLYFIN_MAX_STREAMING_BITRATE", raising=False)
@@ -234,6 +300,37 @@ def test_display_limit_applies_without_codec_on_other_hosts(jellyfin, profile):
     profile = dict(profile, display_cap_height=1080)
     for height, expected in [(1080, "direct"), (2160, "transcode")]:
         stream = {"Codec": None, "Height": height, "RealFrameRate": 24}
-        assert select(profile=profile, stream=stream)["mode"] == expected
+        result = select(profile=profile, stream=stream)
+        assert result["mode"] == expected
     (body,) = bodies
     assert body["MaxHeight"] == 1080 and "MaxFramerate" not in body
+    params = parse_qs(urlsplit(result["url"]).query)
+    assert params["MaxHeight"] == ["1080"]
+    assert params["MaxWidth"] == ["1920"]
+    assert params["AllowVideoStreamCopy"] == ["false"]
+    assert "MaxFramerate" not in params
+
+
+def test_plex_pi4_verified_hevc_direct_plays_when_video_range_omitted(monkeypatch):
+    check = plex_service.PlexCatalogService._profile_requires_transcode
+    verified_pi4 = dict(PI4, pi_hevc_verified=True)
+    monkeypatch.setattr(video_profile, "get_profile", lambda: verified_pi4)
+    sdr_media = {"videoCodec": "hevc", "height": 1080, "width": 1920, "bitrate": 8000}
+    sdr_part = {
+        "Stream": [{"streamType": 1, "codec": "hevc", "bitDepth": 10, "profile": "main 10", "frameRate": "23.976"}]
+    }
+    assert check(sdr_media, sdr_part) is False
+    # Integer/string DOVIPresent still triggers HDR transcode on Pi 4.
+    dovi_part = {
+        "Stream": [
+            {
+                "streamType": 1,
+                "codec": "hevc",
+                "bitDepth": 10,
+                "profile": "main 10",
+                "frameRate": "23.976",
+                "DOVIPresent": 1,
+            }
+        ]
+    }
+    assert check(sdr_media, dovi_part) is True

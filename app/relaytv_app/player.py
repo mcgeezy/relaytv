@@ -5018,8 +5018,8 @@ def mpv_seek_absolute_with_retry(
 
 
 def _project_plex_conversion_property(key: str, value):
-    """Translate a conversion stream's zero-based clock to library time."""
-    if key != "time-pos" or not isinstance(value, (int, float)):
+    """Translate a conversion stream's zero-based clock and duration to library time."""
+    if key not in {"time-pos", "duration"} or not isinstance(value, (int, float)):
         return value
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if (
@@ -5029,29 +5029,37 @@ def _project_plex_conversion_property(key: str, value):
     ):
         return value
     try:
+        duration = float(now.get("duration_sec"))
+    except (TypeError, ValueError):
+        duration = 0.0
+    if key == "duration":
+        return duration if duration > 0.0 else value
+    try:
         offset = max(0.0, float(now.get("_playback_started_pos") or 0.0))
     except (TypeError, ValueError):
         offset = 0.0
     if offset <= 0.0:
         return value
     projected = max(0.0, float(value)) + offset
-    try:
-        duration = float(now.get("duration_sec"))
-        if duration > 0.0:
-            projected = min(projected, duration)
-    except (TypeError, ValueError):
-        pass
+    if duration > 0.0:
+        projected = min(projected, duration)
     return projected
 
 
 def _project_plex_conversion_properties(values: dict[str, Any]) -> dict[str, Any]:
-    if "time-pos" not in values:
+    if "time-pos" not in values and "duration" not in values:
         return values
     projected = dict(values)
-    projected["time-pos"] = _project_plex_conversion_property(
-        "time-pos",
-        projected.get("time-pos"),
-    )
+    if "time-pos" in projected:
+        projected["time-pos"] = _project_plex_conversion_property(
+            "time-pos",
+            projected.get("time-pos"),
+        )
+    if "duration" in projected:
+        projected["duration"] = _project_plex_conversion_property(
+            "duration",
+            projected.get("duration"),
+        )
     return projected
 
 
@@ -8244,6 +8252,23 @@ def _play_item_owned(
         relay_stream=stream if relay_playback else "",
         plex_stream=stream if plex_playback else "",
     )
+    # When replacing one Plex item with another, flush the outgoing item's
+    # "stopped" timeline (and stop its transcode) BEFORE mpv opens the new Plex
+    # stream. PMS keys sessions by X-Plex-Client-Identifier, so an async
+    # "stopped" arriving after the new transcoder starts kills the new session.
+    prev_plex = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if plex_playback:
+        if isinstance(prev_plex, dict) and prev_plex.get("plex_item_id"):
+            if _accepts_kwarg(_emit_plex_timeline_from_now, "sync"):
+                _emit_plex_timeline_from_now(prev_plex, "stopped", sync=True)
+            else:
+                _emit_plex_timeline_from_now(prev_plex, "stopped")
+        try:
+            from .integrations import plex_service as _plex_svc
+
+            _plex_svc.flush_pending_timelines()
+        except Exception:
+            pass
     global _PENDING_LOAD_PROVIDER
     try:
         with MPV_LOCK:
@@ -8599,7 +8624,10 @@ def _play_item_owned(
                 reason="playback replaced",
                 exclude_token=_relay_token_from_url(stream) if relay_playback else "",
             )
-            _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+            if not plex_playback:
+                _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+            if provider not in {"jellyfin", "emby"}:
+                _emit_jellyfin_stopped_from_now(_outgoing_now)
         _run_owned(
             "publish",
             _publish_playback,
@@ -9666,6 +9694,21 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
             stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
         except Exception:
             stop_res = None
+        psid = str(
+            payload.get("PlaySessionId") or now.get("jellyfin_play_session_id") or ""
+        ).strip()
+        if psid:
+            try:
+                from .integrations import jellyfin_service as _jf_svc
+
+                dev_id = str(
+                    now.get("jellyfin_transcode_device_id")
+                    or _jf_svc._extract_device_id_from_url(str(now.get("url") or ""))
+                    or ""
+                ).strip()
+                jellyfin_receiver.delete_active_encodings(psid, device_id=dev_id)
+            except Exception:
+                pass
         if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
             try:
                 from .integrations import jellyfin_service
@@ -9686,18 +9729,21 @@ def _emit_plex_timeline_from_now(
     *,
     position_sec: float | None = None,
     duration_sec: float | None = None,
+    sync: bool = False,
 ) -> None:
     if not isinstance(now, dict) or not now.get("plex_item_id"):
         return
     try:
         from .integrations import plex_service
 
-        plex_service.emit_timeline_hint(
-            now,
-            playback_state=playback_state,
-            position_sec=position_sec,
-            duration_sec=duration_sec,
-        )
+        kwargs: dict[str, Any] = {
+            "playback_state": playback_state,
+            "position_sec": position_sec,
+            "duration_sec": duration_sec,
+        }
+        if sync and _accepts_kwarg(plex_service.emit_timeline_hint, "sync"):
+            kwargs["sync"] = True
+        plex_service.emit_timeline_hint(now, **kwargs)
         if playback_state == "stopped":
             plex_service.stop_transcode_for_now(now)
     except Exception:
@@ -10087,7 +10133,19 @@ def _session_tracker_tick() -> None:
             pos_f = float(pos)
             updated = dict(now)
             updated["resume_pos"] = pos_f
-            if not _is_progressive_postlive_item(now):
+            is_plex_conversion = (
+                str(now.get("provider") or "").strip().lower() == "plex"
+                and str(now.get("plex_stream_mode") or "").strip().lower()
+                in {"remux", "transcode"}
+            )
+            has_known_duration = False
+            try:
+                has_known_duration = float(now.get("duration_sec") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                has_known_duration = False
+            if not _is_progressive_postlive_item(now) and not (
+                is_plex_conversion and has_known_duration
+            ):
                 try:
                     duration_f = float(props.get("duration"))
                     if duration_f > 0:

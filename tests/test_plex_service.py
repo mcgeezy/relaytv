@@ -1254,3 +1254,153 @@ def test_pause_commands_survive_plex_recovery(
     assert responses[0].json()["paused"] is target
     assert runtime["pause"] is target
     assert state.SESSION_STATE == ("paused" if target else "playing")
+
+
+def test_replacing_plex_item_flushes_outgoing_stop_before_loading_new_stream(
+    service,
+    monkeypatch,
+) -> None:
+    from relaytv_app import player, state
+
+    catalog, _auth = service
+    events: list[tuple[str, str]] = []
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-item-old",
+        "history_id": "hist-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old Movie",
+        "resume_pos": 14.0,
+        "duration_sec": 6000.0,
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-item-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New 4K Movie",
+        "duration_sec": 5400.0,
+    }
+
+    def fake_report_timeline(now, *, playback_state, position_sec=None, duration_sec=None):
+        events.append(("timeline", f"{now.get('plex_item_id')}:{playback_state}"))
+        return True
+
+    def fake_load(*_args, **_kwargs):
+        events.append(("load", "plex-item-new"))
+        return True
+
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", fake_report_timeline)
+    monkeypatch.setattr(plex_service, "stop_transcode_for_now", lambda now: events.append(("stop_tc", str(now.get("plex_item_id") or ""))))
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", fake_load)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "note_playback_started", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "update_session", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda *a, **kw: None)
+
+    player.play_item(incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play")
+
+    assert ("timeline", "plex-item-old:stopped") in events
+    assert ("load", "plex-item-new") in events
+    assert events.index(("timeline", "plex-item-old:stopped")) < events.index(("load", "plex-item-new"))
+    assert events.count(("timeline", "plex-item-old:stopped")) == 1
+
+
+def test_sync_timeline_hint_drains_inflight_async_stop(service, monkeypatch) -> None:
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_report(now, *, playback_state, position_sec=None, duration_sec=None):
+        started.set()
+        release.wait(5)
+        finished.set()
+        return True
+
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", slow_report)
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-drain-1",
+        "history_id": "hist-drain-1",
+        "resume_pos": 10.0,
+        "duration_sec": 3600.0,
+    }
+    assert plex_service.emit_timeline_hint(now, playback_state="stopped") is True
+    assert started.wait(5)
+
+    drain_done = threading.Event()
+
+    def drain_caller():
+        plex_service.emit_timeline_hint(now, playback_state="stopped", sync=True)
+        drain_done.set()
+
+    t = threading.Thread(target=drain_caller, daemon=True)
+    t.start()
+    try:
+        assert not drain_done.wait(0.1), "sync=True returned while async stop was still in flight"
+        release.set()
+        assert drain_done.wait(5)
+        assert finished.is_set()
+    finally:
+        release.set()
+        t.join(5)
+
+
+def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypatch) -> None:
+    from relaytv_app import player, state
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-dur-1",
+        "plex_stream_mode": "transcode",
+        "url": "http://127.0.0.1:8787/plex/stream/dur",
+        "stream": "http://127.0.0.1:8787/plex/stream/dur",
+        "duration_sec": 3600.0,
+        "_playback_started_pos": 2400.0,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    assert player._project_plex_conversion_property("time-pos", 30.0) == 2430.0
+    assert player._project_plex_conversion_property("duration", 1200.0) == 3600.0
+    projected = player._project_plex_conversion_properties({"time-pos": 30.0, "duration": 1200.0})
+    assert projected == {"time-pos": 2430.0, "duration": 3600.0}
+
+    # Tracker tick with mpv's remainder duration (1200s) must NOT clobber 3600s.
+    recorded: list[dict] = []
+    monkeypatch.setattr(player, "_consume_mpv_queued_next_if_started", lambda _props: False)
+    monkeypatch.setattr(player, "_telemetry_matches_active_playback_path", lambda _p, _n: True)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda: None)
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+    monkeypatch.setattr(
+        state,
+        "update_session",
+        lambda **kw: recorded.append(dict(kw.get("now_playing") or {})),
+    )
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda _keys: {
+            "path": now["stream"],
+            "time-pos": 2430.0,
+            "duration": 1200.0,
+            "pause": False,
+        },
+    )
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    player._session_tracker_tick()
+    assert recorded and recorded[0]["duration_sec"] == 3600.0

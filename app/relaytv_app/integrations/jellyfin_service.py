@@ -1327,6 +1327,20 @@ def _extract_play_session_id_from_url(url: str) -> str:
         return ""
 
 
+def _extract_device_id_from_url(url: str) -> str:
+    try:
+        q = dict(parse_qsl(urlsplit(str(url or "").strip()).query, keep_blank_values=True))
+        return _first_nonempty_str(
+            [
+                q.get("DeviceId"),
+                q.get("deviceId"),
+                q.get("device_id"),
+            ]
+        )
+    except Exception:
+        return ""
+
+
 def _active_configured_server_url(st: object = None) -> str:
     if isinstance(st, dict):
         if "enabled" in st and not bool(st.get("enabled")):
@@ -1534,14 +1548,22 @@ def transcode_target_limits(
     return cap_height, bitrate
 
 
-def apply_pi4_transcode_limits(url: str, *, max_height: int) -> str:
+def apply_transcode_url_limits(url: str, *, max_height: int, pi4: bool = False) -> str:
     """Constrain the actual HLS request, even when PlaybackInfo ignores the limits."""
+    if max_height <= 0:
+        return url
     parts = urlsplit(url)
-    limits = {
-        "MaxWidth": video_profile.PI4_MAX_WIDTH,
+    max_width = (
+        video_profile.PI4_MAX_WIDTH
+        if pi4
+        else max(2, int(round(max_height * 16 / 9 / 2) * 2))
+    )
+    limits: dict[str, int | float] = {
+        "MaxWidth": max_width,
         "MaxHeight": max_height,
-        "MaxFramerate": video_profile.PI4_MAX_FPS,
     }
+    if pi4:
+        limits["MaxFramerate"] = video_profile.PI4_MAX_FPS
     names = {key.lower(): key for key in limits}
     query = []
     for key, value in parse_qsl(parts.query, keep_blank_values=True):
@@ -1558,6 +1580,11 @@ def apply_pi4_transcode_limits(url: str, *, max_height: int) -> str:
     query.extend(limits.items())
     query.append(("AllowVideoStreamCopy", "false"))
     return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def apply_pi4_transcode_limits(url: str, *, max_height: int) -> str:
+    """Constrain the actual HLS request for Pi 4, even when PlaybackInfo ignores the limits."""
+    return apply_transcode_url_limits(url, max_height=max_height, pi4=True)
 
 
 def auto_prefers_transcode(
@@ -1818,8 +1845,12 @@ def select_playback_url(
         t_method = "fallback_master"
         t_psid = _extract_play_session_id_from_url(t_url)
     if t_url:
-        if video_profile.is_pi4(profile):
-            t_url = apply_pi4_transcode_limits(t_url, max_height=cap_height)
+        if cap_height > 0:
+            t_url = apply_transcode_url_limits(
+                t_url,
+                max_height=cap_height,
+                pi4=video_profile.is_pi4(profile),
+            )
         out_selected = {
             "url": t_url,
             "mode": "transcode",
@@ -1829,6 +1860,9 @@ def select_playback_url(
         }
         if t_psid:
             out_selected["play_session_id"] = t_psid
+        t_device_id = _extract_device_id_from_url(t_url)
+        if t_device_id:
+            out_selected["device_id"] = t_device_id
         return out_selected
     return {"url": src, "mode": "direct", "reason": "transcode_unavailable", "media_source_id": mid}
 
@@ -4332,6 +4366,12 @@ def emit_stopped_payload(
             _extract_play_session_id_from_url(str((now_snapshot or {}).get("url") or "")),
         ]
     )
+    stopped_dev_id = _first_nonempty_str(
+        [
+            (now_snapshot or {}).get("jellyfin_transcode_device_id"),
+            _extract_device_id_from_url(str((now_snapshot or {}).get("url") or "")),
+        ]
+    )
     # The intent lock is not reentrant: a caller reporting from inside an owned
     # playback effect already holds it and must say which intent it owns.
     stopped_intent = (
@@ -4365,6 +4405,14 @@ def emit_stopped_payload(
                 stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
             except Exception:
                 stop_res = None
+            if stopped_psid:
+                try:
+                    jellyfin_receiver.delete_active_encodings(
+                        stopped_psid,
+                        device_id=stopped_dev_id,
+                    )
+                except Exception:
+                    pass
             if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
                 try:
                     sync_user_watch_stopped(now_snapshot, payload)
@@ -4543,6 +4591,7 @@ def smart_item_from_url(
     start_pos: float | None = None,
     lightweight: bool = False,
     user_id_override: str = "",
+    preselected_stream: dict[str, object] | None = None,
 ) -> dict:
     """
     Build a playback item for smart/jellyfin paths.
@@ -4605,7 +4654,9 @@ def smart_item_from_url(
             settings_snapshot = state.get_settings()
         except Exception:
             settings_snapshot = {}
-        if same_configured_origin:
+        if isinstance(preselected_stream, dict) and preselected_stream.get("url"):
+            selected = dict(preselected_stream)
+        elif same_configured_origin:
             selected = select_playback_url(
                 item_id=item_id,
                 source_url=normalized_url,
@@ -4642,6 +4693,12 @@ def smart_item_from_url(
                 _extract_play_session_id_from_url(normalized_url),
             ]
         )
+        transcode_device_id = _first_nonempty_str(
+            [
+                selected.get("device_id"),
+                _extract_device_id_from_url(normalized_url),
+            ]
+        )
         item: dict[str, object] = {
             "url": normalized_url,
             "title": f"Jellyfin item {item_id}",
@@ -4660,6 +4717,7 @@ def smart_item_from_url(
             ),
             **({"jellyfin_media_source_id": media_source_id} if media_source_id else {}),
             **({"jellyfin_play_session_id": play_session_id} if play_session_id else {}),
+            **({"jellyfin_transcode_device_id": transcode_device_id} if transcode_device_id else {}),
             **(
                 {"jellyfin_audio_stream_index": effective_audio_idx}
                 if effective_audio_idx is not None and str(effective_audio_idx) != ""
@@ -5449,15 +5507,26 @@ def handle_command(
             with playback_service.queue_commit():
                 pass
             playback_service.suppress_auto_next(2.0)
-            play_item_payload = (
-                smart_item_from_url(
-                    source_url,
-                    start_pos=start_sec,
-                    user_id_override=command_user_id,
-                )
-                if command_user_id
-                else smart_item_from_url(source_url, start_pos=start_sec)
+            # Pass the already-selected stream into smart_item_from_url so we
+            # never hit POST /PlaybackInfo twice and orphan PlaySessionId A.
+            preselected_for_smart = (
+                dict(selected_stream, url=source_url, media_source_id=media_source_id)
+                if item_id
+                else None
             )
+            smart_kwargs: dict[str, object] = {"start_pos": start_sec}
+            if command_user_id:
+                smart_kwargs["user_id_override"] = command_user_id
+            if preselected_for_smart is not None:
+                try:
+                    sig = inspect.signature(smart_item_from_url)
+                    if "preselected_stream" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        smart_kwargs["preselected_stream"] = preselected_for_smart
+                except (TypeError, ValueError):
+                    pass
+            play_item_payload = smart_item_from_url(source_url, **smart_kwargs)
             if not still_owned():
                 logger.info("jellyfin_command_discarded action=play reason=session_retired")
                 return {"ok": False, "action": "play", "reason": "session_retired"}
@@ -5513,12 +5582,22 @@ def handle_command(
                             (req.payload or {}).get("PlaySessionId")
                             if isinstance(req.payload, dict)
                             else "",
+                            _extract_play_session_id_from_url(str(now.get("url") or "")),
                             selected_stream.get("play_session_id"),
                             _extract_play_session_id_from_url(source_url),
                         ]
                     )
                     if play_session_id:
                         now["jellyfin_play_session_id"] = play_session_id
+                    transcode_device_id = _first_nonempty_str(
+                        [
+                            _extract_device_id_from_url(str(now.get("url") or "")),
+                            selected_stream.get("device_id"),
+                            _extract_device_id_from_url(source_url),
+                        ]
+                    )
+                    if transcode_device_id:
+                        now["jellyfin_transcode_device_id"] = transcode_device_id
                     # Reuse the detail fetched before playback. Going back to
                     # the server here would hold a stale ``now`` for seconds;
                     # when there is no detail to reuse, the startup-track

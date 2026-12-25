@@ -741,12 +741,14 @@ class PlexCatalogService:
         video_profile_name = str(video_stream.get("profile") or media.get("videoProfile") or "").strip()
         color_trc = str(video_stream.get("colorTrc") or "").strip().lower()
         dv_profile = _integer(video_stream.get("DOVIProfile")) or None
-        video_range_type = "dovi" if video_stream.get("DOVIPresent") is True else ""
+        dovi_present = video_stream.get("DOVIPresent") in (True, 1, "1")
+        video_range_type = "dovi" if dovi_present else ""
         video_range = str(video_stream.get("videoRange") or media.get("videoRange") or "").strip()
-        if not video_range and (
-            video_stream.get("DOVIPresent") is True or color_trc in {"smpte2084", "arib-std-b67"}
-        ):
-            video_range = "hdr"
+        if not video_range:
+            if dovi_present or dv_profile or color_trc in {"smpte2084", "arib-std-b67"}:
+                video_range = "hdr"
+            else:
+                video_range = "sdr"
         transcode, _reason = video_profile.codec_requires_transcode(
             video_codec=codec,
             video_height=height,
@@ -761,6 +763,43 @@ class PlexCatalogService:
             profile=profile,
         )
         return transcode
+
+    @staticmethod
+    def _transcode_target_limits(
+        profile: dict[str, Any] | None = None,
+    ) -> tuple[int, int, int]:
+        """Return ``(max_width, max_height, max_framerate)`` for Plex transcodes.
+
+        Zeros mean uncapped. Mirrors Jellyfin's target limits: Pi 4 caps to
+        1920x1080@30 (or lower display cap), desktop GPUs with software H.264
+        cap to 1080p, and other hosts cap to ``display_cap_height`` when known.
+        """
+        if profile is None:
+            try:
+                vp = dict(video_profile.get_profile() or {})
+            except Exception:
+                vp = {}
+        elif isinstance(profile, dict):
+            vp = profile
+        else:
+            vp = {}
+        try:
+            cap_height = max(0, int(vp.get("display_cap_height") or 0))
+        except (TypeError, ValueError, OverflowError):
+            cap_height = 0
+        max_framerate = 0
+        if video_profile.is_pi4(vp):
+            limit = video_profile.PI4_MAX_HEIGHT
+            cap_height = min(cap_height or limit, limit)
+            max_framerate = video_profile.PI4_MAX_FPS
+        elif video_profile.verified_hwdec_support(vp, "h264") is False:
+            cap_height = min(cap_height, 1080) if cap_height > 0 else 1080
+        if cap_height <= 0:
+            return 0, 0, max_framerate
+        max_width = max(2, int(round(cap_height * 16 / 9 / 2) * 2))
+        if video_profile.is_pi4(vp):
+            max_width = min(max_width, video_profile.PI4_MAX_WIDTH)
+        return max_width, cap_height, max_framerate
 
     def _transcode_query(
         self,
@@ -806,12 +845,16 @@ class PlexCatalogService:
         if subtitle_stream_id:
             query["subtitleStreamID"] = subtitle_stream_id
             query["advancedSubtitles"] = "text"
+        max_width, max_height, max_framerate = self._transcode_target_limits()
+        if max_width > 0 and max_height > 0:
+            query["videoResolution"] = f"{max_width}x{max_height}"
+        profile_parts: list[str] = []
         if direct_play:
             container = self._profile_value(media.get("container"))
             video_codec = self._profile_value(media.get("videoCodec"))
             audio_codec = self._profile_value(media.get("audioCodec"))
             if container and (video_codec or audio_codec):
-                profile = (
+                profile_parts.append(
                     "add-direct-play-profile(type=videoProfile"
                     f"&container={container}"
                     f"&videoCodec={video_codec or '*'}"
@@ -819,12 +862,31 @@ class PlexCatalogService:
                     "&subtitleCodec=*)"
                 )
                 if max_bitrate:
-                    profile += (
-                        "+add-limitation(scope=videoCodec&scopeName=*"
+                    profile_parts.append(
+                        "add-limitation(scope=videoCodec&scopeName=*"
                         "&type=upperBound&name=video.bitrate"
                         f"&value={max_bitrate}&isRequired=true&replace=true)"
                     )
-                query["X-Plex-Client-Profile-Extra"] = profile
+        else:
+            if max_width > 0 and max_height > 0:
+                profile_parts.append(
+                    "add-limitation(scope=videoCodec&scopeName=*"
+                    "&type=upperBound&name=video.width"
+                    f"&value={max_width}&isRequired=true&replace=true)"
+                )
+                profile_parts.append(
+                    "add-limitation(scope=videoCodec&scopeName=*"
+                    "&type=upperBound&name=video.height"
+                    f"&value={max_height}&isRequired=true&replace=true)"
+                )
+            if max_framerate > 0:
+                profile_parts.append(
+                    "add-limitation(scope=videoCodec&scopeName=*"
+                    "&type=upperBound&name=video.frameRate"
+                    f"&value={max_framerate}&replace=true)"
+                )
+        if profile_parts:
+            query["X-Plex-Client-Profile-Extra"] = "+".join(profile_parts)
         return query
 
     def _playback_decision(
@@ -1468,12 +1530,19 @@ def stop_all_transcodes() -> int:
     return len(entries) + custom_stopped
 
 
+def flush_pending_timelines() -> None:
+    """Wait for any already-dispatched async Plex timeline request to finish."""
+    with _TIMELINE_SEND_LOCK:
+        pass
+
+
 def emit_timeline_hint(
     now: dict[str, object] | None,
     *,
     playback_state: str,
     position_sec: float | None = None,
     duration_sec: float | None = None,
+    sync: bool = False,
 ) -> bool:
     """Schedule one ordered, throttled Plex watch-state report."""
     if not isinstance(now, dict):
@@ -1509,14 +1578,24 @@ def emit_timeline_hint(
                     or abs(pos - last_pos) >= TIMELINE_SEEK_DELTA_SEC
                 )
         if not should_send:
-            return False
-        _TIMELINE_SEQUENCE += 1
-        sequence = _TIMELINE_SEQUENCE
-        _TIMELINE_LAST[identity] = (now_ts, state_name, pos, sequence)
-        if len(_TIMELINE_LAST) > 256:
-            oldest = min(_TIMELINE_LAST, key=lambda key: _TIMELINE_LAST[key][0])
-            _TIMELINE_LAST.pop(oldest, None)
-        snapshot = dict(now)
+            if sync:
+                # Drain any already-dispatched async stop so PMS processes it
+                # before the caller opens a replacement transcode session.
+                pass
+            else:
+                return False
+        else:
+            _TIMELINE_SEQUENCE += 1
+            sequence = _TIMELINE_SEQUENCE
+            _TIMELINE_LAST[identity] = (now_ts, state_name, pos, sequence)
+            if len(_TIMELINE_LAST) > 256:
+                oldest = min(_TIMELINE_LAST, key=lambda key: _TIMELINE_LAST[key][0])
+                _TIMELINE_LAST.pop(oldest, None)
+            snapshot = dict(now)
+
+    if not should_send:
+        flush_pending_timelines()
+        return False
 
     def _forget_unsent_stop() -> None:
         # Stopped is reported once per item, so a failed report must not count
@@ -1549,6 +1628,9 @@ def emit_timeline_hint(
                 if not sent:
                     _forget_unsent_stop()
 
+    if sync:
+        _run()
+        return True
     try:
         threading.Thread(
             target=_run,

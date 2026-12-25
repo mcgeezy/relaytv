@@ -1766,3 +1766,123 @@ def test_fallback_uses_original_catalog_generation(monkeypatch, operation):
     else:
         receiver.resolve_playback_url("film", user_id_override="viewer")
     assert generations == [12, 12]
+
+
+def test_smart_item_from_url_uses_preselected_stream_without_reselecting(monkeypatch) -> None:
+    select_calls: list[dict] = []
+
+    def fail_if_called(**kwargs):
+        select_calls.append(kwargs)
+        raise AssertionError("select_playback_url must not be called twice when preselected_stream is supplied")
+
+    monkeypatch.setattr(
+        jellyfin_receiver,
+        "status",
+        lambda: {"server_url": "http://jf.test", "enabled": True},
+    )
+    monkeypatch.setattr(jellyfin_service, "select_playback_url", fail_if_called)
+    monkeypatch.setattr(jellyfin_receiver, "get_item_metadata", lambda *a, **kw: {"title": "Coraline"})
+    monkeypatch.setattr(jellyfin_service, "_get_item_detail_for_source", lambda *a, **kw: {})
+
+    preselected = {
+        "url": "http://jf.test/Videos/item1/master.m3u8?PlaySessionId=ps-abc&DeviceId=dev-client&MaxHeight=1080",
+        "mode": "transcode",
+        "reason": "exceeds_display_cap",
+        "media_source_id": "src-1",
+        "play_session_id": "ps-abc",
+        "device_id": "dev-client",
+    }
+    item = jellyfin_service.smart_item_from_url(
+        preselected["url"],
+        preselected_stream=preselected,
+    )
+    assert select_calls == []
+    assert item["jellyfin_play_session_id"] == "ps-abc"
+    assert item["jellyfin_transcode_device_id"] == "dev-client"
+    assert item["jellyfin_stream_mode"] == "transcode"
+
+
+def test_emit_stopped_payload_deletes_active_encodings(monkeypatch) -> None:
+    deleted: list[tuple[str, str]] = []
+    done = threading.Event()
+
+    monkeypatch.setattr(jellyfin_receiver, "send_progress_payload_once", lambda payload: {"ok": True})
+    monkeypatch.setattr(
+        jellyfin_receiver, "send_playback_stopped_once", lambda payload: {"ok": True}
+    )
+
+    def fake_delete(play_session_id: str, *, device_id: str = ""):
+        deleted.append((play_session_id, device_id))
+        done.set()
+        return {"ok": True}
+
+    monkeypatch.setattr(jellyfin_receiver, "delete_active_encodings", fake_delete)
+    monkeypatch.setattr(jellyfin_service, "sync_user_watch_stopped", lambda *a, **kw: None)
+
+    now = {
+        "provider": "jellyfin",
+        "jellyfin_item_id": "item-1",
+        "jellyfin_play_session_id": "ps-xyz",
+        "jellyfin_transcode_device_id": "relaytv-123-client",
+        "url": "http://jf.test/Videos/item-1/master.m3u8?PlaySessionId=ps-xyz&DeviceId=relaytv-123-client",
+    }
+    jellyfin_service.emit_stopped_payload(
+        {"ItemId": "item-1", "PlaySessionId": "ps-xyz"},
+        now=now,
+    )
+    assert done.wait(5)
+    assert deleted == [("ps-xyz", "relaytv-123-client")]
+
+
+def test_receiver_delete_active_encodings_sends_delete_request(monkeypatch) -> None:
+    seen: list[tuple[str, str, dict[str, str]]] = []
+
+    ctx = jellyfin_receiver._RequestContext(
+        generation=7,
+        enabled=True,
+        running=True,
+        server_url="http://jf.test",
+        device_id="relaytv-dev",
+        device_name="Living Room",
+        client_name="RelayTV",
+        client_version="1.0",
+        username="",
+        password="",
+        auth_mode="shared_api_key",
+        control_token="ctrl-tok",
+        catalog_token="cat-tok",
+        catalog_user_id="user-1",
+        authenticated=True,
+        connected=True,
+        last_register_ok=True,
+        register_retry_failures=0,
+        next_register_retry_ts=0.0,
+        last_detect_ok=True,
+        last_detect_ts=0.0,
+    )
+    monkeypatch.setattr(jellyfin_receiver, "_request_context", lambda: ctx)
+
+    class _DummyResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(req, **kwargs):
+        seen.append((req.get_method(), req.full_url, dict(req.header_items())))
+        return _DummyResp()
+
+    monkeypatch.setattr(jellyfin_receiver, "_open_http", fake_open)
+
+    res = jellyfin_receiver.delete_active_encodings("ps-99", device_id="relaytv-dev-client")
+    assert res == {"ok": True, "device_id": "relaytv-dev-client", "play_session_id": "ps-99"}
+    assert len(seen) == 1
+    method, url, headers = seen[0]
+    assert method == "DELETE"
+    assert "/Videos/ActiveEncodings?" in url
+    assert "deviceId=relaytv-dev-client" in url
+    assert "playSessionId=ps-99" in url
+    auth_hdr = headers.get("Authorization") or headers.get("authorization") or ""
+    assert "cat-tok" in auth_hdr
+    assert "relaytv-dev-client" in auth_hdr

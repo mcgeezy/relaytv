@@ -4894,6 +4894,67 @@ def send_playback_stopped_once(payload: dict | None = None) -> dict[str, object]
         return {"ok": False, "reason": "post_failed", "error": err, "latency_ms": latency_ms}
 
 
+def delete_active_encodings(
+    play_session_id: str,
+    *,
+    device_id: str = "",
+) -> dict:
+    """Explicitly stop an active Jellyfin/Emby transcode session.
+
+    ``POST /Sessions/Playing/Stopped`` alone only cancels encodings bound to the
+    reporting session's ``DeviceId``, and fails to clean up when ``DeviceId``
+    differs (e.g. ``-client`` browsing session vs cast control session).
+    """
+    psid = str(play_session_id or "").strip()
+    if not psid:
+        return {"ok": False, "reason": "missing_play_session_id"}
+    context = _request_context()
+    if not context.enabled:
+        return {"ok": False, "reason": "disabled"}
+    if not context.server_url:
+        return {"ok": False, "reason": "no_server_url"}
+    target_device_id = str(device_id or "").strip() or context.device_id
+    if not target_device_id:
+        return {"ok": False, "reason": "missing_device_id"}
+    query = _urlparse.urlencode({"deviceId": target_device_id, "playSessionId": psid})
+    url = _context_url(context, f"/Videos/ActiveEncodings?{query}")
+    if not url:
+        return {"ok": False, "reason": "no_server_url"}
+    # Prefer the browsing/catalog token when targeting a -client encoding so
+    # Jellyfin accepts the teardown for that user session.
+    token = context.control_token
+    if target_device_id.endswith("-client") and context.catalog_token:
+        token = context.catalog_token
+    headers = _emby_identity_headers(
+        token=token.strip(),
+        client_name=context.client_name,
+        device_name=context.device_name,
+        device_id=target_device_id,
+        client_version=context.client_version,
+    )
+    req = _urlrequest.Request(url, method="DELETE")
+    for key, value in headers.items():
+        req.add_header(key, value)
+    try:
+        with _open_http(
+            req,
+            timeout=float(os.getenv("RELAYTV_JELLYFIN_STOPPED_TIMEOUT_SEC", "3")),
+            generation=context.generation,
+            token_used=token,
+            invalidate_on_401=False,
+        ):
+            pass
+        return {"ok": True, "device_id": target_device_id, "play_session_id": psid}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "delete_failed",
+            "error": _format_http_error(exc),
+            "device_id": target_device_id,
+            "play_session_id": psid,
+        }
+
+
 def _heartbeat_worker(stop: threading.Event) -> None:
     while not stop.is_set():
         try:
