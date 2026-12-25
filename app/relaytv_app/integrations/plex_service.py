@@ -574,7 +574,11 @@ class PlexCatalogService:
             )
             decision = self._playback_decision(session, decision_query)
             if decision != "direct":
-                if can_attempt_direct_play and (auto_transcode_audio or auto_transcode_subtitle):
+                needs_conversion_requery = can_attempt_direct_play and (
+                    bool(auto_transcode_audio or auto_transcode_subtitle)
+                    or (decision == "transcode" and any(v > 0 for v in self._transcode_target_limits()))
+                )
+                if needs_conversion_requery:
                     decision_query = self._transcode_query(
                         reference["path"],
                         media_index=media_index,
@@ -584,8 +588,8 @@ class PlexCatalogService:
                         direct_play=False,
                         media=media,
                         max_bitrate=max_bitrate,
-                        audio_stream_id=auto_transcode_audio,
-                        subtitle_stream_id=auto_transcode_subtitle,
+                        audio_stream_id=selected_audio or auto_transcode_audio,
+                        subtitle_stream_id=selected_subtitle or auto_transcode_subtitle,
                     )
                     decision = self._playback_decision(session, decision_query)
                 stream_mode = decision
@@ -744,11 +748,10 @@ class PlexCatalogService:
         dovi_present = video_stream.get("DOVIPresent") in (True, 1, "1")
         video_range_type = "dovi" if dovi_present else ""
         video_range = str(video_stream.get("videoRange") or media.get("videoRange") or "").strip()
-        if not video_range:
-            if dovi_present or dv_profile or color_trc in {"smpte2084", "arib-std-b67"}:
-                video_range = "hdr"
-            else:
-                video_range = "sdr"
+        if dovi_present or dv_profile or color_trc in {"smpte2084", "arib-std-b67"}:
+            video_range = "hdr"
+        elif not video_range:
+            video_range = "sdr"
         transcode, _reason = video_profile.codec_requires_transcode(
             video_codec=codec,
             video_height=height,
@@ -1530,8 +1533,25 @@ def stop_all_transcodes() -> int:
     return len(entries) + custom_stopped
 
 
-def flush_pending_timelines() -> None:
-    """Wait for any already-dispatched async Plex timeline request to finish."""
+_TIMELINE_PENDING_EVENTS: set[threading.Event] = set()
+
+
+def flush_pending_timelines(timeout: float = 5.0) -> None:
+    """Wait for every previously dispatched async Plex timeline worker to finish."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _TIMELINE_LOCK:
+            pending = list(_TIMELINE_PENDING_EVENTS)
+        if not pending:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        for ev in pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            ev.wait(rem)
     with _TIMELINE_SEND_LOCK:
         pass
 
@@ -1592,6 +1612,9 @@ def emit_timeline_hint(
                 oldest = min(_TIMELINE_LAST, key=lambda key: _TIMELINE_LAST[key][0])
                 _TIMELINE_LAST.pop(oldest, None)
             snapshot = dict(now)
+            done_event = threading.Event()
+            if not sync:
+                _TIMELINE_PENDING_EVENTS.add(done_event)
 
     if not should_send:
         flush_pending_timelines()
@@ -1608,27 +1631,33 @@ def emit_timeline_hint(
                 _TIMELINE_LAST.pop(identity, None)
 
     def _run() -> None:
-        with _TIMELINE_SEND_LOCK:
-            with _TIMELINE_LOCK:
-                latest = _TIMELINE_LAST.get(identity)
-                if latest is None or latest[3] != sequence:
+        try:
+            with _TIMELINE_SEND_LOCK:
+                with _TIMELINE_LOCK:
+                    latest = _TIMELINE_LAST.get(identity)
+                    if latest is None or latest[3] != sequence:
+                        return
+                sent = False
+                try:
+                    catalog_service.report_timeline(
+                        snapshot,
+                        playback_state=state_name,
+                        position_sec=pos,
+                        duration_sec=duration,
+                    )
+                    sent = True
+                except (PlexError, ValueError):
                     return
-            sent = False
-            try:
-                catalog_service.report_timeline(
-                    snapshot,
-                    playback_state=state_name,
-                    position_sec=pos,
-                    duration_sec=duration,
-                )
-                sent = True
-            except (PlexError, ValueError):
-                return
-            finally:
-                if not sent:
-                    _forget_unsent_stop()
+                finally:
+                    if not sent:
+                        _forget_unsent_stop()
+        finally:
+            done_event.set()
+            with _TIMELINE_LOCK:
+                _TIMELINE_PENDING_EVENTS.discard(done_event)
 
     if sync:
+        flush_pending_timelines()
         _run()
         return True
     try:
@@ -1638,6 +1667,9 @@ def emit_timeline_hint(
             name="relaytv-plex-timeline",
         ).start()
     except Exception:
+        done_event.set()
+        with _TIMELINE_LOCK:
+            _TIMELINE_PENDING_EVENTS.discard(done_event)
         _forget_unsent_stop()
         return False
     return True

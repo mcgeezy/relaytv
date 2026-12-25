@@ -32,6 +32,9 @@ def _runtime_config_env_lockstep():
     player._PENDING_LOAD_PROVIDER = None
     player._LAST_MPV_SUB_FORCED_OFF = False
     player._LAST_MPV_SUB_HIDDEN = False
+    player._LAST_SYNCED_YTDL_FORMAT = None
+    player._ACTIVE_RUNTIME_OWNER = None
+    player._YTDL_FORMAT_GENERATION = 0
 
 
 _YTDLP_PROVIDER_KEYS = (

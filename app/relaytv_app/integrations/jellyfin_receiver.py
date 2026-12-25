@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 import threading
-from ..config import env_bool as _env_bool
+from ..config import env_bool as _env_bool, env_float as _env_float
 from ..config import normalize_jellyfin_cast_watch_attribution, runtime_config
 import time
 import json
@@ -4898,6 +4898,7 @@ def delete_active_encodings(
     play_session_id: str,
     *,
     device_id: str = "",
+    expected_generation: int | None = None,
 ) -> dict:
     """Explicitly stop an active Jellyfin/Emby transcode session.
 
@@ -4909,6 +4910,8 @@ def delete_active_encodings(
     if not psid:
         return {"ok": False, "reason": "missing_play_session_id"}
     context = _request_context()
+    if expected_generation is not None and int(context.generation) != int(expected_generation):
+        return {"ok": False, "reason": "config_changed"}
     if not context.enabled:
         return {"ok": False, "reason": "disabled"}
     if not context.server_url:
@@ -4935,10 +4938,13 @@ def delete_active_encodings(
     req = _urlrequest.Request(url, method="DELETE")
     for key, value in headers.items():
         req.add_header(key, value)
+    timeout_sec = _env_float(
+        "RELAYTV_JELLYFIN_STOPPED_TIMEOUT_SEC", 3.0, minimum=0.5, maximum=30.0
+    )
     try:
         with _open_http(
             req,
-            timeout=float(os.getenv("RELAYTV_JELLYFIN_STOPPED_TIMEOUT_SEC", "3")),
+            timeout=timeout_sec,
             generation=context.generation,
             token_used=token,
             invalidate_on_401=False,

@@ -358,11 +358,11 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
 
     for field, key in field_map:
         value = qt_runtime.get(key)
+        if field == "duration":
+            value = player._project_plex_conversion_property("duration", value)
+        elif field == "position" and value is not None:
+            value = player._project_plex_conversion_property("time-pos", value)
         if value is not None:
-            if field == "position":
-                value = player._project_plex_conversion_property("time-pos", value)
-            elif field == "duration":
-                value = player._project_plex_conversion_property("duration", value)
             payload[field] = value
 
     runtime_paused = qt_runtime.get("mpv_runtime_paused")
@@ -545,8 +545,12 @@ def _status_payload() -> dict[str, object]:
             pos = float(player._project_plex_conversion_property("time-pos", float(native_qt_pos)))
     if playing and dur is None:
         native_qt_dur = runtime.get("native_qt_mpv_runtime_duration")
-        if isinstance(native_qt_dur, (int, float)):
-            dur = float(player._project_plex_conversion_property("duration", float(native_qt_dur)))
+        projected_dur = player._project_plex_conversion_property(
+            "duration",
+            float(native_qt_dur) if isinstance(native_qt_dur, (int, float)) else None,
+        )
+        if isinstance(projected_dur, (int, float)):
+            dur = float(projected_dur)
     dvr = None
     if is_live_playing:
         cache_state = props.get("demuxer-cache-state")

@@ -4372,6 +4372,7 @@ def emit_stopped_payload(
             _extract_device_id_from_url(str((now_snapshot or {}).get("url") or "")),
         ]
     )
+    stopped_generation = jellyfin_receiver.config_generation()
     # The intent lock is not reentrant: a caller reporting from inside an owned
     # playback effect already holds it and must say which intent it owns.
     stopped_intent = (
@@ -4407,10 +4408,18 @@ def emit_stopped_payload(
                 stop_res = None
             if stopped_psid:
                 try:
-                    jellyfin_receiver.delete_active_encodings(
-                        stopped_psid,
-                        device_id=stopped_dev_id,
-                    )
+                    del_fn = jellyfin_receiver.delete_active_encodings
+                    del_kwargs: dict[str, object] = {"device_id": stopped_dev_id}
+                    try:
+                        sig = inspect.signature(del_fn)
+                        if "expected_generation" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            del_kwargs["expected_generation"] = stopped_generation
+                    except (TypeError, ValueError):
+                        pass
+                    del_fn(stopped_psid, **del_kwargs)
                 except Exception:
                     pass
             if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
@@ -5576,15 +5585,15 @@ def handle_command(
                     now["jellyfin_stream_reason"] = str(selected_stream.get("reason") or "")
                     play_session_id = _first_nonempty_str(
                         [
+                            _extract_play_session_id_from_url(str(now.get("url") or "")),
+                            selected_stream.get("play_session_id"),
+                            _extract_play_session_id_from_url(source_url),
                             (req.payload or {}).get("play_session_id")
                             if isinstance(req.payload, dict)
                             else "",
                             (req.payload or {}).get("PlaySessionId")
                             if isinstance(req.payload, dict)
                             else "",
-                            _extract_play_session_id_from_url(str(now.get("url") or "")),
-                            selected_stream.get("play_session_id"),
-                            _extract_play_session_id_from_url(source_url),
                         ]
                     )
                     if play_session_id:

@@ -304,6 +304,28 @@ def test_ytdlp_unchanged_at_1080p_unknown_pi_and_manual(ytdlp_env, monkeypatch):
     ]
     assert ydl_pick(fmt_1080_no_av1, yt_480_only) == "135"
 
+    # Muxed-only catalogs must apply the same HD preference and height cap
+    # without degrading to 360p or bypassing the cap to 2160p AV1.
+    muxed_sd_avc_hd_av1 = [
+        _yt("18", "avc1.42001E", 360, acodec="mp4a.40.2"),
+        _yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"),
+    ]
+    assert _ydl_pick(fmt_1080_no_av1, muxed_sd_avc_hd_av1) == "m1080"
+    assert _ydl_pick(fmt_4k_default, muxed_sd_avc_hd_av1) == "m1080"
+
+    muxed_1080_2160_av1 = [
+        _yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"),
+        _yt("m2160", "av01.0.12M.08", 2160, acodec="mp4a.40.2"),
+    ]
+    assert _ydl_pick(fmt_1080_no_av1, muxed_1080_2160_av1) == "m1080"
+    assert _ydl_pick(fmt_4k_default, muxed_1080_2160_av1) == "m1080"
+
+    muxed_1080_av1_2160_vp9 = [
+        _yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"),
+        _yt("m2160", "vp9", 2160, acodec="opus", ext="webm"),
+    ]
+    assert _ydl_pick(fmt_4k_default, muxed_1080_av1_2160_vp9) == "m2160"
+
     pi = dict(PI, av1_allowed=True)
     probed_pi = dict(pi, hardware_decode={"backend": "drm", "status": "partial", "codecs": ALL_FALSE})
     assert youtube(probed_pi) == youtube(pi)

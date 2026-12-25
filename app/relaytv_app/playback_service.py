@@ -1180,6 +1180,8 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
         "position": pos,
         "duration": dur,
         "stopped_in_place": stopped_in_place,
+        "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
+        "stopped_intent": player.current_playback_intent(),
     }
 
 
@@ -1212,24 +1214,64 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
     plex_item = str(now.get("provider") or "").strip().lower() == "plex" and bool(
         str(now.get("plex_item_id") or "").strip()
     )
+    # A Jellyfin/Emby transcode PlaySessionId is invalidated on stop/close
+    # (and torn down via DELETE /Videos/ActiveEncodings), so resuming must
+    # re-resolve from the durable item ID to mint a fresh transcode session.
+    jf_item_id = str(now.get("jellyfin_item_id") or "").strip()
+    jf_server_id = str(now.get("browse_server_id") or "").strip()
+    jf_is_transcode = (
+        str(now.get("jellyfin_stream_mode") or "").strip().lower() in {"transcode", "remux"}
+        or bool(now.get("jellyfin_play_session_id"))
+        or (isinstance(stream, str) and "playsessionid=" in stream.lower())
+    )
+    jellyfin_transcode_item = (
+        str(now.get("provider") or "").strip().lower() in {"jellyfin", "emby"}
+        and bool(jf_item_id)
+        and jf_server_id.lower() != "external"
+        and jf_is_transcode
+    )
     postlive_stream = bool(
         isinstance(stream, str)
         and stream.strip()
         and bool(getattr(player, "_relay_token_from_url", lambda _u: "")(stream))
     )
     resume_result: dict[str, Any] | None = None
-    if plex_item or postlive_stream or not isinstance(stream, str) or not stream.strip():
+    if (
+        plex_item
+        or jellyfin_transcode_item
+        or postlive_stream
+        or not isinstance(stream, str)
+        or not stream.strip()
+    ):
         resume_source = dict(now) if isinstance(now, dict) else now
         if isinstance(resume_source, dict):
             if str(resume_source.get("provider") or "").strip().lower() == "rtsp":
                 resume_source.pop("resume_pos", None)
+            if jellyfin_transcode_item:
+                from . import media_identity
+
+                mid = str(resume_source.get("jellyfin_media_source_id") or "").strip()
+                resume_source["url"] = media_identity.build_jellyfin_sentinel_url(
+                    jf_item_id,
+                    server_id=jf_server_id,
+                    media_source_id=mid,
+                )
+                for stale_key in (
+                    "stream",
+                    "audio",
+                    "_resolved_stream",
+                    "_resolved_audio",
+                    "jellyfin_play_session_id",
+                    "jellyfin_transcode_device_id",
+                ):
+                    resume_source.pop(stale_key, None)
             if postlive_stream:
                 resume_source.pop("stream", None)
                 resume_source.pop("_resolved_stream", None)
         intent = player.claim_playback_intent()
         resumed = play_now(
             resume_source,
-            use_resolver=not plex_item,
+            use_resolver=not (plex_item or jellyfin_transcode_item),
             cec=False,
             clear_queue=False,
             mode="resume",
@@ -1836,6 +1878,8 @@ def stop_current() -> dict[str, Any]:
             "position": pos,
             "duration": dur,
             "stopped_in_place": stopped_in_place,
+            "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
+            "stopped_intent": player.current_playback_intent(),
         }
 
     player._emit_plex_timeline_from_now(
@@ -1849,6 +1893,8 @@ def stop_current() -> dict[str, Any]:
         "position": pos,
         "duration": dur,
         "stopped_in_place": stopped_in_place,
+        "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
+        "stopped_intent": player.current_playback_intent(),
     }
 
 

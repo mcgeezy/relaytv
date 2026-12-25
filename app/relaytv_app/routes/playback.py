@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import inspect
 import threading
 import time
 import uuid
@@ -263,12 +264,62 @@ def _ensure_notification_surface(*, wait_for_subscriber: bool = False) -> None:
     )
 
 
-def _jellyfin_emit_stopped_hint(
-    position_sec: float | None = None, duration_sec: float | None = None
+def _call_jellyfin_emit_stopped_hint(
+    position_sec: float | None = None,
+    duration_sec: float | None = None,
+    *,
+    now: dict | None = None,
+    playback_intent: int | None = None,
 ) -> None:
-    _routes_seam("_jellyfin_emit_stopped_hint", _shared_jellyfin_emit_stopped_hint)(
-        position_sec, duration_sec
-    )
+    fn = _jellyfin_emit_stopped_hint
+    if now is not None or playback_intent is not None:
+        try:
+            sig = inspect.signature(fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            kwargs: dict[str, object] = {}
+            if now is not None and (has_var_kw or "now" in sig.parameters):
+                kwargs["now"] = now
+            if playback_intent is not None and (
+                has_var_kw or "playback_intent" in sig.parameters
+            ):
+                kwargs["playback_intent"] = playback_intent
+            if kwargs:
+                fn(position_sec, duration_sec, **kwargs)
+                return
+        except (TypeError, ValueError):
+            pass
+    fn(position_sec, duration_sec)
+
+
+def _jellyfin_emit_stopped_hint(
+    position_sec: float | None = None,
+    duration_sec: float | None = None,
+    *,
+    now: dict | None = None,
+    playback_intent: int | None = None,
+) -> None:
+    fn = _routes_seam("_jellyfin_emit_stopped_hint", _shared_jellyfin_emit_stopped_hint)
+    if now is not None or playback_intent is not None:
+        try:
+            sig = inspect.signature(fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            kwargs: dict[str, object] = {}
+            if now is not None and (has_var_kw or "now" in sig.parameters):
+                kwargs["now"] = now
+            if playback_intent is not None and (
+                has_var_kw or "playback_intent" in sig.parameters
+            ):
+                kwargs["playback_intent"] = playback_intent
+            if kwargs:
+                fn(position_sec, duration_sec, **kwargs)
+                return
+        except (TypeError, ValueError):
+            pass
+    fn(position_sec, duration_sec)
 
 
 def _next_track() -> dict:
@@ -969,7 +1020,12 @@ def close():
     if not result["stopped_in_place"]:
         _ensure_notification_surface(wait_for_subscriber=False)
     if preserve_resume:
-        _jellyfin_emit_stopped_hint(pos, result["duration"])
+        _call_jellyfin_emit_stopped_hint(
+            pos,
+            result["duration"],
+            now=result.get("stopped_now"),
+            playback_intent=result.get("stopped_intent"),
+        )
     return {
         "status": ("closed" if preserve_resume else "idle"),
         "resume_available": bool(preserve_resume and state.NOW_PLAYING),
@@ -1016,12 +1072,24 @@ def stop():
 
     result = playback_service.stop_current()
     pos = result["position"]
+    stopped_now = result.get("stopped_now") or stop_hint_now
+    stopped_intent = result.get("stopped_intent")
     if result["preserve_resume"]:
-        _jellyfin_emit_stopped_hint(pos, result["duration"])
+        _call_jellyfin_emit_stopped_hint(
+            pos,
+            result["duration"],
+            now=stopped_now,
+            playback_intent=stopped_intent,
+        )
         return {"status": "stopped", "resume_available": bool(state.NOW_PLAYING), "position": pos}
 
     if emit_stopped_hint:
-        _jellyfin_emit_stopped_hint(pos, result["duration"])
+        _call_jellyfin_emit_stopped_hint(
+            pos,
+            result["duration"],
+            now=stopped_now,
+            playback_intent=stopped_intent,
+        )
     return {
         "status": ("stopped" if emit_stopped_hint else "idle"),
         "resume_available": False,

@@ -321,7 +321,23 @@ def test_plex_pi4_verified_hevc_direct_plays_when_video_range_omitted(monkeypatc
     }
     assert check(sdr_media, sdr_part) is False
     # Integer/string DOVIPresent still triggers HDR transcode on Pi 4.
-    dovi_part = {
+    for dovi_val in (True, 1, "1"):
+        dovi_part = {
+            "Stream": [
+                {
+                    "streamType": 1,
+                    "codec": "hevc",
+                    "bitDepth": 10,
+                    "profile": "main 10",
+                    "frameRate": "23.976",
+                    "DOVIPresent": dovi_val,
+                }
+            ]
+        }
+        assert check(sdr_media, dovi_part) is True
+
+    # Contradictory HDR transfer characteristics still trigger transcode even if videoRange is SDR.
+    hdr_trc_part = {
         "Stream": [
             {
                 "streamType": 1,
@@ -329,8 +345,84 @@ def test_plex_pi4_verified_hevc_direct_plays_when_video_range_omitted(monkeypatc
                 "bitDepth": 10,
                 "profile": "main 10",
                 "frameRate": "23.976",
-                "DOVIPresent": 1,
+                "videoRange": "SDR",
+                "colorTrc": "smpte2084",
             }
         ]
     }
-    assert check(sdr_media, dovi_part) is True
+    assert check(sdr_media, hdr_trc_part) is True
+
+
+def test_plex_fallback_transcode_rebuilds_query_with_pi4_fps_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(video_profile, "get_profile", lambda: PI4)
+    svc = plex_service.catalog_service
+    decision_queries: list[dict] = []
+
+    def fake_decision(_session, query):
+        decision_queries.append(dict(query))
+        return "transcode"
+
+    fake_session = SimpleNamespace(
+        machine_id="m1",
+        client=SimpleNamespace(),
+    )
+    monkeypatch.setattr(svc.auth_manager, "selected_server_session", lambda: fake_session)
+    monkeypatch.setattr(svc.auth_manager, "assert_server_session_current", lambda _s: None)
+    monkeypatch.setattr(
+        svc, "_resolve", lambda _s, _id, expected_kind="item": {"path": "/library/metadata/6"}
+    )
+    monkeypatch.setattr(
+        svc,
+        "_fetch_item_record",
+        lambda _s, _p: {
+            "ratingKey": "6",
+            "key": "/library/metadata/6",
+            "title": "Demo",
+            "Media": [
+                {
+                    "id": "m1",
+                    "container": "mkv",
+                    "videoCodec": "h264",
+                    "audioCodec": "eac3",
+                    "height": 1080,
+                    "width": 1920,
+                    "Part": [
+                        {
+                            "id": "p1",
+                            "key": "/library/parts/1/file.mkv",
+                            "Stream": [{"streamType": 1, "codec": "h264", "frameRate": "23.976"}],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(svc, "_playback_decision", fake_decision)
+    monkeypatch.setattr(plex_service.state, "get_settings", lambda: {})
+    refs: list[tuple[str, str]] = []
+
+    def fake_ref(_s, kind, path, _cat):
+        refs.append((kind, path))
+        return "stream-ref-1"
+
+    monkeypatch.setattr(svc, "_reference", fake_ref)
+    try:
+        resolved = svc.resolve_playback_item(
+            {"provider": "plex", "plex_item_id": "6", "url": "https://plex.invalid/item/6"}
+        )
+    finally:
+        plex_service.stop_transcode_stream("http://127.0.0.1:8787/plex/stream/stream-ref-1")
+
+    assert resolved["plex_stream_mode"] == "transcode"
+    assert len(decision_queries) == 2
+    assert decision_queries[0]["directPlay"] == 1
+    assert decision_queries[1]["directPlay"] == 0
+    assert "name=video.frameRate&value=30&replace=true" in str(
+        decision_queries[1].get("X-Plex-Client-Profile-Extra") or ""
+    )
+    assert refs and refs[-1][0] == "transcode_stream"
+    assert "video.frameRate" in refs[-1][1] or "video.frameRate" in parse_qs(
+        urlsplit(refs[-1][1]).query
+    ).get("X-Plex-Client-Profile-Extra", [""])[0]

@@ -41,8 +41,11 @@ falls back to 720p60 (paced to 30 fps before GPU upload) when no 720p30+
 rendition exists. Lower quality and display caps take effect on the next load.
 If every rendition exceeds the requested dimensions, RelayTV chooses the
 smallest.
-A single stream keeps its original resolution and frame rate. Explicit track
-selection (`--vid`) or a nondefault `--hls-bitrate` takes precedence.
+Software- or copy-decoded streams above 30.5 fps are paced to 30 fps via
+`@relaytv_pi_fps` so Pi 4 EGLFS playback avoids frame drops; streams at
+<=30 fps and zero-copy hardware-decoded streams keep their original frame
+rate. Explicit track selection (`--vid`) or a nondefault `--hls-bitrate`
+takes precedence for HLS variant selection.
 
 ## Catalog Behavior
 

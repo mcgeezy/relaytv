@@ -2257,6 +2257,7 @@ _ACTIVE_VOLUME: float | None = None
 _LAST_SYNCED_SETTINGS_VOLUME: float | None = None
 _LAST_SYNCED_AUDIO_SETTINGS_KEY: tuple[str, str] | None = None
 _LAST_SYNCED_YTDL_FORMAT: str | None = None
+_YTDL_FORMAT_GENERATION: int = 0
 _ACTIVE_RUNTIME_OWNER: tuple[object, ...] | None = None
 _PENDING_LOAD_PROVIDER: str | None = None
 _LAST_MPV_SUB_FORCED_OFF: bool = False
@@ -2314,7 +2315,9 @@ def _sync_active_runtime_owner() -> None:
         _ACTIVE_VOLUME = None
         _LAST_SYNCED_SETTINGS_VOLUME = None
         _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
-        _LAST_SYNCED_YTDL_FORMAT = None
+        # Mark unknown runtime format state dirty so the next seamless load
+        # pushes the effective ytdl-format rather than skipping sync forever.
+        _LAST_SYNCED_YTDL_FORMAT = ""
     _ACTIVE_RUNTIME_OWNER = owner
 
 
@@ -2325,9 +2328,9 @@ def _record_startup_ytdl_format(ytdl_format: str | None) -> None:
 
 def invalidate_synced_ytdl_format() -> None:
     """Force the next seamless stream load to push the provider's effective ytdl-format."""
-    global _LAST_SYNCED_YTDL_FORMAT
-    if _LAST_SYNCED_YTDL_FORMAT is not None:
-        _LAST_SYNCED_YTDL_FORMAT = ""
+    global _LAST_SYNCED_YTDL_FORMAT, _YTDL_FORMAT_GENERATION
+    _YTDL_FORMAT_GENERATION += 1
+    _LAST_SYNCED_YTDL_FORMAT = ""
 
 
 def _record_startup_audio_volume_state(audio_dev: str | None, volume: float | None) -> None:
@@ -4423,6 +4426,7 @@ def _load_stream_in_existing_mpv(
     next_ytdl_overrides: dict[str, str] | None = None
     clear_ytdl_overrides = False
     next_synced_ytdl_format: str | None = None
+    ytdl_format_gen = _YTDL_FORMAT_GENERATION
     if ytdl_format_override is not None or ytdl_raw_options_override is not None:
         next_ytdl_overrides = {
             "ytdl-format": ytdl_format_override or "",
@@ -4438,9 +4442,21 @@ def _load_stream_in_existing_mpv(
         load_options["ytdl_raw_options"] = default_ytdl_raw
         clear_ytdl_overrides = True
         next_synced_ytdl_format = default_ytdl_format
-    elif _LAST_SYNCED_YTDL_FORMAT is not None:
+    else:
         default_ytdl_format = _effective_ytdl_format(lang_settings, provider=load_provider)
-        if default_ytdl_format != _LAST_SYNCED_YTDL_FORMAT:
+        generic_ytdl_format = (
+            _effective_ytdl_format(lang_settings)
+            if _LAST_SYNCED_YTDL_FORMAT is None
+            else ""
+        )
+        if (
+            _LAST_SYNCED_YTDL_FORMAT is not None
+            and default_ytdl_format != _LAST_SYNCED_YTDL_FORMAT
+        ) or (
+            _LAST_SYNCED_YTDL_FORMAT is None
+            and bool(default_ytdl_format)
+            and default_ytdl_format != generic_ytdl_format
+        ):
             load_options["ytdl_format"] = default_ytdl_format
             next_synced_ytdl_format = default_ytdl_format
 
@@ -4551,7 +4567,7 @@ def _load_stream_in_existing_mpv(
             _ACTIVE_YTDL_OVERRIDES.update(next_ytdl_overrides)
         elif clear_ytdl_overrides:
             _ACTIVE_YTDL_OVERRIDES.clear()
-        if next_synced_ytdl_format is not None:
+        if next_synced_ytdl_format is not None and _YTDL_FORMAT_GENERATION == ytdl_format_gen:
             _LAST_SYNCED_YTDL_FORMAT = next_synced_ytdl_format
         if update_http_headers:
             _ACTIVE_HTTP_HEADERS = dict(headers)
@@ -4608,7 +4624,7 @@ def _load_stream_in_existing_mpv(
 
         if clear_ytdl_overrides:
             _ACTIVE_YTDL_OVERRIDES.clear()
-        if next_synced_ytdl_format is not None:
+        if next_synced_ytdl_format is not None and _YTDL_FORMAT_GENERATION == ytdl_format_gen:
             _LAST_SYNCED_YTDL_FORMAT = next_synced_ytdl_format
         if update_http_headers:
             _ACTIVE_HTTP_HEADERS = dict(headers)
@@ -5019,7 +5035,11 @@ def mpv_seek_absolute_with_retry(
 
 def _project_plex_conversion_property(key: str, value):
     """Translate a conversion stream's zero-based clock and duration to library time."""
-    if key not in {"time-pos", "duration"} or not isinstance(value, (int, float)):
+    if key not in {"time-pos", "duration"}:
+        return value
+    if key == "time-pos" and not isinstance(value, (int, float)):
+        return value
+    if key == "duration" and value is not None and not isinstance(value, (int, float)):
         return value
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if (
@@ -8252,23 +8272,6 @@ def _play_item_owned(
         relay_stream=stream if relay_playback else "",
         plex_stream=stream if plex_playback else "",
     )
-    # When replacing one Plex item with another, flush the outgoing item's
-    # "stopped" timeline (and stop its transcode) BEFORE mpv opens the new Plex
-    # stream. PMS keys sessions by X-Plex-Client-Identifier, so an async
-    # "stopped" arriving after the new transcoder starts kills the new session.
-    prev_plex = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    if plex_playback:
-        if isinstance(prev_plex, dict) and prev_plex.get("plex_item_id"):
-            if _accepts_kwarg(_emit_plex_timeline_from_now, "sync"):
-                _emit_plex_timeline_from_now(prev_plex, "stopped", sync=True)
-            else:
-                _emit_plex_timeline_from_now(prev_plex, "stopped")
-        try:
-            from .integrations import plex_service as _plex_svc
-
-            _plex_svc.flush_pending_timelines()
-        except Exception:
-            pass
     global _PENDING_LOAD_PROVIDER
     try:
         with MPV_LOCK:
@@ -8293,6 +8296,22 @@ def _play_item_owned(
             _outgoing_now = (
                 dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
             )
+            # Only after ownership, DRM connector validation, and load-claim
+            # succeed: flush the outgoing Plex item's "stopped" timeline (and
+            # wait for any already-queued async stops) BEFORE mpv opens the new
+            # Plex stream, so a late stop never kills the replacement session.
+            if plex_playback:
+                if isinstance(_outgoing_now, dict) and _outgoing_now.get("plex_item_id"):
+                    if _accepts_kwarg(_emit_plex_timeline_from_now, "sync"):
+                        _emit_plex_timeline_from_now(_outgoing_now, "stopped", sync=True)
+                    else:
+                        _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+                try:
+                    from .integrations import plex_service as _plex_svc
+
+                    _plex_svc.flush_pending_timelines()
+                except Exception:
+                    pass
             note_playback_started(start_pos)
             t_mpv = time.monotonic()
             # Resolver work can outlast the initial transition window. Refresh it
@@ -8626,7 +8645,29 @@ def _play_item_owned(
             )
             if not plex_playback:
                 _emit_plex_timeline_from_now(_outgoing_now, "stopped")
-            if provider not in {"jellyfin", "emby"}:
+            outgoing_jf_id = str(_outgoing_now.get("jellyfin_item_id") or "").strip()
+            incoming_jf_id = str(now.get("jellyfin_item_id") or "").strip()
+            outgoing_jf_psid = str(_outgoing_now.get("jellyfin_play_session_id") or "").strip()
+            incoming_jf_psid = str(now.get("jellyfin_play_session_id") or "").strip()
+            if outgoing_jf_id and (not outgoing_jf_psid or not incoming_jf_psid):
+                try:
+                    from .integrations import jellyfin_service as _jf_svc
+
+                    if not outgoing_jf_psid:
+                        outgoing_jf_psid = _jf_svc._extract_play_session_id_from_url(
+                            str(_outgoing_now.get("url") or "")
+                        )
+                    if not incoming_jf_psid:
+                        incoming_jf_psid = _jf_svc._extract_play_session_id_from_url(
+                            str(now.get("url") or "")
+                        )
+                except Exception:
+                    pass
+            if outgoing_jf_id and (
+                provider not in {"jellyfin", "emby"}
+                or (outgoing_jf_psid and outgoing_jf_psid != incoming_jf_psid)
+                or (mode != "jellyfin_play" and outgoing_jf_id != incoming_jf_id)
+            ):
                 _emit_jellyfin_stopped_from_now(_outgoing_now)
         _run_owned(
             "publish",
@@ -9612,7 +9653,10 @@ def _jellyfin_stopped_payload_from_now(now: dict | None) -> dict | None:
     try:
         from .integrations import jellyfin_service
 
-        if not jellyfin_service._belongs_to_primary_jellyfin(now):
+        if not (
+            jellyfin_service._belongs_to_primary_jellyfin(now)
+            or jellyfin_service._is_custom_jellyfin_item(now)
+        ):
             return None
     except Exception:
         browse_sid = str(now.get("browse_server_id") or "").strip()
@@ -9679,11 +9723,29 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
     if not isinstance(payload, dict):
         return
     try:
-        updated = dict(now)
-        updated["jellyfin_stopped_emitted"] = True
-        state.set_now_playing(updated)
+        # Only mark the flag in global state if NOW_PLAYING is still this exact
+        # item; never overwrite a replacement item with an outgoing snapshot.
+        cur = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if cur is not None and (
+            cur is now
+            or (
+                str(cur.get("jellyfin_item_id") or "") == str(now.get("jellyfin_item_id") or "")
+                and str(cur.get("url") or "") == str(now.get("url") or "")
+            )
+        ):
+            updated = dict(cur)
+            updated["jellyfin_stopped_emitted"] = True
+            state.set_now_playing(updated)
     except Exception:
         pass
+    try:
+        from .integrations import jellyfin_service as _jf_svc
+
+        _jf_svc.emit_stopped_payload(payload, now=dict(now))
+        return
+    except Exception:
+        pass
+    stopped_generation = jellyfin_receiver.config_generation()
 
     def _run() -> None:
         try:
@@ -9706,7 +9768,11 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
                     or _jf_svc._extract_device_id_from_url(str(now.get("url") or ""))
                     or ""
                 ).strip()
-                jellyfin_receiver.delete_active_encodings(psid, device_id=dev_id)
+                jellyfin_receiver.delete_active_encodings(
+                    psid,
+                    device_id=dev_id,
+                    expected_generation=stopped_generation,
+                )
             except Exception:
                 pass
         if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
@@ -10139,12 +10205,17 @@ def _session_tracker_tick() -> None:
                 in {"remux", "transcode"}
             )
             has_known_duration = False
+            has_conversion_offset = False
             try:
                 has_known_duration = float(now.get("duration_sec") or 0.0) > 0.0
             except (TypeError, ValueError):
                 has_known_duration = False
+            try:
+                has_conversion_offset = float(now.get("_playback_started_pos") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                has_conversion_offset = False
             if not _is_progressive_postlive_item(now) and not (
-                is_plex_conversion and has_known_duration
+                is_plex_conversion and (has_known_duration or has_conversion_offset)
             ):
                 try:
                     duration_f = float(props.get("duration"))

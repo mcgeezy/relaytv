@@ -690,6 +690,19 @@ def _custom_jf_post_json(
     return json.loads(raw) if raw.strip() else {}
 
 
+def _custom_jf_delete(
+    url: str,
+    *,
+    token: str = "",
+    timeout: float = 3.0,
+) -> None:
+    req = _urlrequest.Request(url, method="DELETE")
+    for k, v in _custom_jf_headers(token).items():
+        req.add_header(k, v)
+    with _open_custom_jf_request(req, timeout=timeout):
+        return
+
+
 _CUSTOM_REAUTH_LOCKS: dict[str, threading.Lock] = {}
 
 
@@ -3637,6 +3650,34 @@ def report_custom_jellyfin_playback_event(
             return _custom_jf_post_json(f"{base}{epath}", payload, token=token, timeout=3.0)
 
         _call_custom_jf_with_reauth(server, _send)
+        if event_norm == "stopped":
+            psid = str(
+                payload.get("PlaySessionId")
+                or now.get("jellyfin_play_session_id")
+                or jellyfin_service._extract_play_session_id_from_url(str(now.get("url") or ""))
+                or ""
+            ).strip()
+            if psid:
+                dev_id = str(
+                    now.get("jellyfin_transcode_device_id")
+                    or jellyfin_service._extract_device_id_from_url(str(now.get("url") or ""))
+                    or _custom_jf_device_id()
+                ).strip()
+                if dev_id:
+                    query = _urlparse.urlencode({"deviceId": dev_id, "playSessionId": psid})
+
+                    def _delete_enc(base: str, token: str, _uid: str) -> Any:
+                        _custom_jf_delete(
+                            f"{base}/Videos/ActiveEncodings?{query}",
+                            token=token,
+                            timeout=3.0,
+                        )
+                        return True
+
+                    try:
+                        _call_custom_jf_with_reauth(server, _delete_enc)
+                    except Exception:
+                        pass
         if event_norm == "start":
             ensure_custom_jf_progress_ticker()
         return True

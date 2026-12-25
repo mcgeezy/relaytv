@@ -1359,8 +1359,69 @@ def test_sync_timeline_hint_drains_inflight_async_stop(service, monkeypatch) -> 
         t.join(5)
 
 
+def test_flush_pending_timelines_waits_for_queued_worker_before_send_lock(
+    service, monkeypatch
+) -> None:
+    import threading
+
+    worker_created = threading.Event()
+    allow_worker = threading.Event()
+    worker_ran = threading.Event()
+    orig_thread = plex_service.threading.Thread
+
+    class _DelayedThread(orig_thread):
+        def __init__(self, *args, target=None, **kwargs):
+            def _wrapped():
+                worker_created.set()
+                allow_worker.wait(5)
+                if target is not None:
+                    target()
+
+            super().__init__(*args, target=_wrapped, **kwargs)
+
+    def record_report(now, *, playback_state, position_sec=None, duration_sec=None):
+        worker_ran.set()
+        return True
+
+    monkeypatch.setattr(plex_service.threading, "Thread", _DelayedThread)
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", record_report)
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-queued-1",
+        "history_id": "hist-queued-1",
+        "resume_pos": 15.0,
+        "duration_sec": 3600.0,
+    }
+    assert plex_service.emit_timeline_hint(now, playback_state="stopped") is True
+    assert worker_created.wait(5)
+
+    # Even though the queued worker has NOT yet acquired _TIMELINE_SEND_LOCK,
+    # flush_pending_timelines() must still block until it completes.
+    flush_done = threading.Event()
+
+    def _run_flush():
+        plex_service.emit_timeline_hint(now, playback_state="stopped", sync=True)
+        plex_service.flush_pending_timelines(timeout=5.0)
+        flush_done.set()
+
+    flusher = orig_thread(target=_run_flush, daemon=True)
+    flusher.start()
+    try:
+        assert not flush_done.wait(0.12), "flush returned before queued worker acquired send lock"
+        assert not worker_ran.is_set()
+        allow_worker.set()
+        assert flush_done.wait(5)
+        assert worker_ran.is_set()
+    finally:
+        allow_worker.set()
+        flusher.join(5)
+
+
 def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
     from relaytv_app import player, state
+    from relaytv_app.main import create_app
 
     now = {
         "provider": "plex",
@@ -1375,10 +1436,60 @@ def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypa
     monkeypatch.setattr(state, "SESSION_STATE", "playing")
     assert player._project_plex_conversion_property("time-pos", 30.0) == 2430.0
     assert player._project_plex_conversion_property("duration", 1200.0) == 3600.0
+    assert player._project_plex_conversion_property("duration", None) == 3600.0
     projected = player._project_plex_conversion_properties({"time-pos": 30.0, "duration": 1200.0})
     assert projected == {"time-pos": 2430.0, "duration": 3600.0}
 
-    # Tracker tick with mpv's remainder duration (1200s) must NOT clobber 3600s.
+    # Both HTTP status routes must project position and known library duration
+    # even when Qt runtime omits duration (None).
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get_many", lambda _keys: {"pause": False})
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **kw: {
+            "selected": True,
+            "available": True,
+            "freshness": "fresh",
+            "mpv_runtime_playback_active": True,
+            "mpv_runtime_stream_loaded": True,
+            "mpv_runtime_playback_started": True,
+            "mpv_runtime_paused": False,
+            "mpv_runtime_time_pos": 30.0,
+            "mpv_runtime_duration": None,
+            "mpv_runtime_volume": 80.0,
+            "mpv_runtime_mute": False,
+        },
+    )
+    import importlib
+
+    status_routes = importlib.import_module("relaytv_app.routes.status")
+
+    monkeypatch.setattr(
+        status_routes,
+        "_runtime_capabilities",
+        lambda **_kw: {
+            "native_qt_mpv_runtime_paused": False,
+            "native_qt_mpv_runtime_time_pos": 30.0,
+            "native_qt_mpv_runtime_duration": None,
+        },
+    )
+    client = TestClient(create_app(testing=True))
+    fast_resp = client.get("/playback/state")
+    assert fast_resp.status_code == 200
+    fast_body = fast_resp.json()
+    assert fast_body["position"] == 2430.0
+    assert fast_body["duration"] == 3600.0
+
+    status_resp = client.get("/status")
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
+    assert status_body["position"] == 2430.0
+    assert status_body["duration"] == 3600.0
+
+    # Tracker tick with mpv's remainder duration (1200s) must NOT clobber 3600s,
+    # and when initial duration_sec is missing with _playback_started_pos > 0 it
+    # must NOT persist the conversion remainder as the authoritative duration.
     recorded: list[dict] = []
     monkeypatch.setattr(player, "_consume_mpv_queued_next_if_started", lambda _props: False)
     monkeypatch.setattr(player, "_telemetry_matches_active_playback_path", lambda _p, _n: True)
@@ -1403,4 +1514,10 @@ def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypa
     )
     monkeypatch.setattr(player, "_is_playing", lambda: True)
     player._session_tracker_tick()
-    assert recorded and recorded[0]["duration_sec"] == 3600.0
+    assert recorded and recorded[-1]["duration_sec"] == 3600.0
+
+    no_dur_now = dict(now)
+    no_dur_now.pop("duration_sec", None)
+    monkeypatch.setattr(state, "NOW_PLAYING", no_dur_now)
+    player._session_tracker_tick()
+    assert "duration_sec" not in recorded[-1]

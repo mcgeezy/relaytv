@@ -260,6 +260,8 @@ def _auto_provider_format(
             # codecs, else the best <=1080p video in any allowed codec. Grouping
             # keeps the 1080p fallback when post_live splits video from audio, and
             # the >=1080 / >=720 floors stop a 360p H.264 rendition beating HD VP9/AV1.
+            # Apply the same capped preference order to muxed fallbacks so a muxed
+            # catalog neither downgrades to 360p nor bypasses the height cap.
             if av1_hwdec is False and not never_av1:
                 return (
                     f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
@@ -267,27 +269,37 @@ def _auto_provider_format(
                     f"/bestvideo[height>=720][height<=1080][fps<=60]"
                     f"/bestvideo[vcodec!*=av01][height<=1080][fps<=60]"
                     f"/bestvideo[height<=1080][fps<=60])+bestaudio"
-                    f"/best{excl}[height<={cap}]/best"
+                    f"/best{excl}[height>=1080][height<={cap}][fps<=60]"
+                    f"/best[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
+                    f"/best[height>=720][height<=1080][fps<=60]"
+                    f"/best[vcodec!*=av01][height<=1080][fps<=60]"
+                    f"/best[height<=1080][fps<=60]/best[height<={cap}]/best"
                 )
             return (
                 f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
                 f"/bestvideo{never_av1}[height<=1080][fps<=60])+bestaudio"
-                f"/best{excl}[height<={cap}]/best"
+                f"/best{excl}[height>=1080][height<={cap}][fps<=60]"
+                f"/best{never_av1}[height<=1080][fps<=60]/best[height<={cap}]/best"
             )
         # Prefer hardware-decodable VP9/H.264 over software AV1 even at <=1080p,
-        # while keeping a >=720p floor so a 360p H.264 rendition never beats HD AV1.
+        # while keeping a >=720p floor so a 360p H.264 rendition never beats HD AV1
+        # and keeping a capped any-codec muxed fallback before unrestricted /best.
         if cap >= 720:
             return (
                 f"(bestvideo[vcodec!*=av01][height>=720][height<={cap}][fps<=60]"
                 f"/bestvideo[height>=720][height<={cap}][fps<=60]"
                 f"/bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
                 f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
-                f"/best[vcodec!*=av01][height<={cap}]/best"
+                f"/best[vcodec!*=av01][height>=720][height<={cap}][fps<=60]"
+                f"/best[height>=720][height<={cap}][fps<=60]"
+                f"/best[vcodec!*=av01][height<={cap}][fps<=60]"
+                f"/best[height<={cap}][fps<=60]/best"
             )
         return (
             f"(bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
             f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
-            f"/best[vcodec!*=av01][height<={cap}]/best"
+            f"/best[vcodec!*=av01][height<={cap}][fps<=60]"
+            f"/best[height<={cap}][fps<=60]/best"
         )
     return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 
