@@ -433,3 +433,18 @@ def test_h264_software_caps_every_jellyfin_transcode_target(
     ]
     for url in urls[:2]:
         assert f"MaxStreamingBitrate={expected[1]}" in url["url"]
+
+
+@pytest.mark.parametrize("cap", [1080, 2160])
+@pytest.mark.parametrize("muxed", [True, False])
+def test_hd_without_fps_beats_known_sd_on_software_av1(ytdlp_env, cap, muxed):
+    fmt = youtube(desktop(dict(ALL_TRUE, av1=False), status="partial", display_cap_height=cap))
+    audio = "opus" if muxed else "none"
+    formats = [
+        _yt("sd", "avc1", 360, acodec=audio),
+        dict(_yt("hd", "vp9", 1080, acodec=audio), fps=None),
+        dict(_yt("too-fast", "vp9", 1080, acodec=audio), fps=120),
+    ]
+    if not muxed:
+        formats.append(_yt("audio", "none", None, acodec="opus"))
+    assert _ydl_pick(fmt, formats) == "hd"

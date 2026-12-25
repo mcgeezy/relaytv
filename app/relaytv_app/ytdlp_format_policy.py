@@ -254,52 +254,27 @@ def _auto_provider_format(
         )
     no_av1 = "[vcodec!*=av01]" if never_av1 or av1_hwdec is False else ""
     if no_av1 or no_vp9:
-        excl = f"{no_av1}{no_vp9}"
+        # Keep split and muxed preferences identical. An unknown frame rate
+        # stays in its resolution tier, so known SD cannot displace HD.
+        tiers = []
         if high_res:
-            # One grouped video branch: a >=1080p pick without the software-only
-            # codecs, else the best <=1080p video in any allowed codec. Grouping
-            # keeps the 1080p fallback when post_live splits video from audio, and
-            # the >=1080 / >=720 floors stop a 360p H.264 rendition beating HD VP9/AV1.
-            # Apply the same capped preference order to muxed fallbacks so a muxed
-            # catalog neither downgrades to 360p nor bypasses the height cap.
-            if av1_hwdec is False and not never_av1:
-                return (
-                    f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
-                    f"/bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
-                    f"/bestvideo[height>=720][height<=1080][fps<=60]"
-                    f"/bestvideo[vcodec!*=av01][height<=1080][fps<=60]"
-                    f"/bestvideo[height<=1080][fps<=60])+bestaudio"
-                    f"/best{excl}[height>=1080][height<={cap}][fps<=60]"
-                    f"/best[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
-                    f"/best[height>=720][height<=1080][fps<=60]"
-                    f"/best[vcodec!*=av01][height<=1080][fps<=60]"
-                    f"/best[height<=1080][fps<=60]/best[height<={cap}]/best"
-                )
-            return (
-                f"(bestvideo{excl}[height>=1080][height<={cap}][fps<=60]"
-                f"/bestvideo{never_av1}[height<=1080][fps<=60])+bestaudio"
-                f"/best{excl}[height>=1080][height<={cap}][fps<=60]"
-                f"/best{never_av1}[height<=1080][fps<=60]/best[height<={cap}]/best"
-            )
-        # Prefer hardware-decodable VP9/H.264 over software AV1 even at <=1080p,
-        # while keeping a >=720p floor so a 360p H.264 rendition never beats HD AV1
-        # and keeping a capped any-codec muxed fallback before unrestricted /best.
-        if cap >= 720:
-            return (
-                f"(bestvideo[vcodec!*=av01][height>=720][height<={cap}][fps<=60]"
-                f"/bestvideo[height>=720][height<={cap}][fps<=60]"
-                f"/bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
-                f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
-                f"/best[vcodec!*=av01][height>=720][height<={cap}][fps<=60]"
-                f"/best[height>=720][height<={cap}][fps<=60]"
-                f"/best[vcodec!*=av01][height<={cap}][fps<=60]"
-                f"/best[height<={cap}][fps<=60]/best[height<={cap}]/best"
-            )
+            tiers.append(f"{no_av1}{no_vp9}[height>=1080][height<={cap}]")
+        fallback_cap = min(cap, 1080)
+        if av1_hwdec is False and not never_av1:
+            # Prefer hardware codecs within HD first, then consider SD.
+            for floor in (["[height>=720]", ""] if fallback_cap >= 720 else [""]):
+                for codec in ("[vcodec!*=av01]", ""):
+                    tiers.append(f"{codec}{floor}[height<={fallback_cap}]")
+        else:
+            tiers.append(f"{never_av1}[height<={fallback_cap}]")
+
+        def preferred(kind: str) -> str:
+            return "/".join(f"{kind}{tier}[fps<=?60]" for tier in tiers)
+
+        # Keep the grouped video expression intact for post-live downloads.
         return (
-            f"(bestvideo[vcodec!*=av01][height<={cap}][fps<=60]"
-            f"/bestvideo[height<={cap}][fps<=60])+bestaudio"
-            f"/best[vcodec!*=av01][height<={cap}][fps<=60]"
-            f"/best[height<={cap}][fps<=60]/best[height<={cap}]/best"
+            f"({preferred('bestvideo')})+bestaudio/{preferred('best')}"
+            f"/best[height<={cap}]/best"
         )
     return f"bestvideo[height<={cap}][fps<=60]+bestaudio/best[height<={cap}]/best"
 

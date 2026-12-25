@@ -63,16 +63,16 @@ def test_ytdlp_format_policy_av1_hwdec_handling(monkeypatch: pytest.MonkeyPatch)
         profile={"display_cap_height": 2160, "av1_allowed": True, "av1_hwdec": False},
     )
     assert fmt_4k_sw_av1 == (
-        "(bestvideo[vcodec!*=av01][height>=1080][height<=2160][fps<=60]"
-        "/bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
-        "/bestvideo[height>=720][height<=1080][fps<=60]"
-        "/bestvideo[vcodec!*=av01][height<=1080][fps<=60]"
-        "/bestvideo[height<=1080][fps<=60])+bestaudio"
-        "/best[vcodec!*=av01][height>=1080][height<=2160][fps<=60]"
-        "/best[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
-        "/best[height>=720][height<=1080][fps<=60]"
-        "/best[vcodec!*=av01][height<=1080][fps<=60]"
-        "/best[height<=1080][fps<=60]/best[height<=2160]/best"
+        "(bestvideo[vcodec!*=av01][height>=1080][height<=2160][fps<=?60]"
+        "/bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/bestvideo[height<=1080][fps<=?60])+bestaudio"
+        "/best[vcodec!*=av01][height>=1080][height<=2160][fps<=?60]"
+        "/best[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/best[height>=720][height<=1080][fps<=?60]"
+        "/best[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/best[height<=1080][fps<=?60]/best[height<=2160]/best"
     )
 
     # 1080p display + av1_allowed=True + av1_hwdec=False -> prefer non-AV1 (HW VP9/H.264)
@@ -83,14 +83,14 @@ def test_ytdlp_format_policy_av1_hwdec_handling(monkeypatch: pytest.MonkeyPatch)
         profile={"display_cap_height": 1080, "av1_allowed": True, "av1_hwdec": False},
     )
     assert fmt_1080_sw_av1 == (
-        "(bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
-        "/bestvideo[height>=720][height<=1080][fps<=60]"
-        "/bestvideo[vcodec!*=av01][height<=1080][fps<=60]"
-        "/bestvideo[height<=1080][fps<=60])+bestaudio"
-        "/best[vcodec!*=av01][height>=720][height<=1080][fps<=60]"
-        "/best[height>=720][height<=1080][fps<=60]"
-        "/best[vcodec!*=av01][height<=1080][fps<=60]"
-        "/best[height<=1080][fps<=60]/best[height<=1080]/best"
+        "(bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/bestvideo[height<=1080][fps<=?60])+bestaudio"
+        "/best[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/best[height>=720][height<=1080][fps<=?60]"
+        "/best[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/best[height<=1080][fps<=?60]/best[height<=1080]/best"
     )
 
     # 4K display + av1_allowed=True + av1_hwdec=True -> allow 4K AV1 directly
