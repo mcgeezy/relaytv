@@ -642,7 +642,9 @@ def test_media_decision_accepts_directplay_part_without_top_level_code(service) 
     )
 
 
-def test_selected_media_version_is_kept_separate_and_revalidated(service) -> None:
+def test_selected_media_version_is_kept_separate_and_revalidated(service, monkeypatch) -> None:
+    # Keep the selected 720p version on the direct stream path on every host.
+    monkeypatch.setenv("RELAYTV_DISPLAY_CAP_HEIGHT", "1080")
     catalog, _auth = service
     item_id = catalog.home()["rows"][0]["items"][0]["id"]
     detail = catalog.item_detail(item_id)["item"]

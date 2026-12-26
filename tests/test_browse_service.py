@@ -969,6 +969,8 @@ def test_custom_plex_action_survives_player_lifecycle_and_reports_to_source(monk
     from relaytv_app import player
     from relaytv_app.integrations import plex_service
 
+    # The fake server supports direct playback of the 1080p source only.
+    monkeypatch.setenv("RELAYTV_DISPLAY_CAP_HEIGHT", "1080")
     server = {'id': 'srv_custom', 'type': 'plex', 'enabled': True}
     raw = {'key': '/library/metadata/movie', 'type': 'movie', 'title': 'Example',
            'year': 2026, 'duration': 6000000, 'Media': [{'container': 'mp4', 'height': 1080, 'Part': [
