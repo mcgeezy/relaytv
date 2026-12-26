@@ -81,6 +81,21 @@ when the session was paused. PMS starts the replacement stream's local clock at
 zero, so RelayTV maps it back to the absolute movie or episode position shown
 in the remote and reported to Plex. Direct files continue to seek in place.
 
+## Queue, history and playback quality
+
+The queue, Now Playing and History show the Plex badge and available
+catalog details, such as the year, runtime and source resolution. A
+1080p label describes the selected file even if Plex converts it to 720p.
+Older entries may have fewer details. Use the History playback or queue
+actions to keep the saved version and track choices.
+
+For conversions on primary and additional Plex servers, RelayTV requests
+the detected display height when available. Pi 4 requests at most
+1920×1080 at 30 fps. On desktop, a failed H.264 hardware decode check
+limits the requested height to 1080p. Lower display caps still apply.
+**Original quality** removes the bitrate cap. These display and decoder
+limits can still require conversion in **Automatic** mode.
+
 ## Browser validation
 
 From a host with Playwright installed, run the checked-in Plex browser matrix
@@ -155,6 +170,9 @@ create its own device identity and Plex authorization.
 - **Playback says no media part is available:** try another advertised media
   version or choose **Always transcode**. RelayTV still requires PMS to expose
   an accessible part for the selected version.
+- **Previous Plex playback stop is still in flight** (HTTP 503) means
+  RelayTV is still waiting for an earlier stop report. The new stream
+  has not loaded. Wait briefly and retry the selection.
 - **Transcoding fails before playback starts:** confirm the Plex server can run
   a transcode and has free temporary storage, then retry. Choosing **Direct
   play** is useful when RelayTV can decode the original file itself.

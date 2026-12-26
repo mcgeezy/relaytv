@@ -49,8 +49,11 @@ a release without a matching file is published unchanged.
 
 Most PRs need no highlight. When a PR introduces a feature worth a lead-in
 beyond the generated bullet list, review whether its release warrants one and
-add or update `docs/release-highlights/<next-version>.md` in the same PR. Keep
-it to a heading plus a couple of sentences; end it with a `---` rule.
+add or update `docs/release-highlights/<next-version>.md` in the same PR.
+Check the pending Release Please PR for the target version. Preserve
+existing highlights, give each topic a heading and a couple of sentences,
+and keep a single final `---` rule. If the target version changes, check
+that the file for the new version includes all still-unreleased highlights.
 
 ## Quality Gates
 
@@ -58,15 +61,19 @@ Run before finishing any change. The JavaScript gates are not optional — CI
 runs them, and a `.js` change that only passes the Python gates will fail
 there:
 
-```text
+```bash
+set -eo pipefail
 ruff check app tests
 PYTHONPATH=app pytest -q
 git diff --check
-node --check app/relaytv_app/static/ui/app.js
-node --check app/relaytv_app/static/ui/realtime_transport.js
+for file in app/relaytv_app/static/{ui,idle,overlay}/*.js; do node --check "$file" || exit 1; done
 PYTHONPATH=app python3 -c "import re; from relaytv_app.routes import x11_overlay_page; print(re.findall(r'<script>(.*?)</script>', x11_overlay_page().body.decode(), re.S)[0])" | node --check -
 node --test tests/js/*.test.js
 ```
+
+Check `.github/workflows/ci.yml` for the CI Python and Node versions and
+browser smoke steps. Run the suite against a stable checkout. Editing
+imported files mid-run can make source inspection read the wrong lines.
 
 CI installs with `pip install -e '.[dev]'`, which honors the pins in
 `pyproject.toml`. A system Python may resolve different versions, so a green
@@ -78,8 +85,8 @@ test inspects framework internals, make it assert that it *found* something,
 or it will pass by finding nothing.
 
 Several public surfaces are machine-checked against in-tree inventory docs.
-When intentionally changing one of these surfaces, regenerate its doc with the
-matching test's `--write` mode instead of hand-editing:
+When intentionally changing a generated inventory, regenerate it with the
+matching test's `--write` mode. The route list is maintained by hand.
 
 - routes/aliases: `tests/test_route_inventory.py` (in-code list, no companion doc)
 - env variables: `tests/test_env_inventory.py` → `docs/ENV_INVENTORY.md`
@@ -106,6 +113,13 @@ Race and lifecycle tests should drive the actual interleaving rather than
 simulate it: block the slow half on an event, wait until it is genuinely in
 flight, issue the competing operation, then release.
 
+For tests that depend on a particular playback path, pin the relevant
+display cap and decoder or runtime settings with `monkeypatch`. For example,
+a fake Plex server that only supports direct playback needs a display cap
+at least as high as the source. Exercise lower caps separately when testing
+conversion. Verify stream selection with representative formats and yt-dlp's
+selector, including missing frame rates and separate audio when relevant.
+
 ## Device Testing
 
 The published image copies in only `app/relaytv_app` and installs every
@@ -119,18 +133,38 @@ services:
   relaytv:
     volumes:
       - type: bind
-        source: /opt/dev/relaytv/app/relaytv_app
+        source: /opt/dev/relaytv-branchtest/app/relaytv_app
         target: /app/relaytv_app
         read_only: true
 ```
 
-```text
-docker rm -f relaytv   # the running container is usually not owned by this
-                       # compose project, so `compose down` finds nothing and
-                       # `up` then fails on the container-name conflict
-docker compose -f docker-compose.yml -f docker-compose.override.yml \
-               -f docker-compose.branchtest.yml up -d
+Before restarting, check `/status` and `/queue` on the target device.
+Inspect the running container's Compose project, working directory,
+configuration files and mounts. Keep the old source, image ID and Compose
+file list for rollback. Check that the local image tag still points to
+the intended image. Stage the commit in a separate directory and set
+`source` above to its application directory. A read-only bind mount still
+reflects changes made on the host.
+
+```bash
+docker inspect relaytv --format '{{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.project.working_dir"}} {{index .Config.Labels "com.docker.compose.project.config_files"}}'
+docker inspect relaytv --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}'
 ```
+
+For a deployment using the default project and files below, run from its
+Compose working directory. Use the device's actual project and overrides
+if they differ. Resolve ownership or name conflicts before replacing a
+container. A matching Compose project can recreate the service directly.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.override.yml \
+               -f docker-compose.branchtest.yml up -d --no-build --pull never --no-deps relaytv
+```
+
+Verify the mounted source and `/health`, then compare playback and queue
+state with the pre-restart snapshot. For active playback, check the item,
+position and pause state. If startup fails, restore the previous Compose
+file list and source mount and repeat the checks.
 
 Four things to know before touching a device:
 
@@ -148,7 +182,7 @@ Four things to know before touching a device:
   state, not the running server's, so discovery, cache, and session state read
   as zero. Read runtime state through the HTTP API; `docker exec` is only good
   for checking which *code* is loaded.
-- **The suite does not cover the process lifecycle.** `start_mpv` calls
+- **Test the real player lifecycle on a device.** `start_mpv` calls
   `stop_mpv` to clear the previous process, and only a *seamless replace*
   skips that path — so a defect in cold start can sit behind a fully green
   suite. Play something on a device before claiming a playback change works.
