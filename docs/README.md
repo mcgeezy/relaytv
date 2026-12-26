@@ -5,8 +5,10 @@ release branch.
 
 ## Primary Docs
 
-- `INSTALL.md`: installation, in-place updates, first boot, and environment
-  defaults
+- [Quick Start](INSTALL.md#quick-start) and [Updating RelayTV](INSTALL.md#updating-relaytv)
+  cover the standard installation and update commands.
+- The [operator guide](INSTALL.md#operator-guide) covers display modes,
+  environment defaults, custom installations and rollback.
 - [HDMI-CEC](CEC.md) covers TV power, volume and input controls, physical
   remote buttons, idle standby and troubleshooting.
 - `API.md`: HTTP endpoint reference (playback, queue, unified multi-server

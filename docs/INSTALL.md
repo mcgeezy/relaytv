@@ -1,20 +1,8 @@
 # Install
 
-RelayTV can run on a Linux desktop or drive a TV directly. The installer
-detects the display when you install or [update RelayTV](#updating-relaytv).
-
-- An active Wayland or X11 desktop uses native Qt.
-- A compatible DRM/KMS console with a connected display uses Qt EGLFS
-  (`drm-qt`) by default. See [DRM/KMS](#drmkms) for output requirements.
-- Choose `--mode drm` for [classic mpv](#classic-drm-playback) or
-  `--mode headless` for [hosts without a display](#headless).
-
-## Idle dashboard
-
-- On Raspberry Pi desktops the Qt shell normally uses a separate mpv process. The `drm-qt` mode embeds libmpv on both Pi and x86 hosts.
-- Raspberry Pi class hosts now default to the browser-backed idle screen through the Qt web overlay.
-- The older native Qt idle layer is deprecated and retained only as an explicit override via `RELAYTV_QT_NATIVE_IDLE=1`.
-- Native Qt toast delivery is also deprecated as a compatibility override via `RELAYTV_QT_NATIVE_TOASTS=1`.
+Use [Quick Start](#quick-start) for a new installation or
+[Updating RelayTV](#updating-relaytv) for an existing one. For a custom
+setup, see the [operator guide](#operator-guide).
 
 ## Supported Hosts and Prerequisites
 
@@ -42,24 +30,45 @@ installation and print matching operator commands at completion.
 
 ## Quick Start
 
-Published-image one-line install (and in-place update):
+Run these commands on the Linux host connected to your TV.
 
 ```bash
-mkdir -p ~/relaytv && cd ~/relaytv && curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash
+mkdir -p ~/relaytv
+cd ~/relaytv
+curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash
 ```
 
-On a fresh host, `install.sh` downloads the release compose file and helper
-scripts (including a local copy of `install.sh`), confirms that RelayTV will be
-installed in the target directory, generates `.env` and
-`docker-compose.override.yml`, optionally enables HDMI-CEC passthrough when
-detected and approved, pulls and starts the published image, and verifies
-`/health`.
+Confirm the installation directory and follow the prompts. The installer
+detects the display, offers HDMI-CEC when available, starts RelayTV and
+checks `/health`.
 
-For an existing installation, see [Updating RelayTV](#updating-relaytv)
-to choose the display mode before the upgrade. The installer preserves
-your settings, `.env` secrets and `./data`.
+Scan the QR code on the TV or open `http://YOUR_RELAYTV_HOST:8787/ui` from
+a browser on the same network. Replace `YOUR_RELAYTV_HOST` with the host's
+name or IP address.
 
-Common bootstrap options:
+## Updating RelayTV
+
+Run the current installer on the TV host. If you customized your setup,
+check the [operator guide](#operator-guide) before updating.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update
+```
+
+The installer preserves your settings, `.env` secrets and `./data`. It
+downloads the image before restarting RelayTV. If the startup health check
+fails, the installer restores the previous configuration and image.
+
+## Operator guide
+
+- Check [display modes](#mode-defaults) for automatic selection, overrides
+  and upgrades from older versions.
+- Use [installer options](#installer-options) for a custom directory or
+  unattended install.
+- Review [update options](#update-options) or [pin a version and roll back](#version-pinning-and-rollback).
+- Build from a [source checkout](#source-checkout-install-and-update).
+
+### Installer options
 
 ```bash
 # Install into a specific directory
@@ -77,38 +86,11 @@ mkdir -p ~/relaytv && cd ~/relaytv && curl -fsSL https://raw.githubusercontent.c
 # Force optional CEC passthrough when /dev/cec* exists
 mkdir -p ~/relaytv && cd ~/relaytv && curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --enable-cec
 
-# Override runtime detection
-mkdir -p ~/relaytv && cd ~/relaytv && curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --mode x11
-
 # Refuse to overwrite source checkouts by default; force only when intentional
 curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --dir /opt/relaytv --force
 ```
 
-## Updating RelayTV
-
-Run the current installer in your existing RelayTV directory. For a first
-upgrade from a release before v0.16, a saved copy of `install.sh` can skip
-the check for a compatible libmpv in the new image. Avoid `--no-pull`
-with an older installer if the cached image predates DRM-Qt.
-
-**Choose one update command.** The default switches supported DRM/KMS
-consoles to the Qt dashboard. An active Wayland or X11 desktop takes
-priority during automatic detection.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update
-```
-
-**To keep classic mpv on a DRM/KMS console**, use this command instead,
-even if you chose classic DRM manually before v0.16. The installer remembers
-your choice on subsequent updates.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update --mode drm
-```
-
-Use `--mode auto` to repeat detection. See [DRM/KMS](#drmkms) for supported
-outputs, explicit Qt selection and rollback to older versions.
+### Update options
 
 After the first upgrade, you can also run the refreshed local copy with
 `./install.sh --update`. From outside the install directory, `--update`
@@ -117,25 +99,22 @@ directory or `~/relaytv`. It fails if no installation exists. To target a
 specific installation, add `--dir /path/to/relaytv`. Without `--update`,
 an interactive installer offers to update a detected installation.
 
-What an installer update does:
+During an update, the installer performs the following steps.
 
-- refreshes `docker-compose.yml`, `install.sh`, `scripts/install.sh`,
+- Refreshes `docker-compose.yml`, `install.sh`, `scripts/install.sh`,
   `scripts/doctor.sh`, and `scripts/host-ops.sh`
-- regenerates installer-owned `.env` keys and `docker-compose.override.yml`
+- Regenerates installer-owned `.env` keys and `docker-compose.override.yml`
   while preserving operator secrets (`RELAYTV_API_TOKEN`, service credentials),
-  port/playback overrides, `./data`, `./bin`, saved HDMI-CEC settings, and
-  saved `headless`, `drm-qt`, explicit classic DRM and inactive desktop modes
-- upgrades older classic DRM console installs to `drm-qt` when the image and
-  output support it, unless you pass `--mode drm` to keep standalone mpv
-- pulls the configured image before recreating the container so playback stays
+  port and playback overrides, `./data`, `./bin` and saved HDMI-CEC settings
+- Applies the [display detection and upgrade rules](#mode-defaults)
+- Pulls the configured image before recreating the container so playback stays
   up while downloading
-- verifies `/health` after restart and automatically rolls back the previous
+- Verifies `/health` after restart and automatically restores the previous
   configuration files and container image if health verification fails
-- keeps the previous RelayTV image on disk by default for manual rollback; add
-  `--prune` to remove the superseded image once `/health` passes (useful on
-  smaller Raspberry Pi SD cards)
+- Keeps the previous RelayTV image on disk by default for manual rollback.
+  Add `--prune` to remove the superseded image once `/health` passes.
 
-Updating or rolling back version-pinned deployments:
+### Version pinning and rollback
 
 ```bash
 # Pin or roll back to a specific immutable release tag
@@ -322,6 +301,17 @@ RELAYTV_INSTALL_RUNTIME_PROFILE=native-qt ./scripts/install.sh --mode wayland
 
 ## Mode Defaults
 
+On a new installation, the installer prefers an active Wayland or X11
+desktop. Without an active
+desktop, a compatible DRM/KMS console with a connected display uses Qt
+EGLFS (`drm-qt`). See [DRM/KMS](#drmkms) for output requirements and
+upgrade behavior. Use `--mode drm` for [classic mpv](#classic-drm-playback)
+or `--mode headless` for [hosts without a display](#headless).
+
+Updates keep a saved headless installation or an explicit console choice.
+If no desktop is active, the installer can reuse a saved desktop session
+type. Use `--mode auto` to repeat detection.
+
 ### Wayland
 
 - preferred on modern Linux desktops
@@ -333,6 +323,12 @@ RELAYTV_INSTALL_RUNTIME_PROFILE=native-qt ./scripts/install.sh --mode wayland
 - supported native Qt desktop path
 - use when the host session is X11 or when that environment is operationally simpler
 
+To override detection on an X11 host, run the installer with `--mode x11`.
+
+```bash
+mkdir -p ~/relaytv && cd ~/relaytv && curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --mode x11
+```
+
 ### DRM/KMS
 
 On a fresh install with a supported display, a compatible image and no active
@@ -342,8 +338,17 @@ desktop session, RelayTV selects `drm-qt`. The installer sets `RELAYTV_MODE=drm-
 
 Starting in v0.16.0, a normal update switches supported classic DRM consoles
 to `drm-qt`. Earlier installers recorded the same mode for automatic and
-manual DRM installs. To keep standalone mpv, use the
-[classic DRM update command](#updating-relaytv) once.
+manual DRM installs. To keep standalone mpv, run this command once, even
+if you selected classic DRM manually before v0.16. The installer remembers
+the choice on subsequent updates.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update --mode drm
+```
+
+Use the current installer for the first upgrade from a release before
+v0.16. An older copy of `install.sh` can skip the libmpv compatibility
+check. Avoid `--no-pull` if the cached image predates DRM-Qt.
 
 The installer keeps a connected TV on its current output and remembers
 the saved connector if you update over SSH with the TV off. An active
@@ -439,6 +444,13 @@ custom images and untagged digest references, whose Xvfb support the installer
 cannot infer. Official published tags (`latest`, `main`, `vX.Y.Z`, `X.Y.Z`, and
 `X.Y`) default to API-only mode; custom images still require an explicit
 initial remote setting.
+
+## Idle dashboard
+
+- On Raspberry Pi desktops the Qt shell normally uses a separate mpv process. The `drm-qt` mode embeds libmpv on both Pi and x86 hosts.
+- Raspberry Pi class hosts now default to the browser-backed idle screen through the Qt web overlay.
+- The older native Qt idle layer is deprecated and retained only as an explicit override via `RELAYTV_QT_NATIVE_IDLE=1`.
+- Native Qt toast delivery is also deprecated as a compatibility override via `RELAYTV_QT_NATIVE_TOASTS=1`.
 
 ## Runtime Detection
 

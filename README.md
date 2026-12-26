@@ -158,16 +158,16 @@ all keep the playback engine beside the TV.
 
 ### A TV dashboard without a desktop
 
-Connect a Raspberry Pi or mini PC directly to your TV. On supported DRM/KMS
-consoles, the Qt dashboard shows the clock, weather and a QR code for the
-remote between videos. You can also send [notifications with thumbnails](docs/API.md#drmkms-notifications)
-over video, even with the classic mpv player.
+Connect a Raspberry Pi or mini PC directly to your TV. Between videos,
+the dashboard shows the clock, weather and a QR code for the remote.
+You can also send [notifications with thumbnails](docs/API.md#drmkms-notifications)
+over video.
 
 <p align="center">
   <img src="docs/images/readme/dashboard.webp" alt="Idle dashboard with a seven-day forecast, clock and remote QR code" width="92%">
 </p>
 
-The Qt player asks supported Linux desktops to
+RelayTV asks supported Linux desktops to
 [keep the display awake](docs/NATIVE_RUNTIME_OPERATIONS.md#screen-sleep-during-video)
 during video playback. Pausing, stopping or playing audio alone lets the
 normal sleep timer run.
@@ -201,14 +201,8 @@ Pi 5 hardware profiles), Intel mini PCs, NUCs, HTPCs, and other `amd64` or
 `arm64` Linux hosts connected directly to a television. The installer can set up
 Docker with your approval when needed.
 
-**Already running RelayTV?** Check the [update commands](docs/INSTALL.md#updating-relaytv)
-before upgrading. Starting in v0.16, compatible DRM/KMS consoles switch to
-the Qt dashboard by default. Use the current installer for its libmpv check
-and pass `--mode drm` once if you want to keep classic mpv. The installer
-preserves settings, `.env` secrets and library data. It rolls back if the
-startup health check fails.
-
-**For a new installation**, run these commands on the TV host.
+For a new installation, run these commands on the TV host. Already installed?
+[Update RelayTV](#update-relaytv).
 
 ```bash
 mkdir -p ~/relaytv
@@ -221,9 +215,19 @@ Once RelayTV starts, scan the QR code on the TV's idle screen, or open
 network. Connect Plex, Jellyfin, Emby or Seerr under **Settings → Media
 Libraries**. For IPTV playlists, open **Settings → Streams & Storage**.
 
-Need runtime choices, hardware notes, or an existing source checkout? See the
-[complete installation guide](docs/INSTALL.md), or follow the public
-[getting-started path](https://relaytv.app/docs/getting-started/).
+See the [getting-started guide](https://relaytv.app/docs/getting-started/)
+for help with your first setup.
+
+### Update RelayTV
+
+Run this command on the TV host to [update an existing installation](docs/INSTALL.md#updating-relaytv).
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mcgeezy/relaytv/main/install.sh | bash -s -- --update
+```
+
+The installer keeps your settings, secrets and library data. RelayTV
+restarts briefly and rolls back if the startup health check fails.
 
 ## Made for the stack you already own
 
@@ -258,6 +262,9 @@ API directly to the public internet. An optional `RELAYTV_API_TOKEN` can protect
 control and mutating requests with bearer authentication on shared networks.
 
 ## For operators and developers
+
+See the [operator guide](docs/INSTALL.md#operator-guide) for display modes,
+custom installs, version pinning and rollback.
 
 | Start here | Reference |
 | --- | --- |
