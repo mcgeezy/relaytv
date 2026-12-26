@@ -96,8 +96,9 @@ the first Release Please run starts changelog collection at the configured
 Most releases use only the generated changelog. When a release contains a
 notable user-facing feature that warrants a short lead-in, add
 `docs/release-highlights/<version>.md` in the feature pull request, using the
-version without the leading `v`. Keep it to a heading and a couple of
-sentences, and end it with a `---` rule.
+version without the leading `v`. Check the pending release PR for the target
+version. If the file already exists, keep its sections and add a short heading
+and a couple of sentences for each new highlight. Use one final `---` rule.
 
 After the release image is published, the workflow places the highlight below
 the hero image and above the generated notes. The file affects only the GitHub

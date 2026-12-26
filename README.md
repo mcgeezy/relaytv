@@ -85,8 +85,13 @@ missing, and follow its request status. Add IPTV playlists (**TV**), curate
 Scan the QR code on the TV's idle screen or open the Web UI from a browser.
 Control playback, volume, and the shared queue from your phone. For live streams
 with a seekable buffer, rewind within the cached window and jump back to live.
-The Android app adds separate Play
-and Queue share targets, native media controls, mDNS discovery, and profiles for
+
+With [HDMI-CEC](docs/CEC.md#control-the-tv-from-the-main-remote) enabled and
+a compatible adapter, open **TV remote** below the player volume slider to
+change TV volume, switch HDMI inputs or control TV power.
+
+The Android app adds separate Play and Queue share targets, native media
+controls, mDNS discovery, and profiles for
 multiple RelayTV screens. RelayTV devices can also send a queue or active
 playback to one another on the local network.
 
@@ -176,6 +181,11 @@ Open **TV & Idle** to customize the dashboard. During playback, open
 the startup tests. RelayTV uses those results to select compatible streams,
 including
 [HEVC on Raspberry Pi 4](docs/JELLYFIN_OPERATIONS.md#hevc-playback-on-raspberry-pi-4).
+
+For Twitch and YouTube, **Auto** on [Raspberry Pi 4](docs/INSTALL.md#raspberry-pi-notes)
+can keep a stream in HD by choosing 720p60 over 480p30. On a
+[desktop with a 4K display](docs/INSTALL.md#desktop-gpu-decoding), Auto can
+select 4K when the source and playback settings allow it.
 
 <p align="center">
   <img src="docs/images/readme/settings.webp" alt="Settings sidebar with TV &amp; Idle selected and controls for weather, notifications and the QR code" width="80%">

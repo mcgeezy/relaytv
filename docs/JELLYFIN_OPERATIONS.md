@@ -428,6 +428,22 @@ For incompatible streams, Auto requests an H.264 transcode up to 1080p30
 from either the primary or an additional Jellyfin server. Forcing direct
 play bypasses these checks.
 
+## Transcode quality and resume
+
+RelayTV applies the display height limit to HLS transcode requests on
+primary and additional servers. A failed desktop H.264 hardware decode
+check limits the target to 1080p. Pi 4 also limits the target to 30 fps.
+Lower server limits still apply.
+
+When a temporary clip interrupts a transcode or the current item moves
+to the front of the queue, RelayTV requests a fresh stream on resume.
+It keeps the playback position and selected tracks. A stopped encoding
+can disappear from the server's dashboard and return with a new session ID.
+
+At startup, a saved session on the primary Jellyfin or Emby server can
+wait up to 12 seconds for initial sign-in. If playback does not resume,
+check the server connection and credentials before starting the item again.
+
 ## Heartbeat and Registration Retry
 
 Heartbeat:

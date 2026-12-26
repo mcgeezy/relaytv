@@ -574,6 +574,9 @@ Automatic playlist detection for `/smart`, `/play_now`, and the enqueue aliases:
     item is reordered; use it for delayed or interactive mutations. IDs are
     assigned before insertion becomes visible; repeated entries have distinct
     IDs even when their URLs match
+  - Plex items can include `year`, `subtitle`, `duration_sec` and
+    `plex_video_height`. The height describes the selected source version
+    in pixels. A transcode can be smaller. Older items may omit these fields.
 - `POST /queue/remove`
   - preferred body: `{"queue_id": string}`; legacy `{"index": int}` remains
     supported
@@ -606,9 +609,10 @@ History endpoints:
   - Send `{"history_id": "…"}` or the legacy `{"index": 0}`.
 - `POST /history/requeue`
   - Send `{"history_id": "…"}` or the legacy `{"index": 0}`.
-  - queues the item using the server-stored URL; use this instead of
-    `POST /enqueue` with a history payload URL, since public history
-    URLs are display-safe copies with credentials stripped
+  - Both history actions use the server's saved item. For Plex, this keeps
+    the catalog reference and any selected version and tracks. Avoid
+    sending a history URL to `POST /enqueue`. Public URLs can omit
+    credentials or contain only a placeholder.
 - `POST /history/clear`
 
 ## Peer devices and queue transfer
@@ -976,9 +980,11 @@ native Qt control surface.
     - `drm_connector`
     - `drm_mode`
     - `audio_device`
-    - `quality_mode`
-    - `quality_cap`
-    - `ytdlp_format`
+    - `quality_mode` (`auto_profile` or `manual`)
+    - `quality_cap` accepts a height string of `360`, `480`, `720`, `1080`,
+      `1440` or `2160`. An empty string clears this setting.
+    - `ytdlp_format` sets the manual selector. A nonempty provider override
+      such as `YTDLP_FORMAT_TWITCH` takes precedence.
     - `youtube_cookies_path`
     - `youtube_use_invidious`
     - `youtube_invidious_base`

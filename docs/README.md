@@ -7,6 +7,8 @@ release branch.
 
 - `INSTALL.md`: installation, in-place updates, first boot, and environment
   defaults
+- [HDMI-CEC](CEC.md) covers TV power, volume and input controls, physical
+  remote buttons, idle standby and troubleshooting.
 - `API.md`: HTTP endpoint reference (playback, queue, unified multi-server
   browse, peers, and integrations)
 - `ARCHITECTURE.md`: module ownership, service boundaries, guardrails, and
