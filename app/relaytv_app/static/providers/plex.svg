@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Plex</title>
+  <rect width="64" height="64" rx="14" fill="#202124"/>
+  <path fill="#e5a00d" d="M17 10h16l15 22-15 22H17l15-22z"/>
+</svg>

@@ -85,9 +85,35 @@ def test__user_cap(mock_runtime_config):
     assert _user_cap({}) == 1080
     assert _user_cap(None) == 1080
 
-    # Case 3: from ytdlp_format setting
+    # Case 3: from ytdlp_format setting (explicit custom cap is honored; built-in
+    # default 1080p fallback does not silently cap 4K auto_profile displays)
     mock_snapshot.raw.return_value = None
     assert _user_cap({"ytdlp_format": "bestvideo[height<=1440]"}) == 1440
+    assert (
+        _user_cap(
+            {
+                "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best"
+            }
+        )
+        is None
+    )
+    mock_snapshot.raw.side_effect = (
+        lambda key, *_a, **_k: (
+            "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best"
+            if key == "YTDLP_FORMAT"
+            else ""
+        )
+    )
+    assert (
+        _user_cap(
+            {
+                "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best"
+            }
+        )
+        == 1080
+    )
+    mock_snapshot.raw.side_effect = None
+    mock_snapshot.raw.return_value = None
 
     # Case 4: None
     assert _user_cap({}) is None
@@ -113,6 +139,27 @@ def test__target_cap():
     with patch("relaytv_app.ytdlp_format_policy._display_cap_height", return_value=720):
         with patch("relaytv_app.ytdlp_format_policy._user_cap", return_value=1080):
             assert _target_cap({}, {}, "manual") == 1080
+
+    # ARM profiles on 4K displays default to _arm_default_quality_cap() (1080p)
+    # when no explicit user cap is set, while desktop profiles keep 2160p.
+    with patch("relaytv_app.ytdlp_format_policy._user_cap", return_value=None):
+        with patch("relaytv_app.ytdlp_format_policy._arm_default_quality_cap", return_value=1080):
+            assert (
+                _target_cap(
+                    {},
+                    {"arch": "aarch64", "decode_profile": "arm_safe", "pi_generation": 5, "display_cap_height": 2160},
+                    "auto_profile",
+                )
+                == 1080
+            )
+            assert (
+                _target_cap(
+                    {},
+                    {"arch": "x86_64", "decode_profile": "intel_amd64_vaapi", "display_cap_height": 2160},
+                    "auto_profile",
+                )
+                == 2160
+            )
 
 
 @patch.dict(

@@ -109,6 +109,107 @@ def test_pi_hls_pairs_video_and_audio(hls_master, monkeypatch, cap, explicit, ex
     assert f"chosen={expected}" in result.stdout.splitlines()
 
 
+def test_pi_hls_prefers_720p60_over_480p30_when_no_720p30_exists(tmp_path, monkeypatch):
+    if not shutil.which("mpv") or not shutil.which("ffmpeg"):
+        pytest.skip("requires mpv and ffmpeg")
+    master = tmp_path / "twitch_like.m3u8"
+    variants = ["#EXTM3U"]
+    for width, height, fps, bandwidth in [
+        (852, 480, 30, 1400000),
+        (1280, 720, 60, 3400000),
+        (1920, 1080, 60, 6800000),
+    ]:
+        size = f"{width}x{height}"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=size={size}:rate={fps}:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-threads",
+                "2",
+                "-c:a",
+                "aac",
+                "-f",
+                "hls",
+                f"{height}.m3u8",
+            ],
+            cwd=tmp_path,
+            timeout=20,
+            check=True,
+        )
+        variants += [
+            f"#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={size},FRAME-RATE={fps}",
+            f"{height}.m3u8",
+        ]
+    master.write_text("\n".join(variants) + "\n")
+
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    monkeypatch.delenv("RELAYTV_DISPLAY_CAP_HEIGHT", raising=False)
+    for cap, expected, expect_fps_cap in [("1080", "2:2", True), ("480", "1:1", False)]:
+        options = player._pi_hls_options({"quality_cap": cap})
+        result = subprocess.run(
+            [
+                "mpv",
+                "--no-config",
+                "--load-scripts=no",
+                "--vo=null",
+                "--ao=null",
+                "--frames=3",
+                "--term-playing-msg=chosen=${=vid}:${=aid} vf=${=vf}",
+                *options,
+                str(master),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        line = next(
+            (ln for ln in result.stdout.splitlines() if ln.startswith(f"chosen={expected} ")),
+            "",
+        )
+        assert line, result.stdout
+        assert ("relaytv_pi_fps" in line) == expect_fps_cap
+
+    # Consecutive playlist loads in a single mpv instance: 60fps stream applies
+    # @relaytv_pi_fps and transitioning to a 30fps stream clears the filter.
+    options = player._pi_hls_options({"quality_cap": "1080"})
+    seq = subprocess.run(
+        [
+            "mpv",
+            "--no-config",
+            "--load-scripts=no",
+            "--vo=null",
+            "--ao=null",
+            "--frames=3",
+            "--term-playing-msg=seq=${filename} vf=${=vf}",
+            *options,
+            str(tmp_path / "720.m3u8"),
+            str(tmp_path / "480.m3u8"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    seq_lines = [ln for ln in seq.stdout.splitlines() if ln.startswith("seq=")]
+    assert len(seq_lines) == 2, seq.stdout
+    assert "720.m3u8" in seq_lines[0] and "relaytv_pi_fps" in seq_lines[0]
+    assert "480.m3u8" in seq_lines[1] and "relaytv_pi_fps" not in seq_lines[1]
+
+
 def test_embedded_hls_cap_changes_without_restarting(hls_master, monkeypatch, tmp_path):
     import ctypes.util
 

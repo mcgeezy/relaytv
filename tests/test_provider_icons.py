@@ -14,6 +14,7 @@ PROVIDERS = (
     "kick",
     "odysee",
     "peertube",
+    "plex",
     "rumble",
     "tiktok",
     "twitch",

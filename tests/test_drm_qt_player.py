@@ -87,6 +87,7 @@ def shell(monkeypatch, tmp_path):
         "_ACTIVE_RUNTIME_OWNER",
         "_LAST_SYNCED_SETTINGS_VOLUME",
         "_LAST_SYNCED_AUDIO_SETTINGS_KEY",
+        "_LAST_SYNCED_YTDL_FORMAT",
         "_PLAYBACK_LOAD_STARTED_INTENT",
         "_PLAYBACK_PUBLISHED_INTENT",
         "_QT_RUNTIME_FILE_CACHE",
@@ -687,3 +688,82 @@ def test_next_load_updates_pi_hls_cap(shell, monkeypatch):
     assert len(shell.children) == 1
     loads = [msg for msg in shell.requests if msg["action"] == "load_stream"]
     assert [msg["options"]["pi_hls_height"] for msg in loads] == [1080, 480]
+
+
+def test_drm_qt_syncs_provider_ytdl_format_across_seamless_loads(shell, monkeypatch):
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    monkeypatch.setenv("YTDLP_FORMAT_TWITCH", "best[height<=720][fps<=60]/best")
+    monkeypatch.setattr(
+        player.video_profile,
+        "get_profile",
+        lambda: {"pi_generation": 4, "decode_profile": "arm_safe", "display_cap_height": 1080},
+    )
+    player.ensure_qt_shell_idle()
+    (proc,) = shell.children
+    startup_fmt = next(a.split("=", 1)[1] for a in proc.args if a.startswith("--ytdl-format="))
+    assert startup_fmt != "best[height<=720][fps<=60]/best"
+
+    # First Twitch load must push the Twitch-specific selector into the persistent shell.
+    player.start_mpv("https://m.twitch.tv/asmongold247")
+    # Second Twitch load with the same effective selector does not re-send redundantly.
+    player.start_mpv("https://www.twitch.tv/anotherchannel")
+    # Invalidating while staying on the SAME provider forces a re-sync on the next load.
+    player.invalidate_synced_ytdl_format()
+    player.start_mpv("https://m.twitch.tv/asmongold247")
+    # Switching back to a non-Twitch stream restores the default provider selector.
+    player.start_mpv("https://example.test/live.m3u8")
+    # Runtime owner change marks format state unknown/dirty and forces a sync.
+    player._ACTIVE_RUNTIME_OWNER = ("stale-owner", 999999)
+    player._sync_active_runtime_owner()
+    player.start_mpv("https://example.test/live2.m3u8")
+
+    loads = [msg for msg in shell.requests if msg["action"] == "load_stream"]
+    assert [msg.get("options", {}).get("ytdl_format") for msg in loads] == [
+        "best[height<=720][fps<=60]/best",
+        None,
+        "best[height<=720][fps<=60]/best",
+        startup_fmt,
+        startup_fmt,
+    ]
+
+
+def test_rejected_drm_connector_does_not_teardown_active_plex_stream(active, monkeypatch):
+    from relaytv_app.integrations import plex_service
+
+    stopped: list[str] = []
+    state.NOW_PLAYING = {
+        "provider": "plex",
+        "plex_item_id": "plex-active",
+        "url": "http://127.0.0.1:8787/plex/stream/active",
+        "stream": "http://127.0.0.1:8787/plex/stream/active",
+        "title": "Active Movie",
+    }
+    state.SESSION_STATE = "playing"
+    active.settings["drm_connector"] = "DP-2"
+    active.configure.side_effect = RuntimeError("unplugged")
+    monkeypatch.setattr(
+        plex_service.catalog_service,
+        "resolve_playback_item",
+        lambda item, start_pos=None: dict(item),
+    )
+    monkeypatch.setattr(
+        player,
+        "_emit_plex_timeline_from_now",
+        lambda now, st, **kw: stopped.append(f"{now.get('plex_item_id')}:{st}"),
+    )
+
+    with pytest.raises(HTTPException):
+        player.play_item(
+            {
+                "provider": "plex",
+                "plex_item_id": "plex-next",
+                "url": "http://127.0.0.1:8787/plex/stream/next",
+                "title": "Next Movie",
+            },
+            use_resolver=False,
+            cec=False,
+            clear_queue=True,
+            mode="plex_play",
+        )
+    assert stopped == []
+    assert state.NOW_PLAYING["plex_item_id"] == "plex-active"

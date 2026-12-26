@@ -117,6 +117,9 @@ def test_toast_image_url_passes_local_and_data_and_blank():
 
 @pytest.mark.parametrize("native", [False, True])
 def test_push_toast_never_forwards_ssrf_url(monkeypatch, native):
+    # Both sinks below are desktop sinks. An inherited DRM backend bypasses both.
+    monkeypatch.setenv("RELAYTV_MODE", "x11")
+    monkeypatch.setattr(routes.player, "drm_notification_mode", lambda: False)
     pushed: list[dict] = []
     native_calls: list[dict] = []
     monkeypatch.setattr(routes, "_x11_overlay_push", lambda payload: pushed.append(payload))

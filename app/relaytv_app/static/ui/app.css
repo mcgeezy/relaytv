@@ -2222,6 +2222,24 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .qChan.qPlexMeta{
+      display: flex;
+      flex-wrap: wrap;
+      column-gap: 1em;
+    }
+    .qPlexMeta > span{
+      position: relative;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    /* A separator in the gap is clipped at the start of each wrapped line. */
+    .qPlexMeta > span > span{
+      position: absolute;
+      inset-inline-start: -1em;
+      width: 1em;
+      text-align: center;
+    }
     .qUrl{
       color: var(--muted2);
       font-size: 12px;

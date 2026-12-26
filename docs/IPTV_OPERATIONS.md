@@ -36,11 +36,16 @@ responsibility.
 ## Raspberry Pi 4 playback
 
 For an HLS master playlist, RelayTV selects among the video tracks mpv
-finds, leaving mpv to pair the audio. Auto favors H.264 at up to 1080p30.
-Lower quality and display caps take effect on the next load. If every
-rendition exceeds the requested dimensions, RelayTV chooses the smallest.
-A single stream keeps its original resolution and frame rate. Explicit track
-selection (`--vid`) or a nondefault `--hls-bitrate` takes precedence.
+finds, leaving mpv to pair the audio. Auto favors H.264 at up to 1080p30, and
+falls back to 720p60 (paced to 30 fps before GPU upload) when no 720p30+
+rendition exists. Lower quality and display caps take effect on the next load.
+If every rendition exceeds the requested dimensions, RelayTV chooses the
+smallest.
+Software- or copy-decoded streams above 30.5 fps are paced to 30 fps via
+`@relaytv_pi_fps` so Pi 4 EGLFS playback avoids frame drops; streams at
+<=30 fps and zero-copy hardware-decoded streams keep their original frame
+rate. Explicit track selection (`--vid`) or a nondefault `--hls-bitrate`
+takes precedence for HLS variant selection.
 
 ## Catalog Behavior
 

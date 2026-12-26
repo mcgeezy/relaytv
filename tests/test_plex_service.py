@@ -84,6 +84,7 @@ class _CatalogClient:
                             "type": "movie",
                             "title": "A Movie",
                             "summary": "A safe summary.",
+                            "year": 2026,
                             "Genre": [{"tag": "Drama"}],
                             "audienceRating": 8.2,
                             "duration": 7200000,
@@ -139,6 +140,7 @@ class _CatalogClient:
                                 {
                                     "container": "mp4",
                                     "videoResolution": "720",
+                                    "height": 720,
                                     "videoCodec": "h264",
                                     "audioCodec": "aac",
                                     "Part": [
@@ -640,7 +642,9 @@ def test_media_decision_accepts_directplay_part_without_top_level_code(service) 
     )
 
 
-def test_selected_media_version_is_kept_separate_and_revalidated(service) -> None:
+def test_selected_media_version_is_kept_separate_and_revalidated(service, monkeypatch) -> None:
+    # Keep the selected 720p version on the direct stream path on every host.
+    monkeypatch.setenv("RELAYTV_DISPLAY_CAP_HEIGHT", "1080")
     catalog, _auth = service
     item_id = catalog.home()["rows"][0]["items"][0]["id"]
     detail = catalog.item_detail(item_id)["item"]
@@ -650,6 +654,11 @@ def test_selected_media_version_is_kept_separate_and_revalidated(service) -> Non
     resolved = catalog.resolve_playback_item(durable)
 
     assert durable["plex_part_id"] == second_version["id"]
+    assert durable["year"] == 2026
+    assert durable["plex_video_height"] == 720
+    assert resolved["plex_video_height"] == 720
+    saved = plex_service.state._persistable_queue_item(durable)
+    assert saved["year"] == 2026 and saved["plex_video_height"] == 720
     assert resolved["plex_container"] == "mp4"
     stream_id = resolved["url"].rsplit("/", 1)[-1]
     reference = catalog._resolve(_auth.session, stream_id, expected_kind="stream")
@@ -1254,3 +1263,521 @@ def test_pause_commands_survive_plex_recovery(
     assert responses[0].json()["paused"] is target
     assert runtime["pause"] is target
     assert state.SESSION_STATE == ("paused" if target else "playing")
+
+
+def test_replacing_plex_item_flushes_outgoing_stop_before_loading_new_stream(
+    service,
+    monkeypatch,
+) -> None:
+    from relaytv_app import player, state
+
+    catalog, _auth = service
+    events: list[tuple[str, str]] = []
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-item-old",
+        "history_id": "hist-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old Movie",
+        "resume_pos": 14.0,
+        "duration_sec": 6000.0,
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-item-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New 4K Movie",
+        "duration_sec": 5400.0,
+    }
+
+    def fake_report_timeline(now, *, playback_state, position_sec=None, duration_sec=None):
+        events.append(("timeline", f"{now.get('plex_item_id')}:{playback_state}"))
+        return True
+
+    def fake_load(*_args, **_kwargs):
+        events.append(("load", "plex-item-new"))
+        return True
+
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", fake_report_timeline)
+    monkeypatch.setattr(plex_service, "stop_transcode_for_now", lambda now: events.append(("stop_tc", str(now.get("plex_item_id") or ""))))
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", fake_load)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "note_playback_started", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "update_session", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda *a, **kw: None)
+
+    player.play_item(incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play")
+
+    assert ("timeline", "plex-item-old:stopped") in events
+    assert ("load", "plex-item-new") in events
+    assert events.index(("timeline", "plex-item-old:stopped")) < events.index(("load", "plex-item-new"))
+    assert events.count(("timeline", "plex-item-old:stopped")) == 1
+
+
+def test_sync_timeline_hint_drains_inflight_async_stop(service, monkeypatch) -> None:
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_report(now, *, playback_state, position_sec=None, duration_sec=None):
+        started.set()
+        release.wait(5)
+        finished.set()
+        return True
+
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", slow_report)
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-drain-1",
+        "history_id": "hist-drain-1",
+        "resume_pos": 10.0,
+        "duration_sec": 3600.0,
+    }
+    assert plex_service.emit_timeline_hint(now, playback_state="stopped") is True
+    assert started.wait(5)
+
+    drain_done = threading.Event()
+
+    def drain_caller():
+        plex_service.emit_timeline_hint(now, playback_state="stopped", sync=True)
+        drain_done.set()
+
+    t = threading.Thread(target=drain_caller, daemon=True)
+    t.start()
+    try:
+        assert not drain_done.wait(0.1), "sync=True returned while async stop was still in flight"
+        release.set()
+        assert drain_done.wait(5)
+        assert finished.is_set()
+    finally:
+        release.set()
+        t.join(5)
+
+
+def test_flush_pending_timelines_waits_for_queued_worker_before_send_lock(
+    service, monkeypatch
+) -> None:
+    import threading
+
+    worker_created = threading.Event()
+    allow_worker = threading.Event()
+    worker_ran = threading.Event()
+    orig_thread = plex_service.threading.Thread
+
+    class _DelayedThread(orig_thread):
+        def __init__(self, *args, target=None, **kwargs):
+            def _wrapped():
+                worker_created.set()
+                allow_worker.wait(5)
+                if target is not None:
+                    target()
+
+            super().__init__(*args, target=_wrapped, **kwargs)
+
+    def record_report(now, *, playback_state, position_sec=None, duration_sec=None):
+        worker_ran.set()
+        return True
+
+    monkeypatch.setattr(plex_service.threading, "Thread", _DelayedThread)
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", record_report)
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-queued-1",
+        "history_id": "hist-queued-1",
+        "resume_pos": 15.0,
+        "duration_sec": 3600.0,
+    }
+    assert plex_service.emit_timeline_hint(now, playback_state="stopped") is True
+    assert worker_created.wait(5)
+
+    # Even though the queued worker has NOT yet acquired _TIMELINE_SEND_LOCK,
+    # flush_pending_timelines() must still block until it completes.
+    flush_done = threading.Event()
+
+    def _run_flush():
+        plex_service.emit_timeline_hint(now, playback_state="stopped", sync=True)
+        plex_service.flush_pending_timelines(timeout=5.0)
+        flush_done.set()
+
+    flusher = orig_thread(target=_run_flush, daemon=True)
+    flusher.start()
+    try:
+        assert not flush_done.wait(0.12), "flush returned before queued worker acquired send lock"
+        assert not worker_ran.is_set()
+        allow_worker.set()
+        assert flush_done.wait(5)
+        assert worker_ran.is_set()
+    finally:
+        allow_worker.set()
+        flusher.join(5)
+
+
+def test_flush_pending_timelines_retires_stale_worker_on_timeout(
+    service, monkeypatch
+) -> None:
+    import threading
+
+    worker_created = threading.Event()
+    allow_worker = threading.Event()
+    worker_exited = threading.Event()
+    reported: list[str] = []
+    orig_thread = plex_service.threading.Thread
+
+    class _StalledThread(orig_thread):
+        def __init__(self, *args, target=None, **kwargs):
+            def _wrapped():
+                worker_created.set()
+                allow_worker.wait(5)
+                try:
+                    if target is not None:
+                        target()
+                finally:
+                    worker_exited.set()
+
+            super().__init__(*args, target=_wrapped, **kwargs)
+
+    monkeypatch.setattr(plex_service.threading, "Thread", _StalledThread)
+    monkeypatch.setattr(
+        plex_service.catalog_service,
+        "report_timeline",
+        lambda now, *, playback_state, **kw: reported.append(f"{now.get('plex_item_id')}:{playback_state}") or True,
+    )
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-timeout-1",
+        "history_id": "hist-timeout-1",
+        "resume_pos": 25.0,
+        "duration_sec": 3600.0,
+    }
+    assert plex_service.emit_timeline_hint(now, playback_state="stopped") is True
+    assert worker_created.wait(5)
+
+    try:
+        assert plex_service.flush_pending_timelines(timeout=0.05) is False
+        allow_worker.set()
+        assert worker_exited.wait(5)
+        # The timed-out worker was retired atomically so it cannot fire after load B.
+        assert reported == []
+    finally:
+        allow_worker.set()
+
+
+@pytest.mark.parametrize("active_plex", [True, False])
+def test_play_item_blocks_replacement_when_inflight_plex_stop_fails_to_drain(
+    service, monkeypatch, active_plex, timeline_registry
+) -> None:
+    import threading
+    from fastapi import HTTPException
+    from relaytv_app import player, state
+
+    in_report = threading.Event()
+    release_report = threading.Event()
+    loads: list[str] = []
+    stopped_prepared: list[str] = []
+
+    def stuck_report(now, *, playback_state, position_sec=None, duration_sec=None):
+        in_report.set()
+        release_report.wait(5)
+        return True
+
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-stuck-old",
+        "history_id": "hist-stuck-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old",
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-stuck-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New",
+    }
+    active = outgoing if active_plex else {"provider": "youtube", "title": "Still playing"}
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(active))
+    monkeypatch.setattr(player, "_PLAYBACK_LOAD_STARTED_INTENT", 10)
+    monkeypatch.setattr(player, "_PLAYBACK_PUBLISHED_INTENT", 10)
+    monkeypatch.setattr(player, "stop_mpv", lambda **kw: loads.append("stopped"))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", stuck_report)
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(
+        plex_service,
+        "stop_transcode_stream",
+        lambda url: stopped_prepared.append(str(url)) or True,
+    )
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(
+        player, "_load_stream_in_existing_mpv", lambda *a, **kw: loads.append("loaded") or True
+    )
+    monkeypatch.setattr(player, "start_mpv", lambda *a, **kw: loads.append("started"))
+
+    # Use a short timeout so the test runs fast while driving the real send-lock stall.
+    orig_emit = plex_service.emit_timeline_hint
+    orig_flush = plex_service.flush_pending_timelines
+    monkeypatch.setattr(
+        plex_service,
+        "emit_timeline_hint",
+        lambda now, **kw: orig_emit(now, **{**kw, "sync_timeout": 0.05}),
+    )
+    monkeypatch.setattr(
+        plex_service,
+        "flush_pending_timelines",
+        lambda timeout=5.0: orig_flush(timeout=0.05),
+    )
+
+    # Start an async stop for A and wait until it ALREADY holds _TIMELINE_SEND_LOCK.
+    assert orig_emit(outgoing, playback_state="stopped") is True
+    assert in_report.wait(5)
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            player.play_item(
+                incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play"
+            )
+        assert exc_info.value.status_code == 503
+        assert loads == []
+        assert state.NOW_PLAYING == active
+        assert state.SESSION_STATE == "playing"
+        assert not player.has_uncommitted_playback_load()
+        assert incoming["url"] in stopped_prepared
+    finally:
+        release_report.set()
+        orig_flush(timeout=5.0)
+
+
+def test_play_item_allows_replacement_after_completed_plex_timeline_error(
+    service, monkeypatch
+) -> None:
+    from relaytv_app import player, state
+
+    loads: list[str] = []
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-404-old",
+        "history_id": "hist-404-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old",
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-404-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New",
+    }
+
+    def fail_404(now, *, playback_state, position_sec=None, duration_sec=None):
+        raise plex_service.PlexError("plex_not_found", "404", status_code=404)
+
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline", fail_404)
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(
+        player, "_load_stream_in_existing_mpv", lambda *a, **kw: loads.append("loaded") or True
+    )
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_add_history_entry", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "note_playback_started", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "update_session", lambda *a, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda *a, **kw: None)
+
+    result = player.play_item(
+        incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play"
+    )
+    assert loads == ["loaded"]
+    assert result["plex_item_id"] == "plex-404-new"
+
+
+def test_play_item_aborts_if_superseded_during_sync_plex_teardown(service, monkeypatch) -> None:
+    from relaytv_app import player, state
+
+    monkeypatch.setattr(player, "_PLAYBACK_LOAD_STARTED_INTENT", None)
+    monkeypatch.setattr(player, "_PLAYBACK_PUBLISHED_INTENT", None)
+    loads: list[str] = []
+    outgoing = {
+        "provider": "plex",
+        "plex_item_id": "plex-old",
+        "url": "http://127.0.0.1:8787/plex/stream/old",
+        "stream": "http://127.0.0.1:8787/plex/stream/old",
+        "title": "Old",
+    }
+    incoming = {
+        "provider": "plex",
+        "plex_item_id": "plex-new",
+        "url": "http://127.0.0.1:8787/plex/stream/new",
+        "title": "New",
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(outgoing))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(
+        plex_service.catalog_service, "resolve_playback_item", lambda item, start_pos=None: dict(item)
+    )
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+
+    def retire_during_teardown(now, playback_state, **kw):
+        player.retire_playback_intents("stop_during_plex_flush")
+
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", retire_during_teardown)
+    monkeypatch.setattr(
+        player, "_load_stream_in_existing_mpv", lambda *a, **kw: loads.append("loaded") or True
+    )
+    monkeypatch.setattr(player, "start_mpv", lambda *a, **kw: loads.append("started"))
+
+    player.play_item(incoming, use_resolver=False, cec=False, clear_queue=True, mode="plex_play")
+    assert loads == []
+    assert not player.has_uncommitted_playback_load()
+
+
+def test_plex_conversion_without_library_duration_derives_absolute_duration_for_seek(
+    monkeypatch,
+) -> None:
+    from relaytv_app import player, state
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-nodur-1",
+        "plex_stream_mode": "transcode",
+        "url": "http://127.0.0.1:8787/plex/stream/nodur",
+        "stream": "http://127.0.0.1:8787/plex/stream/nodur",
+        "_playback_started_pos": 2400.0,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    assert player._project_plex_conversion_property("time-pos", 30.0) == 2430.0
+    # Remainder 1200s from offset 2400s -> absolute duration 3600s, never clamping seek 2460s to 1200s.
+    assert player._project_plex_conversion_property("duration", 1200.0) == 3600.0
+    assert player._project_plex_conversion_property("duration", None) is None
+
+
+def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from relaytv_app import player, state
+    from relaytv_app.main import create_app
+
+    now = {
+        "provider": "plex",
+        "plex_item_id": "plex-dur-1",
+        "plex_stream_mode": "transcode",
+        "url": "http://127.0.0.1:8787/plex/stream/dur",
+        "stream": "http://127.0.0.1:8787/plex/stream/dur",
+        "duration_sec": 3600.0,
+        "_playback_started_pos": 2400.0,
+    }
+    monkeypatch.setattr(state, "NOW_PLAYING", dict(now))
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    assert player._project_plex_conversion_property("time-pos", 30.0) == 2430.0
+    assert player._project_plex_conversion_property("duration", 1200.0) == 3600.0
+    assert player._project_plex_conversion_property("duration", None) == 3600.0
+    projected = player._project_plex_conversion_properties({"time-pos": 30.0, "duration": 1200.0})
+    assert projected == {"time-pos": 2430.0, "duration": 3600.0}
+
+    # Both HTTP status routes must project position and known library duration
+    # even when Qt runtime omits duration (None).
+    monkeypatch.setattr(player, "is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get_many", lambda _keys: {"pause": False})
+    monkeypatch.setattr(
+        player,
+        "qt_shell_runtime_telemetry",
+        lambda **kw: {
+            "selected": True,
+            "available": True,
+            "freshness": "fresh",
+            "mpv_runtime_playback_active": True,
+            "mpv_runtime_stream_loaded": True,
+            "mpv_runtime_playback_started": True,
+            "mpv_runtime_paused": False,
+            "mpv_runtime_time_pos": 30.0,
+            "mpv_runtime_duration": None,
+            "mpv_runtime_volume": 80.0,
+            "mpv_runtime_mute": False,
+        },
+    )
+    import importlib
+
+    status_routes = importlib.import_module("relaytv_app.routes.status")
+
+    monkeypatch.setattr(
+        status_routes,
+        "_runtime_capabilities",
+        lambda **_kw: {
+            "native_qt_mpv_runtime_paused": False,
+            "native_qt_mpv_runtime_time_pos": 30.0,
+            "native_qt_mpv_runtime_duration": None,
+        },
+    )
+    client = TestClient(create_app(testing=True))
+    fast_resp = client.get("/playback/state")
+    assert fast_resp.status_code == 200
+    fast_body = fast_resp.json()
+    assert fast_body["position"] == 2430.0
+    assert fast_body["duration"] == 3600.0
+
+    status_resp = client.get("/status")
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
+    assert status_body["position"] == 2430.0
+    assert status_body["duration"] == 3600.0
+
+    # Tracker tick with mpv's remainder duration (1200s) must NOT clobber 3600s,
+    # and when initial duration_sec is missing with _playback_started_pos > 0 it
+    # must NOT persist the conversion remainder as the authoritative duration.
+    recorded: list[dict] = []
+    monkeypatch.setattr(player, "_consume_mpv_queued_next_if_started", lambda _props: False)
+    monkeypatch.setattr(player, "_telemetry_matches_active_playback_path", lambda _p, _n: True)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda: None)
+    monkeypatch.setattr(state, "persist_session", lambda: None)
+    monkeypatch.setattr(
+        state,
+        "update_session",
+        lambda **kw: recorded.append(dict(kw.get("now_playing") or {})),
+    )
+    monkeypatch.setattr(
+        player,
+        "mpv_get_many",
+        lambda _keys: {
+            "path": now["stream"],
+            "time-pos": 2430.0,
+            "duration": 1200.0,
+            "pause": False,
+        },
+    )
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    player._session_tracker_tick()
+    assert recorded and recorded[-1]["duration_sec"] == 3600.0
+
+    no_dur_now = dict(now)
+    no_dur_now.pop("duration_sec", None)
+    monkeypatch.setattr(state, "NOW_PLAYING", no_dur_now)
+    player._session_tracker_tick()
+    assert "duration_sec" not in recorded[-1]

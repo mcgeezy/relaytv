@@ -32,6 +32,17 @@ def _runtime_config_env_lockstep():
     player._PENDING_LOAD_PROVIDER = None
     player._LAST_MPV_SUB_FORCED_OFF = False
     player._LAST_MPV_SUB_HIDDEN = False
+    player._LAST_SYNCED_YTDL_FORMAT = None
+    player._ACTIVE_RUNTIME_OWNER = None
+    player._YTDL_FORMAT_GENERATION = 0
+    player._SESSION_RESTORE_ATTEMPTED = False
+    player._SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+    from relaytv_app.integrations import jellyfin_service, plex_service
+
+    jellyfin_service._RECENTLY_DELETED_ENCODINGS.clear()
+    with plex_service._TIMELINE_LOCK:
+        plex_service._TIMELINE_PENDING_EVENTS.clear()
+        plex_service._TIMELINE_RETIRED_BEFORE_SEQ = 0
 
 
 _YTDLP_PROVIDER_KEYS = (

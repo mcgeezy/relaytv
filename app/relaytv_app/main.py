@@ -109,6 +109,9 @@ def create_app(*, testing: bool = False) -> FastAPI:
             or os.getenv("RELAYTV_DISABLE_WORKERS", "0").strip() in ("1", "true", "yes", "on")
         )
         if workers_enabled:
+            # Initialize Jellyfin receiver state before autoplay starts so
+            # startup session restore never observes an uninitialized receiver.
+            jellyfin_receiver.start()
             start_autoplay_worker()
             start_session_tracker_worker()
             start_qt_audio_watchdog_worker()
@@ -118,7 +121,6 @@ def create_app(*, testing: bool = False) -> FastAPI:
             upload_store.start_cleanup_worker()
             ytdlp_update.start_worker()
             start_x11_overlay()
-            jellyfin_receiver.start()
             iptv_service.start_worker()
             discovery_mdns.start_async()
             discovery_mdns.start_browse_async()

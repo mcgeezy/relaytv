@@ -50,6 +50,72 @@ def test_plex_uses_available_fps(monkeypatch, stream, media):
     assert not check(media, part)
 
 
+@pytest.mark.parametrize(
+    "profile,expected_res,expected_fps",
+    [
+        (PI4, "1920x1080", "30"),
+        (dict(PI4, display_cap_height=720), "1280x720", "30"),
+        ({"decode_profile": "intel_amd64_vaapi", "display_cap_height": 1080}, "1920x1080", None),
+        (
+            {
+                "arch": "x86_64",
+                "decode_profile": "intel_amd64_vaapi",
+                "display_cap_height": 2160,
+                "hardware_decode": {"status": "partial", "codecs": {"h264": False}},
+            },
+            "1920x1080",
+            None,
+        ),
+        (PI5, "3840x2160", None),
+    ],
+)
+def test_plex_transcode_query_caps_resolution_and_pi4_fps(
+    monkeypatch, profile, expected_res, expected_fps
+):
+    monkeypatch.setattr(video_profile, "get_profile", lambda: profile)
+    query = plex_service.catalog_service._transcode_query(
+        "/library/metadata/160",
+        media_index=0,
+        part_index=0,
+        session_id="sess-1",
+        start_pos=None,
+        direct_play=False,
+        media={"container": "mkv", "videoCodec": "hevc", "audioCodec": "aac"},
+        max_bitrate=0,
+        audio_stream_id="",
+        subtitle_stream_id="",
+    )
+    assert query["videoResolution"] == expected_res
+    w, h = expected_res.split("x")
+    extra = str(query.get("X-Plex-Client-Profile-Extra") or "")
+    assert f"name=video.width&value={w}&isRequired=true&replace=true" in extra
+    assert f"name=video.height&value={h}&isRequired=true&replace=true" in extra
+    if expected_fps:
+        assert f"name=video.frameRate&value={expected_fps}&replace=true" in extra
+    else:
+        assert "video.frameRate" not in extra
+
+    # Direct-play queries keep videoResolution for fallback transcodes without
+    # adding restrictive width/height profile limits that could block 1088p files.
+    dp_query = plex_service.catalog_service._transcode_query(
+        "/library/metadata/6",
+        media_index=0,
+        part_index=0,
+        session_id="sess-2",
+        start_pos=None,
+        direct_play=True,
+        media={"container": "mkv", "videoCodec": "hevc", "audioCodec": "eac3"},
+        max_bitrate=0,
+        audio_stream_id="",
+        subtitle_stream_id="",
+    )
+    assert dp_query["videoResolution"] == expected_res
+    dp_extra = str(dp_query.get("X-Plex-Client-Profile-Extra") or "")
+    assert "add-direct-play-profile(" in dp_extra
+    assert "video.width" not in dp_extra
+    assert "video.frameRate" not in dp_extra
+
+
 @pytest.fixture(params=["primary", "custom"])
 def jellyfin(request, monkeypatch):
     monkeypatch.delenv("RELAYTV_JELLYFIN_MAX_STREAMING_BITRATE", raising=False)
@@ -234,6 +300,207 @@ def test_display_limit_applies_without_codec_on_other_hosts(jellyfin, profile):
     profile = dict(profile, display_cap_height=1080)
     for height, expected in [(1080, "direct"), (2160, "transcode")]:
         stream = {"Codec": None, "Height": height, "RealFrameRate": 24}
-        assert select(profile=profile, stream=stream)["mode"] == expected
+        result = select(profile=profile, stream=stream)
+        assert result["mode"] == expected
     (body,) = bodies
     assert body["MaxHeight"] == 1080 and "MaxFramerate" not in body
+    params = parse_qs(urlsplit(result["url"]).query)
+    assert params["MaxHeight"] == ["1080"]
+    assert params["MaxWidth"] == ["1920"]
+    assert params["AllowVideoStreamCopy"] == ["false"]
+    assert "MaxFramerate" not in params
+
+
+def test_plex_pi4_verified_hevc_direct_plays_when_video_range_omitted(monkeypatch):
+    check = plex_service.PlexCatalogService._profile_requires_transcode
+    verified_pi4 = dict(PI4, pi_hevc_verified=True)
+    monkeypatch.setattr(video_profile, "get_profile", lambda: verified_pi4)
+    sdr_media = {"videoCodec": "hevc", "height": 1080, "width": 1920, "bitrate": 8000}
+    sdr_part = {
+        "Stream": [{"streamType": 1, "codec": "hevc", "bitDepth": 10, "profile": "main 10", "frameRate": "23.976"}]
+    }
+    assert check(sdr_media, sdr_part) is False
+    # Integer/string DOVIPresent still triggers HDR transcode on Pi 4.
+    for dovi_val in (True, 1, "1"):
+        dovi_part = {
+            "Stream": [
+                {
+                    "streamType": 1,
+                    "codec": "hevc",
+                    "bitDepth": 10,
+                    "profile": "main 10",
+                    "frameRate": "23.976",
+                    "DOVIPresent": dovi_val,
+                }
+            ]
+        }
+        assert check(sdr_media, dovi_part) is True
+
+    # Contradictory HDR transfer characteristics still trigger transcode even if videoRange is SDR.
+    hdr_trc_part = {
+        "Stream": [
+            {
+                "streamType": 1,
+                "codec": "hevc",
+                "bitDepth": 10,
+                "profile": "main 10",
+                "frameRate": "23.976",
+                "videoRange": "SDR",
+                "colorTrc": "smpte2084",
+            }
+        ]
+    }
+    assert check(sdr_media, hdr_trc_part) is True
+
+
+def test_plex_fallback_transcode_rebuilds_query_with_pi4_fps_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(video_profile, "get_profile", lambda: PI4)
+    svc = plex_service.catalog_service
+    decision_queries: list[dict] = []
+
+    def fake_decision(_session, query):
+        decision_queries.append(dict(query))
+        return "transcode"
+
+    fake_session = SimpleNamespace(
+        machine_id="m1",
+        client=SimpleNamespace(),
+    )
+    monkeypatch.setattr(svc.auth_manager, "selected_server_session", lambda: fake_session)
+    monkeypatch.setattr(svc.auth_manager, "assert_server_session_current", lambda _s: None)
+    monkeypatch.setattr(
+        svc, "_resolve", lambda _s, _id, expected_kind="item": {"path": "/library/metadata/6"}
+    )
+    monkeypatch.setattr(
+        svc,
+        "_fetch_item_record",
+        lambda _s, _p: {
+            "ratingKey": "6",
+            "key": "/library/metadata/6",
+            "title": "Demo",
+            "Media": [
+                {
+                    "id": "m1",
+                    "container": "mkv",
+                    "videoCodec": "h264",
+                    "audioCodec": "eac3",
+                    "height": 1080,
+                    "width": 1920,
+                    "Part": [
+                        {
+                            "id": "p1",
+                            "key": "/library/parts/1/file.mkv",
+                            "Stream": [{"streamType": 1, "codec": "h264", "frameRate": "23.976"}],
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(svc, "_playback_decision", fake_decision)
+    monkeypatch.setattr(plex_service.state, "get_settings", lambda: {})
+    refs: list[tuple[str, str]] = []
+
+    def fake_ref(_s, kind, path, _cat):
+        refs.append((kind, path))
+        return "stream-ref-1"
+
+    monkeypatch.setattr(svc, "_reference", fake_ref)
+    try:
+        resolved = svc.resolve_playback_item(
+            {"provider": "plex", "plex_item_id": "6", "url": "https://plex.invalid/item/6"}
+        )
+    finally:
+        plex_service.stop_transcode_stream("http://127.0.0.1:8787/plex/stream/stream-ref-1")
+
+    assert resolved["plex_stream_mode"] == "transcode"
+    assert len(decision_queries) == 2
+    assert decision_queries[0]["directPlay"] == 1
+    assert decision_queries[1]["directPlay"] == 0
+    assert "name=video.frameRate&value=30&replace=true" in str(
+        decision_queries[1].get("X-Plex-Client-Profile-Extra") or ""
+    )
+    assert refs and refs[-1][0] == "transcode_stream"
+    assert "video.frameRate" in refs[-1][1] or "video.frameRate" in parse_qs(
+        urlsplit(refs[-1][1]).query
+    ).get("X-Plex-Client-Profile-Extra", [""])[0]
+
+
+def test_custom_plex_fallback_transcode_rebuilds_query_with_pi4_fps_limit(monkeypatch):
+    monkeypatch.setattr(video_profile, "get_profile", lambda: PI4)
+    decision_queries: list[dict] = []
+
+    class _FakeClient:
+        def get(self, path, query=None, **_kw):
+            if path == plex_service.TRANSCODE_DECISION_PATH:
+                decision_queries.append(dict(query or {}))
+                return {
+                    "MediaContainer": {
+                        "generalDecisionCode": 1001,
+                        "Metadata": [{"Media": [{"Part": [{"decision": "transcode"}]}]}],
+                    }
+                }
+            return {
+                "MediaContainer": {
+                    "Metadata": [
+                        {
+                            "ratingKey": "6",
+                            "key": "/library/metadata/6",
+                            "type": "movie",
+                            "title": "Custom Demo",
+                            "Media": [
+                                {
+                                    "id": "m1",
+                                    "container": "mkv",
+                                    "videoCodec": "h264",
+                                    "audioCodec": "eac3",
+                                    "height": 1080,
+                                    "width": 1920,
+                                    "Part": [
+                                        {
+                                            "id": "p1",
+                                            "key": "/library/parts/1/file.mkv",
+                                            "Stream": [
+                                                {
+                                                    "streamType": 1,
+                                                    "codec": "h264",
+                                                    "frameRate": "23.976",
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+
+    server = {"id": "srv_custom_plex", "type": "plex", "enabled": True, "url": "http://plex.custom"}
+    monkeypatch.setattr(
+        browse_service,
+        "_custom_plex_item_source",
+        lambda _raw: (server, "/library/metadata/6"),
+    )
+    monkeypatch.setattr(
+        browse_service,
+        "_custom_plex_client",
+        lambda _srv: _FakeClient(),
+    )
+    monkeypatch.setattr(
+        browse_service.state,
+        "get_settings",
+        lambda: {"plex_max_bitrate": 8000},
+    )
+    resolved = browse_service.resolve_custom_plex_playback_item(
+        {"provider": "plex", "plex_item_id": "ms2~srv_custom_plex~item~6"}
+    )
+    assert resolved["plex_stream_mode"] == "transcode"
+    assert len(decision_queries) == 2
+    assert decision_queries[0]["directPlay"] == 1
+    assert decision_queries[1]["directPlay"] == 0
+    assert "name=video.frameRate&value=30&replace=true" in str(
+        decision_queries[1].get("X-Plex-Client-Profile-Extra") or ""
+    )

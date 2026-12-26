@@ -690,6 +690,19 @@ def _custom_jf_post_json(
     return json.loads(raw) if raw.strip() else {}
 
 
+def _custom_jf_delete(
+    url: str,
+    *,
+    token: str = "",
+    timeout: float = 3.0,
+) -> None:
+    req = _urlrequest.Request(url, method="DELETE")
+    for k, v in _custom_jf_headers(token).items():
+        req.add_header(k, v)
+    with _open_custom_jf_request(req, timeout=timeout):
+        return
+
+
 _CUSTOM_REAUTH_LOCKS: dict[str, threading.Lock] = {}
 
 
@@ -3073,28 +3086,29 @@ def perform_unified_action(
         clean_version_id = str(version_id or "").strip()
         clean_audio_id = str(audio_id or "").strip()
         clean_subtitle_id = str(subtitle_id or "").strip()
-        if clean_version_id or clean_audio_id or clean_subtitle_id:
-            versions_avail = detail.get("versions") if isinstance(detail.get("versions"), list) else []
-            if versions_avail:
-                selected_ver = _select_custom_plex_version_entry(sid, versions_avail, clean_version_id)
-                if clean_audio_id and not any(
-                    isinstance(tr, dict) and str(tr.get("id") or "") == clean_audio_id
-                    for tr in (selected_ver.get("audio_tracks") or [])
-                ):
-                    raise PlexError(
-                        "plex_track_unavailable",
-                        "The selected Plex media track is no longer available",
-                        status_code=409,
-                    )
-                if clean_subtitle_id and clean_subtitle_id not in {"-1", "0", "off"} and not any(
-                    isinstance(tr, dict) and str(tr.get("id") or "") == clean_subtitle_id
-                    for tr in (selected_ver.get("subtitle_tracks") or [])
-                ):
-                    raise PlexError(
-                        "plex_track_unavailable",
-                        "The selected Plex media track is no longer available",
-                        status_code=409,
-                    )
+        versions_avail = detail.get("versions") if isinstance(detail.get("versions"), list) else []
+        selected_ver = _select_custom_plex_version_entry(
+            sid, versions_avail, clean_version_id
+        ) if versions_avail else {}
+        if selected_ver:
+            if clean_audio_id and not any(
+                isinstance(tr, dict) and str(tr.get("id") or "") == clean_audio_id
+                for tr in (selected_ver.get("audio_tracks") or [])
+            ):
+                raise PlexError(
+                    "plex_track_unavailable",
+                    "The selected Plex media track is no longer available",
+                    status_code=409,
+                )
+            if clean_subtitle_id and clean_subtitle_id not in {"-1", "0", "off"} and not any(
+                isinstance(tr, dict) and str(tr.get("id") or "") == clean_subtitle_id
+                for tr in (selected_ver.get("subtitle_tracks") or [])
+            ):
+                raise PlexError(
+                    "plex_track_unavailable",
+                    "The selected Plex media track is no longer available",
+                    status_code=409,
+                )
         # Keep a server-aware durable reference so the normal player lifecycle
         # can resolve this source again and send its watch-state reports.
         queue_entry = {
@@ -3103,6 +3117,7 @@ def perform_unified_action(
             "provider": "plex",
             "thumbnail": thumb,
             "plex_item_id": encode_item_id(sid, raw_id),
+            **plex_service.display_metadata(detail, selected_ver),
             "browse_server_id": sid,
             "browse_server_type": "plex",
             **({"plex_part_id": clean_version_id} if clean_version_id else {}),
@@ -3407,8 +3422,12 @@ def _resolve_custom_jf_playback_url(
         rel_url, audio_stream_index=aidx, subtitle_stream_index=sidx
     )
     rel_url = jellyfin_service.apply_media_source_param(rel_url, media_source_id=out_mid)
-    if video_profile.is_pi4(profile):
-        rel_url = jellyfin_service.apply_pi4_transcode_limits(rel_url, max_height=cap_height)
+    if cap_height > 0:
+        rel_url = jellyfin_service.apply_transcode_url_limits(
+            rel_url,
+            max_height=cap_height,
+            pi4=video_profile.is_pi4(profile),
+        )
     return {
         "url": rel_url,
         "mode": "transcode",
@@ -3628,17 +3647,53 @@ def report_custom_jellyfin_playback_event(
         or str(server.get("type") or "").strip().lower() not in {"jellyfin", "emby"}
     ):
         return False
+    post_ok = False
     try:
         def _send(base: str, token: str, _uid: str) -> Any:
             return _custom_jf_post_json(f"{base}{epath}", payload, token=token, timeout=3.0)
 
         _call_custom_jf_with_reauth(server, _send)
+        post_ok = True
         if event_norm == "start":
             ensure_custom_jf_progress_ticker()
-        return True
     except Exception as exc:
         logger.debug("custom_jf_report_failed server=%s event=%s err=%s", sid, event, _safe_error(exc))
-        return False
+
+    delete_ok = False
+    if event_norm == "stopped":
+        psid = str(
+            payload.get("PlaySessionId")
+            or now.get("jellyfin_play_session_id")
+            or jellyfin_service._extract_play_session_id_from_url(str(now.get("url") or ""))
+            or ""
+        ).strip()
+        if psid:
+            dev_id = str(
+                now.get("jellyfin_transcode_device_id")
+                or jellyfin_service._extract_device_id_from_url(str(now.get("url") or ""))
+                or _custom_jf_device_id()
+            ).strip()
+            if dev_id:
+                query = _urlparse.urlencode({"deviceId": dev_id, "playSessionId": psid})
+
+                def _delete_enc(base: str, token: str, _uid: str) -> Any:
+                    _custom_jf_delete(
+                        f"{base}/Videos/ActiveEncodings?{query}",
+                        token=token,
+                        timeout=3.0,
+                    )
+                    return True
+
+                try:
+                    _call_custom_jf_with_reauth(server, _delete_enc)
+                    delete_ok = True
+                except Exception as exc:
+                    logger.debug(
+                        "custom_jf_delete_encodings_failed server=%s err=%s",
+                        sid,
+                        _safe_error(exc),
+                    )
+    return post_ok or delete_ok
 
 
 def report_active_custom_jf_progress() -> dict[str, object]:
@@ -3910,7 +3965,11 @@ def resolve_custom_plex_playback_item(
 
         try:
             decision, decision_query = _decide(direct_play=can_direct_play)
-            if decision != "direct" and can_direct_play and (eff_audio_id or eff_sub_id):
+            needs_conversion_requery = can_direct_play and (
+                bool(eff_audio_id or eff_sub_id)
+                or (decision == "transcode" and any(v > 0 for v in catalog._transcode_target_limits()))
+            )
+            if decision != "direct" and needs_conversion_requery:
                 decision, decision_query = _decide(direct_play=False)
             if decision != "direct":
                 stream_mode = decision
@@ -3954,6 +4013,7 @@ def resolve_custom_plex_playback_item(
     )
     resolved: dict[str, Any] = {
         **item,
+        **plex_service.display_metadata(records[0], media),
         "url": url,
         "browse_server_id": sid,
         "browse_server_type": "plex",

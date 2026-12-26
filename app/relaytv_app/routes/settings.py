@@ -903,6 +903,9 @@ def _update_settings_locked(req: SettingsReq):
                     getattr(player, "_effective_ytdl_format", lambda s=None: "")(fmt_settings) or ""
                 ).strip()
                 player.mpv_set("options/ytdl-format", cur_fmt)
+                invalidate_ytdl = getattr(player, "invalidate_synced_ytdl_format", None)
+                if callable(invalidate_ytdl):
+                    invalidate_ytdl()
                 live_applied.append("ytdlp_format")
         except Exception:
             live_apply_failed.append("ytdlp_format")

@@ -254,8 +254,91 @@ def test_ytdlp_real_selection_avoids_software_4k(ytdlp_env, codecs, extra, full,
 def test_ytdlp_unchanged_at_1080p_unknown_pi_and_manual(ytdlp_env, monkeypatch):
     unsupported = desktop(ALL_FALSE, status="failed")
     capped = youtube(unsupported, quality_cap="1080")
-    assert capped == youtube(desktop(), quality_cap="1080") and "vp9" not in capped
+    assert "vp9" not in capped
+    assert "vcodec!*=av01" in capped
+    assert ydl_pick(capped, YT_FULL) == "248"
+    assert ydl_pick(capped, [f for f in YT_FULL if f["format_id"] in {"399", "140"}]) == "399"
+
+    # Verified HW AV1 keeps direct <=1080p AV1 selection without exclusion.
+    assert youtube(desktop(), quality_cap="1080") == (
+        "bestvideo[height<=1080][fps<=60]+bestaudio/best[height<=1080]/best"
+    )
     assert youtube(desktop(ALL_FALSE, status="pending")) == youtube(desktop())
+
+    # Default settings' implicit 1080p ytdlp_format must not cap 4K displays in auto mode.
+    default_auto_settings = {
+        "quality_mode": "auto_profile",
+        "quality_cap": "",
+        "ytdlp_format": "bestvideo[vcodec!*=av01][height<=1080][fps<=60]+bestaudio/best[vcodec!*=av01]/best",
+    }
+    no_av1_4k = desktop(dict(ALL_TRUE, av1=False), status="partial")
+    fmt_4k_default = ytdlp_format_policy.effective_ytdlp_format(
+        default_auto_settings,
+        provider="youtube",
+        profile=no_av1_4k,
+    )
+    assert ydl_pick(fmt_4k_default, YT_FULL) == "313"
+
+    # On a 4K display without AV1 HW decode, a 720p video still prefers HW VP9 over SW AV1.
+    yt_720 = [
+        _yt("298", "avc1.4d4020", 720),
+        _yt("302", "vp9", 720, ext="webm"),
+        _yt("398", "av01.0.05M.08", 720),
+        _yt("140", "none", None, acodec="mp4a.40.2", ext="m4a"),
+    ]
+    assert ydl_pick(fmt_4k_default, yt_720) == "302"
+
+    # At <=1080p without AV1 HW decode, HD AV1 beats 360p H.264 (never degrades to SD),
+    # while 480p H.264 still beats 480p AV1 when no HD track exists.
+    fmt_1080_no_av1 = youtube(desktop(dict(ALL_TRUE, av1=False), status="partial", display_cap_height=1080))
+    yt_sd_h264_hd_av1 = [
+        _yt("134", "avc1.4d401e", 360),
+        _yt("399", "av01.0.08M.08", 1080),
+        _yt("140", "none", None, acodec="mp4a.40.2", ext="m4a"),
+    ]
+    assert ydl_pick(fmt_1080_no_av1, yt_sd_h264_hd_av1) == "399"
+    yt_480_only = [
+        _yt("135", "avc1.4d401f", 480),
+        _yt("397", "av01.0.04M.08", 480),
+        _yt("140", "none", None, acodec="mp4a.40.2", ext="m4a"),
+    ]
+    assert ydl_pick(fmt_1080_no_av1, yt_480_only) == "135"
+
+    # Muxed-only catalogs must apply the same HD preference and height cap
+    # without degrading to 360p or bypassing the cap to 2160p AV1.
+    muxed_sd_avc_hd_av1 = [
+        _yt("18", "avc1.42001E", 360, acodec="mp4a.40.2"),
+        _yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"),
+    ]
+    assert _ydl_pick(fmt_1080_no_av1, muxed_sd_avc_hd_av1) == "m1080"
+    assert _ydl_pick(fmt_4k_default, muxed_sd_avc_hd_av1) == "m1080"
+
+    muxed_1080_2160_av1 = [
+        _yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"),
+        _yt("m2160", "av01.0.12M.08", 2160, acodec="mp4a.40.2"),
+    ]
+    assert _ydl_pick(fmt_1080_no_av1, muxed_1080_2160_av1) == "m1080"
+    assert _ydl_pick(fmt_4k_default, muxed_1080_2160_av1) == "m1080"
+
+    muxed_1080_av1_2160_vp9 = [
+        _yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"),
+        _yt("m2160", "vp9", 2160, acodec="opus", ext="webm"),
+    ]
+    assert _ydl_pick(fmt_4k_default, muxed_1080_av1_2160_vp9) == "m2160"
+
+    # Missing FPS metadata on a <=1080p muxed track must still respect the height cap.
+    muxed_1080_unknown_fps_vs_4k60 = [
+        {**_yt("m1080u", "av01.0.08M.08", 1080, acodec="mp4a.40.2"), "fps": None},
+        {**_yt("m2160", "av01.0.12M.08", 2160, acodec="mp4a.40.2"), "fps": 60},
+    ]
+    assert _ydl_pick(fmt_1080_no_av1, muxed_1080_unknown_fps_vs_4k60) == "m1080u"
+
+    fmt_480_no_av1 = youtube(desktop(dict(ALL_TRUE, av1=False), status="partial", display_cap_height=480))
+    muxed_480_unknown_fps_vs_1080 = [
+        {**_yt("m480u", "av01.0.04M.08", 480, acodec="mp4a.40.2"), "fps": None},
+        {**_yt("m1080", "av01.0.08M.08", 1080, acodec="mp4a.40.2"), "fps": 60},
+    ]
+    assert _ydl_pick(fmt_480_no_av1, muxed_480_unknown_fps_vs_1080) == "m480u"
 
     pi = dict(PI, av1_allowed=True)
     probed_pi = dict(pi, hardware_decode={"backend": "drm", "status": "partial", "codecs": ALL_FALSE})
@@ -350,3 +433,18 @@ def test_h264_software_caps_every_jellyfin_transcode_target(
     ]
     for url in urls[:2]:
         assert f"MaxStreamingBitrate={expected[1]}" in url["url"]
+
+
+@pytest.mark.parametrize("cap", [1080, 2160])
+@pytest.mark.parametrize("muxed", [True, False])
+def test_hd_without_fps_beats_known_sd_on_software_av1(ytdlp_env, cap, muxed):
+    fmt = youtube(desktop(dict(ALL_TRUE, av1=False), status="partial", display_cap_height=cap))
+    audio = "opus" if muxed else "none"
+    formats = [
+        _yt("sd", "avc1", 360, acodec=audio),
+        dict(_yt("hd", "vp9", 1080, acodec=audio), fps=None),
+        dict(_yt("too-fast", "vp9", 1080, acodec=audio), fps=120),
+    ]
+    if not muxed:
+        formats.append(_yt("audio", "none", None, acodec="opus"))
+    assert _ydl_pick(fmt, formats) == "hd"

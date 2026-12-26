@@ -62,7 +62,7 @@ The scan also counts writes and stack references outside the service.
 | Transition global | Writers outside `state.py` (write sites) |
 | --- | --- |
 | `AUTO_NEXT_SUPPRESS_UNTIL` | `playback_service.py` (2) |
-| `NOW_PLAYING` | `playback_service.py` (16)<br>`player.py` (10) |
+| `NOW_PLAYING` | `playback_service.py` (17)<br>`player.py` (9) |
 | `QUEUE` | `integrations/jellyfin_service.py` (4)<br>`playback_service.py` (12)<br>`player.py` (5)<br>`routes/queue.py` (7)<br>`upload_store.py` (1) |
 | `SESSION_POSITION` | `playback_service.py` (15)<br>`player.py` (9) |
 | `SESSION_STATE` | `playback_service.py` (15)<br>`player.py` (10) |

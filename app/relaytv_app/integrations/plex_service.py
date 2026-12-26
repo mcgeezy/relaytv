@@ -104,6 +104,20 @@ def _integer(value: object, default: int = 0) -> int:
         return default
 
 
+def display_metadata(record: dict, media: dict) -> dict[str, object]:
+    """Catalog fields for the selected source, independent of the playback URL."""
+    out: dict[str, object] = {}
+    if record.get("type") in ("movie", "episode"):
+        out["type"] = record["type"]
+    year = _integer(record.get("year"))
+    if year > 0:
+        out["year"] = year
+    height = _integer(media.get("height")) or _integer(media.get("videoResolution"))
+    if height > 0:
+        out["plex_video_height"] = height
+    return out
+
+
 def _number(value: object) -> float | None:
     try:
         return float(value)
@@ -374,7 +388,7 @@ class PlexCatalogService:
                 expected_kind="part",
             )
             selected_part_path = selected_reference["path"]
-        selected_part, _selected_media = self._select_direct_part(
+        selected_part, selected_media = self._select_direct_part(
             raw,
             part_path=selected_part_path,
         )
@@ -433,7 +447,8 @@ class PlexCatalogService:
             "title": str(item.get("title") or "Plex item"),
             "plex_item_id": item_id,
             "plex_server_machine_id": session.machine_id,
-            "type": str(item.get("type") or ""),
+            **display_metadata(item, selected_media),
+            **({"subtitle": item["subtitle"]} if item["type"] == "episode" and item["subtitle"] else {}),
             **({"plex_part_id": selected_part_id} if selected_part_id else {}),
             **({"plex_audio_id": selected_audio_id} if selected_audio_id else {}),
             **({"plex_subtitle_id": selected_subtitle_id} if selected_subtitle_id else {}),
@@ -574,7 +589,11 @@ class PlexCatalogService:
             )
             decision = self._playback_decision(session, decision_query)
             if decision != "direct":
-                if can_attempt_direct_play and (auto_transcode_audio or auto_transcode_subtitle):
+                needs_conversion_requery = can_attempt_direct_play and (
+                    bool(auto_transcode_audio or auto_transcode_subtitle)
+                    or (decision == "transcode" and any(v > 0 for v in self._transcode_target_limits()))
+                )
+                if needs_conversion_requery:
                     decision_query = self._transcode_query(
                         reference["path"],
                         media_index=media_index,
@@ -584,8 +603,8 @@ class PlexCatalogService:
                         direct_play=False,
                         media=media,
                         max_bitrate=max_bitrate,
-                        audio_stream_id=auto_transcode_audio,
-                        subtitle_stream_id=auto_transcode_subtitle,
+                        audio_stream_id=selected_audio or auto_transcode_audio,
+                        subtitle_stream_id=selected_subtitle or auto_transcode_subtitle,
                     )
                     decision = self._playback_decision(session, decision_query)
                 stream_mode = decision
@@ -605,6 +624,7 @@ class PlexCatalogService:
                 logger.info("plex_transcode_refs_swept count=%d", len(dropped))
         return {
             **item,
+            **display_metadata(raw, media),
             "url": f"http://127.0.0.1:{config.server_port()}/plex/stream/{stream_id}",
             "provider": "plex",
             "plex_server_machine_id": session.machine_id,
@@ -741,12 +761,13 @@ class PlexCatalogService:
         video_profile_name = str(video_stream.get("profile") or media.get("videoProfile") or "").strip()
         color_trc = str(video_stream.get("colorTrc") or "").strip().lower()
         dv_profile = _integer(video_stream.get("DOVIProfile")) or None
-        video_range_type = "dovi" if video_stream.get("DOVIPresent") is True else ""
+        dovi_present = video_stream.get("DOVIPresent") in (True, 1, "1")
+        video_range_type = "dovi" if dovi_present else ""
         video_range = str(video_stream.get("videoRange") or media.get("videoRange") or "").strip()
-        if not video_range and (
-            video_stream.get("DOVIPresent") is True or color_trc in {"smpte2084", "arib-std-b67"}
-        ):
+        if dovi_present or dv_profile or color_trc in {"smpte2084", "arib-std-b67"}:
             video_range = "hdr"
+        elif not video_range:
+            video_range = "sdr"
         transcode, _reason = video_profile.codec_requires_transcode(
             video_codec=codec,
             video_height=height,
@@ -761,6 +782,43 @@ class PlexCatalogService:
             profile=profile,
         )
         return transcode
+
+    @staticmethod
+    def _transcode_target_limits(
+        profile: dict[str, Any] | None = None,
+    ) -> tuple[int, int, int]:
+        """Return ``(max_width, max_height, max_framerate)`` for Plex transcodes.
+
+        Zeros mean uncapped. Mirrors Jellyfin's target limits: Pi 4 caps to
+        1920x1080@30 (or lower display cap), desktop GPUs with software H.264
+        cap to 1080p, and other hosts cap to ``display_cap_height`` when known.
+        """
+        if profile is None:
+            try:
+                vp = dict(video_profile.get_profile() or {})
+            except Exception:
+                vp = {}
+        elif isinstance(profile, dict):
+            vp = profile
+        else:
+            vp = {}
+        try:
+            cap_height = max(0, int(vp.get("display_cap_height") or 0))
+        except (TypeError, ValueError, OverflowError):
+            cap_height = 0
+        max_framerate = 0
+        if video_profile.is_pi4(vp):
+            limit = video_profile.PI4_MAX_HEIGHT
+            cap_height = min(cap_height or limit, limit)
+            max_framerate = video_profile.PI4_MAX_FPS
+        elif video_profile.verified_hwdec_support(vp, "h264") is False:
+            cap_height = min(cap_height, 1080) if cap_height > 0 else 1080
+        if cap_height <= 0:
+            return 0, 0, max_framerate
+        max_width = max(2, int(round(cap_height * 16 / 9 / 2) * 2))
+        if video_profile.is_pi4(vp):
+            max_width = min(max_width, video_profile.PI4_MAX_WIDTH)
+        return max_width, cap_height, max_framerate
 
     def _transcode_query(
         self,
@@ -806,12 +864,16 @@ class PlexCatalogService:
         if subtitle_stream_id:
             query["subtitleStreamID"] = subtitle_stream_id
             query["advancedSubtitles"] = "text"
+        max_width, max_height, max_framerate = self._transcode_target_limits()
+        if max_width > 0 and max_height > 0:
+            query["videoResolution"] = f"{max_width}x{max_height}"
+        profile_parts: list[str] = []
         if direct_play:
             container = self._profile_value(media.get("container"))
             video_codec = self._profile_value(media.get("videoCodec"))
             audio_codec = self._profile_value(media.get("audioCodec"))
             if container and (video_codec or audio_codec):
-                profile = (
+                profile_parts.append(
                     "add-direct-play-profile(type=videoProfile"
                     f"&container={container}"
                     f"&videoCodec={video_codec or '*'}"
@@ -819,12 +881,31 @@ class PlexCatalogService:
                     "&subtitleCodec=*)"
                 )
                 if max_bitrate:
-                    profile += (
-                        "+add-limitation(scope=videoCodec&scopeName=*"
+                    profile_parts.append(
+                        "add-limitation(scope=videoCodec&scopeName=*"
                         "&type=upperBound&name=video.bitrate"
                         f"&value={max_bitrate}&isRequired=true&replace=true)"
                     )
-                query["X-Plex-Client-Profile-Extra"] = profile
+        else:
+            if max_width > 0 and max_height > 0:
+                profile_parts.append(
+                    "add-limitation(scope=videoCodec&scopeName=*"
+                    "&type=upperBound&name=video.width"
+                    f"&value={max_width}&isRequired=true&replace=true)"
+                )
+                profile_parts.append(
+                    "add-limitation(scope=videoCodec&scopeName=*"
+                    "&type=upperBound&name=video.height"
+                    f"&value={max_height}&isRequired=true&replace=true)"
+                )
+            if max_framerate > 0:
+                profile_parts.append(
+                    "add-limitation(scope=videoCodec&scopeName=*"
+                    "&type=upperBound&name=video.frameRate"
+                    f"&value={max_framerate}&replace=true)"
+                )
+        if profile_parts:
+            query["X-Plex-Client-Profile-Extra"] = "+".join(profile_parts)
         return query
 
     def _playback_decision(
@@ -1468,12 +1549,61 @@ def stop_all_transcodes() -> int:
     return len(entries) + custom_stopped
 
 
+_TIMELINE_PENDING_EVENTS: dict[int, threading.Event] = {}
+_TIMELINE_RETIRED_BEFORE_SEQ = 0
+
+
+class PlexTimelineDrainTimeout(RuntimeError):
+    """Raised when synchronous Plex stop teardown cannot drain in-flight workers in time."""
+
+
+def flush_pending_timelines(timeout: float = 5.0) -> bool:
+    """Wait for previously dispatched async Plex timeline workers to finish.
+
+    Returns True if all pending workers completed within ``timeout``. On
+    timeout, atomically retires any unsent pending worker sequences so a late
+    async ``stopped`` report cannot fire after a replacement stream loads.
+    """
+    global _TIMELINE_RETIRED_BEFORE_SEQ
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _TIMELINE_LOCK:
+            pending = list(_TIMELINE_PENDING_EVENTS.values())
+        if not pending:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        for ev in pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            ev.wait(rem)
+    timed_out = False
+    with _TIMELINE_LOCK:
+        if _TIMELINE_PENDING_EVENTS:
+            timed_out = True
+            _TIMELINE_RETIRED_BEFORE_SEQ = max(
+                _TIMELINE_RETIRED_BEFORE_SEQ,
+                max(_TIMELINE_PENDING_EVENTS.keys()),
+            )
+    remaining = max(0.0, deadline - time.monotonic())
+    if _TIMELINE_SEND_LOCK.acquire(timeout=remaining):
+        _TIMELINE_SEND_LOCK.release()
+    else:
+        timed_out = True
+    return not timed_out
+
+
 def emit_timeline_hint(
     now: dict[str, object] | None,
     *,
     playback_state: str,
     position_sec: float | None = None,
     duration_sec: float | None = None,
+    sync: bool = False,
+    sync_timeout: float = 5.0,
+    raise_on_drain_timeout: bool = False,
 ) -> bool:
     """Schedule one ordered, throttled Plex watch-state report."""
     if not isinstance(now, dict):
@@ -1509,14 +1639,36 @@ def emit_timeline_hint(
                     or abs(pos - last_pos) >= TIMELINE_SEEK_DELTA_SEC
                 )
         if not should_send:
-            return False
-        _TIMELINE_SEQUENCE += 1
-        sequence = _TIMELINE_SEQUENCE
-        _TIMELINE_LAST[identity] = (now_ts, state_name, pos, sequence)
-        if len(_TIMELINE_LAST) > 256:
-            oldest = min(_TIMELINE_LAST, key=lambda key: _TIMELINE_LAST[key][0])
-            _TIMELINE_LAST.pop(oldest, None)
-        snapshot = dict(now)
+            if sync:
+                # Drain any already-dispatched async stop so PMS processes it
+                # before the caller opens a replacement transcode session.
+                pass
+            else:
+                return False
+        else:
+            _TIMELINE_SEQUENCE += 1
+            sequence = _TIMELINE_SEQUENCE
+            _TIMELINE_LAST[identity] = (now_ts, state_name, pos, sequence)
+            if len(_TIMELINE_LAST) > 256:
+                oldest = min(_TIMELINE_LAST, key=lambda key: _TIMELINE_LAST[key][0])
+                _TIMELINE_LAST.pop(oldest, None)
+            snapshot = dict(now)
+            done_event = threading.Event()
+            if not sync:
+                _TIMELINE_PENDING_EVENTS[sequence] = done_event
+
+    if not should_send:
+        drained = flush_pending_timelines(timeout=sync_timeout)
+        if not drained and raise_on_drain_timeout:
+            raise PlexTimelineDrainTimeout("pending Plex timeline worker did not drain in time")
+        return drained
+
+    def _forget_unsent_stop_locked() -> None:
+        if state_name != "stopped":
+            return
+        latest = _TIMELINE_LAST.get(identity)
+        if latest is not None and latest[3] == sequence:
+            _TIMELINE_LAST.pop(identity, None)
 
     def _forget_unsent_stop() -> None:
         # Stopped is reported once per item, so a failed report must not count
@@ -1524,31 +1676,59 @@ def emit_timeline_hint(
         if state_name != "stopped":
             return
         with _TIMELINE_LOCK:
-            latest = _TIMELINE_LAST.get(identity)
-            if latest is not None and latest[3] == sequence:
-                _TIMELINE_LAST.pop(identity, None)
+            _forget_unsent_stop_locked()
 
-    def _run() -> None:
-        with _TIMELINE_SEND_LOCK:
-            with _TIMELINE_LOCK:
-                latest = _TIMELINE_LAST.get(identity)
-                if latest is None or latest[3] != sequence:
-                    return
-            sent = False
-            try:
-                catalog_service.report_timeline(
-                    snapshot,
-                    playback_state=state_name,
-                    position_sec=pos,
-                    duration_sec=duration,
-                )
-                sent = True
-            except (PlexError, ValueError):
-                return
-            finally:
-                if not sent:
+    def _run() -> bool:
+        try:
+            if sync:
+                acquired = _TIMELINE_SEND_LOCK.acquire(timeout=max(0.0, float(sync_timeout)))
+                if not acquired:
                     _forget_unsent_stop()
+                    if raise_on_drain_timeout:
+                        raise PlexTimelineDrainTimeout(
+                            "timed out waiting for Plex timeline send lock"
+                        )
+                    return False
+            else:
+                _TIMELINE_SEND_LOCK.acquire()
+            try:
+                with _TIMELINE_LOCK:
+                    if not sync and sequence <= _TIMELINE_RETIRED_BEFORE_SEQ:
+                        _forget_unsent_stop_locked()
+                        return False
+                    latest = _TIMELINE_LAST.get(identity)
+                    if latest is None or latest[3] != sequence:
+                        return True
+                sent = False
+                try:
+                    catalog_service.report_timeline(
+                        snapshot,
+                        playback_state=state_name,
+                        position_sec=pos,
+                        duration_sec=duration,
+                    )
+                    sent = True
+                    return True
+                except (PlexError, ValueError):
+                    return False
+                finally:
+                    if not sent:
+                        _forget_unsent_stop()
+            finally:
+                _TIMELINE_SEND_LOCK.release()
+        finally:
+            done_event.set()
+            with _TIMELINE_LOCK:
+                if _TIMELINE_PENDING_EVENTS.get(sequence) is done_event:
+                    _TIMELINE_PENDING_EVENTS.pop(sequence, None)
 
+    if sync:
+        if not flush_pending_timelines(timeout=sync_timeout):
+            _forget_unsent_stop()
+            if raise_on_drain_timeout:
+                raise PlexTimelineDrainTimeout("pending Plex timeline worker did not drain in time")
+            return False
+        return bool(_run())
     try:
         threading.Thread(
             target=_run,
@@ -1556,6 +1736,10 @@ def emit_timeline_hint(
             name="relaytv-plex-timeline",
         ).start()
     except Exception:
+        done_event.set()
+        with _TIMELINE_LOCK:
+            if _TIMELINE_PENDING_EVENTS.get(sequence) is done_event:
+                _TIMELINE_PENDING_EVENTS.pop(sequence, None)
         _forget_unsent_stop()
         return False
     return True

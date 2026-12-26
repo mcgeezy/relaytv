@@ -38,7 +38,7 @@ from typing import Any, Callable
 
 from fastapi import HTTPException
 
-from . import player, public_media, resolver, state
+from . import media_identity, player, public_media, resolver, state
 from .cec_events import CecEvent
 from .cec_remote import Press as RemotePress
 from .debug import get_logger
@@ -718,6 +718,38 @@ def same_playback_item(
     return u_left == u_right
 
 
+def _deferred_jellyfin_resume(item: dict) -> dict | None:
+    """Keep the catalog identity and track choices, never a stopped encoding."""
+    iid = str(item.get("jellyfin_item_id") or "").strip()
+    sid = str(item.get("browse_server_id") or "").strip()
+    if (
+        not iid
+        or sid.lower() == "external"
+        or str(item.get("provider") or "").strip().lower() not in {"jellyfin", "emby"}
+    ):
+        return None
+    if not (
+        str(item.get("jellyfin_stream_mode") or "").strip().lower() in {"transcode", "remux"}
+        or item.get("jellyfin_play_session_id")
+        or any(
+            "playsessionid=" in str(item.get(k) or "").lower()
+            for k in ("url", "stream", "_resolved_stream")
+        )
+    ):
+        return None
+    deferred = dict(item)
+    deferred["url"] = media_identity.build_jellyfin_sentinel_url(
+        iid, server_id=sid, media_source_id=item.get("jellyfin_media_source_id")
+    )
+    for key in (
+        "input", "stream", "audio", "_resolved_stream", "_resolved_audio",
+        "_resolved_source_url", "_resolved_at", "jellyfin_play_session_id",
+        "jellyfin_transcode_device_id", "jellyfin_stopped_emitted",
+    ):
+        deferred.pop(key, None)
+    return deferred
+
+
 def preserve_current_to_queue_front(
     replacement: object = None, *, capture_only: bool = False
 ) -> dict | None:
@@ -833,6 +865,9 @@ def preserve_current_to_queue_front(
         preserved["iptv_channel_id"] = iptv_cid
     elif is_plex:
         preserved["plex_item_id"] = plex_item_id
+        for key in ("year", "subtitle", "duration_sec", "plex_video_height"):
+            if now.get(key):
+                preserved[key] = now[key]
         for key in (
             "plex_part_id",
             "plex_audio_id",
@@ -876,6 +911,7 @@ def preserve_current_to_queue_front(
         preserved["resume_pos"] = pos_f
     player.update_history_progress(now, position_sec=pos_f, duration_sec=dur, force=True)
 
+    preserved = _deferred_jellyfin_resume(preserved) or preserved
     if capture_only:
         return preserved
 
@@ -1099,7 +1135,7 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
     the transition outcome; response shaping and notification/Jellyfin side
     effects stay with the caller.
     """
-    player.retire_playback_intents("close_current")
+    stopped_intent = player.retire_playback_intents("close_current")
     # Prevent the autoplay worker from immediately advancing.
     suppress_auto_next(3600 * 24)
     discard_interrupted_playback_state("close")
@@ -1180,7 +1216,41 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
         "position": pos,
         "duration": dur,
         "stopped_in_place": stopped_in_place,
+        "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
+        "stopped_intent": stopped_intent,
     }
+
+
+def mark_jellyfin_stopped_emitted_if_current(now: dict[str, Any] | None) -> bool:
+    """Atomically mark ``jellyfin_stopped_emitted`` if ``NOW_PLAYING`` still matches ``now``."""
+    if not isinstance(now, dict):
+        return False
+    target_key = (
+        str(now.get("history_id") or ""),
+        now.get("started"),
+        str(now.get("jellyfin_item_id") or ""),
+        str(now.get("jellyfin_play_session_id") or ""),
+        str(now.get("url") or ""),
+    )
+    updated = False
+    with state.SESSION_LOCK:
+        cur = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if cur is not None:
+            cur_key = (
+                str(cur.get("history_id") or ""),
+                cur.get("started"),
+                str(cur.get("jellyfin_item_id") or ""),
+                str(cur.get("jellyfin_play_session_id") or ""),
+                str(cur.get("url") or ""),
+            )
+            if cur is now or cur_key == target_key:
+                next_now = dict(cur)
+                next_now["jellyfin_stopped_emitted"] = True
+                state.NOW_PLAYING = next_now
+                updated = True
+    if updated:
+        state.persist_session()
+    return updated
 
 
 def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -1212,24 +1282,30 @@ def resume_session() -> tuple[dict[str, Any], dict[str, Any] | None]:
     plex_item = str(now.get("provider") or "").strip().lower() == "plex" and bool(
         str(now.get("plex_item_id") or "").strip()
     )
+    jellyfin_source = _deferred_jellyfin_resume(now)
     postlive_stream = bool(
         isinstance(stream, str)
         and stream.strip()
         and bool(getattr(player, "_relay_token_from_url", lambda _u: "")(stream))
     )
     resume_result: dict[str, Any] | None = None
-    if plex_item or postlive_stream or not isinstance(stream, str) or not stream.strip():
-        resume_source = dict(now) if isinstance(now, dict) else now
-        if isinstance(resume_source, dict):
-            if str(resume_source.get("provider") or "").strip().lower() == "rtsp":
-                resume_source.pop("resume_pos", None)
-            if postlive_stream:
-                resume_source.pop("stream", None)
-                resume_source.pop("_resolved_stream", None)
+    if (
+        plex_item
+        or jellyfin_source is not None
+        or postlive_stream
+        or not isinstance(stream, str)
+        or not stream.strip()
+    ):
+        resume_source = jellyfin_source or dict(now)
+        if str(resume_source.get("provider") or "").strip().lower() == "rtsp":
+            resume_source.pop("resume_pos", None)
+        if postlive_stream:
+            resume_source.pop("stream", None)
+            resume_source.pop("_resolved_stream", None)
         intent = player.claim_playback_intent()
         resumed = play_now(
             resume_source,
-            use_resolver=not plex_item,
+            use_resolver=not plex_item and jellyfin_source is None,
             cec=False,
             clear_queue=False,
             mode="resume",
@@ -1761,7 +1837,7 @@ def stop_current() -> dict[str, Any]:
     Mirrors ``close_current``'s split: the transition core lives here, the
     caller owns response shaping and the Jellyfin stopped hint.
     """
-    player.retire_playback_intents("stop_current")
+    stopped_intent = player.retire_playback_intents("stop_current")
     suppress_auto_next(3600 * 24)
     discard_interrupted_playback_state("stop")
 
@@ -1836,6 +1912,8 @@ def stop_current() -> dict[str, Any]:
             "position": pos,
             "duration": dur,
             "stopped_in_place": stopped_in_place,
+            "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
+            "stopped_intent": stopped_intent,
         }
 
     player._emit_plex_timeline_from_now(
@@ -1849,6 +1927,8 @@ def stop_current() -> dict[str, Any]:
         "position": pos,
         "duration": dur,
         "stopped_in_place": stopped_in_place,
+        "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
+        "stopped_intent": stopped_intent,
     }
 
 
@@ -2032,7 +2112,8 @@ def restore_playback_state(snapshot: dict, *, playback_intent: int | None = None
     is_iptv = str(now.get("provider") or "").strip().lower() == "iptv" or bool(
         iptv_sid and iptv_cid
     )
-    restore_target = dict(now)
+    jellyfin_source = _deferred_jellyfin_resume(now)
+    restore_target = jellyfin_source or dict(now)
     if is_iptv:
         restore_target["provider"] = "iptv"
         if iptv_sid and iptv_cid:
@@ -2047,7 +2128,7 @@ def restore_playback_state(snapshot: dict, *, playback_intent: int | None = None
     try:
         resumed = play_now(
             restore_target,
-            use_resolver=not is_iptv,
+            use_resolver=not is_iptv and jellyfin_source is None,
             cec=None,
             clear_queue=False,
             mode="temporary_resume",

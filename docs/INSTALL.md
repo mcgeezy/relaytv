@@ -479,8 +479,10 @@ leaving the display cap unset and disabling the conservative format policy.
 The runtime permits AV1 on 64-bit Pi 5 when mpv reports an AV1 decoder;
 `RELAYTV_VIDEO_PROFILE_ALLOW_AV1` remains an explicit override.
 
-Pi 4 Auto prefers H.264 up to 1920×1080 at 30 fps across yt-dlp providers.
-It can pair separate video and audio streams, even with
+Pi 4 Auto prefers H.264 up to 1920×1080 at 30 fps across yt-dlp providers, and
+falls back to 720p60 (paced to 30 fps before GPU upload so the V3D compositor
+avoids frame drops) when a stream offers 60 fps HD without a 720p30 rendition
+(such as Twitch). It can pair separate video and audio streams, even with
 `RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT=1`. Lower quality and display caps
 still apply. Formats with incomplete metadata can be selected if no known
 compatible format is available. If every format exceeds the limits, Auto

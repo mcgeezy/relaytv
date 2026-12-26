@@ -157,7 +157,9 @@ def _play_now_from_history(payload: dict[str, object]) -> dict:
     return play_now_fn(PlayNowReq(**payload))
 
 
-def _play_now_queue_item(item: dict[str, object], *, resume_pos: float | None) -> dict:
+def _play_now_queue_item(
+    item: dict[str, object], *, resume_pos: float | None, reason: str = "queue_play"
+) -> dict:
     from .playback import _play_now_item as default_play_now_item
 
     play_now_item_fn = _routes_seam("_play_now_item", default_play_now_item)
@@ -166,10 +168,10 @@ def _play_now_queue_item(item: dict[str, object], *, resume_pos: float | None) -
         item,
         request_url=url,
         preserve_current=True,
-        reason="queue_play",
+        reason=reason,
         title_hint=str(item.get("title") or "").strip() or None,
         resume_pos=resume_pos,
-        raise_on_superseded=True,
+        raise_on_superseded=reason == "queue_play",
     )
 
 
@@ -649,12 +651,19 @@ def history_requeue(req: HistoryPlayReq):
     if not isinstance(url, str) or not url.strip():
         raise HTTPException(status_code=400, detail="history item missing url")
 
-    item = _smart_item_from_url(url.strip(), lightweight=True)
-    if isinstance(item, dict):
-        for key in ("title", "thumbnail", "thumbnail_local", "history_id"):
-            val = it.get(key)
-            if val and not item.get(key):
-                item[key] = val
+    if it.get("provider") == "plex" and it.get("plex_item_id"):
+        # The placeholder URL alone cannot identify a Plex movie or version.
+        item = it
+        item.pop("ts", None)
+        item.pop("mode", None)
+        item.pop("completed", None)
+    else:
+        item = _smart_item_from_url(url.strip(), lightweight=True)
+        if isinstance(item, dict):
+            for key in ("title", "thumbnail", "thumbnail_local", "history_id"):
+                val = it.get(key)
+                if val and not item.get(key):
+                    item[key] = val
     qlen, queue_snapshot = playback_service.queue_item(item)
     try:
         _push_queue_added_toast_async(
@@ -687,6 +696,13 @@ def history_play(req: HistoryPlayReq):
         resume_pos = float(raw_resume) if raw_resume is not None else None
     except Exception:
         resume_pos = None
+    if it.get("provider") == "plex" and it.get("plex_item_id"):
+        from ..integrations.plex_client import PlexError
+
+        try:
+            return _play_now_queue_item(it, resume_pos=resume_pos, reason="history")
+        except PlexError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
     try:
         resolved_at = float(it.get("_resolved_at")) if it.get("_resolved_at") is not None else None
     except Exception:

@@ -544,6 +544,51 @@ def test_history_public_payload_exposes_history_id(monkeypatch) -> None:
     assert client.get("/history").json()["history"][0]["history_id"] == "hist-a"
 
 
+def _plex_history_entry():
+    return {
+        "history_id": "hist-plex",
+        "provider": "plex",
+        "url": "https://plex.invalid/item",
+        "title": "Movie",
+        "plex_item_id": "opaque-movie",
+        "plex_part_id": "opaque-part",
+        "year": 2026,
+        "duration_sec": 8736.292,
+        "plex_video_height": 1080,
+        "resume_pos": 42,
+    }
+
+
+def test_history_requeue_keeps_plex_reference_and_metadata(monkeypatch):
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    state.HISTORY.append(_plex_history_entry())
+
+    response = client.post("/history/requeue", json={"history_id": "hist-plex"})
+
+    assert response.status_code == 200
+    assert _plex_history_entry().items() <= state.QUEUE[0].items()
+    assert response.json()["item"]["plex_video_height"] == 1080
+    assert state.HISTORY == [_plex_history_entry()]
+
+
+def test_history_play_keeps_plex_reference_and_resume_point(monkeypatch):
+    client, _, _ = _client_with_queue_patches(monkeypatch)
+    state.HISTORY.append(_plex_history_entry())
+    played = []
+
+    def play(item, **kwargs):
+        played.append((item, kwargs["start_pos"]))
+        return item
+
+    monkeypatch.setattr(routes, "_push_overlay_toast", lambda **kw: None)
+    monkeypatch.setattr(queue_routes.playback_service, "play_now", play)
+    monkeypatch.setattr(queue_routes.playback_service, "suppress_auto_next", lambda *_: None)
+    response = client.post("/history/play", json={"history_id": "hist-plex"})
+
+    assert response.status_code == 200
+    assert played == [(_plex_history_entry(), 42.0)]
+
+
 def test_history_requeue_by_id_survives_insertion(monkeypatch) -> None:
     client, _, _ = _client_with_queue_patches(monkeypatch)
     routes.state.HISTORY[:] = [_history_entry("hist-a", "https://example.com/a.mp4")]

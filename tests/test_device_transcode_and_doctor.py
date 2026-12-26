@@ -55,25 +55,43 @@ def test_ytdlp_format_policy_av1_hwdec_handling(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.delenv("YTDLP_FORMAT_YOUTUBE", raising=False)
     monkeypatch.delenv("RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT", raising=False)
 
-    # 4K display + av1_allowed=True + av1_hwdec=False -> exclude AV1 >1080p, keep <=1080p fallback
+    # 4K display + av1_allowed=True + av1_hwdec=False -> exclude AV1 >1080p,
+    # prefer HW VP9/H.264 at 720p-1080p before falling back to software AV1
     fmt_4k_sw_av1 = ytdlp_format_policy.effective_ytdlp_format(
         {"quality_mode": "auto_profile"},
         provider="youtube",
         profile={"display_cap_height": 2160, "av1_allowed": True, "av1_hwdec": False},
     )
     assert fmt_4k_sw_av1 == (
-        "(bestvideo[vcodec!*=av01][height>=1080][height<=2160][fps<=60]"
-        "/bestvideo[height<=1080][fps<=60])+bestaudio"
-        "/best[vcodec!*=av01][height<=2160]/best"
+        "(bestvideo[vcodec!*=av01][height>=1080][height<=2160][fps<=?60]"
+        "/bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/bestvideo[height<=1080][fps<=?60])+bestaudio"
+        "/best[vcodec!*=av01][height>=1080][height<=2160][fps<=?60]"
+        "/best[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/best[height>=720][height<=1080][fps<=?60]"
+        "/best[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/best[height<=1080][fps<=?60]/best[height<=2160]/best"
     )
 
-    # 1080p display + av1_allowed=True + av1_hwdec=False -> allow <=1080p AV1 directly
+    # 1080p display + av1_allowed=True + av1_hwdec=False -> prefer non-AV1 (HW VP9/H.264)
+    # at >=720p, keep HD AV1 above SD H.264, and preserve AV1 fallback
     fmt_1080_sw_av1 = ytdlp_format_policy.effective_ytdlp_format(
         {"quality_mode": "auto_profile"},
         provider="youtube",
         profile={"display_cap_height": 1080, "av1_allowed": True, "av1_hwdec": False},
     )
-    assert fmt_1080_sw_av1 == "bestvideo[height<=1080][fps<=60]+bestaudio/best[height<=1080]/best"
+    assert fmt_1080_sw_av1 == (
+        "(bestvideo[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[height>=720][height<=1080][fps<=?60]"
+        "/bestvideo[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/bestvideo[height<=1080][fps<=?60])+bestaudio"
+        "/best[vcodec!*=av01][height>=720][height<=1080][fps<=?60]"
+        "/best[height>=720][height<=1080][fps<=?60]"
+        "/best[vcodec!*=av01][height<=1080][fps<=?60]"
+        "/best[height<=1080][fps<=?60]/best[height<=1080]/best"
+    )
 
     # 4K display + av1_allowed=True + av1_hwdec=True -> allow 4K AV1 directly
     fmt_4k_hw_av1 = ytdlp_format_policy.effective_ytdlp_format(

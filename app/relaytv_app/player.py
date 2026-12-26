@@ -611,10 +611,13 @@ def _parse_mpv_loadfile_opts(option_arg: str) -> list[tuple[str, str]] | None:
     return pairs
 
 
-def claim_playback_intent() -> int:
+def claim_playback_intent(*, _for_startup_restore: bool = False) -> int:
     """Reserve the newest playback intent, retiring any older unresolved one."""
-    global _PLAYBACK_INTENT
+    global _PLAYBACK_INTENT, _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
     with _INTENT_LOCK:
+        if not _for_startup_restore:
+            _SESSION_RESTORE_ATTEMPTED = True
+            _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
         _PLAYBACK_INTENT += 1
         return _PLAYBACK_INTENT
 
@@ -763,12 +766,37 @@ def finish_playback_intent(intent: int, effect: Callable[[], None]) -> bool:
         return True
 
 
+def _capture_startup_restore_baseline_intent() -> int | None:
+    """Atomically read startup-restore eligibility and current playback intent."""
+    with _INTENT_LOCK:
+        if _SESSION_RESTORE_ATTEMPTED:
+            return None
+        sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
+        now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+        if not (sess in ("playing", "paused") and now):
+            return None
+        return _PLAYBACK_INTENT
+
+
+def _claim_playback_intent_if_current(expected_intent: int) -> int | None:
+    """Atomically claim a new playback intent only if ``expected_intent`` is still current."""
+    global _PLAYBACK_INTENT
+    with _INTENT_LOCK:
+        if _PLAYBACK_INTENT != expected_intent:
+            return None
+        _PLAYBACK_INTENT += 1
+        return _PLAYBACK_INTENT
+
+
 def retire_playback_intents(reason: str = "") -> int:
     """Retire every unresolved play. Called by Stop, Close, and resume-clear.
 
     Returns the new generation, which no in-flight play owns, so each will
     abandon itself at its next ownership check.
     """
+    global _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+    _SESSION_RESTORE_ATTEMPTED = True
+    _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
     intent = claim_playback_intent()
     debug_log(
         "player", f"playback_intents_retired reason={reason or 'unspecified'} intent={intent}"
@@ -1468,6 +1496,7 @@ def _start_qt_shell(
             raise RuntimeError("EGLFS shell exited during startup")
         _DRM_QT_OWNER_KMS = kms
         _record_startup_audio_volume_state(audio_dev, startup_volume)
+        _record_startup_ytdl_format(ytdl_format)
     return False
 
 
@@ -2255,6 +2284,8 @@ _ACTIVE_AUDIO_DEVICE: str | None = None
 _ACTIVE_VOLUME: float | None = None
 _LAST_SYNCED_SETTINGS_VOLUME: float | None = None
 _LAST_SYNCED_AUDIO_SETTINGS_KEY: tuple[str, str] | None = None
+_LAST_SYNCED_YTDL_FORMAT: str | None = None
+_YTDL_FORMAT_GENERATION: int = 0
 _ACTIVE_RUNTIME_OWNER: tuple[object, ...] | None = None
 _PENDING_LOAD_PROVIDER: str | None = None
 _LAST_MPV_SUB_FORCED_OFF: bool = False
@@ -2293,23 +2324,41 @@ def _audio_settings_key(settings: dict[str, Any] | None = None) -> tuple[str, st
 def _clear_active_audio_volume_state() -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    global _LAST_SYNCED_YTDL_FORMAT
     _ACTIVE_AUDIO_DEVICE = None
     _ACTIVE_VOLUME = None
     _LAST_SYNCED_SETTINGS_VOLUME = None
     _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
+    _LAST_SYNCED_YTDL_FORMAT = None
     _ACTIVE_RUNTIME_OWNER = None
 
 
 def _sync_active_runtime_owner() -> None:
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME, _ACTIVE_RUNTIME_OWNER
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    global _LAST_SYNCED_YTDL_FORMAT
     owner = _current_runtime_owner()
     if _ACTIVE_RUNTIME_OWNER is not None and _ACTIVE_RUNTIME_OWNER != owner:
         _ACTIVE_AUDIO_DEVICE = None
         _ACTIVE_VOLUME = None
         _LAST_SYNCED_SETTINGS_VOLUME = None
         _LAST_SYNCED_AUDIO_SETTINGS_KEY = None
+        # Mark unknown runtime format state dirty so the next seamless load
+        # pushes the effective ytdl-format rather than skipping sync forever.
+        _LAST_SYNCED_YTDL_FORMAT = ""
     _ACTIVE_RUNTIME_OWNER = owner
+
+
+def _record_startup_ytdl_format(ytdl_format: str | None) -> None:
+    global _LAST_SYNCED_YTDL_FORMAT
+    _LAST_SYNCED_YTDL_FORMAT = str(ytdl_format or "").strip()
+
+
+def invalidate_synced_ytdl_format() -> None:
+    """Force the next seamless stream load to push the provider's effective ytdl-format."""
+    global _LAST_SYNCED_YTDL_FORMAT, _YTDL_FORMAT_GENERATION
+    _YTDL_FORMAT_GENERATION += 1
+    _LAST_SYNCED_YTDL_FORMAT = ""
 
 
 def _record_startup_audio_volume_state(audio_dev: str | None, volume: float | None) -> None:
@@ -4264,6 +4313,7 @@ def _load_stream_in_existing_mpv(
     global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
     global _ACTIVE_AUDIO_DEVICE, _ACTIVE_VOLUME
     global _LAST_SYNCED_SETTINGS_VOLUME, _LAST_SYNCED_AUDIO_SETTINGS_KEY
+    global _LAST_SYNCED_YTDL_FORMAT
     if _drm_qt_enabled():
         # Never post a load to the previous child's control file during
         # startup. start_mpv waits for the new heartbeat on a cold start.
@@ -4380,35 +4430,12 @@ def _load_stream_in_existing_mpv(
     from . import mpv_options
 
     load_options: dict[str, Any] = {}
-    # A persistent Qt or mpv instance can outlive changes to the quality cap.
-    if (cap := _pi_hls_height(state.get_settings())) is not None:
-        load_options["pi_hls_height"] = cap
-    next_ytdl_overrides: dict[str, str] | None = None
-    clear_ytdl_overrides = False
-    if ytdl_format_override is not None or ytdl_raw_options_override is not None:
-        next_ytdl_overrides = {
-            "ytdl-format": ytdl_format_override or "",
-            "ytdl-raw-options": ytdl_raw_options_override or "",
-        }
-        load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
-        load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
-    elif _ACTIVE_YTDL_OVERRIDES:
-        settings = getattr(state, "get_settings", lambda: {})()
-        provider_hint = _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
-        default_ytdl_format = _effective_ytdl_format(settings, provider=provider_hint)
-        default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
-        load_options["ytdl_format"] = default_ytdl_format
-        load_options["ytdl_raw_options"] = default_ytdl_raw
-        clear_ytdl_overrides = True
+    ytdl_format_gen = _YTDL_FORMAT_GENERATION
+    lang_settings = getattr(state, "get_settings", lambda: {})()
+    if _YTDL_FORMAT_GENERATION != ytdl_format_gen:
+        ytdl_format_gen = _YTDL_FORMAT_GENERATION
+        lang_settings = getattr(state, "get_settings", lambda: {})()
 
-    update_http_headers = False
-    if headers or _ACTIVE_HTTP_HEADERS:
-        load_options["user_agent"] = headers.get("User-Agent", "")
-        load_options["referrer"] = headers.get("Referer", "")
-        update_http_headers = True
-
-    stream_url = youtube_stream.proxy_url(stream_url)
-    audio_url = youtube_stream.proxy_url(audio_url)
     now = getattr(state, "NOW_PLAYING", None)
     # Resume reloads the current item without a pending provider, and a Jellyfin
     # stream URL does not identify its provider.
@@ -4422,9 +4449,60 @@ def _load_stream_in_existing_mpv(
     load_provider = (
         _PENDING_LOAD_PROVIDER
         or str(resumed_item.get("provider") or "").strip().lower()
-        or _provider_hint_for_stream(stream_url, fallback_now_playing=False)
+        or _provider_hint_for_stream(raw_stream_url, fallback_now_playing=False)
     )
-    lang_settings = getattr(state, "get_settings", lambda: {})()
+
+    next_ytdl_overrides: dict[str, str] | None = None
+    clear_ytdl_overrides = False
+    next_synced_ytdl_format: str | None = None
+    if _YTDL_FORMAT_GENERATION != ytdl_format_gen:
+        ytdl_format_gen = _YTDL_FORMAT_GENERATION
+        lang_settings = getattr(state, "get_settings", lambda: {})()
+    # A persistent Qt or mpv instance can outlive changes to the quality cap;
+    # compute pi_hls_height and ytdl_format from the same settings snapshot.
+    if (cap := _pi_hls_height(lang_settings)) is not None:
+        load_options["pi_hls_height"] = cap
+    if ytdl_format_override is not None or ytdl_raw_options_override is not None:
+        next_ytdl_overrides = {
+            "ytdl-format": ytdl_format_override or "",
+            "ytdl-raw-options": ytdl_raw_options_override or "",
+        }
+        load_options["ytdl_format"] = next_ytdl_overrides["ytdl-format"]
+        load_options["ytdl_raw_options"] = next_ytdl_overrides["ytdl-raw-options"]
+        next_synced_ytdl_format = next_ytdl_overrides["ytdl-format"]
+    elif _ACTIVE_YTDL_OVERRIDES:
+        default_ytdl_format = _effective_ytdl_format(lang_settings, provider=load_provider)
+        default_ytdl_raw = (os.getenv("RELAYTV_MPV_YTDL_RAW_OPTIONS") or "").strip()
+        load_options["ytdl_format"] = default_ytdl_format
+        load_options["ytdl_raw_options"] = default_ytdl_raw
+        clear_ytdl_overrides = True
+        next_synced_ytdl_format = default_ytdl_format
+    else:
+        default_ytdl_format = _effective_ytdl_format(lang_settings, provider=load_provider)
+        generic_ytdl_format = (
+            _effective_ytdl_format(lang_settings)
+            if _LAST_SYNCED_YTDL_FORMAT is None
+            else ""
+        )
+        if (
+            _LAST_SYNCED_YTDL_FORMAT is not None
+            and default_ytdl_format != _LAST_SYNCED_YTDL_FORMAT
+        ) or (
+            _LAST_SYNCED_YTDL_FORMAT is None
+            and bool(default_ytdl_format)
+            and default_ytdl_format != generic_ytdl_format
+        ):
+            load_options["ytdl_format"] = default_ytdl_format
+            next_synced_ytdl_format = default_ytdl_format
+
+    update_http_headers = False
+    if headers or _ACTIVE_HTTP_HEADERS:
+        load_options["user_agent"] = headers.get("User-Agent", "")
+        load_options["referrer"] = headers.get("Referer", "")
+        update_http_headers = True
+
+    stream_url = youtube_stream.proxy_url(stream_url)
+    audio_url = youtube_stream.proxy_url(audio_url)
     audio_lang = _effective_audio_lang(lang_settings, provider=load_provider)
     sub_lang = _effective_sub_lang(lang_settings, provider=load_provider)
     prev_audio = _ACTIVE_LANG_OVERRIDES.get("audio_lang", "")
@@ -4524,6 +4602,8 @@ def _load_stream_in_existing_mpv(
             _ACTIVE_YTDL_OVERRIDES.update(next_ytdl_overrides)
         elif clear_ytdl_overrides:
             _ACTIVE_YTDL_OVERRIDES.clear()
+        if next_synced_ytdl_format is not None and _YTDL_FORMAT_GENERATION == ytdl_format_gen:
+            _LAST_SYNCED_YTDL_FORMAT = next_synced_ytdl_format
         if update_http_headers:
             _ACTIVE_HTTP_HEADERS = dict(headers)
         if audio_needs_sync or sub_needs_sync:
@@ -4579,6 +4659,8 @@ def _load_stream_in_existing_mpv(
 
         if clear_ytdl_overrides:
             _ACTIVE_YTDL_OVERRIDES.clear()
+        if next_synced_ytdl_format is not None and _YTDL_FORMAT_GENERATION == ytdl_format_gen:
+            _LAST_SYNCED_YTDL_FORMAT = next_synced_ytdl_format
         if update_http_headers:
             _ACTIVE_HTTP_HEADERS = dict(headers)
         if audio_needs_sync or sub_needs_sync:
@@ -4706,8 +4788,15 @@ def start_mpv(
                 "ytdl-format": str(ytdl_format_override or "").strip(),
                 "ytdl-raw-options": str(ytdl_raw_options_override or "").strip(),
             }
+            _record_startup_ytdl_format(ytdl_format_override)
         else:
             _ACTIVE_YTDL_OVERRIDES = {}
+            _record_startup_ytdl_format(
+                _effective_ytdl_format(
+                    settings,
+                    provider=_provider_hint_for_stream(stream_url or "", fallback_now_playing=True),
+                )
+            )
         _record_startup_audio_volume_state(
             _effective_audio_device(settings), _configured_start_volume()
         )
@@ -4980,8 +5069,12 @@ def mpv_seek_absolute_with_retry(
 
 
 def _project_plex_conversion_property(key: str, value):
-    """Translate a conversion stream's zero-based clock to library time."""
-    if key != "time-pos" or not isinstance(value, (int, float)):
+    """Translate a conversion stream's zero-based clock and duration to library time."""
+    if key not in {"time-pos", "duration"}:
+        return value
+    if key == "time-pos" and not isinstance(value, (int, float)):
+        return value
+    if key == "duration" and value is not None and not isinstance(value, (int, float)):
         return value
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if (
@@ -4991,29 +5084,43 @@ def _project_plex_conversion_property(key: str, value):
     ):
         return value
     try:
+        duration = float(now.get("duration_sec"))
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
         offset = max(0.0, float(now.get("_playback_started_pos") or 0.0))
     except (TypeError, ValueError):
         offset = 0.0
+    if key == "duration":
+        if duration > 0.0:
+            return duration
+        if offset > 0.0:
+            if isinstance(value, (int, float)) and float(value) > 0.0:
+                return offset + float(value)
+            return None
+        return value
     if offset <= 0.0:
         return value
     projected = max(0.0, float(value)) + offset
-    try:
-        duration = float(now.get("duration_sec"))
-        if duration > 0.0:
-            projected = min(projected, duration)
-    except (TypeError, ValueError):
-        pass
+    if duration > 0.0:
+        projected = min(projected, duration)
     return projected
 
 
 def _project_plex_conversion_properties(values: dict[str, Any]) -> dict[str, Any]:
-    if "time-pos" not in values:
+    if "time-pos" not in values and "duration" not in values:
         return values
     projected = dict(values)
-    projected["time-pos"] = _project_plex_conversion_property(
-        "time-pos",
-        projected.get("time-pos"),
-    )
+    if "time-pos" in projected:
+        projected["time-pos"] = _project_plex_conversion_property(
+            "time-pos",
+            projected.get("time-pos"),
+        )
+    if "duration" in projected:
+        projected["duration"] = _project_plex_conversion_property(
+            "duration",
+            projected.get("duration"),
+        )
     return projected
 
 
@@ -7195,6 +7302,9 @@ def _add_history_entry(now: dict) -> None:
         entry["iptv_channel_id"] = iptv_cid
     elif is_plex:
         entry["url"] = media_identity.build_plex_sentinel_url()
+        for key in ("year", "subtitle", "duration_sec", "plex_video_height"):
+            if now.get(key):
+                entry[key] = now[key]
     elif now.get("_resolved_source_url") == now.get("url") and now.get("_resolved_stream"):
         # Cache resolved streams only for ordinary URL providers.
         entry["_resolved_source_url"] = now.get("_resolved_source_url")
@@ -7728,6 +7838,12 @@ _PLAY_ITEM_LOCAL = threading.local()
 def clear_last_play_superseded() -> None:
     """Reset the current thread's superseded-play marker before a new attempt."""
     _PLAY_ITEM_LOCAL.superseded = False
+    _PLAY_ITEM_LOCAL.published = False
+
+
+def last_play_published() -> bool:
+    """A play can publish successfully and still lose ownership before returning."""
+    return bool(getattr(_PLAY_ITEM_LOCAL, "published", False))
 
 
 def last_play_superseded() -> bool:
@@ -7755,7 +7871,12 @@ def play_item(
     """
     # Claim before any resolving, IPTV lookup, relay preparation, or
     # availability wait, so this play both supersedes older ones and can be
-    # superseded itself.
+    # superseded itself. Any non-startup play also cancels pending startup
+    # session restore so a deferred restore never replays the new item.
+    if mode != "startup_resume":
+        global _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+        _SESSION_RESTORE_ATTEMPTED = True
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
     clear_last_play_superseded()
     intent = claim_playback_intent() if playback_intent is None else playback_intent
     target_url = _canonical_play_target_url(item_or_text)
@@ -8221,15 +8342,47 @@ def _play_item_owned(
                 # A rejected connector must leave the published stream intact.
                 # Claim a media load only once its display owner is ready.
                 _ensure_drm_qt_playback_shell()
+            _outgoing_now = (
+                dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+            )
+            # Drain the previous timeline before opening the new Plex stream.
+            # A slow connector check may have lost ownership in the meantime.
+            if plex_playback:
+                _require_owned("pre_load", plex_stream=stream)
+                from .integrations import plex_service as _plex_svc
+
+                plex_teardown_drained = True
+                if isinstance(_outgoing_now, dict) and _outgoing_now.get("plex_item_id"):
+                    if _accepts_kwarg(_emit_plex_timeline_from_now, "sync"):
+                        try:
+                            _emit_plex_timeline_from_now(_outgoing_now, "stopped", sync=True)
+                        except _plex_svc.PlexTimelineDrainTimeout:
+                            plex_teardown_drained = False
+                    else:
+                        _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+                if plex_teardown_drained:
+                    try:
+                        if _plex_svc.flush_pending_timelines() is False:
+                            plex_teardown_drained = False
+                    except Exception:
+                        pass
+                if not plex_teardown_drained:
+                    _cleanup_superseded_streams(
+                        relay_stream=stream if relay_playback else "",
+                        plex_stream=stream if plex_playback else "",
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Previous Plex playback stop is still in flight; retry shortly",
+                    )
+            # Claim the actual load only after preflight succeeds. On timeout or
+            # supersession mpv still owns the previously published session.
             if not _begin_playback_load(intent):
                 _require_owned(
                     "pre_load",
                     relay_stream=stream if relay_playback else "",
                     plex_stream=stream if plex_playback else "",
                 )
-            _outgoing_now = (
-                dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
-            )
             note_playback_started(start_pos)
             t_mpv = time.monotonic()
             # Resolver work can outlast the initial transition window. Refresh it
@@ -8502,6 +8655,10 @@ def _play_item_owned(
                 else {}
             ),
         }
+        if plex_playback:
+            for key in ("type", "year", "subtitle", "plex_video_height"):
+                if item.get(key):
+                    now[key] = item[key]
         # Relay URLs are single-use loopback tokens: caching one as a resolved
         # stream would replay a dead token (404) instead of re-resolving.
         if stream and stream != raw and not relay_playback:
@@ -8548,6 +8705,7 @@ def _play_item_owned(
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )
+            _PLAY_ITEM_LOCAL.published = True
             _arm_playback_start_watchdog(now)
 
         # Replacing an item is a stop for whatever was on screen. Auto-advance
@@ -8561,7 +8719,50 @@ def _play_item_owned(
                 reason="playback replaced",
                 exclude_token=_relay_token_from_url(stream) if relay_playback else "",
             )
-            _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+            if not plex_playback:
+                _emit_plex_timeline_from_now(_outgoing_now, "stopped")
+            outgoing_jf_id = str(_outgoing_now.get("jellyfin_item_id") or "").strip()
+            incoming_jf_id = str(now.get("jellyfin_item_id") or "").strip()
+            outgoing_jf_psid = str(_outgoing_now.get("jellyfin_play_session_id") or "").strip()
+            incoming_jf_psid = str(now.get("jellyfin_play_session_id") or "").strip()
+            if outgoing_jf_id and (not outgoing_jf_psid or not incoming_jf_psid):
+                try:
+                    from .integrations import jellyfin_service as _jf_svc
+
+                    if not outgoing_jf_psid:
+                        outgoing_jf_psid = _jf_svc._extract_play_session_id_from_url(
+                            str(_outgoing_now.get("url") or "")
+                        )
+                    if not incoming_jf_psid:
+                        incoming_jf_psid = _jf_svc._extract_play_session_id_from_url(
+                            str(now.get("url") or "")
+                        )
+                except Exception:
+                    pass
+            handled_replace_key = (
+                item.get("_jellyfin_replaced_item_key") if isinstance(item, dict) else None
+            )
+            if isinstance(now, dict):
+                now.pop("_jellyfin_replaced_item_key", None)
+            outgoing_replace_key = (
+                outgoing_jf_id,
+                outgoing_jf_psid,
+                str(_outgoing_now.get("browse_server_id") or "").strip(),
+            )
+            replacement_already_handled = (
+                isinstance(handled_replace_key, tuple)
+                and handled_replace_key == outgoing_replace_key
+            )
+            if (
+                outgoing_jf_id
+                and not replacement_already_handled
+                and (
+                    provider not in {"jellyfin", "emby"}
+                    or outgoing_jf_id != incoming_jf_id
+                    or (outgoing_jf_psid and outgoing_jf_psid != incoming_jf_psid)
+                )
+            ):
+                _emit_jellyfin_stopped_from_now(_outgoing_now)
         _run_owned(
             "publish",
             _publish_playback,
@@ -9271,14 +9472,34 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
     """
     global _SESSION_RESTORE_ATTEMPTED
     ev = stop_event if stop_event is not None else threading.Event()
+    restore_bound_intent: int | None = None
     while not ev.is_set():
         if _worker_wait(ev, 0.25):
             break
         if not _SESSION_RESTORE_ATTEMPTED:
-            if _startup_session_restore_waiting_for_qt_runtime():
+            if restore_bound_intent is None:
+                restore_bound_intent = _capture_startup_restore_baseline_intent()
+                if restore_bound_intent is None and _SESSION_RESTORE_ATTEMPTED:
+                    continue
+            elif current_playback_intent() != restore_bound_intent:
+                _SESSION_RESTORE_ATTEMPTED = True
+                continue
+            if (
+                _startup_session_restore_waiting_for_qt_runtime()
+                or _startup_session_restore_waiting_for_jellyfin_auth()
+            ):
+                continue
+            if (
+                restore_bound_intent is not None
+                and current_playback_intent() != restore_bound_intent
+            ):
+                _SESSION_RESTORE_ATTEMPTED = True
+                continue
+            if restore_bound_intent is None:
+                _SESSION_RESTORE_ATTEMPTED = True
                 continue
             _SESSION_RESTORE_ATTEMPTED = True
-            if _restore_session_on_startup_if_needed():
+            if _restore_session_on_startup_if_needed(expected_intent=restore_bound_intent):
                 continue
         if time.time() < state.AUTO_NEXT_SUPPRESS_UNTIL:
             continue
@@ -9546,7 +9767,10 @@ def _jellyfin_stopped_payload_from_now(now: dict | None) -> dict | None:
     try:
         from .integrations import jellyfin_service
 
-        if not jellyfin_service._belongs_to_primary_jellyfin(now):
+        if not (
+            jellyfin_service._belongs_to_primary_jellyfin(now)
+            or jellyfin_service._is_custom_jellyfin_item(now)
+        ):
             return None
     except Exception:
         browse_sid = str(now.get("browse_server_id") or "").strip()
@@ -9613,11 +9837,19 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
     if not isinstance(payload, dict):
         return
     try:
-        updated = dict(now)
-        updated["jellyfin_stopped_emitted"] = True
-        state.set_now_playing(updated)
+        from . import playback_service
+
+        playback_service.mark_jellyfin_stopped_emitted_if_current(now)
     except Exception:
         pass
+    try:
+        from .integrations import jellyfin_service as _jf_svc
+
+        _jf_svc.emit_stopped_payload(payload, now=dict(now))
+        return
+    except Exception:
+        pass
+    stopped_generation = jellyfin_receiver.config_generation()
 
     def _run() -> None:
         try:
@@ -9628,6 +9860,25 @@ def _emit_jellyfin_stopped_from_now(now: dict | None) -> None:
             stop_res = jellyfin_receiver.send_playback_stopped_once(payload)
         except Exception:
             stop_res = None
+        psid = str(
+            payload.get("PlaySessionId") or now.get("jellyfin_play_session_id") or ""
+        ).strip()
+        if psid:
+            try:
+                from .integrations import jellyfin_service as _jf_svc
+
+                dev_id = str(
+                    now.get("jellyfin_transcode_device_id")
+                    or _jf_svc._extract_device_id_from_url(str(now.get("url") or ""))
+                    or ""
+                ).strip()
+                jellyfin_receiver.delete_active_encodings(
+                    psid,
+                    device_id=dev_id,
+                    expected_generation=stopped_generation,
+                )
+            except Exception:
+                pass
         if not (isinstance(stop_res, dict) and stop_res.get("suppressed_duplicate_stopped")):
             try:
                 from .integrations import jellyfin_service
@@ -9648,22 +9899,34 @@ def _emit_plex_timeline_from_now(
     *,
     position_sec: float | None = None,
     duration_sec: float | None = None,
-) -> None:
+    sync: bool = False,
+) -> bool:
     if not isinstance(now, dict) or not now.get("plex_item_id"):
-        return
-    try:
-        from .integrations import plex_service
+        return True
+    from .integrations import plex_service
 
-        plex_service.emit_timeline_hint(
-            now,
-            playback_state=playback_state,
-            position_sec=position_sec,
-            duration_sec=duration_sec,
-        )
+    try:
+        kwargs: dict[str, Any] = {
+            "playback_state": playback_state,
+            "position_sec": position_sec,
+            "duration_sec": duration_sec,
+        }
+        if sync and _accepts_kwarg(plex_service.emit_timeline_hint, "sync"):
+            kwargs["sync"] = True
+            if _accepts_kwarg(plex_service.emit_timeline_hint, "raise_on_drain_timeout"):
+                kwargs["raise_on_drain_timeout"] = True
+        sent_ok = plex_service.emit_timeline_hint(now, **kwargs)
         if playback_state == "stopped":
             plex_service.stop_transcode_for_now(now)
+        if sync:
+            return bool(sent_ok)
+    except plex_service.PlexTimelineDrainTimeout:
+        if sync:
+            raise
+        return False
     except Exception:
         pass
+    return True
 
 
 def _configured_primary_jellyfin_url() -> str:
@@ -9820,34 +10083,75 @@ def _hydrate_jellyfin_resume_metadata(now: dict) -> dict:
     return out
 
 
-def _restore_session_on_startup_if_needed() -> bool:
+def _restore_session_on_startup_if_needed(*, expected_intent: int | None = None) -> bool:
     """Best-effort: resume the persisted now-playing item before auto-next queue."""
     sess = getattr(state, "SESSION_STATE", "idle")
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if sess not in ("playing", "paused") or not now:
         return False
+    # Reserve startup ownership before any blocking metadata or stream I/O so a
+    # competing Play or Stop cleanly supersedes this restore at every step.
+    if expected_intent is not None:
+        restore_intent = _claim_playback_intent_if_current(expected_intent)
+        if restore_intent is None:
+            return False
+    else:
+        restore_intent = claim_playback_intent(_for_startup_restore=True)
+
+    now_snapshot = dict(now)
     try:
-        now = _hydrate_jellyfin_resume_metadata(now)
-        state.set_now_playing(now)
+        hydrated = _hydrate_jellyfin_resume_metadata(now_snapshot)
+        if isinstance(hydrated, dict):
+            now_snapshot = hydrated
+            if not apply_playback_intent(
+                restore_intent, lambda: state.set_now_playing(now_snapshot)
+            ):
+                return False
     except Exception:
-        pass
-    inp = (now.get("input") or now.get("url") or "").strip()
+        if not playback_intent_current(restore_intent):
+            return False
+    if not playback_intent_current(restore_intent):
+        return False
+
+    inp = (now_snapshot.get("input") or now_snapshot.get("url") or "").strip()
     if not inp:
         return False
 
     start_pos = getattr(state, "SESSION_POSITION", None)
     if start_pos is None:
-        start_pos = now.get("resume_pos")
+        start_pos = now_snapshot.get("resume_pos")
+    start_pos_f: float | None = None
+    if start_pos is not None:
+        try:
+            candidate = float(start_pos)
+            if math.isfinite(candidate):
+                start_pos_f = candidate
+        except (TypeError, ValueError, OverflowError):
+            start_pos_f = None
+
+    play_kwargs: dict[str, Any] = {
+        "use_resolver": True,
+        "cec": None,
+        "clear_queue": False,
+        "mode": "startup_resume",
+        "start_pos": start_pos_f,
+    }
+    if _accepts_kwarg(play_item, "playback_intent"):
+        play_kwargs["playback_intent"] = restore_intent
+    if _accepts_kwarg(play_item, "raise_on_superseded"):
+        play_kwargs["raise_on_superseded"] = True
+    if _accepts_kwarg(play_item, "pause"):
+        play_kwargs["pause"] = sess == "paused"
 
     try:
-        resumed = play_item(
-            now,
-            use_resolver=True,
-            cec=None,
-            clear_queue=False,
-            mode="startup_resume",
-            start_pos=(float(start_pos) if start_pos is not None else None),
-        )
+        resumed = play_item(now_snapshot, **play_kwargs)
+    except _PlaybackSuperseded:
+        return False
+    except Exception as e:
+        logger.warning("startup_session_restore_failed error=%s", e)
+        return False
+
+    def _finalize_restore() -> None:
         if sess == "paused":
             try:
                 mpv_set("pause", True)
@@ -9858,10 +10162,8 @@ def _restore_session_on_startup_if_needed() -> bool:
             state.set_session_state("playing")
             state.set_pause_reason(None)
         state.set_now_playing(resumed)
-        return True
-    except Exception as e:
-        logger.warning("startup_session_restore_failed error=%s", e)
-        return False
+
+    return bool(apply_playback_intent(restore_intent, _finalize_restore))
 
 
 def startup_session_restore_pending() -> bool:
@@ -9871,6 +10173,54 @@ def startup_session_restore_pending() -> bool:
     sess = str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower()
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     return bool(sess in ("playing", "paused") and now)
+
+
+_SESSION_RESTORE_JF_AUTH_WAIT_STARTED: float | None = None
+_STARTUP_JELLYFIN_AUTH_WAIT_SEC = 12.0
+
+
+def _startup_session_restore_waiting_for_jellyfin_auth() -> bool:
+    """Keep persisted primary Jellyfin/Emby playback pending until initial auth finishes."""
+    global _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+    if not startup_session_restore_pending():
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+        return False
+    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if not isinstance(now, dict):
+        return False
+    provider = str(now.get("provider") or "").strip().lower()
+    if provider not in {"jellyfin", "emby"} or not str(now.get("jellyfin_item_id") or "").strip():
+        return False
+    browse_sid = str(now.get("browse_server_id") or "").strip()
+    if browse_sid and browse_sid != "jf_primary":
+        return False
+    try:
+        st = jellyfin_receiver.status() or {}
+    except Exception:
+        return False
+    if (
+        not bool(st.get("enabled"))
+        or not bool(st.get("running"))
+        or not str(st.get("server_url") or "").strip()
+    ):
+        return False
+    if "catalog_ready" in st:
+        if bool(st.get("catalog_ready")):
+            _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+            return False
+    elif bool(st.get("authenticated")) or (
+        bool(st.get("api_key_configured")) and not bool(st.get("auth_user_configured"))
+    ):
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+        return False
+    if not bool(st.get("auth_user_configured")):
+        return False
+    now_mono = time.monotonic()
+    if _SESSION_RESTORE_JF_AUTH_WAIT_STARTED is None:
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = now_mono
+    if (now_mono - _SESSION_RESTORE_JF_AUTH_WAIT_STARTED) >= _STARTUP_JELLYFIN_AUTH_WAIT_SEC:
+        return False
+    return True
 
 
 def _startup_session_restore_waiting_for_qt_runtime() -> bool:
@@ -10049,7 +10399,24 @@ def _session_tracker_tick() -> None:
             pos_f = float(pos)
             updated = dict(now)
             updated["resume_pos"] = pos_f
-            if not _is_progressive_postlive_item(now):
+            is_plex_conversion = (
+                str(now.get("provider") or "").strip().lower() == "plex"
+                and str(now.get("plex_stream_mode") or "").strip().lower()
+                in {"remux", "transcode"}
+            )
+            has_known_duration = False
+            has_conversion_offset = False
+            try:
+                has_known_duration = float(now.get("duration_sec") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                has_known_duration = False
+            try:
+                has_conversion_offset = float(now.get("_playback_started_pos") or 0.0) > 0.0
+            except (TypeError, ValueError):
+                has_conversion_offset = False
+            if not _is_progressive_postlive_item(now) and not (
+                is_plex_conversion and (has_known_duration or has_conversion_offset)
+            ):
                 try:
                     duration_f = float(props.get("duration"))
                     if duration_f > 0:
