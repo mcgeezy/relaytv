@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.17.0](https://github.com/mcgeezy/relaytv/compare/v0.16.0...v0.17.0) (2026-12-26)
+
+
+### Features
+
+* control TV power, volume and HDMI inputs from the RelayTV remote ([#242](https://github.com/mcgeezy/relaytv/issues/242)) ([96a15fb](https://github.com/mcgeezy/relaytv/commit/96a15fb26660148bc8eeacb2742951e3abc4acbd))
+* customize HDMI-CEC playback actions and protect manual pauses ([#240](https://github.com/mcgeezy/relaytv/issues/240)) ([42b97f2](https://github.com/mcgeezy/relaytv/commit/42b97f241a9847e347edf651f9a49b4b442b220f))
+
+
+### Bug Fixes
+
+* improve automatic stream selection and Plex/Jellyfin transcode handling ([#241](https://github.com/mcgeezy/relaytv/issues/241)) ([275404f](https://github.com/mcgeezy/relaytv/commit/275404fd1c865d29a276001dba6d9d938b6c0f3b))
+* wake standby TVs on play despite cached HDMI-CEC aborts ([#239](https://github.com/mcgeezy/relaytv/issues/239)) ([9afb6a4](https://github.com/mcgeezy/relaytv/commit/9afb6a494bd297e36fffe6dd3131736659aa07ac))
+
+
+### Documentation
+
+* refresh RelayTV setup and integration guides for v0.15 and v0.16 ([#237](https://github.com/mcgeezy/relaytv/issues/237)) ([d56f953](https://github.com/mcgeezy/relaytv/commit/d56f95347d424bb90744c38c6ad44fd66ce0c73a))
+
 ## [0.16.0](https://github.com/mcgeezy/relaytv/compare/v0.15.0...v0.16.0) (2026-12-24)
 
 
