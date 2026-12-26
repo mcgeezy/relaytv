@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.1](https://github.com/mcgeezy/relaytv/compare/v0.17.0...v0.17.1) (2026-12-26)
+
+
+### Documentation
+
+* explain HDMI-CEC controls, stream quality and playback recovery ([#243](https://github.com/mcgeezy/relaytv/issues/243)) ([1c4e082](https://github.com/mcgeezy/relaytv/commit/1c4e0828d7f7ac542add9c30dd74e0ef9dbcd5c0))
+* simplify quick install and update instructions ([#245](https://github.com/mcgeezy/relaytv/issues/245)) ([bb82a47](https://github.com/mcgeezy/relaytv/commit/bb82a47cdaf7aec31fb10917812a0ab6ee2539f5))
+
 ## [0.17.0](https://github.com/mcgeezy/relaytv/compare/v0.16.0...v0.17.0) (2026-12-26)
 
 
