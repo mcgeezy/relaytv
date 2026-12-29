@@ -811,7 +811,7 @@ class PlexAuthManager:
     def test_selected_server(self) -> dict[str, object]:
         with self._lock:
             generation = self._generation
-            payload = self.store.load()
+            payload, signature = self.store.snapshot()
             server = payload.get("server") if isinstance(payload.get("server"), dict) else {}
             url = str(server.get("server_url") or "")
             token = str(server.get("access_token") or "")
@@ -830,7 +830,12 @@ class PlexAuthManager:
                 "The configured Plex server address is invalid",
                 status_code=400,
             ) from None
-        identity = self._client_factory(url, token).get("/identity")
+        client = self._client_factory(url, token)
+        with self._lock:
+            if generation != self._generation:
+                raise _credentials_changed()
+            self.store.require_current(signature)
+        identity = client.get("/identity")
         container = identity.get("MediaContainer") if isinstance(identity, dict) else None
         actual = str(container.get("machineIdentifier") if isinstance(container, dict) else "")
         if actual != machine_id:
@@ -846,11 +851,8 @@ class PlexAuthManager:
         }
         with self._lock:
             if generation != self._generation:
-                raise PlexAuthError(
-                    "plex_credentials_changed",
-                    "Plex account changed while the server was being tested",
-                    status_code=409,
-                )
+                raise _credentials_changed()
+            self.store.require_current(signature)
             self._last_server_test = result
         return dict(result)
 

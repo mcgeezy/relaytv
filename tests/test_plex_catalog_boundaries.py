@@ -33,12 +33,12 @@ def _pms():
         def do_GET(self):
             url = urlsplit(self.path)
             requests.append((url.path, self.headers.get("X-Plex-Token")))
+            entered.set()
+            if server.pause:
+                release.wait(5)
             if url.path == "/identity":
                 container = {"machineIdentifier": "same-machine"}
             elif url.path == "/hubs":
-                entered.set()
-                if server.pause:
-                    release.wait(5)
                 count = int(parse_qs(url.query).get("count", ["10"])[0])
                 records = [
                     {"type": kind, "title": title, "key": f"/library/metadata/{index}"}
@@ -333,3 +333,42 @@ def test_plex_conditional_writers_cannot_both_publish_the_same_snapshot(plex, mo
             two.result(timeout=3)
     assert error.value.code == "plex_credentials_changed"
     assert other.load() == first
+
+
+@pytest.mark.parametrize("phase", ["construction", "response"])
+@pytest.mark.parametrize("change", ["disconnect", "external"])
+def test_plex_identity_probe_rejects_changed_selection(plex, monkeypatch, phase, change):
+    client, manager, old, new = plex
+    factory = manager._client_factory
+
+    def create(url, token):
+        instance = factory(url, token)
+        if phase == "construction" and url == old.url:
+            old.entered.set()
+            assert old.release.wait(5)
+        return instance
+
+    monkeypatch.setattr(manager, "_client_factory", create)
+    old.pause = phase == "response"
+    with ThreadPoolExecutor(2) as pool:
+        pending = pool.submit(client.post, "/integrations/plex/test")
+        try:
+            assert old.entered.wait(3)
+            if change == "disconnect":
+                unlink = pool.submit(client.post, "/integrations/plex/disconnect")
+                assert unlink.result(timeout=3).status_code == 200
+            else:
+                data = manager.store.load()
+                data["server"].update(server_url=new.url, access_token="dummy-new")
+                plex_auth.PlexAuthStore(manager.store.path).save(data)
+        finally:
+            old.release.set()
+        result = pending.result(timeout=3)
+    assert old.requests == ([] if phase == "construction" else [("/identity", "dummy-old")])
+    assert not new.requests
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "plex_credentials_changed"
+    assert manager.status()["last_server_test"] is None
+    if change == "external":
+        assert client.post("/integrations/plex/test").json()["reachable"] is True
+        assert new.requests == [("/identity", "dummy-new")]
