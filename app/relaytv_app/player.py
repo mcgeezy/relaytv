@@ -826,6 +826,8 @@ _DRM_QT_OWNER_KMS: tuple[str, str] | None = None
 _DRM_QT_ATTEMPT_KMS: tuple[str, str] | None = None
 _AUTO_AUDIO_DEVICE_CACHE: str | None = None
 _MPV_UPNEXT_LOCK = threading.Lock()
+_MPV_UPNEXT_RECONCILE_LOCK = threading.Lock()
+_MPV_UPNEXT_PENDING = False
 _MPV_UPNEXT_ARMED_ID = ""
 _MPV_UPNEXT_ARMED_URL = ""
 _MPV_UPNEXT_ARMED_AT = 0.0
@@ -5866,9 +5868,10 @@ def _mpv_up_next_eligible_item(item: object) -> bool:
     return True
 
 
-def _reset_mpv_up_next_state() -> None:
-    global _MPV_UPNEXT_ARMED_ID, _MPV_UPNEXT_ARMED_URL, _MPV_UPNEXT_ARMED_AT
+def _reset_mpv_up_next_state(*, pending: bool = False) -> None:
+    global _MPV_UPNEXT_ARMED_ID, _MPV_UPNEXT_ARMED_URL, _MPV_UPNEXT_ARMED_AT, _MPV_UPNEXT_PENDING
     with _MPV_UPNEXT_LOCK:
+        _MPV_UPNEXT_PENDING = pending
         _MPV_UPNEXT_ARMED_ID = ""
         _MPV_UPNEXT_ARMED_URL = ""
         _MPV_UPNEXT_ARMED_AT = 0.0
@@ -5914,104 +5917,92 @@ def _current_playlist_bounds() -> tuple[int, int] | None:
     return pos, count
 
 
-def _clear_mpv_playlist_after_current() -> None:
+def _remove_mpv_playlist_entry(index: int) -> bool:
+    result = mpv_command(["playlist-remove", index])
+    return isinstance(result, dict) and result.get("error") == "success"
+
+
+def _clear_mpv_playlist_after_current() -> bool:
     bounds = _current_playlist_bounds()
     if bounds is None:
-        return
+        return False
     pos, count = bounds
-    for idx in range(count - 1, pos, -1):
-        try:
-            mpv_command(["playlist-remove", int(idx)])
-        except Exception:
-            break
+    return all(_remove_mpv_playlist_entry(idx) for idx in range(count - 1, pos, -1))
 
 
-def _clear_mpv_playlist_before_current() -> None:
+def _clear_mpv_playlist_before_current() -> bool:
     bounds = _current_playlist_bounds()
     if bounds is None:
-        return
+        return False
     pos, _ = bounds
-    for _ in range(pos):
-        try:
-            mpv_command(["playlist-remove", 0])
-        except Exception:
-            break
+    return all(_remove_mpv_playlist_entry(0) for _ in range(pos))
 
 
 def _prime_mpv_up_next_from_queue(*, force: bool = False) -> bool:
-    """Keep exactly one up-next item queued in mpv's internal playlist."""
-    global _MPV_UPNEXT_ARMED_ID, _MPV_UPNEXT_ARMED_URL, _MPV_UPNEXT_ARMED_AT
+    """Serialize trim and append without holding queue or player state locks over IPC."""
+    with _MPV_UPNEXT_RECONCILE_LOCK:
+        return _reconcile_mpv_up_next(force=force)
+
+
+def _reconcile_mpv_up_next(*, force: bool) -> bool:
+    global _MPV_UPNEXT_ARMED_ID, _MPV_UPNEXT_ARMED_URL, _MPV_UPNEXT_ARMED_AT, _MPV_UPNEXT_PENDING
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
         return False
+    with _MPV_UPNEXT_LOCK:
+        needs_cleanup = bool(_MPV_UPNEXT_ARMED_ID or _MPV_UPNEXT_PENDING)
     if not _is_playing():
-        _reset_mpv_up_next_state()
+        _reset_mpv_up_next_state(pending=needs_cleanup)
         return False
-    control_available = os.path.exists(IPC_PATH)
-    if not control_available:
+    if not os.path.exists(IPC_PATH):
         snap = _qt_shell_runtime_snapshot(max_age_sec=10.0)
-        control_available = isinstance(snap, dict) and bool(
-            str(snap.get("control_file") or "").strip()
-        )
-    if not control_available:
-        _reset_mpv_up_next_state()
-        return False
+        if not isinstance(snap, dict) or not str(snap.get("control_file") or "").strip():
+            _reset_mpv_up_next_state(pending=needs_cleanup)
+            return False
 
     with state.QUEUE_LOCK:
         head = state.QUEUE[0] if state.QUEUE else None
 
-    # An appended file starts inside mpv before our EOF handler can
-    # restore an interrupted item. Disarm only the native playlist here.
+    # An appended file can start before our EOF handler restores an
+    # interrupted item. Never wait on a restore that may itself be priming.
     from . import playback_service
 
-    if head is None or playback_service.temporary_restore_pending():
-        with _MPV_UPNEXT_LOCK:
-            had_armed = bool(_MPV_UPNEXT_ARMED_ID)
-        if had_armed:
+    target = None
+    if head is not None and not playback_service.temporary_restore_pending(blocking=False):
+        target = _mpv_up_next_load_target(head)
+        if target is None:
             try:
-                _clear_mpv_playlist_before_current()
-                _clear_mpv_playlist_after_current()
+                prefetch_queue_item_stream(head)
             except Exception:
                 pass
-        _reset_mpv_up_next_state()
+    if target is None and not needs_cleanup:
         return False
 
     head_id = _queue_item_identity(head)
-    head_url = _queue_item_play_url(head)
-    if not head_url:
-        return False
-    load_target = _mpv_up_next_load_target(head)
-    if load_target is None:
-        try:
-            prefetch_queue_item_stream(head)
-        except Exception:
-            pass
+    if target is not None and not force:
         with _MPV_UPNEXT_LOCK:
-            had_armed = bool(_MPV_UPNEXT_ARMED_ID)
-        if had_armed:
-            try:
-                _clear_mpv_playlist_after_current()
-            except Exception:
-                pass
-        _reset_mpv_up_next_state()
-        return False
-    load_cmd, armed_url = load_target
+            if head_id == _MPV_UPNEXT_ARMED_ID and target[1] == _MPV_UPNEXT_ARMED_URL:
+                return True
 
-    with _MPV_UPNEXT_LOCK:
-        already_armed = (head_id == _MPV_UPNEXT_ARMED_ID) and (armed_url == _MPV_UPNEXT_ARMED_URL)
-    if already_armed and not force:
-        return True
-
+    # Invalidate the fast path *before* editing. A failed read, partial
+    # trim or lost append reply leaves work for the next ordinary tick,
+    # even if the desired head is unchanged or the queue is now empty.
+    _reset_mpv_up_next_state(pending=True)
     try:
-        _clear_mpv_playlist_before_current()
-        _clear_mpv_playlist_after_current()
-        r = mpv_command(load_cmd)
-        if not isinstance(r, dict) or r.get("error") != "success":
+        if not _clear_mpv_playlist_before_current() or not _clear_mpv_playlist_after_current():
+            return False
+        if target is None:
+            _reset_mpv_up_next_state()
+            return False
+        load_cmd, armed_url = target
+        result = mpv_command(load_cmd)
+        if not isinstance(result, dict) or result.get("error") != "success":
             return False
     except Exception:
         return False
 
     with _MPV_UPNEXT_LOCK:
+        _MPV_UPNEXT_PENDING = False
         _MPV_UPNEXT_ARMED_ID = head_id
         _MPV_UPNEXT_ARMED_URL = armed_url
         _MPV_UPNEXT_ARMED_AT = time.time()
