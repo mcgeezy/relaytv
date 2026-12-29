@@ -1326,7 +1326,7 @@ detect_cec_device_group_ids() {
   while IFS= read -r node; do
     [ -n "$node" ] || continue
     stat_nonroot_gid "$node"
-  done < <(detect_cec_device_nodes | sort -u)
+  done <<< "$CEC_DEVICE_NODES"
 }
 
 detect_host_device_group_ids() {
@@ -1578,7 +1578,7 @@ EOF
     while IFS= read -r node; do
       [ -n "$node" ] || continue
       devices_block+="      - ${node}:${node}"$'\n'
-    done < <(detect_cec_device_nodes | sort -u)
+    done <<< "$CEC_DEVICE_NODES"
   fi
   while IFS= read -r gid; do
     [ -n "$gid" ] || continue
@@ -1709,7 +1709,9 @@ if [ "$NVIDIA_DEVICE_DETECTED" = "1" ] && { [ "$NVIDIA_DOCKER_TOOLKIT_AVAILABLE"
   NVIDIA_PASSTHROUGH_ENABLED="1"
 fi
 
-CEC_NODES_DETECTED="$(detect_cec_device_nodes | sort -u | paste -sd, - 2>/dev/null || true)"
+# Use the same inventory for the prompt, device mappings and group IDs.
+CEC_DEVICE_NODES="$(detect_cec_device_nodes | sort -u || true)"
+CEC_NODES_DETECTED="${CEC_DEVICE_NODES//$'\n'/,}"
 CEC_PROMPTED="0"
 if [ "$CEC_ENABLED_VAL" = "auto" ] && [ -n "$CEC_NODES_DETECTED" ] && [ "${RELAYTV_INSTALL_YES:-0}" != "1" ] && has_controlling_tty; then
   CEC_PROMPTED="1"
