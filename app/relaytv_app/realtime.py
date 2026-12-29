@@ -137,8 +137,21 @@ class RealtimeSubscription:
                     self.coalesced += 1
                     break
         if len(self._items) >= self.maxsize:
-            self._items.popleft()
             self.dropped += 1
+            # The overlay sampler sends visibility changes only. A burst of
+            # toasts must not evict the last update while the sender stalls.
+            # Remove in place so surviving events keep their sequence order.
+            if self.channel == OVERLAY_CHANNEL and self._items[0].event == "playback_state":
+                for index, queued in enumerate(self._items):
+                    if queued.event != "playback_state":
+                        del self._items[index]
+                        break
+                else:
+                    if event.event != "playback_state":
+                        return
+                    self._items.popleft()
+            else:
+                self._items.popleft()
         self._items.append(event)
         self._available.set()
 
