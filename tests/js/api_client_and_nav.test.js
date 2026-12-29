@@ -813,6 +813,11 @@ test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes
   const fetched = [];
   let resolveStatus;
   let statusCalls = 0;
+  let clockFormat = '24h';
+  let settingsOk = true;
+  let now = Date.UTC(2026, 11, 29, 13, 24, 10);
+  let clockFormatterCount = 0;
+  let clockFormats = 0;
 
   const idleSource = IDLE_JS
     .replace('__I18N_BOOTSTRAP__', JSON.stringify({
@@ -823,13 +828,20 @@ test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes
     }))
     .replace('__IDLE_CATALOG__', '{}')
     .replace('__CLOCK_OFFSET_MINUTES__', '0')
-    .replace('__SERVER_NOW_MS__', String(Date.now()));
+    .replace('__SERVER_NOW_MS__', String(now));
 
   const sandbox = {
     window: { document: dom.doc, matchMedia: () => ({ matches: false }), RELAYTV_I18N: null },
     document: dom.doc,
-    Intl,
-    Date,
+    Intl: Object.assign(Object.create(Intl), {
+      DateTimeFormat: function(locale, options){
+        const formatter = new Intl.DateTimeFormat(locale, options);
+        if (options?.timeZone !== 'UTC' || options.weekday === 'short') return formatter;
+        clockFormatterCount += 1;
+        return {format(date){ clockFormats += 1; return formatter.format(date); }};
+      },
+    }),
+    Date: class extends Date { static now(){ return now; } },
     Map,
     Set,
     Number,
@@ -852,8 +864,8 @@ test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes
       }
       if (u === '/settings') {
         return Promise.resolve({
-          ok: true,
-          json: async () => ({ device_name: 'TV', idle_panels: { weather: { enabled: true } } }),
+          ok: settingsOk,
+          json: async () => ({ device_name: 'TV', clock_format: clockFormat, idle_panels: { weather: { enabled: true } } }),
         });
       }
       if (u === '/idle/weather') {
@@ -886,15 +898,48 @@ test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes
 
   assert.equal(fetched.includes('/idle/weather'), true, 'weather must route through /idle/weather first');
   assert.equal(fetched.some((u) => u.includes('api.open-meteo.com')), false);
+
+  assert.equal(dom.byId.get('clock').textContent, '13:24');
+  assert.equal(clockFormatterCount, 2);
+  now += 1000;
+  sandbox.tick();
+  assert.equal(clockFormats, 2, 'same-minute ticks must skip formatting');
+  now += 3000;
+  clockFormat = '12h';
+  const refreshed = sandbox.refresh();
+  resolveStatus({ok:true, json:async () => ({state:'idle'})});
+  await refreshed;
+  assert.match(dom.byId.get('clock').textContent, /^1:24\sPM$/, 'settings must update the clock within the same minute');
+  assert.equal(clockFormatterCount, 4);
+  now += 60000;
+  sandbox.tick();
+  assert.match(dom.byId.get('clock').textContent, /^1:25\sPM$/);
+  assert.equal(clockFormatterCount, 4, 'minute changes must reuse formatters');
+
+  settingsOk = false;
+  clockFormat = '24h';
+  const failed = sandbox.refresh();
+  resolveStatus({ok:true, json:async () => ({state:'idle'})});
+  await failed;
+  assert.match(dom.byId.get('clock').textContent, /^1:25\sPM$/, 'a failed settings response must leave the last good clock settings in place');
 });
 
 test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connected, and resumes on close', async () => {
   const dom = createFakeDom();
   dom.makeNode('div', 'toasts');
+  const frameNavigations = [];
+  const frame = {
+    get src(){ return frameNavigations.at(-1) || 'about:blank'; },
+    set src(value){ frameNavigations.push(value); },
+  };
+  dom.doc.querySelector = selector => selector === '.idleFrame' ? frame : null;
   const timers = new Map();
   let nextTimer = 1;
   const pollUrls = [];
+  const reports = [];
   const sockets = [];
+  let deferFast = false;
+  let finishFast;
 
   class FakeWebSocket {
     constructor(url, proto){
@@ -951,7 +996,7 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
       return sandbox.setIntervalFns.length;
     },
     clearInterval(){},
-    fetch: async (url) => {
+    fetch: async (url, options) => {
       const u = String(url);
       if (u === '/realtime/capabilities') {
         return {
@@ -967,7 +1012,12 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
       }
       if (u === '/playback/state' || u === '/status') {
         pollUrls.push(u);
+        if (deferFast && u === '/playback/state') return new Promise(resolve => { finishFast = resolve; });
         return { ok: true, status: 200, json: async () => ({ state: 'playing', playing: true, idle_dashboard_enabled: true }) };
+      }
+      if (u === '/x11/overlay/client_state') {
+        assert.equal(options.headers['X-RelayTV-Overlay-Token'], 'test-token');
+        reports.push(JSON.parse(options.body));
       }
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     },
@@ -984,6 +1034,7 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
 
   assert.equal(sockets.length, 1, 'overlay must connect over WebSocket');
   const ws = sockets[0];
+  sandbox.__nowMs += 600;
 
   // Deliver hello envelope -> WS playback mode stays inactive and HTTP poll stays scheduled until playback_state
   ws.onmessage({
@@ -1010,6 +1061,15 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
   });
   assert.equal(dom.byId.get('toasts').children.length, 1);
   assert.equal(vm.runInContext('_overlayWsPlaybackActive', sandbox), false, 'toast alone must not pause HTTP poll');
+  assert.equal(reports.at(-1).state, 'displaying');
+  timers.get([...timers].find(([, timer]) => timer.ms === 4500)[0]).fn();
+  assert.equal(reports.at(-1).state, 'draining');
+  [...timers.values()].find(timer => timer.ms === 590).fn();
+  assert.equal(reports.at(-1).client_reason, 'toast_drained');
+
+  deferFast = true;
+  const stalePoll = sandbox.refreshNowPlaying();
+  assert.equal(typeof finishFast, 'function', 'HTTP poll must be in flight before the push');
 
   // Deliver live playback_state idle -> NOW WS playback mode activates and stops HTTP poll
   const pollsBeforeWsPush = pollUrls.length;
@@ -1027,6 +1087,10 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
   assert.equal(dom.body.classList.contains('idle'), true);
   assert.equal(dom.body.classList.contains('playing'), false);
   assert.equal(pollUrls.length, pollsBeforeWsPush);
+  assert.match(frame.src, /^\/idle\?ts=/);
+  finishFast({ok:true, json:async () => ({state:'playing'})});
+  await stalePoll;
+  assert.equal(dom.body.classList.contains('idle'), true, 'late HTTP result must leave the newer iframe mounted');
 
   // Deliver live playback_state playing -> body switches back to playing immediately
   ws.onmessage({
@@ -1040,11 +1104,33 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
   });
   assert.equal(dom.body.classList.contains('playing'), true);
   assert.equal(dom.body.classList.contains('idle'), false);
+  assert.equal(frame.src, 'about:blank');
+  assert.equal(frameNavigations.length, 2, 'only visibility transitions should navigate the frame');
+
+  const reportsAfterToast = reports.length;
+  for (let sequence = 4; sequence <= 8; sequence += 1) {
+    sandbox.__nowMs += 1000;
+    ws.onmessage({data:JSON.stringify({
+      version:1, event:'playback_state', sequence, timestamp:sequence + 1,
+      data:{type:'playback_state', state:{state:'playing', position:sequence}},
+    })});
+  }
+  assert.equal(reports.length, reportsAfterToast, 'routine snapshots must not post within the heartbeat window');
+  assert.equal(frameNavigations.length, 2, 'position ticks must not navigate the frame');
+  // Wave 3 can leave a steady stream with only five-second transport pings.
+  for (let ping = 0; ping < 8; ping += 1) {
+    sandbox.__nowMs += 5000;
+    ws.onmessage({data:JSON.stringify({
+      version:1, event:'ping', sequence:8, timestamp:ping + 10, data:{type:'ping'},
+    })});
+    assert.equal(reports.length, reportsAfterToast + Math.floor((ping + 2) / 4));
+  }
+  assert.equal(reports.at(-1).client_reason, 'stream_ping');
 
   // Advance clock past 15s (half-open staleness threshold) -> watchdog retires stale socket
   const watchdog = sandbox.setIntervalFns.find((entry) => entry.ms === 10000);
   assert.ok(watchdog, '10s staleness watchdog interval must be registered');
-  sandbox.__nowMs = 17000;
+  sandbox.__nowMs += 16000;
   watchdog.fn();
   assert.equal(vm.runInContext('_overlayWsPlaybackActive', sandbox), false);
   assert.ok(vm.runInContext('_statusPollTimer', sandbox) !== null, 'HTTP poll timer must resume after stale retire');

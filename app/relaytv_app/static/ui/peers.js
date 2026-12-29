@@ -42,6 +42,7 @@
     deselected: new Set(),
     scopedSelection: null,
     pickSignature: '',
+    nowPlayingMeta: null,
     lastFocus: null,
   };
 
@@ -394,10 +395,7 @@
     const meta = document.createElement('span');
     meta.className = 'pmMeta';
     if (row.kind === 'now'){
-      const at = nowPlayingPosition();
-      meta.textContent = at
-        ? _t('peers.now_playing_at', {time: at}, `Now playing · at ${at}`)
-        : _t('peers.now_playing', null, 'Now playing');
+      state.nowPlayingMeta = meta;
     } else {
       meta.textContent = row.reason || row.channel || '';
     }
@@ -453,26 +451,34 @@
     const wrap = $('peersPickWrap');
     const list = $('peersPick');
     if (!wrap || !list) return;
-    wrap.classList.toggle('hidden', state.items.length === 0);
+    const signature = JSON.stringify([currentLocaleKey(), state.mode, state.items.map((row) => [
+      row.key, row.title, row.channel, row.thumbnail, row.sendable, row.reason, isSelected(row),
+    ])]);
+    if (signature !== state.pickSignature) {
+      state.pickSignature = signature;
+      wrap.classList.toggle('hidden', state.items.length === 0);
+      const note = $('peersPickNote');
+      if (note) note.textContent = state.items.length ? modeNote() : '';
+      $('peersPickBulk')?.classList.toggle('hidden', state.items.length < 2);
+      syncSubtitle();
 
-    const note = $('peersPickNote');
-    if (note) note.textContent = state.items.length ? modeNote() : '';
+      state.nowPlayingMeta = null;
+      list.innerHTML = '';
+      state.items.forEach((row) => list.appendChild(pickRow(row)));
+    }
 
-    const bulk = $('peersPickBulk');
-    if (bulk) bulk.classList.toggle('hidden', state.items.length < 2);
-
-    // Status pushes re-render about once a second; rebuilding the list every
-    // time would fight the user's scroll and drop keyboard focus mid-toggle.
-    const signature = `${currentLocaleKey()}|${state.items.map((row) => `${row.key}:${isSelected(row) ? 1 : 0}`).join('|')}|${nowPlayingPosition()}`;
-    if (signature === state.pickSignature) return;
-    state.pickSignature = signature;
-
-    list.innerHTML = '';
-    state.items.forEach((row) => list.appendChild(pickRow(row)));
+    // Position changes while the sheet is open. Keep the focused rows mounted.
+    const meta = state.nowPlayingMeta;
+    if (meta) {
+      const at = nowPlayingPosition();
+      const text = at
+        ? _t('peers.now_playing_at', {time: at}, `Now playing · at ${at}`)
+        : _t('peers.now_playing', null, 'Now playing');
+      if (meta.textContent !== text) meta.textContent = text;
+    }
   }
 
-  function render(){
-    buildItems();
+  function renderDevices(){
     const candidates = state.discovered.filter((c) => !state.peers.some((p) => p.device_id && p.device_id === c.device_id));
 
     const list = $('peersList');
@@ -513,8 +519,11 @@
       candidates.forEach((candidate) => nearby.appendChild(nearbyRow(candidate)));
       if (note) note.textContent = discoveryNote(candidates.length);
     }
+  }
 
-    syncSubtitle();
+  function render(){
+    buildItems();
+    renderDevices();
     syncModes();
     renderPicker();
   }
@@ -875,10 +884,11 @@
   }
 
   function syncPlayback(){
-    // Playback and the queue can both move while the sheet is open, so the
-    // item list is rebuilt from the pushed status rather than frozen at open.
     if (!isOpen()) return;
-    render();
+    const wasNothingToSend = nothingToSend();
+    buildItems();
+    if (nothingToSend() !== wasNothingToSend) renderDevices();
+    renderPicker();
   }
 
   window.relaytvPeers = {open, close, isOpen, refresh: load, syncPlayback};

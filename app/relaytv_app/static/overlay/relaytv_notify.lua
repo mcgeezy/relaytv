@@ -187,7 +187,10 @@ local function split_copy(title, text)
     if head then return trim(head), trim((tail:gsub("%s*\n%s*", " "))) end
     head, tail = text:match("^(%[?[%a\194-\244][^:]*):%s+(.+)$")
     if not head then head, tail = text:match("^(.-)\239\188\154%s*(.+)$") end
-    if head and #clusters(head) >= 3 and #clusters(head) <= 50 then return trim(head), tail end
+    if head then
+        local n = #clusters(head)
+        if n >= 3 and n <= 50 then return trim(head), tail end
+    end
     for _, dash in ipairs({" \226\128\148 ", " \226\128\147 "}) do
         local from, to = text:find(dash, 1, true)
         if from then

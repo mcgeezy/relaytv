@@ -167,6 +167,40 @@ async function runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir) {
     await page.locator('#peerSaveBtn').click();
     await page.waitForFunction(() => document.querySelectorAll('#peersList .pmRow').length === 1);
     await page.waitForFunction(() => !!document.querySelector('.pmDot.isOnline'));
+    await page.evaluate(() => {
+      const previous = __lastStatus;
+      const sync = (status) => {
+        __lastStatus = status;
+        window.relaytvPeers.syncPlayback();
+      };
+      try {
+        const playing = {
+          ...previous, playing: true, position: 21, queue: [],
+          now_playing: {url:'https://example.com/playing', title:'Current item'},
+        };
+        sync(playing);
+        const pick = document.querySelector('#peersPick .pmPickRow');
+        const device = document.querySelector('#peersList .pmDevice');
+        pick.focus();
+        sync({...playing, position: 22});
+        if (document.activeElement !== pick || !pick.textContent.includes('0:22')) {
+          throw new Error('Position ticks must update the picker without replacing its focused row');
+        }
+        if (device !== document.querySelector('#peersList .pmDevice')) {
+          throw new Error('Position ticks replaced the saved device button');
+        }
+        sync({...playing, now_playing: {...playing.now_playing, title:'Updated title'}});
+        if (!document.querySelector('#peersPick .pmName')?.textContent.includes('Updated title')) {
+          throw new Error('Picker ignored a metadata change for the same URL');
+        }
+        sync({...playing, playing:false, paused:false});
+        if (!document.querySelector('#peersList .pmDevice').disabled) {
+          throw new Error('Send stayed enabled when the selection disappeared');
+        }
+      } finally {
+        sync(previous);
+      }
+    });
     const peerName = ((await page.locator('#peersList .pmName').first().textContent()) || '').trim();
 
     const layout = await page.evaluate(() => ({

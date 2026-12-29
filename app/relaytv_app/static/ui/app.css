@@ -276,8 +276,6 @@
       background: linear-gradient(165deg, rgba(13,22,44,.97), rgba(5,9,20,.98));
       border: 1px solid rgba(148,180,255,.26);
       box-shadow: 0 22px 48px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.06);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
       transform-origin: top right;
       animation: menuPop .14s ease;
     }
@@ -961,8 +959,6 @@
       border-radius: var(--radius);
       padding: 14px;
       box-shadow: var(--shadow);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
     }
 /* Light mode: increase separation/contrast for tiles and buttons */
 @media (prefers-color-scheme: light){
@@ -1100,8 +1096,8 @@
       box-shadow: 0 0 8px rgba(255,179,0,.85);
     }
     @keyframes nDotPulse{
-      0%, 100%{ box-shadow: 0 0 4px rgba(96,180,255,.55); opacity: .75; }
-      50%{ box-shadow: 0 0 12px rgba(96,180,255,.95); opacity: 1; }
+      0%, 100%{ opacity: .75; transform: scale(.85); }
+      50%{ opacity: 1; transform: scale(1.1); }
     }
     .nStateTag{
       padding: 1px 8px;
@@ -1834,8 +1830,6 @@
       overflow: hidden;
     
       box-shadow: 0 10px 24px rgba(0,0,0,.38);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
     }
     button > span{ min-width:0; }
     button > span:last-child{
@@ -2104,8 +2098,6 @@
       background: linear-gradient(180deg, rgba(22,34,64,.97), rgba(12,20,42,.97));
       border: 1px solid rgba(140,190,255,.30);
       box-shadow: 0 18px 44px rgba(2,8,26,.55), inset 0 1px 0 rgba(190,220,255,.10);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
       display: flex;
       flex-direction: column;
       gap: 2px;
@@ -2150,8 +2142,6 @@
       background: linear-gradient(180deg, rgba(24,38,72,.97), rgba(13,22,44,.97));
       border: 1px solid rgba(140,190,255,.32);
       box-shadow: 0 14px 36px rgba(2,8,26,.55);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
       color: #eaf3ff;
       font-size: 13.5px;
       font-weight: 600;

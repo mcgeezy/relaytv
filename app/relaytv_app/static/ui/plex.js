@@ -274,9 +274,16 @@ function _plexRenderRows(rows){
   });
 }
 
-function _plexRenderItems(items, emptyText){
+function _plexRenderItems(items, emptyText, appendFrom = 0){
   const content = document.getElementById('plexContent');
   if (!content) return;
+  const grid = content.firstElementChild;
+  if (appendFrom && grid?.classList.contains('plexGrid') && grid.children.length === appendFrom) {
+    const page = document.createDocumentFragment();
+    for (const item of items.slice(appendFrom)) page.appendChild(_plexCard(item));
+    grid.appendChild(page);
+    return;
+  }
   content.replaceChildren();
   if (!items.length) content.appendChild(_plexEmpty(emptyText));
   else content.appendChild(_plexGrid(items));
@@ -412,7 +419,7 @@ function _plexLibraryProgressText(libraryTitle, loaded, total){
 
 async function loadPlexLibraryPage(append){
   if (!__plexLibrary) return;
-  const start = append ? Number(__plexNextStart) : 0;
+  const start = append ? __plexNextStart : 0;
   if (append && !Number.isInteger(start)) return;
   const request = _plexBeginRequest();
   const more = document.getElementById('plexMoreBtn');
@@ -431,20 +438,21 @@ async function loadPlexLibraryPage(append){
     const payload = await _plexFetchJson(path, request.controller);
     if (!_plexRequestCurrent(request) || __plexView !== 'library') return;
     const pageItems = Array.isArray(payload.items) ? payload.items : [];
+    const appendFrom = append ? __plexItems.length : 0;
     __plexItems = append ? __plexItems.concat(pageItems) : pageItems;
     __plexNextStart = Number.isInteger(payload.next_start) ? payload.next_start : null;
-    _plexRenderItems(__plexItems, _t('browse.plex.library_empty', null, 'This library is empty.'));
+    _plexRenderItems(__plexItems, _t('browse.plex.library_empty', null, 'This library is empty.'), appendFrom);
     _plexSetMoreVisible(__plexNextStart !== null);
     const total = Math.max(__plexItems.length, Number(payload.count || 0));
     __plexTotalCount = total;
     _plexSetStatus(_plexLibraryProgressText(__plexLibrary.title, __plexItems.length, total), false);
   } catch (error) {
-    if (error && error.name === 'AbortError') return;
+    if (!_plexRequestCurrent(request) || error?.name === 'AbortError') return;
     _plexSetStatus(error && error.message ? error.message : _t('browse.plex.library_items_unavailable', null, 'Library items are unavailable.'), true);
     if (!append) _plexRenderItems([], _t('browse.plex.library_load_failed', null, 'This library could not be loaded.'));
   } finally {
+    if (more && _plexRequestCurrent(request)) more.disabled = false;
     _plexFinishRequest(request);
-    if (more) more.disabled = false;
   }
 }
 

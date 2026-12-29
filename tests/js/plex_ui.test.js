@@ -97,6 +97,33 @@ test('Plex launch appears only for an enabled linked account with a server', () 
   assert.match(state.elements.get('plexConnection').textContent, /Living Room/);
 });
 
+test('a rejected older library page cannot redraw or enable pagination for its replacement', async () => {
+  const state = fixture();
+  const status = fakeElement();
+  state.elements.set('plexBrowseStatus', status);
+  state.evaluate('bindPlexUi()');
+  await new Promise(resolve => setImmediate(resolve));
+  const more = state.elements.get('plexMoreBtn');
+  const requests = [];
+  state.context.fetch = url => new Promise((resolve, reject) => requests.push({url, resolve, reject}));
+  const oldPage = state.evaluate("__plexVisible = true; _plexOpenLibrary({id:'old', title:'Old'})");
+  const newPage = state.evaluate("_plexOpenLibrary({id:'new', title:'New'})");
+  assert.equal(requests.length, 2);
+  requests[0].reject(new Error('Old transport failed'));
+  await oldPage;
+  assert.match(status.textContent, /Loading New/);
+  assert.equal(more.disabled, true);
+
+  requests[1].resolve({ok:true, json:async () => ({items:[], count:0, next_start:null})});
+  await newPage;
+  assert.match(status.textContent, /New.*0 of 0/);
+  assert.equal(more.disabled, false);
+  assert.equal(more.classList.contains('hidden'), true);
+  const exhausted = more.listeners.get('click')();
+  assert.equal(requests.length, 2, 'a library with no cursor must not request page zero again');
+  await exhausted;
+});
+
 test('Plex cards render metadata and partial progress without HTML injection', () => {
   const state = fixture();
   const result = state.evaluate(`(() => {

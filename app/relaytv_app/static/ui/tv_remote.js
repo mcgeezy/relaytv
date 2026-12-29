@@ -97,7 +97,7 @@
     el('tvRemoteTitle').textContent = confirming ? t('remote.tv_off_title', null, 'Turn off the TV?') : t('remote.tv_remote', null, 'TV remote');
     el('tvRemoteReport').textContent = reportText();
     if (confirming) el('tvRemoteWarning').textContent = warningText();
-    if (shown && showingHint) {
+    if (showingHint) {
       el('tvRemoteFeedback').textContent = t('remote.tv_hint', null, 'The TV may ignore some commands.');
     }
     el('tvRemoteMain').classList.toggle('hidden', !!confirming);
@@ -117,7 +117,7 @@
       else button.removeAttribute('aria-current');
     });
     // A report can disable the button that was just pressed.
-    if (shown && document.activeElement?.matches?.(':disabled')) el('tvRemoteDismiss').focus();
+    if (document.activeElement?.matches?.(':disabled')) el('tvRemoteDismiss').focus();
   }
 
   function render(){
@@ -126,7 +126,7 @@
     button.disabled = model.visibility !== 'ready';
     el('tvRemoteHint').textContent = reportText();
     renderTile();
-    renderDialog();
+    if (shown) renderDialog();
   }
 
   function onChange(next){
