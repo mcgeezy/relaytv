@@ -1318,14 +1318,18 @@ def get_properties_many(
     normalized = [str(p or "").strip() for p in list(props or []) if str(p or "").strip()]
     if not normalized:
         return {}
+    # Destructive playlist edits need one coherent answer. A subprocess
+    # heartbeat may predate the handoff even when both fields are present.
+    playlist_read = fresh and bool({"playlist-pos", "playlist-count"}.intersection(normalized))
     fresh_live_ipc = False
     if fresh and prefer_host and not live_ipc_required:
-        snap = runtime_snapshot()
-        if isinstance(snap, dict) and snap.get("mpv_runtime_initialized") is True:
-            detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+        snap = runtime_snapshot() or {}
+        detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+        if playlist_read or snap.get("mpv_runtime_initialized") is True:
             fresh_live_ipc = detail.startswith("subprocess_runtime") or (
                 bool(ipc_path) and os.path.exists(ipc_path)
             )
+    strict_playlist = playlist_read and (not prefer_host or fresh_live_ipc or live_ipc_required)
     host = host_properties(normalized) if prefer_host else {}
     if (
         prefer_host
@@ -1390,7 +1394,11 @@ def get_properties_many(
             # A positive cached value may come from an unverified host sample
             # or an optimistic write. Live reads must still verify those.
             if missing and all(
-                p in cached and (not prefer_host or cached[p] is None) for p in missing
+                p in cached and (
+                    (cached[p] is None and p in {"duration", "eof-reached"})
+                    or (not prefer_host and cached[p] is not None)
+                )
+                for p in missing
             ):
                 return project_properties({**cached, **fresh_host})
 
@@ -1410,6 +1418,8 @@ def get_properties_many(
             ),
         )
     except Exception:
+        if strict_playlist:
+            return {}
         fallback_host = host_properties(normalized) if not prefer_host else host
         if any(v is not None for v in fallback_host.values()):
             if cache_ok[0]:
@@ -1448,6 +1458,10 @@ def get_properties_many(
     for p in normalized:
         if p not in out:
             out[p] = None
+    if strict_playlist:
+        if cache_ok[0]:
+            cache_update(out)
+        return project_properties(out)
     if prefer_host:
         for p in normalized:
             if host.get(p) is not None and (not fresh_live_ipc or out.get(p) is None):

@@ -881,3 +881,64 @@ def test_complete_ipc_batch_skips_host_fallback(tmp_path):
     h.host = NoFallback()
     h.live = {"pause": False, "volume": 31}
     assert h.get_many(list(h.live), prefer_host=False) == h.live
+
+
+@pytest.fixture
+def playlist_ipc(tmp_path, monkeypatch):
+    from relaytv_app import player
+
+    server = _SwitchableUnixIpcServer(str(tmp_path / "playlist.sock"), mode="reply")
+    snapshot = {"mpv_runtime_sample_detail": "subprocess_runtime_ipc",
+                "mpv_runtime_initialized": True, "mpv_runtime_core_idle": True}
+    commands = []
+    monkeypatch.setattr(player, "IPC_PATH", server.sock_path)
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (snapshot, 0, None))
+    monkeypatch.setattr(player, "_mpv_poll_cache_ttl_sec", lambda: 1)
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE", {})
+    monkeypatch.setattr(player, "_MPV_PROP_KEY_TS", {})
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE_TS", 0)
+    monkeypatch.setattr(player, "mpv_command", commands.append)
+    try:
+        yield player, server, snapshot, commands
+    finally:
+        server.close()
+
+
+def test_playlist_handoff_does_not_reuse_idle_negative(playlist_ipc):
+    player, server, snap, commands = playlist_ipc
+    keys = ["playlist-pos", "playlist-count"]
+    assert player.mpv_get_many(keys)["playlist-pos"] is None
+    server.values.update({"playlist-pos": 1, "playlist-count": 2})
+    snap.update(mpv_runtime_core_idle=False, mpv_runtime_playlist_count=2)
+    player._clear_mpv_playlist_after_current()
+    assert commands == []
+    assert server.accepted_count == 2
+
+
+def test_playlist_poll_bypasses_negative_cache(playlist_ipc):
+    player, server, snap, _ = playlist_ipc
+    assert player.mpv_get_many(["playlist-pos"])["playlist-pos"] is None
+    server.values["playlist-pos"] = 1
+    snap["mpv_runtime_core_idle"] = False
+    assert player.mpv_get_many(["playlist-pos"])["playlist-pos"] == 1
+
+
+@pytest.mark.parametrize("pos", [None, -1, False, "bad", 2])
+def test_playlist_removal_requires_valid_live_index(playlist_ipc, pos):
+    player, server, snap, commands = playlist_ipc
+    server.values.update({"playlist-pos": pos, "playlist-count": 2})
+    snap.update(mpv_runtime_playlist_pos=0, mpv_runtime_playlist_count=2)
+    player._clear_mpv_playlist_after_current()
+    player._clear_mpv_playlist_before_current()
+    assert commands == []
+    server.values["playlist-pos"] = 0
+    player._clear_mpv_playlist_after_current()
+    assert commands == [["playlist-remove", 1]]
+
+
+def test_playlist_refusal_never_falls_back_to_heartbeat(playlist_ipc):
+    player, server, snap, commands = playlist_ipc
+    snap.update(mpv_runtime_playlist_pos=0, mpv_runtime_playlist_count=2)
+    server.close()
+    player._clear_mpv_playlist_after_current()
+    assert commands == []

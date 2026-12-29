@@ -5906,18 +5906,19 @@ def _mpv_up_next_load_target(item: object) -> tuple[list[object], str] | None:
     return cmd, stream_url
 
 
+def _current_playlist_bounds() -> tuple[int, int] | None:
+    props = mpv_get_many(["playlist-pos", "playlist-count"], fresh=True)
+    pos, count = props.get("playlist-pos"), props.get("playlist-count")
+    if type(pos) is not int or type(count) is not int or not 0 <= pos < count:
+        return None
+    return pos, count
+
+
 def _clear_mpv_playlist_after_current() -> None:
-    props = mpv_get_many(["playlist-pos", "playlist-count"])
-    try:
-        pos = int(props.get("playlist-pos") or 0)
-    except Exception:
-        pos = 0
-    try:
-        count = int(props.get("playlist-count") or 0)
-    except Exception:
-        count = 0
-    if count <= (pos + 1):
+    bounds = _current_playlist_bounds()
+    if bounds is None:
         return
+    pos, count = bounds
     for idx in range(count - 1, pos, -1):
         try:
             mpv_command(["playlist-remove", int(idx)])
@@ -5926,13 +5927,10 @@ def _clear_mpv_playlist_after_current() -> None:
 
 
 def _clear_mpv_playlist_before_current() -> None:
-    props = mpv_get_many(["playlist-pos"])
-    try:
-        pos = int(props.get("playlist-pos") or 0)
-    except Exception:
-        pos = 0
-    if pos <= 0:
+    bounds = _current_playlist_bounds()
+    if bounds is None:
         return
+    pos, _ = bounds
     for _ in range(pos):
         try:
             mpv_command(["playlist-remove", 0])
