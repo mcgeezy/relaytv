@@ -8338,16 +8338,27 @@ def _play_item_owned(
         relay_stream=stream if relay_playback else "",
         plex_stream=stream if plex_playback else "",
     )
-    global _PENDING_LOAD_PROVIDER
-    try:
-        with MPV_LOCK:
-            # Rechecked under the lock: a Stop can land between the wait above and
-            # acquiring it, and loading media is the point of no return.
-            _require_owned(
-                "pre_load",
+
+    @contextmanager
+    def _load_lock():
+        # Ownership checks must run under MPV_LOCK. Releasing a retired
+        # relay or transcode can wait on the network, so unwind first.
+        try:
+            with MPV_LOCK:
+                yield
+        except _PlaybackSuperseded:
+            _cleanup_superseded_streams(
                 relay_stream=stream if relay_playback else "",
                 plex_stream=stream if plex_playback else "",
             )
+            raise
+
+    global _PENDING_LOAD_PROVIDER
+    try:
+        with _load_lock():
+            # Rechecked under the lock: a Stop can land between the wait above and
+            # acquiring it, and loading media is the point of no return.
+            _require_owned("pre_load")
             drm_qt = _drm_qt_enabled()
             if drm_qt:
                 # A rejected connector must leave the published stream intact.
@@ -8359,7 +8370,7 @@ def _play_item_owned(
             # Drain the previous timeline before opening the new Plex stream.
             # A slow connector check may have lost ownership in the meantime.
             if plex_playback:
-                _require_owned("pre_load", plex_stream=stream)
+                _require_owned("pre_load")
                 from .integrations import plex_service as _plex_svc
 
                 plex_teardown_drained = True
@@ -8389,11 +8400,7 @@ def _play_item_owned(
             # Claim the actual load only after preflight succeeds. On timeout or
             # supersession mpv still owns the previously published session.
             if not _begin_playback_load(intent):
-                _require_owned(
-                    "pre_load",
-                    relay_stream=stream if relay_playback else "",
-                    plex_stream=stream if plex_playback else "",
-                )
+                _require_owned("pre_load")
             note_playback_started(start_pos)
             t_mpv = time.monotonic()
             # Resolver work can outlast the initial transition window. Refresh it
@@ -8445,11 +8452,7 @@ def _play_item_owned(
                     delay_sec = max(0.01, min(1.0, delay_sec))
                     for _ in range(retries):
                         time.sleep(delay_sec)
-                        _require_owned(
-                            "retry_load",
-                            relay_stream=stream if relay_playback else "",
-                            plex_stream=stream if plex_playback else "",
-                        )
+                        _require_owned("retry_load")
                         reused_runtime = _load_stream_in_existing_mpv(
                             stream,
                             audio_url=audio,
@@ -8465,11 +8468,7 @@ def _play_item_owned(
                     # transitions from idle surface to the newly loaded stream.
                     _mark_playback_transition()
                 if not reused_runtime:
-                    _require_owned(
-                        "cold_start",
-                        relay_stream=stream if relay_playback else "",
-                        plex_stream=stream if plex_playback else "",
-                    )
+                    _require_owned("cold_start")
                     start_mpv(
                         stream,
                         audio_url=audio,

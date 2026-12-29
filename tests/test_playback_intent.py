@@ -1247,3 +1247,60 @@ def test_retired_failed_load_cannot_retry_or_start(harness, monkeypatch, qt):
     assert not thread.is_alive() and not errors
     assert harness["loaded"] == ["attempt"]
     assert not harness["history"]
+
+
+@pytest.mark.parametrize("qt", [True, False], ids=["retry", "cold"])
+def test_stop_does_not_wait_for_retired_plex_cleanup(harness, monkeypatch, qt):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from relaytv_app import playback_service
+    from relaytv_app.integrations import plex_service
+
+    loading, fail = threading.Event(), threading.Event()
+    stopping, release = threading.Event(), threading.Event()
+    stream_id = "retired-plex-transcode"
+    stream = f"http://127.0.0.1:8787/plex/stream/{stream_id}"
+    calls = []
+
+    def request(method, path, *, query):
+        calls.append((path, query))
+        stopping.set()
+        release.wait(10)
+
+    session = SimpleNamespace(client=SimpleNamespace(request_no_content=request))
+    entry = plex_service._TranscodeEntry(session=session, session_id="retired", created_at=time.time())
+    monkeypatch.setattr(plex_service, "_TRANSCODE_SESSIONS", {stream_id: entry})
+    monkeypatch.setattr(plex_service.catalog_service, "resolve_playback_item",
+                        lambda item, **kw: dict(item, url=stream, plex_stream_mode="transcode"))
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: qt)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: False)
+    monkeypatch.setattr(playback_service, "stop_all", lambda: None)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0, raising=False)
+    monkeypatch.setenv("RELAYTV_SEAMLESS_REPLACE_RETRIES", "1")
+    monkeypatch.setenv("RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC", "0.01")
+
+    def load(*args, **kwargs):
+        harness["loaded"].append("attempt")
+        loading.set()
+        assert fail.wait(5)
+        return False
+
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", load)
+    item = {"url": "https://plex.invalid/item", "provider": "plex", "plex_item_id": "item"}
+    with ThreadPoolExecutor(2) as pool:
+        play = pool.submit(player.play_item, item, use_resolver=False, cec=False,
+                           clear_queue=False, mode="plex_play")
+        try:
+            assert loading.wait(3)
+            player.retire_playback_intents("replacement")
+            fail.set()
+            assert stopping.wait(3)
+            pool.submit(playback_service.stop_current).result(timeout=2)
+            assert not play.done()
+        finally:
+            fail.set()
+            release.set()
+        play.result(timeout=3)
+    assert calls == [(plex_service.TRANSCODE_STOP_PATH, {"session": "retired"})]
+    assert harness["loaded"] == ["attempt"]
