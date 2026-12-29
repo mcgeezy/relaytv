@@ -6,9 +6,12 @@ from __future__ import annotations
 import base64
 import copy
 from dataclasses import dataclass
+import fcntl
 import hashlib
+import json
 import os
 import secrets
+import tempfile
 import threading
 import time
 from typing import Callable
@@ -137,29 +140,55 @@ class PlexAuthStore:
             raise _credentials_changed()
 
     def save_if_current(self, payload: dict, signature: _FileSignature) -> None:
-        with self._lock:
-            self.require_current(signature)
-            self.save(payload)
+        if signature is None:
+            raise _credentials_changed()
+        self._save(payload, expected=signature)
 
     def save(self, payload: dict) -> None:
+        self._save(payload, expected=None)
+
+    def _save(self, payload: dict, *, expected: _FileSignature) -> None:
         with self._lock:
             self._cached = None
             document = copy.deepcopy(payload)
             document["version"] = AUTH_STATE_VERSION
-            if not state._atomic_write_json(self.path, document):
+            directory = os.path.dirname(self.path) or "."
+            tmp = None
+            try:
+                os.makedirs(directory, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(
+                    dir=directory, prefix=f".{os.path.basename(self.path)}.", suffix=".tmp"
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    json.dump(document, stream, ensure_ascii=False, indent=2)
+                # Serialize first. All Plex writers lock the stable directory
+                # inode only for validation and rename, including external
+                # store instances. The credential file's inode changes on save.
+                lock_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    if expected is not None:
+                        self.require_current(expected)
+                    os.replace(tmp, self.path)
+                    tmp = None
+                finally:
+                    os.close(lock_fd)
+            except PlexAuthError:
+                raise
+            except (OSError, TypeError, ValueError) as exc:
+                state._record_write_failure(self.path, exc)
                 raise PlexAuthError(
                     "plex_auth_state_write_failed",
                     "Plex account state could not be saved",
                     status_code=500,
-                )
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                raise PlexAuthError(
-                    "plex_auth_state_write_failed",
-                    "Plex account state could not be protected",
-                    status_code=500,
                 ) from None
+            finally:
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp)
+                    except FileNotFoundError:
+                        pass
 
     def ensure_device(self) -> dict:
         with self._lock:

@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
@@ -255,3 +257,79 @@ def test_home_limit_applies_to_eligible_plex_items(plex, route, limit):
     assert ("/hubs", "dummy-old") in old.requests
     movies = next((row["items"] for row in rows if row["title"] == "Recently Added Movies"), [])
     assert [item["title"] for item in movies] == ["First", "Second"][:limit]
+
+
+def test_plex_external_unlink_while_serializing_upgrade_wins(plex, monkeypatch):
+    client, manager, old, _ = plex
+    payload = manager.store.load()
+    payload["server"]["access_token"] = "dummy.jwt.placeholder"
+    manager.store.save(payload)
+    monkeypatch.setattr(manager, "_server_device_token", lambda *_: "dummy-upgrade")
+    entered, release = threading.Event(), threading.Event()
+    dump = json.dump
+
+    def paused_dump(obj, *args, **kwargs):
+        if isinstance(obj, dict) and obj.get("server", {}).get("access_token") == "dummy-upgrade":
+            entered.set()
+            assert release.wait(5)
+        return dump(obj, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dump", paused_dump)
+    other = plex_auth.PlexAuthStore(manager.store.path)
+    with ThreadPoolExecutor(2) as pool:
+        request = pool.submit(client.get, "/plex/home")
+        try:
+            assert entered.wait(3)
+            unlinked = other.load()
+            unlinked.update(account={}, server={})
+            pool.submit(other.save, unlinked).result(timeout=3)
+            assert other.load() == unlinked
+        finally:
+            release.set()
+        result = request.result(timeout=3)
+    assert not old.requests
+    assert manager.store.load() == unlinked
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "plex_credentials_changed"
+    assert not list(Path(manager.store.path).parent.glob(".auth.json.*.tmp"))
+
+
+def test_plex_conditional_writers_cannot_both_publish_the_same_snapshot(plex, monkeypatch):
+    _, manager, _, _ = plex
+    other = plex_auth.PlexAuthStore(manager.store.path)
+    first, signature = manager.store.snapshot()
+    second = other.load()
+    first["server"]["access_token"] = "first"
+    second["server"]["access_token"] = "second"
+    replacing, staged, release = threading.Event(), threading.Event(), threading.Event()
+    replace = os.replace
+    dump = json.dump
+
+    def paused_replace(src, dst):
+        if str(dst) == manager.store.path and not replacing.is_set():
+            replacing.set()
+            assert release.wait(5)
+        return replace(src, dst)
+
+    def staged_dump(obj, *args, **kwargs):
+        dump(obj, *args, **kwargs)
+        if obj == second:
+            staged.set()
+
+    monkeypatch.setattr(os, "replace", paused_replace)
+    monkeypatch.setattr(json, "dump", staged_dump)
+    with ThreadPoolExecutor(2) as pool:
+        one = pool.submit(manager.store.save_if_current, first, signature)
+        try:
+            assert replacing.wait(3)
+            two = pool.submit(other.save_if_current, second, signature)
+            assert staged.wait(3)
+            with pytest.raises(TimeoutError):
+                two.result(timeout=0.2)
+        finally:
+            release.set()
+        one.result(timeout=3)
+        with pytest.raises(plex_auth.PlexAuthError) as error:
+            two.result(timeout=3)
+    assert error.value.code == "plex_credentials_changed"
+    assert other.load() == first
