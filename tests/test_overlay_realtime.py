@@ -351,3 +351,42 @@ def test_startup_toasts_have_distinct_sequences_for_browser_deduplication(
         first, second = ws.receive_json(), ws.receive_json()
         assert [first["data"]["text"], second["data"]["text"]] == ["one", "two"]
         assert 0 < first["sequence"] < second["sequence"]
+
+
+def test_delayed_initial_overlay_snapshot_cannot_overwrite_live_event(monkeypatch):
+    import threading
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_initial():
+        entered.set()
+        assert release.wait(5)
+        return {"playing": False, "state": "idle"}
+
+    to_thread = asyncio.to_thread
+
+    async def observe(fn, *args, **kwargs):
+        if fn is slow_initial:
+            asyncio.current_task().add_done_callback(lambda task: done.set())
+        return await to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", slow_initial)
+    monkeypatch.setattr(asyncio, "to_thread", observe)
+    # No lifespan sampler. Drive live publication explicitly so no later
+    # position sample can repair a stale idle notification.
+    client = TestClient(create_app(testing=True))
+    with client.websocket_connect(
+        "/x11/overlay/ws", subprotocols=["relaytv.realtime.v1"],
+        headers={"origin": "http://testserver"},
+    ) as websocket:
+        assert websocket.receive_json()["event"] == "hello"
+        try:
+            assert entered.wait(3)
+            realtime_hub.publish(OVERLAY_CHANNEL, "playback_state",
+                                 {"type": "playback_state", "state": {"playing": True}})
+            assert websocket.receive_json()["data"]["state"]["playing"] is True
+        finally:
+            release.set()
+        assert done.wait(3)
+        realtime_hub.publish(OVERLAY_CHANNEL, "toast", {"type": "toast", "text": "barrier"})
+        assert websocket.receive_json()["event"] == "toast"

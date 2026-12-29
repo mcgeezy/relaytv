@@ -222,7 +222,21 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
     event_task: asyncio.Task | None = None
     initial_snapshot_task: asyncio.Task | None = None
 
+    initial_event: RealtimeEvent | None = None
+    sent_playback = False
+
+    async def _send_overlay_event(event: RealtimeEvent) -> None:
+        nonlocal sent_playback
+        # A worker can finish its initial read after live playback has
+        # already been queued. Decide in delivery order, even within a batch.
+        if event.event == "playback_state":
+            if sent_playback and event is initial_event:
+                return
+            sent_playback = True
+        await _ws_send_json(websocket, event.envelope())
+
     async def _send_initial_overlay_playback_state() -> None:
+        nonlocal initial_event
         await asyncio.sleep(0.05)
         if subscription.closed:
             return
@@ -230,12 +244,12 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
         fast = await asyncio.to_thread(fast_fn)
         if subscription.closed:
             return
-        snapshot_event = RealtimeEvent.create(
+        initial_event = RealtimeEvent.create(
             "playback_state",
             realtime_hub.current_sequence(OVERLAY_CHANNEL),
             _overlay_playback_state_payload(fast),
         )
-        subscription.schedule(snapshot_event)
+        subscription.schedule(initial_event)
 
     try:
         hello = RealtimeEvent.create(
@@ -265,13 +279,13 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
                 break
             if event_task in done:
                 event = event_task.result()
-                await _ws_send_json(websocket, event.envelope())
+                await _send_overlay_event(event)
                 while True:
                     try:
                         event = subscription.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    await _ws_send_json(websocket, event.envelope())
+                    await _send_overlay_event(event)
                 event_task = asyncio.create_task(subscription.get())
                 continue
             ping = RealtimeEvent.create(
