@@ -2416,74 +2416,32 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
     thumb = str(item.get("thumbnail") or "").strip()
     channel = str(item.get("channel") or "").strip()
 
-    if prov == "youtube" or is_youtube_url(u):
-        artwork = item
-        info = ytdlp_info(u)
-        if isinstance(info, dict):
-            for k in ("channel", "uploader", "uploader_id"):
-                v = info.get(k)
-                if isinstance(v, str) and v.strip() and v.strip() != channel:
-                    item["channel"] = v.strip()
-                    channel = v.strip()
-                    changed = True
-                    break
-            th = info.get("thumbnail")
-            if isinstance(th, str) and th.strip() and th.strip() != thumb:
-                # Queue notifications can read this item concurrently. Register
-                # the replacement with the cache before exposing its URL.
-                artwork = {**item, "thumbnail": th.strip()}
-                artwork.pop("thumbnail_local", None)
-                changed = True
-            if _apply_live_metadata(item, info):
-                changed = True
-            t = info.get("title")
-            if isinstance(t, str) and t.strip():
-                clean_t = t.strip()
-                placeholder_titles = {"", u, norm_u, raw_url, sanitized_u, "YouTube", "Video"}
-                if title in placeholder_titles and clean_t != title:
-                    item["title"] = clean_t
-                    title = clean_t
-                    changed = True
-            if item.get("duration_sec") is None and not item.get("is_live"):
-                raw_dur = info.get("duration")
-                if (
-                    isinstance(raw_dur, (int, float))
-                    and not isinstance(raw_dur, bool)
-                    and math.isfinite(raw_dur)
-                    and raw_dur > 0
-                ):
-                    item["duration_sec"] = int(raw_dur)
-                    changed = True
-        attach_local_thumbnail(artwork)
-        if artwork is not item:
-            item.pop("thumbnail_local", None)
-            item["thumbnail"] = artwork["thumbnail"]
-            if artwork.get("thumbnail_local"):
-                item["thumbnail_local"] = artwork["thumbnail_local"]
-        if "_metadata_lightweight" in item:
-            item.pop("_metadata_lightweight", None)
-            changed = True
-        return changed
-
+    youtube = prov == "youtube" or is_youtube_url(u)
+    url_titles = {u, norm_u, raw_url, sanitized_u}
+    artwork = item
     info = ytdlp_info(u)
     if isinstance(info, dict):
-        t = info.get("title")
-        if isinstance(t, str) and t.strip() and t.strip() != title:
-            item["title"] = t.strip()
-            title = t.strip()
-            changed = True
-        th = info.get("thumbnail")
-        if isinstance(th, str) and th.strip() and th.strip() != thumb:
-            item["thumbnail"] = th.strip()
-            thumb = th.strip()
-            changed = True
         for k in ("channel", "uploader", "uploader_id"):
             v = info.get(k)
             if isinstance(v, str) and v.strip() and v.strip() != channel:
                 item["channel"] = v.strip()
-                channel = v.strip()
                 changed = True
                 break
+        th = info.get("thumbnail")
+        if isinstance(th, str) and th.strip() and th.strip() != thumb:
+            if youtube:
+                # Register replacement artwork before concurrent queue readers see it.
+                artwork = {**item, "thumbnail": th.strip()}
+                artwork.pop("thumbnail_local", None)
+            else:
+                item["thumbnail"] = th.strip()
+            changed = True
+        t = info.get("title")
+        if isinstance(t, str) and t.strip() and t.strip() != title:
+            if not youtube or title in url_titles or title in {"", "YouTube", "Video"}:
+                title = t.strip()
+                item["title"] = title
+                changed = True
         if _apply_live_metadata(item, info):
             changed = True
         if item.get("duration_sec") is None and not item.get("is_live"):
@@ -2497,13 +2455,19 @@ def enrich_item_metadata(item: dict[str, object]) -> bool:
                 item["duration_sec"] = int(raw_dur)
                 changed = True
 
-    if not title or title in {u, norm_u, raw_url, sanitized_u}:
-        resolved_title = resolve_title(u)
-        if resolved_title and resolved_title != title:
-            item["title"] = resolved_title
+    if not youtube and (not title or title in url_titles):
+        # The full metadata lookup already asked yt-dlp for the title.
+        fallback = sanitized_u or _provider_display_name(provider_from_url(u))
+        if fallback != title:
+            item["title"] = fallback
             changed = True
 
-    attach_local_thumbnail(item)
+    attach_local_thumbnail(artwork)
+    if artwork is not item:
+        item.pop("thumbnail_local", None)
+        item["thumbnail"] = artwork["thumbnail"]
+        if artwork.get("thumbnail_local"):
+            item["thumbnail_local"] = artwork["thumbnail_local"]
     if "_metadata_lightweight" in item:
         item.pop("_metadata_lightweight", None)
         changed = True
@@ -2576,9 +2540,6 @@ def make_item(input_text: str, *, lightweight: bool = False) -> dict:
                 if isinstance(v, str) and v.strip():
                     channel = v.strip()
                     break
-
-        if not title:
-            title = resolve_title(u)
     else:
         title = _fallback_item_title(u, prov)
 
