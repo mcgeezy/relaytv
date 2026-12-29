@@ -997,7 +997,8 @@ def check_channel(
     *,
     publish_guard: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
-    channel = store().get_channel(source_id, channel_id)
+    catalog = store()
+    channel = catalog.get_channel(source_id, channel_id)
     if channel is None:
         raise HTTPException(status_code=404, detail="IPTV channel not found")
     url = str(channel.get("stream_url") or "")
@@ -1016,10 +1017,11 @@ def check_channel(
     except Exception:
         available = False
     try:
-        updated = store().mark_channel_check(
+        updated = catalog.mark_channel_check(
             source_id,
             channel_id,
             available=available,
+            expected_stream=(url, channel.get("user_agent", ""), channel.get("referrer", "")),
             publish_guard=publish_guard,
         )
     except CatalogPublishRetired:

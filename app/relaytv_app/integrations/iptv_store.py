@@ -870,6 +870,7 @@ class IptvStore:
         channel_id: str,
         *,
         available: bool,
+        expected_stream: tuple[str, str, str] | None = None,
         publish_guard: Callable[[], bool] | None = None,
     ) -> dict[str, object] | None:
         def _require_publishable() -> None:
@@ -879,15 +880,23 @@ class IptvStore:
         now = time.time()
         with self._transaction() as conn:
             _require_publishable()
+            # Across store instances, acquire the SQLite writer slot before
+            # checking the probed stream and reading its failure counter.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
-                SELECT consecutive_failures FROM iptv_channels
+                SELECT * FROM iptv_channels
                 WHERE source_id = ? AND channel_id = ?
                 """,
                 (source_id, channel_id),
             ).fetchone()
             if row is None:
                 return None
+            if expected_stream is not None and expected_stream != (
+                row["stream_url"], row["user_agent"], row["referrer"]
+            ):
+                # A refresh replaced the stream while the probe was in flight.
+                return self._channel_public(row)
             if available:
                 failures = 0
                 state = "available"
@@ -911,5 +920,6 @@ class IptvStore:
                 "SELECT * FROM iptv_channels WHERE source_id = ? AND channel_id = ?",
                 (source_id, channel_id),
             ).fetchone()
+            _require_publishable()
         assert updated is not None
         return self._channel_public(updated)

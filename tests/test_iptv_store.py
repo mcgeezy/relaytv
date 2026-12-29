@@ -209,3 +209,106 @@ def test_iptv_reorder_writes_one_rank_until_gap_exhaustion(catalog):
     assert catalog.query_channels()["items"][0]["name"] == "b"
     assert catalog.reorder_channel("s", "b")
     assert catalog.query_channels()["items"][-1]["name"] == "b"
+
+
+@pytest.mark.parametrize("rotated", ["stream_url", "user_agent", "referrer"])
+def test_iptv_probe_during_refresh_cannot_hide_replacement(catalog, monkeypatch, rotated):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from relaytv_app import api_auth
+
+    monkeypatch.setattr(api_auth, "configured_api_token", lambda: "fixture-only")
+    probed = threading.Event()
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            received.append((self.path, self.headers["User-Agent"], self.headers["Referer"]))
+            self.send_response(404 if received[-1] == ("/old", "old-agent", "old-ref") else 200)
+            self.end_headers()
+            self.wfile.write(b"sample")
+            probed.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        server = threading.Thread(target=httpd.serve_forever, args=(0.02,))
+        server.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_port}"
+            channel = dict(
+                _channels("a")[0],
+                stream_url=url + "/old",
+                user_agent="old-agent",
+                referrer="old-ref",
+            )
+            catalog.replace_catalog("s", [channel])
+            for _ in range(2):
+                before = catalog.mark_channel_check("s", "a", available=False)
+            channel[rotated] = url + "/new" if rotated == "stream_url" else "new-header"
+            entered, release = _pause_sql(catalog, monkeypatch, "SET last_success_at")
+            with ThreadPoolExecutor(2) as pool:
+                refresh = pool.submit(catalog.replace_catalog, "s", [channel])
+                try:
+                    assert entered.wait(3)
+                    check = pool.submit(iptv_service.check_channel, "s", "a")
+                    assert probed.wait(3), "WAL reader blocked on catalog publication"
+                finally:
+                    release.set()
+                refresh.result()
+                result = check.result()
+            assert received == [("/old", "old-agent", "old-ref")]
+            assert result["consecutive_failures"] == 2
+            assert result["last_checked_at"] == before["last_checked_at"]
+            assert not {"stream_url", "user_agent", "referrer", "identity_key"} & result.keys()
+            assert catalog.query_channels()["total"] == 1
+            assert iptv_service.check_channel("s", "a")["availability"] == "available"
+        finally:
+            httpd.shutdown()
+            server.join(3)
+
+
+def test_iptv_probe_retired_during_update_cannot_commit(catalog, monkeypatch):
+    before = catalog.get_channel("s", "a")
+    entered, release = _pause_sql(catalog, monkeypatch, "SET availability =")
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(
+            catalog.mark_channel_check,
+            "s",
+            "a",
+            available=False,
+            publish_guard=lambda: not release.is_set(),
+        )
+        try:
+            assert entered.wait(3)
+        finally:
+            release.set()
+        with pytest.raises(CatalogPublishRetired):
+            pending.result()
+    assert catalog.get_channel("s", "a") == before
+
+
+def test_iptv_probe_serializes_failure_counts_across_store_instances(catalog, monkeypatch):
+    other = IptvStore(catalog.path)
+    entered, release = _pause_sql(catalog, monkeypatch, "SET availability =")
+    attempted = threading.Event()
+    connect = other._connect
+
+    def traced():
+        conn = connect()
+        conn.set_trace_callback(lambda sql: attempted.set() if "BEGIN" in sql else None)
+        return conn
+
+    monkeypatch.setattr(other, "_connect", traced)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(catalog.mark_channel_check, "s", "a", available=False)
+        try:
+            assert entered.wait(3)
+            second = pool.submit(other.mark_channel_check, "s", "a", available=False)
+            assert attempted.wait(3)
+        finally:
+            release.set()
+        first.result()
+        second.result()
+    assert catalog.get_channel("s", "a")["consecutive_failures"] == 2
