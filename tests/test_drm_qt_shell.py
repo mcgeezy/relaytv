@@ -374,6 +374,7 @@ def test_native_idle_heartbeat_only_dispatches_transitions(qt, monkeypatch):
     monkeypatch.setenv("RELAYTV_QT_LIBMPV", "1")
     idle = qt.widgets._NativeIdleLayer.return_value
     toast = qt.widgets._NativeToastLayer.return_value
+    idle.set_idle_active.side_effect = lambda active: setattr(idle.isVisible, "return_value", active)
 
     def run():
         timer = qt.core.QTimer.return_value
@@ -383,6 +384,11 @@ def test_native_idle_heartbeat_only_dispatches_transitions(qt, monkeypatch):
             qt.player.runtime_snapshot.return_value = {"mpv_runtime_playback_active": playing}
             heartbeat()
         assert [c.args for c in idle.set_idle_active.call_args_list] == [(True,), (False,), (True,)]
+        assert toast.clear_all.call_count == 2
+        idle.isVisible.return_value = False
+        for _ in range(5):
+            heartbeat()
+        assert idle.isVisible() and idle.set_idle_active.call_count == 4
         assert toast.clear_all.call_count == 2
         return 0
 

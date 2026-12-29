@@ -1808,6 +1808,9 @@ def _make_idle_visibility_sync(native_idle_host, native_toast_host, playback_act
             return
         idle_active = not playback_active()
         if idle_active == last_idle_active:
+            # A standalone window can be closed independently of playback.
+            if native_idle_host.isVisible() != idle_active:
+                native_idle_host.set_idle_active(idle_active)
             return
         if idle_active and native_toast_host is not None:
             native_toast_host.clear_all()

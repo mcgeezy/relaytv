@@ -1339,6 +1339,119 @@ def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
     assert info_logs == []
 
 
+@pytest.mark.parametrize("visible", [True, False, None])
+def test_idle_socket_refresh_preserves_playback_ack_and_skips_hooks(visible):
+    controller = qt_shell_app.QtRuntimeController(control_file="", engine=MagicMock())
+    assert controller.handle_control_request({
+        "action": "set_property", "request_id": "player", "name": "volume", "value": 50,
+    })["ok"]
+    before = controller.control_state.copy()
+    assert before["last_request_id"] == "player"
+    controller.handle_control_request = MagicMock(wraps=controller.handle_control_request)
+    idle, sync, write = MagicMock(), MagicMock(), MagicMock()
+    idle.isVisible.return_value = visible
+    dispatch = qt_shell_app._make_socket_control_dispatcher(
+        controller, sync_idle_visibility=sync, write_runtime_status=write,
+        native_idle_host=idle if visible is not None else None,
+    )
+    assert dispatch({"action": "refresh_idle_settings"}) == {"ok": True}
+    assert controller.control_state == before
+    assert idle.refresh_settings.call_count == int(visible is True)
+    controller.handle_control_request.assert_not_called()
+    sync.assert_not_called()
+    write.assert_not_called()
+
+
+def test_native_idle_json_reply_and_timer_overlap(native_layers):
+    from enum import Enum
+
+    class NetworkError(Enum):
+        NoError = 0
+        ServiceUnavailableError = 403
+
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.setVisible(True)
+    pending = []
+    idle._request_json = lambda path, cb: pending.append((path, cb))
+
+    def reply(error, name):
+        response = MagicMock(NetworkError=NetworkError)
+        response.error.return_value = error
+        response.readAll.return_value = json.dumps({"device_name": name}).encode()
+        idle._replies.add(response)
+        idle._finish_json_request(response, pending[0][1])
+        response.deleteLater.assert_called_once()
+        assert response not in idle._replies
+
+    idle.refresh_settings()
+    idle._qr_refresh.timeout.callback()
+    assert [path for path, _ in pending] == ["/settings", "/x11/host_urls"]
+    reply(NetworkError.NoError, "Kitchen")
+    assert idle._device_name == "Kitchen"
+    pending.clear()
+    idle._qr_refresh.timeout.callback()
+    reply(NetworkError.ServiceUnavailableError, "Error page")
+    assert idle._device_name == "Kitchen"
+    assert [path for path, _ in pending] == ["/settings", "/x11/host_urls"]
+
+
+def test_native_idle_forecast_tracks_completed_location_and_units(native_layers):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.setVisible(True)
+    pending = []
+    idle._request_json = lambda path, cb: pending.append((path, cb))
+    settings = {"idle_panels": {"weather": {"enabled": True, "layout": "minimal"}}}
+    idle._apply_settings({**settings, "weather": {"units": "imperial"}})
+    pending.pop()[1]({"current": {"temperature_2m": 73}})
+    assert idle._weather_temp.text == "73°F"
+    london = {"latitude": 51.5, "longitude": -0.12, "units": "metric"}
+    idle._apply_settings({**settings, "weather": london})
+    idle._apply_settings({**settings, "weather": {**london, "location_name": "My London"}})
+    assert idle._weather_temp.text == "--"
+    assert [path for path, _ in pending] == ["/idle/weather"]
+    pending.pop()[1]({"current": {"temperature_2m": 21}})
+    assert idle._weather_temp.text == "21°C"
+    assert idle._weather_location.text == "My London"
+
+    idle._refresh_weather(force=True)
+    stale = pending.pop()[1]
+    idle._apply_settings({**settings, "weather": {"units": "imperial"}})
+    stale({"current": {"temperature_2m": 20}})
+    assert idle._weather_temp.text == "--"
+    idle.setVisible(False)
+    pending.pop()[1]({"current": {"temperature_2m": 75}})
+    assert idle._weather_temp.text == "--"
+
+
+def test_idle_reentry_invalidates_pending_forecast_before_settings_reply(native_layers):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = lambda: idle.setVisible(False)
+    pending = []
+    idle._request_json = lambda path, cb: pending.append((path, cb))
+    settings = {"idle_panels": {"weather": {"enabled": True, "layout": "minimal"}}}
+    idle.set_idle_active(True)
+    pending[0][1](settings)
+    stale = pending[-1][1]
+    idle.set_idle_active(False)
+    pending.clear()
+    idle.set_idle_active(True)
+    stale({"current": {"temperature_2m": 82}})
+    assert idle._weather_temp.text == "--"
+    pending[0][1](settings)
+    assert [path for path, _ in pending] == ["/settings", "/x11/host_urls", "/idle/weather"]
+    late = pending[-1][1]
+    idle._apply_settings({"idle_panels": {"weather": {"enabled": False}}})
+    late({"current": {"temperature_2m": 90}})
+    assert not idle._weather_frame.isVisible()
+    pending.clear()
+    idle._apply_settings(settings)
+    assert [path for path, _ in pending] == ["/idle/weather"]
+
+
 def test_native_idle_activation_fetches_weather_once_and_repairs_visibility(native_layers):
     ns, _ = native_layers
     scheduled = []

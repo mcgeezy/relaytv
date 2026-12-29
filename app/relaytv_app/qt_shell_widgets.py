@@ -362,6 +362,8 @@ class _NativeIdleLayer(QWidget):
         self._last_settings_payload: dict[str, object] | None = None
         self._last_weather_payload: dict[str, object] | None = None
         self._weather_signature = ""
+        self._pending_weather_signature = ""
+        self._settings_pending = False
         self._settings_req_gen = 0
         self._weather_req_gen = 0
         self._last_logged_device_name: str | None = None
@@ -594,7 +596,7 @@ class _NativeIdleLayer(QWidget):
 
     def _finish_json_request(self, reply, callback) -> None:
         try:
-            if reply.error():
+            if reply.error() != reply.NetworkError.NoError:
                 callback(None)
                 return
             raw = bytes(reply.readAll())
@@ -613,11 +615,15 @@ class _NativeIdleLayer(QWidget):
 
     def refresh_settings(self, *, idle_entry: bool = False) -> None:
         # A pre-save timer reply must not roll back a newer socket refresh.
+        self._settings_pending = True
         self._settings_req_gen += 1
         generation = self._settings_req_gen
 
         def on_settings(payload):
-            if generation != self._settings_req_gen or self._idle_active is False:
+            if generation != self._settings_req_gen:
+                return
+            self._settings_pending = False
+            if not self.isVisible():
                 return
             if not isinstance(payload, dict) and self._last_settings_payload is not None:
                 if idle_entry:
@@ -628,7 +634,9 @@ class _NativeIdleLayer(QWidget):
         self._request_json("/settings", on_settings)
 
     def _refresh_qr(self, *, idle_entry: bool = False) -> None:
-        self.refresh_settings(idle_entry=idle_entry)
+        # Only an entry or a newer save can supersede an outstanding GET.
+        if idle_entry or not self._settings_pending:
+            self.refresh_settings(idle_entry=idle_entry)
         self._request_json("/x11/host_urls", self._on_host_urls_response)
 
     def _on_host_urls_response(self, payload: object) -> None:
@@ -643,8 +651,6 @@ class _NativeIdleLayer(QWidget):
         self._qr_enabled = _native_idle_qr_enabled(payload)
         if isinstance(payload, dict):
             previous = self._last_settings_payload or {}
-            prev_locale = self._locale
-            prev_clock = self._clock_format
             self._last_settings_payload = dict(payload)
             self._locale = _resolve_native_tv_locale(payload)
             self._clock_format = _resolve_native_tv_clock_format(payload)
@@ -655,11 +661,6 @@ class _NativeIdleLayer(QWidget):
             self._device_name = device_name
             self._device_label.setText(device_name)
             self._device_label.setVisible(bool(device_name))
-            if (
-                (self._locale != prev_locale or self._clock_format != prev_clock)
-                and self._last_weather_payload is not None
-            ):
-                self._apply_weather(self._last_weather_payload, payload)
             self._refresh_weather(
                 payload,
                 redraw=any(previous.get(k) != payload.get(k) for k in ("weather", "idle_panels")),
@@ -757,21 +758,32 @@ class _NativeIdleLayer(QWidget):
         weather_panel = idle_panels.get("weather") if isinstance(idle_panels, dict) else {}
         if not (isinstance(weather_panel, dict) and weather_panel.get("enabled")):
             self._weather_req_gen += 1
+            self._pending_weather_signature = self._weather_signature = ""
             self._apply_weather(None, payload)
             return
         sig = _native_idle_weather_signature(payload)
-        if (not force) and sig == self._weather_signature and self._weather_frame.isVisible():
+        if sig == self._pending_weather_signature:
+            return
+        if not force and sig == self._weather_signature and self._weather_frame.isVisible():
             # A new location label or panel layout needs no new forecast.
             if redraw:
                 self._apply_weather(self._last_weather_payload, payload)
             return
-        self._weather_signature = sig
+        # Only completed forecasts may be redrawn under their original units.
+        if sig != self._weather_signature:
+            self._weather_signature = ""
+            self._apply_weather(None, payload)
+        self._pending_weather_signature = sig
         self._weather_req_gen += 1
         req_gen = self._weather_req_gen
 
         def _on_weather(data: object, gen: int = req_gen, fallback_settings=dict(payload)):
             if gen != self._weather_req_gen:
                 return
+            self._pending_weather_signature = ""
+            if not self.isVisible():
+                return
+            self._weather_signature = sig
             active_settings = (
                 self._last_settings_payload
                 if isinstance(self._last_settings_payload, dict)
@@ -1003,9 +1015,10 @@ class _NativeIdleLayer(QWidget):
             self._update_clock()
             # Let the settings reply refresh weather once, even after a long
             # playback with the same settings and a still-populated panel.
-            self._weather_signature = ""
-            self._refresh_qr(idle_entry=True)
+            self._weather_req_gen += 1
+            self._pending_weather_signature = self._weather_signature = ""
             self.show()
+            self._refresh_qr(idle_entry=True)
             self.raise_()
             try:
                 self.activateWindow()

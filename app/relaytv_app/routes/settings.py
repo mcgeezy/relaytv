@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from contextlib import contextmanager
 import os
 import re
 import tempfile
@@ -499,22 +500,84 @@ def _should_restart_active_playback(
     return False
 
 
+# Settings that share credentials, validation or live state must be applied in
+# submission order even when two requests change different fields.
+_RECEIVER_FIELDS = JELLYFIN_CORE_AUTH_KEYS | {"device_name", "jellyfin_server_type", "jellyfin_user_id"}
+_EFFECT_GROUPS = (
+    _RECEIVER_FIELDS,
+    {"seerr_enabled", "seerr_server_url", "seerr_api_key", "seerr_api_key_clear",
+     "seerr_request_mode", "seerr_shared_requests_enabled", "seerr_request_user_id"},
+    {"youtube_invidious_base", "youtube_use_invidious"},
+    {"audio_device", "drm_connector"},  # Auto sink detection uses the connector.
+    {"audio_lang", "jellyfin_audio_lang"},
+    {"sub_lang", "jellyfin_sub_lang"},
+    {"quality_mode", "quality_cap", "ytdlp_format"},
+    {"idle_dashboard_enabled", "idle_notifications_enabled"},
+    {"idle_qr_enabled", "idle_qr_size"},
+)
+_effects_changed = threading.Condition(_SETTINGS_APPLY_LOCK)
+_pending_effects: dict[object, set[str]] = {}
+
+
+@contextmanager
+def ordered_settings_effects(fields: set[str]):
+    """Order conflicting writers before they read, persist and apply.
+
+    Register all dependencies at once to avoid deadlocks between multi-key
+    saves. Waiting releases the lock. No command or probe runs under it.
+    """
+    keys = fields - {"apply_now"}
+    for group in _EFFECT_GROUPS:
+        if not keys.isdisjoint(group):
+            keys.update(group)
+    ticket = object()
+
+    def finish(*completed: str) -> None:
+        with _effects_changed:
+            if keys.isdisjoint(completed):
+                return
+            keys.difference_update(completed)
+            _effects_changed.notify_all()
+
+    try:
+        with _effects_changed:
+            earlier = tuple(_pending_effects.values())
+            _pending_effects[ticket] = keys
+            _effects_changed.wait_for(lambda: all(keys.isdisjoint(other) for other in earlier))
+        yield finish
+    finally:
+        with _effects_changed:
+            # Later requests retain a reference until their predecessors finish.
+            keys.clear()
+            _pending_effects.pop(ticket, None)
+            _effects_changed.notify_all()
+
+
 @router.post("/settings")
 def update_settings(req: SettingsReq):
-    return _update_settings(req)
-
-
-def _update_settings(req: SettingsReq):
-    with _SETTINGS_APPLY_LOCK:
-        result, changed_keys = _update_settings_locked(req)
-    # This synchronous route runs on a FastAPI worker. Never wait for the
-    # shell under the settings lock or send it the settings payload.
+    fields = set(req.model_fields_set)
+    if req.apply_now:
+        fields.update({"restart", "volume", "audio_device"})
+    with ordered_settings_effects(fields) as finish:
+        existing, patch, requested_keys, apply_now = _prepare_settings(req)
+        with _SETTINGS_APPLY_LOCK:
+            updated, changed_keys, was_ytdlp_auto_update_on = _commit_settings_locked(
+                existing, patch, requested_keys
+            )
+        # These fields have no further ordered work. A newer save can
+        # notify Qt even if this one is still waiting for mpv or Jellyfin.
+        finish("locale", "clock_format", "weather", "idle_panels")
+        result = _apply_live_settings(
+            existing, updated, patch, requested_keys, changed_keys, apply_now,
+            was_ytdlp_auto_update_on, finish,
+        )
+    # The notification carries no snapshot. A delayed GET reads the latest save.
     if changed_keys.intersection(_NATIVE_IDLE_SETTINGS):
         player.notify_native_idle_settings_changed()
     return result
 
 
-def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
+def _prepare_settings(req: SettingsReq):
     if hasattr(req, "model_dump"):
         patch = req.model_dump(exclude_unset=True)
     else:
@@ -705,6 +768,10 @@ def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
             patch.get("jellyfin_sub_lang"), allow_off=True
         )
 
+    return existing, patch, requested_keys, apply_now
+
+
+def _commit_settings_locked(existing, patch, requested_keys):
     # Hold PLEX_LIFECYCLE_LOCK strictly around the active-playback guard and
     # settings persistence when Plex settings are present, never across
     # unrelated DNS checks, upload cleanup, Jellyfin reconnects, or playback restarts.
@@ -735,7 +802,9 @@ def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
         str(updated.get("seerr_server_url") or "").strip(),
         str(updated.get("seerr_request_mode") or "disabled").strip(),
     )
-    if previous_seerr_identity != updated_seerr_identity:
+    if any(k.startswith("seerr_") for k in requested_keys) and (
+        previous_seerr_identity != updated_seerr_identity
+    ):
         seerr_sessions.retire_all()
 
     was_ytdlp_auto_update_on = (
@@ -748,7 +817,33 @@ def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
     )
 
     sync_runtime_config_from_settings(updated, keys=requested_keys)
+    return updated, changed_keys, was_ytdlp_auto_update_on
 
+
+def _apply_audio_device(updated: dict) -> None:
+    raw_audio = str(runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") or "").strip()
+    cur_audio = (
+        ""
+        if raw_audio.lower() == "auto"
+        else devices.normalize_audio_device_for_mpv(raw_audio)
+    )
+    if not cur_audio:
+        try:
+            cur_audio = str(
+                getattr(player, "_effective_audio_device", lambda s=None: "")() or ""
+            ).strip()
+        except Exception:
+            cur_audio = ""
+    player.mpv_set("audio-device", (cur_audio or "auto"))
+    getattr(player, "note_settings_audio_synced", lambda _s=None, _d="": None)(
+        updated, (cur_audio or "auto")
+    )
+
+
+def _apply_live_settings(
+    existing, updated, patch, requested_keys, changed_keys, apply_now,
+    was_ytdlp_auto_update_on, finish,
+):
     if (
         "ytdlp_auto_update_enabled" in requested_keys
         and updated.get("ytdlp_auto_update_enabled") is not None
@@ -825,28 +920,23 @@ def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
                 live_applied.append("volume")
         except Exception:
             live_apply_failed.append("volume")
+        # A volume-only POST need not wait for the next audio-device command.
+        finish("volume")
         try:
             if "audio_device" in requested_keys and updated.get("audio_device") is not None:
-                raw_audio = str(runtime_config.snapshot().raw("MPV_AUDIO_DEVICE") or "").strip()
-                cur_audio = (
-                    ""
-                    if raw_audio.lower() == "auto"
-                    else devices.normalize_audio_device_for_mpv(raw_audio)
-                )
-                if not cur_audio:
-                    try:
-                        cur_audio = str(
-                            getattr(player, "_effective_audio_device", lambda s=None: "")() or ""
-                        ).strip()
-                    except Exception:
-                        cur_audio = ""
-                player.mpv_set("audio-device", (cur_audio or "auto"))
-                getattr(player, "note_settings_audio_synced", lambda _s=None, _d="": None)(
-                    updated, (cur_audio or "auto")
-                )
+                # The UI always includes the device. Preserve explicit reapply
+                # and single-field retries even for an unchanged sink.
+                if (
+                    changed_keys.intersection({"audio_device", "drm_connector"})
+                    or apply_now
+                    or len(requested_keys) == 1
+                ):
+                    _apply_audio_device(updated)
                 live_applied.append("audio_device")
         except Exception:
             live_apply_failed.append("audio_device")
+    if not apply_restart_allowed:
+        finish("audio_device", "drm_connector", "volume")
     if (not apply_restart_allowed) and playing_now:
         cur_now = getattr(state, "NOW_PLAYING", None)
         is_jf_now = isinstance(cur_now, dict) and str(
@@ -1068,4 +1158,4 @@ def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
         "live_apply_failed": live_apply_failed,
         "restart_sensitive_pending": restart_sensitive_pending,
         "restart_recommended": restart_recommended,
-    }, changed_keys
+    }
