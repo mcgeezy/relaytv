@@ -698,6 +698,13 @@ class PlexAuthManager:
                 "secure": str(connection["uri"]).lower().startswith("https://"),
             }
             with PLEX_LIFECYCLE_LOCK:
+                # Playback may have started while discovery and identity probes ran.
+                if playback_active():
+                    raise PlexAuthError(
+                        "plex_playback_active",
+                        "Stop Plex playback before changing the selected server",
+                        status_code=409,
+                    )
                 with self._lock:
                     if generation != self._generation:
                         raise PlexAuthError(

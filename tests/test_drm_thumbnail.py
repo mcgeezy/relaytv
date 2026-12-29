@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 import shutil
 import subprocess
-from pathlib import Path
+import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -128,7 +132,7 @@ def test_bitmap_covers_widescreen_and_rounds_corners(monkeypatch, size, box):
         "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", source,
         "-frames:v", "1", "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
     ])
-    monkeypatch.setattr(drm, "_publish", lambda pixels: pixels)
+    monkeypatch.setattr(drm, "_publish", lambda pixels, tid: pixels)
     pixels = drm.prepare_bitmap("data:image/jpeg;base64," + base64.b64encode(jpeg).decode())
     assert len(pixels) == 512 * 288 * 4
 
@@ -186,3 +190,93 @@ def test_timer_start_failure_releases_files_and_allows_recovery(monkeypatch, res
     timer = timers.pop()
     timer.function(*timer.args)
     assert not path.parent.exists()
+
+
+@pytest.fixture
+def bitmap_timers(monkeypatch):
+    timers = []
+    monkeypatch.setattr(drm, "_FILES", set())
+    monkeypatch.setattr(drm, "_DIRECTORY", None)
+    monkeypatch.setattr(drm, "_BY_ID", {})
+    monkeypatch.setattr(drm, "_EXPIRING", set())
+    monkeypatch.setattr(drm.threading.Timer, "start", lambda t: timers.append(t))
+    yield timers
+    if drm._DIRECTORY:
+        drm._DIRECTORY.cleanup()
+
+
+def test_bitmap_write_allows_expiry_and_reserves_capacity(bitmap_timers, monkeypatch):
+    monkeypatch.setattr(drm, "_MAX_FILES", 2)
+    first = Path(drm._publish(b"old")["path"])
+    writing, release = threading.Event(), threading.Event()
+    create = drm.tempfile.NamedTemporaryFile
+
+    @contextmanager
+    def slow_file(**kwargs):
+        with create(**kwargs) as f:
+            def write(data):
+                writing.set()
+                assert release.wait(5)
+                return f.write(data)
+
+            writer = Mock(write=write)
+            writer.name = f.name
+            yield writer
+
+    monkeypatch.setattr(drm.tempfile, "NamedTemporaryFile", slow_file)
+    pixels = bytes(512 * 288 * 4)
+    with ThreadPoolExecutor(2) as pool:
+        publish = pool.submit(drm._publish, pixels)
+        try:
+            assert writing.wait(3)
+            assert pool.submit(drm._publish, b"overflow").result(timeout=2) is None
+            timer = bitmap_timers.pop()
+            pool.submit(timer.function, *timer.args).result(timeout=2)
+            assert not first.exists() and first.parent.exists()
+        finally:
+            release.set()
+        path = Path(publish.result(timeout=3)["path"])
+    assert path.read_bytes() == pixels
+    timer = bitmap_timers.pop()
+    timer.function(*timer.args)
+    assert not path.parent.exists()
+
+
+def test_bitmap_write_failure_discards_partial_file_and_slot(bitmap_timers, monkeypatch):
+    monkeypatch.setattr(drm, "_MAX_FILES", 2)
+    first = Path(drm._publish(b"keep")["path"])
+    with pytest.raises(TypeError):
+        drm._publish(None)
+    assert list(first.parent.iterdir()) == [first]
+    assert drm._publish(b"retry")
+
+
+def test_bitmap_reuse_is_bounded_and_survives_original_expiry(
+    tmp_path, monkeypatch, bitmap_timers,
+):
+    monkeypatch.setattr(thumb_cache, "THUMB_DIR", str(tmp_path))
+    url = "https://example.com/art.jpg"
+    tid = thumb_cache.thumb_id(url)
+    (tmp_path / f"{tid}.jpg").write_bytes(b"\xff\xd8\xffdata")
+    result = subprocess.CompletedProcess([], 0, stdout=b"\xff" * (512 * 288 * 4))
+    run = Mock(return_value=result)
+    monkeypatch.setattr(drm.subprocess, "run", run)
+    monkeypatch.setattr(drm.math, "hypot", lambda *_: pytest.fail("recomputed corner radius"))
+    first = drm.prepare_bitmap(url)
+    assert first and drm.prepare_bitmap(thumb_cache.local_rel_path(tid)) == first
+    run.assert_called_once()
+    path = Path(first["path"])
+    timer = bitmap_timers.pop()
+    timer.function(*timer.args)
+    assert path.read_bytes()[:4] == bytes(4)
+    path.unlink()
+    second = drm.prepare_bitmap(url)
+    assert second and second != first and run.call_count == 2
+    second_path = Path(second["path"])
+    drm._FILES.remove(second_path)
+    third = drm.prepare_bitmap(url)
+    assert third and third != second and run.call_count == 3
+    with monkeypatch.context() as patch:
+        patch.setattr(drm.time, "monotonic", lambda: float("inf"))
+        assert drm.prepare_bitmap(url) != third
+    assert run.call_count == 4

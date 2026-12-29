@@ -358,3 +358,25 @@ def test_drm_qt_reports_physical_screen_dimensions(qt):
     qt.app.exec.side_effect = run
     assert shell.main([]) == 0
     assert any(call.args[1].get("qt_screen_mode") == "1920x1080" for call in qt.status.call_args_list)
+
+
+def test_native_idle_heartbeat_only_dispatches_transitions(qt, monkeypatch):
+    monkeypatch.setenv("RELAYTV_MODE", "x11")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setenv("RELAYTV_QT_LIBMPV", "1")
+    idle = qt.widgets._NativeIdleLayer.return_value
+    toast = qt.widgets._NativeToastLayer.return_value
+
+    def run():
+        timer = qt.core.QTimer.return_value
+        timer.start.assert_called_with(300)
+        heartbeat = timer.timeout.connect.call_args.args[0]
+        for playing in (False, False, True, True, False, False):
+            qt.player.runtime_snapshot.return_value = {"mpv_runtime_playback_active": playing}
+            heartbeat()
+        assert [c.args for c in idle.set_idle_active.call_args_list] == [(True,), (False,), (True,)]
+        assert toast.clear_all.call_count == 2
+        return 0
+
+    qt.app.exec.side_effect = run
+    assert shell.main([]) == 0

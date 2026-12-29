@@ -555,15 +555,21 @@ def _update_settings_locked(req: SettingsReq):
         if not is_allowed_youtube_cookies_path(candidate_cookie_path):
             raise HTTPException(status_code=400, detail="Invalid youtube_cookies_path")
         patch["youtube_cookies_path"] = candidate_cookie_path
-    if "jellyfin_server_url" in requested_keys:
-        patch["jellyfin_server_url"] = _validate_configured_server_url(
-            patch.get("jellyfin_server_url"),
+
+    def needs_url_check(url_key: str, enabled_key: str) -> bool:
+        return (
+            url_key in patch and patch[url_key] != existing.get(url_key)
+        ) or bool(patch.get(enabled_key) and not existing.get(enabled_key))
+
+    if needs_url_check("jellyfin_server_url", "jellyfin_enabled"):
+        normalized_jf_url = _validate_configured_server_url(
+            patch.get("jellyfin_server_url", existing.get("jellyfin_server_url")),
             label="Jellyfin server URL",
         )
-        old_jf_url = str((existing or {}).get("jellyfin_server_url") or "").strip()
-        if old_jf_url and _server_origin(old_jf_url) != _server_origin(
-            patch["jellyfin_server_url"]
-        ):
+        if "jellyfin_server_url" in requested_keys:
+            patch["jellyfin_server_url"] = normalized_jf_url
+        old_jf_url = str(existing.get("jellyfin_server_url") or "").strip()
+        if old_jf_url and _server_origin(old_jf_url) != _server_origin(normalized_jf_url):
             for cred_key in (
                 "jellyfin_api_key",
                 "jellyfin_password",
@@ -573,14 +579,17 @@ def _update_settings_locked(req: SettingsReq):
                 if cred_key not in requested_keys and (existing or {}).get(cred_key):
                     patch[cred_key] = ""
                     requested_keys.add(cred_key)
-    if "seerr_server_url" in requested_keys:
+    if needs_url_check("seerr_server_url", "seerr_enabled"):
         try:
-            normalized_seerr_url = normalize_server_url(patch.get("seerr_server_url"))
+            normalized_seerr_url = normalize_server_url(
+                patch.get("seerr_server_url", existing.get("seerr_server_url"))
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if normalized_seerr_url:
             _validate_configured_server_url(normalized_seerr_url, label="Seerr server URL")
-        patch["seerr_server_url"] = normalized_seerr_url
+        if "seerr_server_url" in requested_keys:
+            patch["seerr_server_url"] = normalized_seerr_url
         old_seerr_url = str((existing or {}).get("seerr_server_url") or "").strip()
         if old_seerr_url and _server_origin(old_seerr_url) != _server_origin(normalized_seerr_url):
             if "seerr_api_key" not in requested_keys and (existing or {}).get("seerr_api_key"):
@@ -613,11 +622,13 @@ def _update_settings_locked(req: SettingsReq):
             "shared_admin" if bool(patch.get("seerr_shared_requests_enabled")) else "disabled"
         )
         requested_keys.add("seerr_request_mode")
-    candidate_invidious_base = _normalize_invidious_base(
-        patch.get("youtube_invidious_base", (existing or {}).get("youtube_invidious_base", ""))
+    candidate_invidious_base = patch.get(
+        "youtube_invidious_base", existing.get("youtube_invidious_base", "")
     )
-    if "youtube_invidious_base" in requested_keys:
-        patch["youtube_invidious_base"] = candidate_invidious_base
+    if needs_url_check("youtube_invidious_base", "youtube_use_invidious"):
+        candidate_invidious_base = _normalize_invidious_base(candidate_invidious_base)
+        if "youtube_invidious_base" in requested_keys:
+            patch["youtube_invidious_base"] = candidate_invidious_base
     candidate_use_invidious = bool(
         patch.get("youtube_use_invidious", (existing or {}).get("youtube_use_invidious"))
     )
@@ -702,6 +713,9 @@ def _update_settings_locked(req: SettingsReq):
     else:
         updated = state.update_settings(patch) if hasattr(state, "update_settings") else patch
 
+    # Keep explicit runtime overrides and apply_now semantics, but avoid
+    # repeating expensive side effects for unchanged full-form fields.
+    changed_keys = {key for key in requested_keys if updated.get(key) != existing.get(key)}
     previous_seerr_identity = (
         bool((existing or {}).get("seerr_enabled")),
         str((existing or {}).get("seerr_server_url") or "").strip(),
@@ -736,7 +750,7 @@ def _update_settings_locked(req: SettingsReq):
                 ytdlp_update.kick_async(force=True)
             except Exception as exc:
                 logger.warning("ytdlp_auto_update_kick_failed error=%s", exc)
-    if "uploads" in requested_keys:
+    if "uploads" in changed_keys:
         upload_store.cleanup_uploads(updated)
     if "drm_connector" in requested_keys or "drm_mode" in requested_keys:
         for mod in (video_profile, devices):
@@ -909,7 +923,7 @@ def _update_settings_locked(req: SettingsReq):
                 live_applied.append("ytdlp_format")
         except Exception:
             live_apply_failed.append("ytdlp_format")
-    if "device_name" in requested_keys and updated.get("device_name") is not None:
+    if "device_name" in changed_keys and updated.get("device_name") is not None:
         new_device_name = str(updated.get("device_name") or "RelayTV").strip() or "RelayTV"
         prev_device_name = str((existing or {}).get("device_name") or "").strip()
         try:
@@ -922,67 +936,53 @@ def _update_settings_locked(req: SettingsReq):
                 discovery_mdns.refresh_advertise_async()
             except Exception as exc:
                 logger.warning("mdns_refresh_after_rename_failed error=%s", exc)
-    if "jellyfin_server_type" in requested_keys and updated.get("jellyfin_server_type") is not None:
+    if "jellyfin_server_type" in changed_keys and updated.get("jellyfin_server_type") is not None:
         try:
             server_type = str(updated.get("jellyfin_server_type") or "jellyfin").strip().lower()
             jellyfin_receiver.set_server_type(server_type)
             live_applied.append("jellyfin_server_type")
         except Exception:
             live_apply_failed.append("jellyfin_server_type")
-    if requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS):
+    auth_keys = sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
+    if auth_keys:
         try:
             jf_enabled = bool(updated.get("jellyfin_enabled"))
-            jf_server = str(updated.get("jellyfin_server_url") or "").strip()
-            jf_api_key = str(updated.get("jellyfin_api_key") or "").strip()
-            jf_auth_mode = str(updated.get("jellyfin_auth_mode") or "user_login").strip()
-            jf_user = str(updated.get("jellyfin_username") or "").strip()
-            jf_pw = str(updated.get("jellyfin_password") or "").strip()
-            jf_device_name = str(updated.get("device_name") or "RelayTV")
-            credentials_ready = (
-                bool(jf_api_key) if jf_auth_mode == "shared_api_key" else bool(jf_user and jf_pw)
-            )
-            if jf_enabled and jf_server and credentials_ready:
-                jellyfin_receiver.connect(
-                    server_url=jf_server,
-                    api_key=jf_api_key,
-                    auth_mode=jf_auth_mode,
-                    device_name=jf_device_name,
+            reconcile = not changed_keys.isdisjoint(JELLYFIN_CORE_AUTH_KEYS)
+            if not reconcile:
+                status = jellyfin_receiver.status()
+                reconcile = (
+                    status.get("enabled") != jf_enabled or status.get("running") != jf_enabled
                 )
-                live_applied.extend(
-                    k
-                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
-                    if k not in live_applied
-                )
-            elif jf_enabled and not jf_server:
+            applied = True
+            if reconcile and not jf_enabled:
                 jellyfin_receiver.disconnect()
-                live_apply_failed.extend(
-                    k
-                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
-                    if k not in live_apply_failed
+            elif reconcile:
+                jf_server = str(updated.get("jellyfin_server_url") or "").strip()
+                jf_api_key = str(updated.get("jellyfin_api_key") or "").strip()
+                jf_auth_mode = str(updated.get("jellyfin_auth_mode") or "user_login").strip()
+                jf_user = str(updated.get("jellyfin_username") or "").strip()
+                jf_pw = str(updated.get("jellyfin_password") or "").strip()
+                credentials_ready = (
+                    bool(jf_api_key) if jf_auth_mode == "shared_api_key" else bool(jf_user and jf_pw)
                 )
-                jellyfin_receiver.mark_error("jellyfin_server_url_required")
-            elif jf_enabled and not credentials_ready:
-                jellyfin_receiver.disconnect()
-                live_apply_failed.extend(
-                    k
-                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
-                    if k not in live_apply_failed
-                )
-                jellyfin_receiver.mark_error("jellyfin_credentials_required")
-            else:
-                jellyfin_receiver.disconnect()
-                live_applied.extend(
-                    k
-                    for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
-                    if k not in live_applied
-                )
+                if jf_server and credentials_ready:
+                    jellyfin_receiver.connect(
+                        server_url=jf_server,
+                        api_key=jf_api_key,
+                        auth_mode=jf_auth_mode,
+                        device_name=str(updated.get("device_name") or "RelayTV"),
+                    )
+                else:
+                    jellyfin_receiver.disconnect()
+                    jellyfin_receiver.mark_error(
+                        "jellyfin_server_url_required" if not jf_server
+                        else "jellyfin_credentials_required"
+                    )
+                    applied = False
         except Exception:
-            live_apply_failed.extend(
-                k
-                for k in sorted(requested_keys.intersection(JELLYFIN_CORE_AUTH_KEYS))
-                if k not in live_apply_failed
-            )
-    if "jellyfin_user_id" in requested_keys:
+            applied = False
+        (live_applied if applied else live_apply_failed).extend(auth_keys)
+    if "jellyfin_user_id" in changed_keys:
         try:
             jellyfin_receiver.refresh_catalog_profile()
             if "jellyfin_user_id" not in live_applied:
@@ -997,16 +997,16 @@ def _update_settings_locked(req: SettingsReq):
         and "ytdlp_auto_update_enabled" not in live_applied
     ):
         live_applied.append("ytdlp_auto_update_enabled")
-    if requested_keys.intersection({"idle_dashboard_enabled", "idle_notifications_enabled"}):
-        idle_keys = sorted(
-            requested_keys.intersection({"idle_dashboard_enabled", "idle_notifications_enabled"})
-        )
+    idle_keys = sorted(
+        changed_keys.intersection({"idle_dashboard_enabled", "idle_notifications_enabled"})
+    )
+    if idle_keys:
         try:
             _sync_idle_visual_surfaces_after_settings()
             live_applied.extend(k for k in idle_keys if k not in live_applied)
         except Exception:
             live_apply_failed.extend(k for k in idle_keys if k not in live_apply_failed)
-    qr_keys = sorted(requested_keys.intersection({"idle_qr_enabled", "idle_qr_size"}))
+    qr_keys = sorted(changed_keys.intersection({"idle_qr_enabled", "idle_qr_size"}))
     if qr_keys:
         try:
             player.refresh_drm_idle_qr()

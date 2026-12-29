@@ -1798,6 +1798,25 @@ def _install_shutdown_signals(on_shutdown, *, notifier_cls, timer_cls):
         yield source
 
 
+def _make_idle_visibility_sync(native_idle_host, native_toast_host, playback_active):
+    """Share one transition guard across startup, control events and heartbeats."""
+    last_idle_active: bool | None = None
+
+    def _sync_idle_visibility() -> None:
+        nonlocal last_idle_active
+        if native_idle_host is None:
+            return
+        idle_active = not playback_active()
+        if idle_active == last_idle_active:
+            return
+        if idle_active and native_toast_host is not None:
+            native_toast_host.clear_all()
+        native_idle_host.set_idle_active(idle_active)
+        last_idle_active = idle_active
+
+    return _sync_idle_visibility
+
+
 def _make_socket_control_dispatcher(
     runtime_controller: QtRuntimeController,
     *,
@@ -2284,13 +2303,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         native_idle_host.hide()
 
-    def _sync_idle_visibility() -> None:
-        if native_idle_host is None:
-            return
-        idle_active = not _playback_surface_active(libmpv_player, subprocess_engine)
-        if idle_active and native_toast_host is not None:
-            native_toast_host.clear_all()
-        native_idle_host.set_idle_active(idle_active)
+    _sync_idle_visibility = _make_idle_visibility_sync(
+        native_idle_host,
+        native_toast_host,
+        lambda: _playback_surface_active(libmpv_player, subprocess_engine),
+    )
 
     def _nudge_overlay_stack() -> None:
         try:

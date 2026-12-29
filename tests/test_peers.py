@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 import json
+import socket
 import threading
 import time
 
@@ -468,7 +471,7 @@ def test_send_queue_posts_wire_items_and_summarizes_result(
     peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom", token="s3cret")
     sent: dict[str, object] = {}
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         sent.update({"base_url": base_url, "path": path, "token": token, "payload": payload})
         return {
             "status": "imported",
@@ -595,7 +598,7 @@ def test_handoff_requires_playback_and_stops_locally_after_success(
         },
     )
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         sent.update({"path": path, "payload": payload})
         return {
             "status": "handed_off",
@@ -731,7 +734,7 @@ def test_send_single_index_and_unreachable_peer(
     peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
     captured: dict[str, object] = {}
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         captured.update({"payload": payload})
         return {"accepted": 1, "queue_length": 1, "results": []}
 
@@ -771,7 +774,7 @@ def test_send_single_queue_id_survives_index_shift(
     peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
     captured: dict[str, object] = {}
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         captured["payload"] = payload
         return {"accepted": 1, "queue_length": 1, "results": []}
 
@@ -943,7 +946,7 @@ def test_move_of_a_selection_removes_only_the_sent_items(
     peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
     captured: dict[str, object] = {}
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         captured.update({"payload": payload})
         return {"accepted": 2, "queue_length": 2, "results": []}
 
@@ -1005,7 +1008,7 @@ def test_copy_sends_the_session_but_keeps_playing_here(
     )
     sent: dict[str, object] = {}
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         sent.update({"path": path, "payload": payload})
         return {
             "status": "handed_off",
@@ -1232,7 +1235,7 @@ def test_handoff_of_a_selection_leaves_the_unselected_items_here(
     )
     sent: dict[str, object] = {}
 
-    def _request(base_url, path, *, token="", payload=None, timeout=0.0):
+    def _request(base_url, path, *, token="", payload=None, timeout=0.0, **kwargs):
         sent.update({"payload": payload})
         return {
             "status": "handed_off",
@@ -1411,3 +1414,56 @@ def test_identity_probes_never_leak_token_and_device_id_mismatch_blocks_writes(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_update_peer_dns_does_not_block_registry(client, monkeypatch):
+    peer = peers.add_peer(base_url="192.168.1.42", verify=False, token="old")
+    resolving, release = threading.Event(), threading.Event()
+    original = socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        if host == "new-tv.local":
+            resolving.set()
+            assert release.wait(5)
+            return []
+        return original(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    with ThreadPoolExecutor(2) as pool:
+        update = pool.submit(
+            client.patch, f"/peers/{peer['id']}", json={"base_url": "new-tv.local"}
+        )
+        try:
+            assert resolving.wait(3)
+            listed = pool.submit(client.get, "/peers").result(timeout=2)
+            assert listed.json()["peers"] == [peer]
+        finally:
+            release.set()
+        assert update.result(timeout=3).json()["peer"]["has_token"] is False
+
+
+def test_peer_normalizes_once_per_operation_and_checks_direct_requests(peers_file, monkeypatch):
+    lookups = []
+    opened = []
+
+    def resolve(host, *args, **kwargs):
+        lookups.append(host)
+        return []
+
+    def open_request(request, **kwargs):
+        opened.append((request.full_url, request.get_header("Authorization")))
+        return BytesIO(b'{"device_id":"remote"}')
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(peers, "_open_peer_request", open_request)
+    peer = peers.add_peer(base_url="tv.local:8787/", token="secret")
+    assert lookups == ["tv.local"]
+    peers._post_to_peer(peer["id"], peers.require_record(peer["id"]), "/queue/import", {})
+    assert lookups == ["tv.local", "tv.local"]
+    assert opened == [
+        ("http://tv.local:8787/peers/identity", None),
+        ("http://tv.local:8787/peers/identity", None),
+        ("http://tv.local:8787/queue/import", "Bearer secret"),
+    ]
+    with pytest.raises(peers.PeerError, match="forbidden"):
+        peers._request("http://169.254.169.254", "/peers/identity")

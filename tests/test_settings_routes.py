@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
+import socket
+from unittest.mock import Mock
+
+import pytest
 from fastapi.testclient import TestClient
 
 from relaytv_app import routes
@@ -706,3 +710,101 @@ def test_apply_now_while_idle_still_applies_live_runtime_audio_and_volume(monkey
     assert ("audio-device", "alsa/hdmi:CARD=PCH,DEV=0") in mpv_sets
     assert synced_audio == ["alsa/hdmi:CARD=PCH,DEV=0"]
     assert synced_vol == [45.0]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_full_settings_save_skips_unchanged_work_and_repairs_receiver(
+    monkeypatch, tmp_path, enabled,
+):
+    state = routes.state
+    stored = {
+        **state._default_settings(),
+        "jellyfin_enabled": enabled, "jellyfin_server_url": "http://jf.local",
+        "jellyfin_auth_mode": "shared_api_key", "jellyfin_api_key": "stored",
+        "jellyfin_user_id": "user", "seerr_enabled": True,
+        "seerr_server_url": "http://seerr.local", "youtube_use_invidious": True,
+        "youtube_invidious_base": "http://video.local",
+    }
+    monkeypatch.setattr(state, "SETTINGS", stored)
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.player, "can_apply_live_runtime_settings", lambda: False)
+    status = {"enabled": enabled, "running": enabled}
+    receiver = settings_routes.jellyfin_receiver
+    monkeypatch.setattr(receiver, "status", lambda: status.copy())
+    effects = Mock()
+    for method in ("connect", "disconnect", "refresh_catalog_profile", "set_device_identity",
+                   "set_server_type"):
+        monkeypatch.setattr(receiver, method, getattr(effects, method))
+    monkeypatch.setattr(routes.upload_store, "cleanup_uploads", effects.cleanup)
+    monkeypatch.setattr(routes.player, "refresh_drm_idle_qr", effects.qr)
+    monkeypatch.setattr(routes, "_sync_idle_visual_surfaces_after_settings", effects.idle)
+    client = TestClient(create_app(testing=True))
+    monkeypatch.setattr(socket, "getaddrinfo", effects.resolve)
+    effects.resolve.return_value = []
+    form = {k: stored[k] for k in (
+        "device_name", "locale", "clock_format", "quality_mode", "quality_cap", "volume",
+        "audio_lang", "sub_lang", "youtube_use_invidious", "youtube_invidious_base",
+        "idle_dashboard_enabled", "idle_notifications_enabled", "idle_qr_enabled",
+        "idle_qr_size", "idle_panels", "weather", "uploads", "iptv_enabled",
+        "jellyfin_enabled", "jellyfin_server_url", "jellyfin_auth_mode", "jellyfin_username",
+        "jellyfin_user_id", "jellyfin_audio_lang", "jellyfin_sub_lang", "jellyfin_server_type",
+        "jellyfin_playback_mode", "seerr_enabled", "seerr_server_url", "seerr_request_mode",
+        "tv_takeover_enabled", "tv_takeover_mode", "tv_remote_enabled", "tv_remote_mapping",
+    )}
+    for volume in (form["volume"], 43.0):
+        response = client.post("/settings", json={**form, "volume": volume})
+        assert response.status_code == 200
+        assert response.json()["settings"]["volume"] == volume
+        assert not response.json()["live_apply_failed"]
+        assert effects.mock_calls == []
+
+    status["running"] = not enabled
+    assert client.post("/settings", json=form).status_code == 200
+    (effects.connect if enabled else effects.disconnect).assert_called_once()
+    effects.reset_mock()
+    status["running"] = enabled
+    status["enabled"] = not enabled
+    assert client.post("/settings", json=form).status_code == 200
+    (effects.connect if enabled else effects.disconnect).assert_called_once()
+
+    effects.reset_mock()
+    status["enabled"] = enabled
+    response = client.post("/settings", json={
+        **form, "uploads": {"max_size_gb": 3, "retention_hours": 7},
+        "jellyfin_user_id": "other", "idle_qr_size": 211,
+        "idle_notifications_enabled": not form["idle_notifications_enabled"],
+    })
+    assert response.status_code == 200
+    effects.refresh_catalog_profile.assert_called_once()
+    effects.cleanup.assert_called_once()
+    effects.idle.assert_called_once()
+    effects.qr.assert_called_once()
+    effects.connect.assert_not_called()
+    effects.disconnect.assert_not_called()
+    effects.resolve.assert_not_called()
+
+    if enabled:
+        assert client.post("/settings", json={**form, "jellyfin_api_key": "new"}).is_success
+        assert effects.connect.call_args.kwargs["api_key"] == "new"
+
+
+@pytest.mark.parametrize(("flag", "url"), [
+    ("jellyfin_enabled", "jellyfin_server_url"),
+    ("seerr_enabled", "seerr_server_url"),
+    ("youtube_use_invidious", "youtube_invidious_base"),
+])
+@pytest.mark.parametrize("enable_only", [False, True])
+def test_settings_checks_dns_on_url_change_or_enable(monkeypatch, flag, url, enable_only):
+    client = TestClient(create_app(testing=True))
+    old = {url: "http://old.local", flag: not enable_only}
+    monkeypatch.setattr(routes.state, "get_settings", lambda: old.copy())
+    save = Mock()
+    monkeypatch.setattr(routes.state, "update_settings", save)
+    dns = Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))])
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    patch = {flag: True} if enable_only else {url: "http://new.local"}
+    response = client.post("/settings", json=patch)
+    assert response.status_code == 400
+    assert dns.call_args.args[0] == ("old.local" if enable_only else "new.local")
+    save.assert_not_called()

@@ -319,10 +319,8 @@ def add_peer(
     verify: bool = True,
 ) -> dict:
     """Register a peer, verifying identity first so bad entries never persist."""
-    normalized = normalize_base_url(base_url)
-    identity: dict[str, str] = {}
-    if verify:
-        identity = probe_identity(normalized, token=str(token or ""))
+    identity = probe_identity(str(base_url or ""), token=str(token or "")) if verify else {}
+    normalized = identity["base_url"] if verify else normalize_base_url(base_url)
     remote_device_id = str(identity.get("device_id") or "")
     if remote_device_id and remote_device_id == device_identity.device_id():
         raise PeerError("that address is this device")
@@ -354,6 +352,7 @@ def update_peer(
     base_url: object = None,
     token: object = None,
 ) -> dict:
+    next_url = normalize_base_url(base_url) if base_url is not None else None
     with _LOCK:
         peers = _load_payload()["peers"]
         target = None
@@ -365,9 +364,8 @@ def update_peer(
             raise PeerError("unknown device", status_code=404)
         if name is not None:
             target["name"] = _clean_name(name, fallback=str(target.get("name") or "RelayTV"))
-        if base_url is not None:
+        if next_url is not None:
             prev_origin = _url_origin(target.get("base_url"))
-            next_url = normalize_base_url(base_url)
             target["base_url"] = next_url
             if token is None and _url_origin(next_url) != prev_origin:
                 target["token"] = ""
@@ -484,8 +482,11 @@ def _request(
     token: str = "",
     payload: dict | None = None,
     timeout: float = PROBE_TIMEOUT_SEC,
+    _already_normalized: bool = False,
 ) -> dict:
-    normalized_base = normalize_base_url(base_url)
+    # Only reuse validation from this operation. The opener still checks
+    # every actual connection, including redirects, against DNS rebinding.
+    normalized_base = base_url if _already_normalized else normalize_base_url(base_url)
     expected_origin = _url_origin(normalized_base)
     url = f"{normalized_base}{path}"
     request = _build_request(url, token, payload)
@@ -517,7 +518,7 @@ def probe_identity(base_url: str, *, token: str = "") -> dict[str, str]:
     """Fetch a peer's identity anonymously, proving it is a reachable RelayTV device."""
     del token  # /peers/identity is anonymous; never disclose bearer credentials on probe.
     normalized = normalize_base_url(base_url)
-    payload = _request(normalized, "/peers/identity", token="")
+    payload = _request(normalized, "/peers/identity", _already_normalized=True)
     device_id_value = str(payload.get("device_id") or "").strip()
     if not device_id_value:
         raise PeerError("that address is not a RelayTV device", status_code=502)
@@ -748,12 +749,14 @@ def _post_to_peer(peer_id: str, record: dict, path: str, payload: dict) -> dict:
         if token:
             verified_identity = probe_identity(base_url)
             _verify_record_identity(record, verified_identity)
+            base_url = verified_identity["base_url"]
         response = _request(
             base_url,
             path,
             token=token,
             payload=payload,
             timeout=SEND_TIMEOUT_SEC,
+            _already_normalized=verified_identity is not None,
         )
     except PeerError as exc:
         _record_contact(peer_id, ok=False, error=exc.message)

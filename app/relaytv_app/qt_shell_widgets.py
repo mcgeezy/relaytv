@@ -348,6 +348,7 @@ class _NativeIdleLayer(QWidget):
     ):
         super().__init__(parent)
         self._overlay_url = str(overlay_url or "")
+        self._idle_active: bool | None = None
         self._on_locale_changed = on_locale_changed
         self._locale = _resolve_native_tv_locale()
         self._clock_format = _resolve_native_tv_clock_format()
@@ -534,7 +535,6 @@ class _NativeIdleLayer(QWidget):
         self._update_clock()
         self._apply_qr_visibility(False)
         self._apply_weather(None, None)
-        QTimer.singleShot(0, self._refresh_qr)
         self.hide()
 
     def showEvent(self, event) -> None:
@@ -645,7 +645,9 @@ class _NativeIdleLayer(QWidget):
             self._refresh_weather(payload)
             eff_name = device_name or "-"
         else:
-            if self._last_settings_payload is None:
+            if self._last_settings_payload is not None:
+                self._refresh_weather(force=True)
+            else:
                 self._locale = _resolve_native_tv_locale()
                 self._clock_format = _resolve_native_tv_clock_format()
             self._apply_layout_direction()
@@ -971,10 +973,15 @@ class _NativeIdleLayer(QWidget):
         self._date_label.setText(format_native_idle_date(now, locale=self._locale))
 
     def set_idle_active(self, active: bool) -> None:
+        if active == self._idle_active and active == self.isVisible():
+            return
+        self._idle_active = active
         if active:
             self._update_clock()
-            self._request_json("/settings", self._apply_settings)
-            self._refresh_weather(force=True)
+            # Let the settings reply refresh weather once, even after a long
+            # playback with the same settings and a still-populated panel.
+            self._weather_signature = ""
+            self._refresh_qr()
             self.show()
             self.raise_()
             try:
