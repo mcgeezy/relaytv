@@ -243,3 +243,15 @@ def test_external_plex_replacement_during_cloud_io_wins(plex, monkeypatch, opera
     assert not old.requests and not new.requests
     assert result.status_code == 409
     assert manager.store.load() == data
+
+
+@pytest.mark.parametrize("route", ["/plex/home", "/browse/home"])
+@pytest.mark.parametrize("limit", [1, 2])
+def test_home_limit_applies_to_eligible_plex_items(plex, route, limit):
+    client, _, old, _ = plex
+    response = client.get(route, params={"limit": limit})
+    assert response.status_code == 200
+    rows = response.json()["rows"]
+    assert ("/hubs", "dummy-old") in old.requests
+    movies = next((row["items"] for row in rows if row["title"] == "Recently Added Movies"), [])
+    assert [item["title"] for item in movies] == ["First", "Second"][:limit]

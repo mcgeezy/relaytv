@@ -164,10 +164,11 @@ class PlexCatalogService:
 
     def home(self, *, limit: int = 20) -> dict[str, object]:
         session = self.auth_manager.selected_server_session()
+        # PMS applies count before filtering. A leading album must not consume
+        # a video slot. Limit each hub below, after validating its entries.
         payload = session.client.get(
             "/hubs",
             query={
-                "count": limit,
                 "includeGuids": 1,
                 "includeCollections": 0,
                 "includeExternalMedia": 0,

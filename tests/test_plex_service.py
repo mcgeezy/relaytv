@@ -1794,7 +1794,7 @@ def test_plex_home_stops_at_valid_limit_per_hub(service, monkeypatch):
 
     def hubs(path, *, query):
         assert path == "/hubs"
-        assert query["count"] == 1
+        assert "count" not in query
         video = {"type": "movie", "key": "/library/metadata/1", "title": "Movie"}
         hub = {"Metadata": [None, {"type": "album"}, video, video], "more": True}
         return {"MediaContainer": {"Hub": [hub, hub]}}
