@@ -484,3 +484,32 @@ test('explicitly denied Seerr writes do not render or submit a request even in s
   await state.context._seerrSubmitRequest(movie, null, fakeElement(), fakeElement());
   assert.deepEqual(calls, ['/seerr/item/movie/71']);
 });
+
+for (const enabled of [true, false]) {
+  test('Seerr status retires the exact history layers on ' + (enabled ? 'mode change' : 'disable'), async () => {
+    const {context:ctx, elements} = fixture();
+    for (const id of ['seerrOpenBtn', 'seerrShell', 'seerrDetail', 'seerrDetailBackdrop']) {
+      const el = fakeElement();
+      el.classList.add('hidden');
+      elements.set(id, el);
+    }
+    const pops = [];
+    ctx.__uiNavPendingForcePops = 0;
+    ctx._uiPushLayer = () => { ctx.__uiNavDepth++; };
+    ctx.history = {back(){ pops.push(-1); }, go(n){ pops.push(n); }};
+    const access = ctx.window.relaytvSeerr.status;
+    ctx.fetch = async url => ({ok:true, json:async () => url.endsWith('/status')
+      ? access : {media_type:'movie', media_id:71}});
+    await ctx.openSeerrShell();
+    await ctx.openSeerrDetail('movie', 71);
+    assert.equal(ctx.__uiNavDepth, 2);
+    const changed = {...access, enabled, request_mode:'disabled', writes_allowed:false};
+    ctx.updateSeerrStatus(changed);
+    ctx.updateSeerrStatus(changed);
+    assert.equal(ctx.window.relaytvSeerr.isDetailOpen(), false);
+    assert.equal(ctx.window.relaytvSeerr.isOpen(), enabled);
+    assert.equal(ctx.__uiNavDepth, enabled ? 1 : 0);
+    assert.deepEqual(pops, [enabled ? -1 : -2]);
+    assert.equal(ctx.__uiNavPendingForcePops, 1);
+  });
+}

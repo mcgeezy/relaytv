@@ -155,8 +155,16 @@ function updateSeerrStatus(status, current = _seerrBeginStatusRead()){
   if (changed) {
     _seerrCancelPendingSearch();
     _seerrInvalidateCachedCatalog();
-    _seerrCloseDetailNow();
-    closeSeerrQuickConnect();
+    // On disable the shell owns both history entries. Otherwise retire
+    // only the invalid detail and keep the current shell open.
+    if (!__seerrEnabled && __seerrVisible) {
+      closeSeerrShell({force:true});
+    } else {
+      const hadDetail = __seerrVisible && window.relaytvSeerr.isDetailOpen();
+      _seerrCloseDetailNow();
+      if (hadDetail) _seerrPopLayers(1);
+      closeSeerrQuickConnect();
+    }
     _seerrRender();
     _seerrSetStatus('', false);
     if (__seerrVisible && _seerrCanBrowse()) loadSeerrBrowse({append:false});
@@ -745,6 +753,20 @@ async function openSeerrShell(){
   }
 }
 
+function _seerrPopLayers(count){
+  if (typeof __uiNavDepth !== 'number' || __uiNavDepth < 1) return;
+  const layersToPop = Math.min(__uiNavDepth, count);
+  __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
+  const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
+  if (hasForcePopCounter) __uiNavPendingForcePops += 1;
+  try {
+    if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
+    else history.back();
+  } catch (_e) {
+    if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
+  }
+}
+
 function closeSeerrShell(options){
   const fromNav = !!(options && options.fromNav);
   const force = !!(options && options.force);
@@ -762,18 +784,7 @@ function closeSeerrShell(options){
   const shell = document.getElementById('seerrShell');
   if (shell) { shell.classList.add('hidden'); shell.setAttribute('aria-hidden', 'true'); }
   document.body.classList.remove('seerrNoScroll');
-  if (!fromNav && force && wasVisible && typeof __uiNavDepth === 'number' && __uiNavDepth > 0) {
-    const layersToPop = Math.min(__uiNavDepth, wasDetailOpen ? 2 : 1);
-    __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
-    const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
-    if (hasForcePopCounter) __uiNavPendingForcePops += 1;
-    try {
-      if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
-      else history.back();
-    } catch (_e) {
-      if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
-    }
-  }
+  if (!fromNav && force && wasVisible) _seerrPopLayers(wasDetailOpen ? 2 : 1);
   const focus = __seerrLastFocus && typeof __seerrLastFocus.focus === 'function' ? __seerrLastFocus : document.getElementById('seerrOpenBtn');
   if (focus) requestAnimationFrame(() => focus.focus());
   __seerrLastFocus = null;

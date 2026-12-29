@@ -5516,20 +5516,22 @@ async function loadSettingsUi(){
   const snapshot = settings.then(res => res?.ok ? res.json() : null).catch(() => null);
   const plex = globalThis.window?.relaytvPlex;
   const seerr = globalThis.window?.relaytvSeerr;
-  const plexCurrent = plex?.beginStatusRead?.();
-  const seerrCurrent = seerr?.beginStatusRead?.();
-  const active = current => seq === __settingsLoadSeq && (!current || current());
+  // Closing or suspending the form retires its DOM work. The provider
+  // reads also superseded any wake refresh and still own global access.
+  const formCurrent = () => seq === __settingsLoadSeq;
+  const plexCurrent = plex?.beginStatusRead?.() || formCurrent;
+  const seerrCurrent = seerr?.beginStatusRead?.() || formCurrent;
 
   // Do not let an unrelated slow list, probe or settings read postpone a
   // revocation. Grants still wait for the matching snapshot below.
   const plexRead = read('/integrations/plex/status').then(status => {
-    if (active(plexCurrent) && plex?.status?.enabled && !(status?.enabled && status.linked && status.server_selected)) {
+    if (plexCurrent() && plex?.status?.enabled && !(status?.enabled && status.linked && status.server_selected)) {
       plex.updateStatus(status, plexCurrent);
     }
     return status;
   });
   const seerrRead = read('/integrations/seerr/status').then(status => {
-    if (active(seerrCurrent) && seerr?.status?.enabled
+    if (seerrCurrent() && seerr?.status?.enabled
         && (!status?.enabled || !status.configured || (seerr.status.writes_allowed && !status.writes_allowed))) {
       seerr.updateStatus(status, seerrCurrent);
     }
@@ -5538,17 +5540,17 @@ async function loadSettingsUi(){
   // Neither list carries an owner. Check its identity again after the read.
   // Use local settings for Seerr to avoid a second upstream connectivity probe.
   const plexList = plexRead.then(async status => {
-    if (!active(plexCurrent) || !status?.linked) return {status};
+    if (!formCurrent() || !plexCurrent() || !status?.linked) return {status};
     const servers = await read('/plex/servers');
-    if (!active(plexCurrent)) return {};
+    if (!formCurrent() || !plexCurrent()) return {status};
     const after = await read('/integrations/plex/status');
     const changed = after && plex?.accessKey?.(after) !== plex?.accessKey?.(status);
     return {servers:after && !changed ? servers : null, changed, status:after};
   });
   const userList = snapshot.then(async saved => {
-    if (!active(seerrCurrent) || !saved?.seerr_enabled || saved.seerr_request_mode === 'caller_session') return {};
+    if (!formCurrent() || !seerrCurrent() || !saved?.seerr_enabled || saved.seerr_request_mode === 'caller_session') return {};
     const users = await read('/integrations/seerr/users');
-    if (!active(seerrCurrent)) return {};
+    if (!formCurrent() || !seerrCurrent()) return {};
     const after = await read('/settings');
     const changed = after && ['seerr_enabled', 'seerr_server_url', 'seerr_request_mode', 'seerr_request_user_id']
       .some(key => after[key] !== saved[key]);
@@ -5561,24 +5563,24 @@ async function loadSettingsUi(){
     read('/runtime/capabilities'), plexList, userList,
     snapshot.then(s => seq === __settingsLoadSeq && s?.iptv_enabled ? read('/iptv/sources') : null),
   ]);
-  if (seq !== __settingsLoadSeq) return;
-  const plexStatus = active(plexCurrent) ? serverList.status : plex.status;
-  const plexServers = active(plexCurrent) ? serverList.servers : null;
-  const status = active(seerrCurrent) ? seerrResult : seerr.status;
+  const plexStatus = plexCurrent() ? serverList.status : plex?.status;
+  const plexServers = plexCurrent() ? serverList.servers : null;
+  const status = seerrCurrent() ? seerrResult : seerr?.status;
   const seerrMatches = cur && status && !requestUsers.changed && requestUsers.verified !== false
     && (status.enabled == null || !!status.enabled === !!cur.seerr_enabled)
     && (status.server_url == null || status.server_url === cur.seerr_server_url)
     && (!status.request_mode || status.request_mode === cur.seerr_request_mode);
   const seerrStatus = seerrMatches ? status : null;
-  const seerrUsers = seerrMatches && active(seerrCurrent) ? requestUsers.users : null;
+  const seerrUsers = seerrMatches && seerrCurrent() ? requestUsers.users : null;
 
   // Publish access independently of form dirtiness, including a failure to
   // verify access. A standalone status read may already have superseded us.
-  if (active(plexCurrent)) plex?.updateStatus?.(plexStatus || {}, plexCurrent);
-  if (active(seerrCurrent)) seerr?.updateStatus?.(seerrStatus || {
+  if (plexCurrent()) plex?.updateStatus?.(plexStatus || {}, plexCurrent);
+  if (seerrCurrent()) seerr?.updateStatus?.(seerrStatus || {
     enabled:!!cur?.seerr_enabled && !!status?.enabled, configured:false,
   }, seerrCurrent);
-  if (!opts?.retried && ((active(seerrCurrent) && requestUsers.changed) || (active(plexCurrent) && serverList.changed))) {
+  if (!formCurrent()) return;
+  if (!opts?.retried && ((seerrCurrent() && requestUsers.changed) || (plexCurrent() && serverList.changed))) {
     return loadSettingsUi({...opts, retried:true, preserveDirty:hasSnapshot});
   }
   if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
@@ -6538,13 +6540,19 @@ function bindSettingsUi(){
       seerr_enabled:'setSeerrEnabled', seerr_server_url:'setSeerrServerUrl',
       seerr_request_mode:'setSeerrRequestMode', seerr_request_user_id:'setSeerrRequestUser',
     };
+    const edited = id => !baseline || !Object.hasOwn(baseline, id) || submitted[id] !== baseline[id];
+    // The server clears omitted identity fields on origin changes and
+    // interprets a new Jellyfin key without an auth mode as shared casting.
+    const login = ['jellyfin_server_url', 'jellyfin_auth_mode', 'jellyfin_username', 'jellyfin_user_id'];
+    const keepLogin = login.some(key => edited(fields[key]))
+      || (payload.jellyfin_enabled && edited('setJfEnabled'))
+      || Object.hasOwn(payload, 'jellyfin_password') || Object.hasOwn(payload, 'jellyfin_api_key');
+    const keepSeerrUrl = (payload.seerr_enabled && edited('setSeerrEnabled')) || !!payload.seerr_api_key;
     for (const [key, id] of Object.entries(fields)) {
-      // Without an explicit mode the legacy API treats a new key as
-      // consent to enable shared Jellyfin casting.
-      if (key === 'jellyfin_auth_mode' && payload.jellyfin_api_key) continue;
-      if (baseline && Object.hasOwn(baseline, id) && submitted[id] === baseline[id]) delete payload[key];
+      if (keepLogin && login.includes(key)) continue;
+      if (keepSeerrUrl && key === 'seerr_server_url') continue;
+      if (!edited(id)) delete payload[key];
     }
-    return payload;
   }
 
   async function applyJellyfinOnly(){
@@ -6595,7 +6603,7 @@ function bindSettingsUi(){
     if (jfApiKey || jfClearApiKey) payload.jellyfin_api_key = jfClearApiKey ? '' : jfApiKey;
     if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
 
-    providerEdits(payload, submitted);
+    // Explicit Apply reconnects even when the saved credentials are unchanged.
     if (jfApplyBtn) jfApplyBtn.disabled = true;
     try {
       const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
@@ -6668,12 +6676,13 @@ function bindSettingsUi(){
     const machineId = String(document.getElementById('setPlexServer')?.value || '').trim();
     const playbackMode = String(document.getElementById('setPlexPlaybackMode')?.value || 'auto').trim().toLowerCase();
     const maxBitrate = Number(document.getElementById('setPlexMaxBitrate')?.value || '0');
-    const payload = providerEdits({
+    // The restart decision uses the presence of Plex settings in the patch.
+    const payload = {
       plex_enabled:enabled,
       plex_playback_mode:['direct', 'transcode'].includes(playbackMode) ? playbackMode : 'auto',
       plex_max_bitrate:[4000, 8000, 12000, 20000].includes(maxBitrate) ? maxBitrate : 0,
       apply_now:true,
-    }, submitted);
+    };
     if (plexApplyBtn) plexApplyBtn.disabled = true;
     if (plexTestBtn) plexTestBtn.disabled = true;
     setPlexMessage(_tt('browse.plex.applying_settings', null, 'Applying Plex settings…'));
