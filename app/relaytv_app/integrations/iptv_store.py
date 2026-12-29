@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 
 SCHEMA_VERSION = 1
@@ -30,13 +31,25 @@ class SourceRevisionMismatch(RuntimeError):
     """Raised to roll back a refresh write targeting an obsolete source revision."""
 
 
+class _SourceRevision:
+    """Shared by live stores for one database, including retiring workers."""
+
+    def __init__(self) -> None:
+        self.value = 0
+
+
+_STATUS_LOCK = threading.Lock()
+_SOURCE_REVISIONS: WeakValueDictionary[str, _SourceRevision] = WeakValueDictionary()
+
+
 class IptvStore:
     def __init__(self, path: str) -> None:
         self.path = str(path)
         self._lock = threading.RLock()
-        self._status_lock = threading.Lock()
-        self._source_revision = 0
-        self._status_sources: list[dict[str, object]] | None = None
+        database = os.path.realpath(self.path)
+        with _STATUS_LOCK:
+            self._source_revision = _SOURCE_REVISIONS.setdefault(database, _SourceRevision())
+        self._status_sources: tuple[int, list[dict[str, object]]] | None = None
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -66,8 +79,8 @@ class IptvStore:
                 yield conn
                 conn.commit()
                 if changes_sources and conn.total_changes:
-                    with self._status_lock:
-                        self._source_revision += 1
+                    with _STATUS_LOCK:
+                        self._source_revision.value += 1
                         self._status_sources = None
             except BaseException:
                 try:
@@ -276,16 +289,18 @@ class IptvStore:
 
     def status_sources(self) -> list[dict[str, object]]:
         """Cache only redacted, flat source rows for this store's status polls."""
-        with self._status_lock:
-            revision = self._source_revision
+        with _STATUS_LOCK:
+            revision = self._source_revision.value
             cached = self._status_sources
-        if cached is None:
-            cached = self.list_sources()
-            with self._status_lock:
-                # A writer can commit while the snapshot is being read.
-                if revision == self._source_revision:
-                    self._status_sources = cached
-        return [dict(source) for source in cached]
+        if cached is not None and cached[0] == revision:
+            sources = cached[1]
+        else:
+            sources = self.list_sources()
+            with _STATUS_LOCK:
+                # An overlapping store can commit while the snapshot is being read.
+                if revision == self._source_revision.value:
+                    self._status_sources = (revision, sources)
+        return [dict(source) for source in sources]
 
     def get_source(self, source_id: str, *, redacted: bool = False) -> dict[str, object] | None:
         with self._read() as conn:

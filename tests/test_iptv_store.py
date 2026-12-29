@@ -312,3 +312,32 @@ def test_iptv_probe_serializes_failure_counts_across_store_instances(catalog, mo
         first.result()
         second.result()
     assert catalog.get_channel("s", "a")["consecutive_failures"] == 2
+
+
+def test_iptv_status_invalidates_across_overlapping_database_paths(tmp_path, monkeypatch):
+    a, b = str(tmp_path / "a.db"), str(tmp_path / "b.db")
+    monkeypatch.setattr(iptv_service, "_STORE", None)
+    monkeypatch.setattr(iptv_service, "_STORE_PATH", "")
+    path = a
+    monkeypatch.setattr(iptv_service, "_database_path", lambda: path)
+    original = iptv_service.store()
+    original.create_source(source_id="s", name="Source A", kind="upload")
+    entered, release = _pause_sql(original, monkeypatch, "SET last_error =")
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(original.mark_refresh_error, "s", "failed")
+        try:
+            assert entered.wait(3)
+            path = b
+            assert iptv_service.status()["source_count"] == 0
+            path = a
+            replacement = iptv_service.store()
+            assert replacement is not original
+            assert iptv_service.status()["sources"][0]["last_error"] == ""
+        finally:
+            release.set()
+        pending.result()
+    assert replacement.list_sources()[0]["last_error"] == "failed"
+    assert iptv_service.status()["sources"][0]["last_error"] == "failed"
+    with monkeypatch.context() as patch:
+        patch.setattr(replacement, "_connect", lambda: pytest.fail("unchanged poll opened SQLite"))
+        assert iptv_service.status()["sources"][0]["last_error"] == "failed"
