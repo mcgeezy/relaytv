@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -51,9 +52,8 @@ def handle(conn):
                 conn.close()
                 return
             chunk = conn.recv(65536)
-            # An accepted connection survives listener shutdown. Apply the
-            # requested failure even when this client was already in recv().
-            if not chunk or read("mode", "ok") in ("eof", "refuse"):
+            # Listener shutdown deliberately leaves accepted clients serving.
+            if not chunk or read("mode", "ok") == "eof":
                 conn.close()
                 return
             buf += chunk
@@ -105,6 +105,7 @@ srv.settimeout(0.05)
 while True:
     if read("mode", "ok") == "refuse":
         srv.close()
+        log("listener_closed")
         while True:
             time.sleep(3600)
     try:
@@ -224,6 +225,9 @@ def test_sustained_failed_probes_still_reach_cleanup(fake: _Fake, failure: str) 
     else:
         fake.put("mode", failure)
         time.sleep(0.15)
+        if failure == "refuse":
+            assert fake.requests("listener_closed")
+            fake.clock.t += 1
     snap = engine.runtime_snapshot(max_age_sec=0)
     assert snap["mpv_runtime_sample_detail"] == "subprocess_runtime_ipc_unresponsive"
     killed_at = _step_until_killed(fake, engine, seconds=40)
@@ -387,3 +391,49 @@ def test_first_command_after_late_bind_skips_missing_socket_backoff(fake: _Fake)
     engine.set_property("volume", 70)
     assert fake.requests("set_property") == 1
     assert not engine.ipc_suspect()
+
+
+def test_listener_loss_with_a_responsive_old_client(fake):
+    engine = fake.engine()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as survivor:
+        survivor.settimeout(2)
+        survivor.connect(str(fake.sock))
+
+        def read_volume():
+            survivor.sendall(b'{"command":["get_property","volume"],"request_id":1}\n')
+            assert json.loads(survivor.recv(4096))["data"] == 80
+
+        read_volume()
+        fake.put("mode", "refuse")
+        deadline = time.monotonic() + 3
+        while not fake.requests("listener_closed") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert fake.requests("listener_closed")
+        read_volume()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+            with pytest.raises(ConnectionRefusedError):
+                control.connect(str(fake.sock))
+        fake.clock.t += 1
+        assert engine.runtime_snapshot(0)["mpv_runtime_sample_detail"].endswith("unresponsive")
+        read_volume()
+        assert 15 <= _step_until_killed(fake, engine, seconds=40) <= 25
+
+
+def test_rebound_listener_replaces_still_responsive_telemetry(fake, tmp_path):
+    engine = fake.engine()
+    assert engine.runtime_snapshot(10)["mpv_runtime_volume"] == 80
+    other = tmp_path / "second"
+    other.mkdir()
+    second = _Fake(other)
+    second.put("props.json", json.dumps(dict(_PROPS, volume=17)))
+    try:
+        second.engine()
+        os.replace(second.sock, fake.sock)
+        # Both subprocesses are alive. Control and cached telemetry must
+        # switch together even before the periodic listener check is due.
+        assert engine.ipc_request(["get_property", "volume"])["data"] == 17
+        assert fake.procs[0].poll() is None
+        assert engine.runtime_snapshot(10)["mpv_runtime_volume"] == 17
+        assert engine.get_props(["volume"]) == {"volume": 17}
+    finally:
+        second.close()

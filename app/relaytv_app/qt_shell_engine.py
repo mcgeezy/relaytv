@@ -1503,6 +1503,8 @@ class SubprocessMpvEngine:
         self._last_get_props_replied: set[str] | None = None
         self._loaded_path = ""
         self._props_socket: socket.socket | None = None
+        self._props_endpoint: tuple[int, int] | None = None
+        self._props_connected_at = self._clock()
         self._hang_reset(proc)
 
     # -- IPC hang watchdog -------------------------------------------------
@@ -1937,6 +1939,20 @@ class SubprocessMpvEngine:
             raise RuntimeError("mpv_ipc_invalid_response")
         return responses[0]
 
+    def _check_props_endpoint(self) -> bool:
+        try:
+            info = os.stat(self.ipc_path)
+            endpoint = (info.st_dev, info.st_ino)
+        except OSError:
+            endpoint = None
+        if self._props_endpoint is not None and endpoint != self._props_endpoint:
+            self._close_props_socket()
+            self.invalidate_snapshot_cache()
+            self._last_good_props.clear()
+            self._track_list_cache.clear()
+        self._props_endpoint = endpoint
+        return endpoint is not None
+
     def _close_props_socket(self) -> None:
         client, self._props_socket = self._props_socket, None
         if client is not None:
@@ -1951,6 +1967,7 @@ class SubprocessMpvEngine:
             self._props_socket = client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             client.settimeout(timeout)
             client.connect(self.ipc_path)
+            self._props_connected_at = self._clock()
         client.settimeout(timeout)
         client.sendall(payload)
         deadline = time.monotonic() + timeout
@@ -1987,9 +2004,7 @@ class SubprocessMpvEngine:
         if not names:
             return {}
         self._hang_tracking()
-        # An unlinked socket may still answer this client while control
-        # connections cannot reach the player. Keep the watchdog authoritative.
-        if not self.ipc_path or not os.path.exists(self.ipc_path):
+        if not self.ipc_path or not self._check_props_endpoint():
             self._close_props_socket()
             self._note_ipc_silence()
             raise RuntimeError("mpv_ipc_unavailable")
@@ -1998,6 +2013,10 @@ class SubprocessMpvEngine:
         timeout = max(0.2, float(timeout_sec or 0.0))
         # Only retry a stale reused connection. A timeout belongs to the hang
         # watchdog. Discard partial batches before reusing request IDs.
+        # Closing the listener leaves both its inode and accepted clients
+        # intact. Periodically require a fresh connection and a real reply.
+        if self._clock() - self._props_connected_at >= 1.0:
+            self._close_props_socket()
         reused = self._props_socket is not None
         for _ in range(2 if reused else 1):
             try:
@@ -2025,6 +2044,9 @@ class SubprocessMpvEngine:
         now = time.monotonic()
         if (
             isinstance(self._snapshot_cache_data, dict)
+            and self._check_props_endpoint()
+            and self._snapshot_cache_data is not None
+            and self._clock() - self._props_connected_at < 1.0
             and (now - float(self._snapshot_cache_ts or 0.0)) <= ttl
         ):
             return self._snapshot_cache_data
