@@ -204,6 +204,7 @@ class RealtimeHub:
         self._lock = threading.RLock()
         self._subscriptions: dict[int, RealtimeSubscription] = {}
         self._sequences: dict[str, int] = {}
+        self._attachments: dict[str, int] = {}
         self._latest_snapshots: dict[str, dict[str, RealtimeEvent]] = {}
         self._ids = itertools.count(1)
 
@@ -233,6 +234,7 @@ class RealtimeHub:
                 maxsize=maxsize,
             )
             self._subscriptions[subscription.subscription_id] = subscription
+            self._attachments[name] = subscription.subscription_id
             retained = (
                 sorted(
                     self._latest_snapshots.get(name, {}).values(),
@@ -257,6 +259,7 @@ class RealtimeHub:
                 item.channel == subscription.channel for item in self._subscriptions.values()
             ):
                 self._latest_snapshots.pop(subscription.channel, None)
+                self._attachments.pop(subscription.channel, None)
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -301,6 +304,11 @@ class RealtimeHub:
             # schedule sequence N+1 before sequence N after releasing the
             # hub lock.
             return sum(1 for subscription in targets if subscription.schedule(message))
+
+    def attachment_generation(self, channel: str) -> int | None:
+        """Latest attachment ID while the channel has subscribers, including across reloads."""
+        with self._lock:
+            return self._attachments.get(channel)
 
     def current_sequence(self, channel: str) -> int:
         with self._lock:

@@ -497,8 +497,10 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
 
     while not stop_event.is_set():
         ui_subscribers = realtime_hub.subscriber_count(UI_CHANNEL)
-        overlay_subscribers = realtime_hub.subscriber_count(OVERLAY_CHANNEL)
-        if ui_subscribers <= 0 and overlay_subscribers <= 0:
+        # Capture before sampling. An attachment during a slow read must
+        # still get a settled sample on the next tick, even at equal counts.
+        attachment = realtime_hub.attachment_generation(OVERLAY_CHANNEL)
+        if ui_subscribers <= 0 and attachment is None:
             last_fast_json = ""
             last_visibility = None
             last_status_json = ""
@@ -529,18 +531,18 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             else:
                 last_fast_json = ""
 
-            if overlay_subscribers > 0:
-                if last_visibility is None:
+            if attachment is not None:
+                if last_visibility is None or last_visibility[0] != attachment:
                     await _wait(0.05)
                     if stop_event.is_set() or not realtime_hub.subscriber_count(OVERLAY_CHANNEL):
                         continue
                     fast = await asyncio.to_thread(fast_fn)
-                visibility = tuple(fast.get(key) for key in _OVERLAY_VISIBILITY_FIELDS)
+                visibility = (attachment, tuple(fast.get(key) for key in _OVERLAY_VISIBILITY_FIELDS))
                 if visibility != last_visibility:
-                    last_visibility = visibility
                     realtime_hub.publish(
                         OVERLAY_CHANNEL, "playback_state", _overlay_playback_state_payload(fast),
                     )
+                    last_visibility = visibility
             else:
                 last_visibility = None
 
