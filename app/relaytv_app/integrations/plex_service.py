@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import os
 import re
@@ -150,6 +151,13 @@ def _safe_upstream_path(value: object) -> str:
     return path
 
 
+@lru_cache(maxsize=1)
+def _reference_cipher(key: bytes) -> AESGCMSIV:
+    # One device key, independent of account/server lifecycle. Never cache
+    # sessions, references or nonces.
+    return AESGCMSIV(key)
+
+
 class PlexCatalogService:
     def __init__(self, auth_manager: plex_auth.PlexAuthManager | None = None) -> None:
         self.auth_manager = auth_manager or plex_auth.auth_manager
@@ -159,6 +167,7 @@ class PlexCatalogService:
         payload = session.client.get(
             "/hubs",
             query={
+                "count": limit,
                 "includeGuids": 1,
                 "includeCollections": 0,
                 "includeExternalMedia": 0,
@@ -167,11 +176,18 @@ class PlexCatalogService:
         container = self._container(payload)
         rows: list[dict[str, object]] = []
         for hub in self._records(container, "Hub"):
-            items = [
-                item
-                for raw in self._records(hub, "Metadata")
-                if (item := self._item(session, raw)) is not None
-            ][:limit]
+            items = []
+            metadata = hub.get("Metadata")
+            if not isinstance(metadata, list) or limit <= 0:
+                continue
+            for raw in metadata:
+                if not isinstance(raw, dict):
+                    continue
+                item = self._item(session, raw)
+                if item is not None:
+                    items.append(item)
+                    if len(items) >= limit:
+                        break
             if not items:
                 continue
             rows.append(
@@ -1430,7 +1446,7 @@ class PlexCatalogService:
         }
         raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
         nonce = os.urandom(12)
-        encrypted = AESGCMSIV(session.reference_key).encrypt(
+        encrypted = _reference_cipher(session.reference_key).encrypt(
             nonce,
             raw,
             REFERENCE_AAD,
@@ -1456,7 +1472,7 @@ class PlexCatalogService:
             nonce, ciphertext = encrypted[:12], encrypted[12:]
             if len(nonce) != 12 or len(ciphertext) < 16:
                 raise ValueError
-            raw = AESGCMSIV(session.reference_key).decrypt(
+            raw = _reference_cipher(session.reference_key).decrypt(
                 nonce,
                 ciphertext,
                 REFERENCE_AAD,

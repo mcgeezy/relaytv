@@ -1781,3 +1781,52 @@ def test_plex_conversion_preserves_library_duration_and_projects_status(monkeypa
     monkeypatch.setattr(state, "NOW_PLAYING", no_dur_now)
     player._session_tracker_tick()
     assert "duration_sec" not in recorded[-1]
+
+
+def test_plex_home_stops_at_valid_limit_per_hub(service, monkeypatch):
+    catalog, auth = service
+    normalized = []
+    item = catalog._item
+
+    def counted(session, raw):
+        normalized.append(raw["type"])
+        return item(session, raw)
+
+    def hubs(path, *, query):
+        assert path == "/hubs"
+        assert query["count"] == 1
+        video = {"type": "movie", "key": "/library/metadata/1", "title": "Movie"}
+        hub = {"Metadata": [None, {"type": "album"}, video, video], "more": True}
+        return {"MediaContainer": {"Hub": [hub, hub]}}
+
+    monkeypatch.setattr(catalog, "_item", counted)
+    monkeypatch.setattr(auth.client, "get", hubs)
+    rows = catalog.home(limit=1)["rows"]
+    assert len(rows) == 2
+    assert all(len(row["items"]) == 1 and row["more"] for row in rows)
+    assert normalized == ["album", "movie", "album", "movie"]
+
+
+def test_plex_reference_reuses_cipher_but_not_nonce_or_wrong_key(service, monkeypatch):
+    from dataclasses import replace
+
+    catalog, auth = service
+    cipher = plex_service.AESGCMSIV
+    keys = []
+
+    def counted(key):
+        keys.append(key)
+        return cipher(key)
+
+    monkeypatch.setattr(plex_service, "AESGCMSIV", counted)
+    session = replace(auth.session, reference_key=cipher.generate_key(bit_length=256))
+    path = "/library/metadata/1"
+    first = catalog._reference(session, "item", path, "movie")
+    second = catalog._reference(session, "item", path, "movie")
+    assert first != second
+    assert catalog._resolve(session, first, expected_kind="item")["path"] == path
+    assert keys == [session.reference_key]
+    for other in (auth.session, replace(session, machine_id="other"), replace(session, account_id="other")):
+        with pytest.raises(PlexError) as error:
+            catalog._resolve(other, second, expected_kind="item")
+        assert error.value.code == "plex_invalid_reference"

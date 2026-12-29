@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
 import time
@@ -594,3 +595,155 @@ def test_an_unreadable_devices_response_is_retried(tmp_path, monkeypatch) -> Non
         )
 
     assert attempts == ["m1", "m1", "m1"]
+
+
+def test_plex_auth_cache_copies_and_observes_external_changes(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    store = plex_auth.PlexAuthStore(str(path))
+    store.save({"account": {"id": "one"}})
+    reads = []
+    load = plex_auth.state._load_json
+
+    def counted(*args):
+        reads.append(args[0])
+        return load(*args)
+
+    monkeypatch.setattr(plex_auth.state, "_load_json", counted)
+    store.load()["account"]["id"] = "mutated"
+    assert store.load()["account"]["id"] == "one"
+    store.load()["account"]["id"] = "mutated cache hit"
+    assert store.load()["account"]["id"] == "one"
+    assert reads == [str(path)]
+    # An external atomic save may preserve both mtime and size.
+    original = path.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_text(path.read_text().replace("one", "two"))
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(path)
+    assert store.load()["account"]["id"] == "two"
+    path.write_text('{"version":999}')
+    with pytest.raises(plex_auth.PlexAuthError, match="could not be read"):
+        store.load()
+    store.save({"account": {"id": "new"}})
+    assert store.load()["account"]["id"] == "new"
+    path.unlink()
+    assert store.load()["account"] == {}
+
+
+def test_plex_auth_replacement_during_read_fails_closed(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    store = plex_auth.PlexAuthStore(str(path))
+    store.save({"account": {"id": "old"}})
+    entered, release = threading.Event(), threading.Event()
+    load = plex_auth.state._load_json
+
+    def paused(*args):
+        result = load(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(plex_auth.state, "_load_json", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        read = pool.submit(store.load)
+        try:
+            assert entered.wait(3)
+            plex_auth.PlexAuthStore(str(path)).save({"account": {}})
+        finally:
+            release.set()
+        with pytest.raises(plex_auth.PlexAuthError) as exc:
+            read.result()
+        assert exc.value.code == "plex_auth_state_invalid"
+    assert store.load()["account"] == {}
+
+
+@pytest.fixture
+def selected(manager):
+    auth, factory = manager
+    payload = auth.store.ensure_device()
+    payload["account"] = {
+        "auth_token": factory.account_token,
+        "expires_at": time.time() + 7 * 86400,
+        "id": "7",
+    }
+    payload["server"] = {
+        "machine_id": "server-123",
+        "server_url": "http://127.0.0.1:32400",
+        "access_token": "server-secret",
+    }
+    auth.store.save(payload)
+    return auth, factory
+
+
+def test_plex_current_session_reads_once_and_revalidates_server(selected, monkeypatch):
+    auth, factory = selected
+    load = auth.store.load
+    reads = []
+
+    def counted():
+        reads.append(True)
+        return load()
+
+    monkeypatch.setattr(auth.store, "load", counted)
+    assert auth.selected_server_session().client.token == "server-secret"
+    assert len(reads) == 1
+    assert not factory.calls
+    payload = load()
+    payload["server"]["server_url"] = "http://169.254.169.254"
+    auth.store.save(payload)
+    with pytest.raises(plex_auth.PlexAuthError) as error:
+        auth.selected_server_session()
+    assert error.value.code == "plex_server_invalid"
+    payload["account"]["auth_token"] = ""
+    auth.store.save(payload)
+    with pytest.raises(plex_auth.PlexAuthError) as error:
+        auth.selected_server_session()
+    assert error.value.code == "plex_not_authenticated"
+
+
+@pytest.mark.parametrize("during_refresh", [False, True])
+def test_plex_session_rejects_disconnect_during_setup(selected, monkeypatch, during_refresh):
+    auth, factory = selected
+    entered, release = threading.Event(), threading.Event()
+    if during_refresh:
+        payload = auth.store.load()
+        payload["account"]["expires_at"] = time.time() + 60
+        auth.store.save(payload)
+        response = factory.response
+
+        def rotate(method, base_url, path, payload, token):
+            if path == "/api/v2/auth/nonce":
+                return {"nonce": "nonce"}
+            if path == "/api/v2/auth/token":
+                return {"auth_token": factory.account_token}
+            return response(method, base_url, path, payload, token)
+
+        monkeypatch.setattr(factory, "response", rotate)
+        refresh = auth.refresh_token
+
+        def paused_refresh(*, force):
+            assert refresh(force=force)
+            entered.set()
+            assert release.wait(5)
+            return True
+
+        monkeypatch.setattr(auth, "refresh_token", paused_refresh)
+    else:
+        def paused_factory(url, token):
+            entered.set()
+            assert release.wait(5)
+            return factory(url, token)
+
+        monkeypatch.setattr(auth, "_client_factory", paused_factory)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        session = pool.submit(auth.selected_server_session)
+        try:
+            assert entered.wait(3)
+            auth.disconnect()
+        finally:
+            release.set()
+        with pytest.raises(plex_auth.PlexAuthError) as error:
+            session.result()
+        assert error.value.code == "plex_credentials_changed"
+    assert not auth.status()["linked"]

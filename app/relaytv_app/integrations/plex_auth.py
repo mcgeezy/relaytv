@@ -79,22 +79,45 @@ class PlexAuthStore:
     def __init__(self, path: str | None = None) -> None:
         self.path = path or state._state_path(AUTH_STATE_FILE)
         self._lock = threading.RLock()
+        self._cached: tuple[tuple[int, ...], dict] | None = None
+
+    def _signature(self) -> tuple[int, ...] | None:
+        try:
+            stat = os.stat(self.path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise PlexAuthError(
+                "plex_auth_state_invalid", "Plex account state could not be read", status_code=500
+            ) from None
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
     def load(self) -> dict:
         with self._lock:
-            if not os.path.exists(self.path):
+            signature = self._signature()
+            if self._cached is not None and self._cached[0] == signature:
+                return copy.deepcopy(self._cached[1])
+            self._cached = None
+            if signature is None:
                 return self._empty()
             raw = state._load_json(self.path, None)
-            if not isinstance(raw, dict) or raw.get("version") != AUTH_STATE_VERSION:
+            # Never associate credentials with a replacement that raced the read.
+            if (
+                not isinstance(raw, dict)
+                or raw.get("version") != AUTH_STATE_VERSION
+                or self._signature() != signature
+            ):
                 raise PlexAuthError(
                     "plex_auth_state_invalid",
                     "Plex account state could not be read",
                     status_code=500,
                 )
+            self._cached = (signature, raw)
             return copy.deepcopy(raw)
 
     def save(self, payload: dict) -> None:
         with self._lock:
+            self._cached = None
             document = copy.deepcopy(payload)
             document["version"] = AUTH_STATE_VERSION
             if not state._atomic_write_json(self.path, document):
@@ -390,20 +413,24 @@ class PlexAuthManager:
         with self._refresh_lock:
             return self._refresh_token_serialized(force=force)
 
+    def _token_current(self, account: dict) -> bool:
+        return bool(str(account.get("auth_token") or "").strip()) and (
+            float(account.get("expires_at") or 0) > self._clock() + REFRESH_WINDOW_SEC
+        )
+
     def _refresh_token_serialized(self, *, force: bool) -> bool:
         with self._lock:
             generation = self._generation
             payload = self.store.load()
             account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
             token = str(account.get("auth_token") or "").strip()
-            expires_at = float(account.get("expires_at") or 0)
             if not token:
                 raise PlexAuthError(
                     "plex_not_authenticated",
                     "Plex account is not linked",
                     status_code=503,
                 )
-            if not force and expires_at > self._clock() + REFRESH_WINDOW_SEC:
+            if not force and self._token_current(account):
                 return False
             device = payload.get("device") if isinstance(payload.get("device"), dict) else {}
 
@@ -557,32 +584,44 @@ class PlexAuthManager:
                 "Enable Plex in Settings first",
                 status_code=503,
             )
-        self.refresh_token(force=False)
         with self._lock:
+            generation = self._generation
             payload = self.store.load()
             account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
-            server = payload.get("server") if isinstance(payload.get("server"), dict) else {}
-            device = payload.get("device") if isinstance(payload.get("device"), dict) else {}
-            server_url = str(server.get("server_url") or "")
-            server_token = str(server.get("access_token") or "")
-            machine_id = str(server.get("machine_id") or "")
-            account_id = str(account.get("id") or "")
-            account_token = str(account.get("auth_token") or "")
-            generation = self._generation
-            if not server_url or not server_token or not machine_id:
-                raise PlexAuthError(
-                    "plex_server_not_selected",
-                    "Choose a Plex Media Server first",
-                    status_code=503,
-                )
-            try:
-                private_key = _b64url_decode(device.get("private_key"))
-            except ValueError:
-                raise PlexAuthError(
-                    "plex_auth_state_invalid",
-                    "Plex device credentials could not be read",
-                    status_code=500,
-                ) from None
+        # Valid credentials need only one coherent snapshot. Never wait for
+        # the refresh lock or perform cloud I/O while holding the manager lock.
+        if not self._token_current(account):
+            self.refresh_token(force=False)
+            with self._lock:
+                if generation != self._generation:
+                    raise PlexAuthError(
+                        "plex_credentials_changed",
+                        "Plex account or server changed while credentials were refreshing",
+                        status_code=409,
+                    )
+                payload = self.store.load()
+                account = payload.get("account") if isinstance(payload.get("account"), dict) else {}
+        server = payload.get("server") if isinstance(payload.get("server"), dict) else {}
+        device = payload.get("device") if isinstance(payload.get("device"), dict) else {}
+        server_url = str(server.get("server_url") or "")
+        server_token = str(server.get("access_token") or "")
+        machine_id = str(server.get("machine_id") or "")
+        account_id = str(account.get("id") or "")
+        account_token = str(account.get("auth_token") or "")
+        if not server_url or not server_token or not machine_id:
+            raise PlexAuthError(
+                "plex_server_not_selected",
+                "Choose a Plex Media Server first",
+                status_code=503,
+            )
+        try:
+            private_key = _b64url_decode(device.get("private_key"))
+        except ValueError:
+            raise PlexAuthError(
+                "plex_auth_state_invalid",
+                "Plex device credentials could not be read",
+                status_code=500,
+            ) from None
         try:
             server_url = normalize_server_url(server_url)
         except ValueError:
@@ -598,8 +637,18 @@ class PlexAuthManager:
             machine_id=machine_id,
             server_token=server_token,
         )
+        client = self._client_factory(server_url, server_token)
+        # DNS, device-token upgrade and client construction can each outlive
+        # a disconnect or reselection. Do not hand out the old client.
+        with self._lock:
+            if generation != self._generation:
+                raise PlexAuthError(
+                    "plex_credentials_changed",
+                    "Plex account or server changed while opening the session",
+                    status_code=409,
+                )
         return PlexServerSession(
-            client=self._client_factory(server_url, server_token),
+            client=client,
             account_id=account_id,
             machine_id=machine_id,
             generation=generation,
