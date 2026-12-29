@@ -56,7 +56,7 @@
     if (!res.ok) {
       const detail = (payload && (payload.detail || payload.error))
         || _t('peers.request_failed', {status: res.status}, `request failed (${res.status})`);
-      throw new Error(String(detail));
+      throw Object.assign(new Error(String(detail)), {status:res.status});
     }
     return payload || {};
   }
@@ -99,14 +99,16 @@
     const source = (item && typeof item === 'object') ? item : {};
     const url = String(source.url || '');
     const provider = String(source.provider || '').trim().toLowerCase();
+    const queueId = String(source.queue_id || '').trim();
+    const missingQueueId = kind === 'queue' && !queueId;
     // Mirror the server's rule (see peers.wire_items): a live channel's stream
     // URL can carry credentials anywhere in its path, so it never travels.
-    // Saying so up front beats reporting it as a skip after the send.
-    const sendable = !!url && provider !== 'iptv' && provider !== 'plex';
+    // Queue indexes can point to a different item by the time a send arrives.
+    const sendable = !!url && !missingQueueId && provider !== 'iptv' && provider !== 'plex';
     return {
       kind,
       index,
-      queueId: String(source.queue_id || ''),
+      queueId,
       url,
       provider,
       title: String(source.title || source.name || url || tt('peers.untitled', null, 'Untitled')),
@@ -117,7 +119,8 @@
         ? tt('peers.reason_iptv', null, 'Live TV stays here')
         : (provider === 'plex'
           ? tt('peers.reason_plex', null, 'Plex stays here')
-          : tt('peers.reason_no_link', null, 'No shareable link'))),
+          : (url && missingQueueId ? 'This queue item has no stable ID.'
+            : tt('peers.reason_no_link', null, 'No shareable link')))),
     };
   }
 
@@ -131,8 +134,7 @@
     (Array.isArray(st.queue) ? st.queue : []).forEach((item, idx) => rows.push(itemRow(item, 'queue', idx)));
 
     // Queue instance ids survive reordering and distinguish duplicate URLs.
-    // The URL fallback keeps compatibility with an older server during a
-    // rolling upgrade.
+    // Keep a display key for rows that cannot be sent.
     const seen = Object.create(null);
     rows.forEach((row) => {
       const base = row.queueId ? `${row.kind}:id:${row.queueId}` : `${row.kind}:${row.url}`;
@@ -163,10 +165,6 @@
 
   function selectedQueueIndexes(){
     return state.items.filter((row) => row.kind === 'queue' && isSelected(row)).map((row) => row.index);
-  }
-
-  function selectedQueueIds(){
-    return state.items.filter((row) => row.kind === 'queue' && isSelected(row) && row.queueId).map((row) => row.queueId);
   }
 
   function syncSubtitle(){
@@ -604,18 +602,28 @@
   function sendRequest(peer){
     const id = encodeURIComponent(peer.id);
     const keepLocal = state.mode === 'copy';
-    const indexes = selectedQueueIndexes();
-    const queueIds = selectedQueueIds();
-    // Submit the displayed selection even when it currently covers every
-    // item. Items arriving after this click were never selected for transfer.
-    const scoped = queueIds.length === indexes.length ? {queue_ids: queueIds} : {indexes};
-    if (selectedNow()){
+    const status = lastStatus();
+    const queue = new Map((Array.isArray(status.queue) ? status.queue : [])
+      .map(item => [String(item?.queue_id || '').trim(), item]));
+    const queueIds = [];
+    for (const row of state.items) {
+      if (row.kind !== 'queue' || !isSelected(row)) continue;
+      const current = itemRow(queue.get(row.queueId), 'queue', null);
+      if (!current.sendable || current.url !== row.url || current.provider !== row.provider) return null;
+      queueIds.push(row.queueId);
+    }
+
+    const now = selectedNow();
+    if (now){
+      const current = itemRow(status.now_playing, 'now', null);
+      if (!playbackActive() || !current.sendable || current.url !== now.url ||
+          current.provider !== now.provider || current.queueId !== now.queueId) return null;
       // A session is in play, so this is the handoff payload either way; the
       // mode only decides whether this device tears down afterwards.
-      return {path: `/peers/${id}/handoff`, body: Object.assign({keep_local: keepLocal}, scoped)};
+      return {path: `/peers/${id}/handoff`, body: {keep_local:keepLocal, queue_ids:queueIds}};
     }
-    // Nothing playing, or the user left it out: this is a plain queue transfer.
-    return {path: `/peers/${id}/send`, body: Object.assign({mode: keepLocal ? 'append' : 'move'}, scoped)};
+    if (!queueIds.length) return null;
+    return {path: `/peers/${id}/send`, body: {mode:keepLocal ? 'append' : 'move', queue_ids:queueIds}};
   }
 
   async function sendToPeer(peer){
@@ -624,13 +632,20 @@
       setStatus(_t('peers.nothing_selected_error', null, 'Nothing selected to send.'), 'err');
       return;
     }
+    // Status can advance while the main remote defers drawing the picker.
+    // Freeze the displayed picks and check them before a render rebuilds them.
+    const request = sendRequest(peer);
+    if (!request){
+      render();
+      setStatus('The selection changed. Review the items and try again.', 'err');
+      return;
+    }
     state.sending = peer.id;
     setStatus(state.mode === 'copy'
       ? _t('peers.copying_to_named', {name: peer.name}, `Copying to ${peer.name}…`)
       : _t('peers.sending_to_named', {name: peer.name}, `Sending to ${peer.name}…`));
     render();
     try {
-      const request = sendRequest(peer);
       const result = await postJson(request.path, request.body);
       const summary = sendSummary(result);
       peer.online = true;
@@ -644,6 +659,11 @@
         if (typeof window.refresh === 'function') window.refresh().catch(() => null);
       }
     } catch (e) {
+      if (e.status === 409) {
+        setStatus(e.message, 'err');
+        if (typeof window.refresh === 'function') window.refresh().then(syncPlayback).catch(() => null);
+        return;
+      }
       peer.online = false;
       peer.last_error = e.message || _t('peers.send_failed', null, 'send failed');
       setStatus(_t('peers.peer_error', {name: peer.name, error: peer.last_error}, `${peer.name}: ${peer.last_error}`), 'err');

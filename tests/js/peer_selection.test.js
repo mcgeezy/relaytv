@@ -6,40 +6,73 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/static/ui/peers.js'), 'utf8');
+const app = fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/static/ui/app.js'), 'utf8');
+const realtime = require('../../app/relaytv_app/static/ui/realtime_transport.js');
 
-function extract(name){
-  const start = source.indexOf(`function ${name}(`);
+function extract(name, script = source){
+  const start = script.indexOf(`async function ${name}(`) >= 0
+    ? script.indexOf(`async function ${name}(`)
+    : script.indexOf(`function ${name}(`);
   assert.ok(start >= 0, name);
   let depth = 0;
-  for (let i = source.indexOf('{', start); i < source.length; i++) {
-    if (source[i] === '{') depth++;
-    else if (source[i] === '}' && --depth === 0) return source.slice(start, i + 1);
+  const body = script.indexOf('{', script.indexOf('){', start));
+  for (let i = body; i < script.length; i++) {
+    if (script[i] === '{') depth++;
+    else if (script[i] === '}' && --depth === 0) return script.slice(start, i + 1);
   }
   throw Error(name);
 }
 
+function item(id){
+  return {url:`https://example.com/${id}`, title:id.toUpperCase(), queue_id:id};
+}
+
 function fixture(){
-  const status = {queue: [{url: 'https://example.com/a', title: 'A', queue_id: 'a'}]};
+  const status = {queue: [item('a')]};
   const state = {mode: 'send', items: [], deselected: new Set(), scopedSelection: null};
   const backdrop = {classList: {remove(){}}};
+  const sent = [];
+  const messages = [];
+  const events = new Map();
+  const peer = {id:'bedroom', name:'Bedroom', online:true};
   const context = vm.createContext({
-    state, Set, encodeURIComponent, document: {activeElement: null},
-    lastStatus: () => status, playbackActive: () => false,
+    state, peer, Set, encodeURIComponent, document: {activeElement: null},
+    __lastStatus: status,
     $: id => id === 'peersBackdrop' ? backdrop : null,
-    isOpen: () => false, setStatus(){}, setAddHelper(){}, toggleAddForm(){}, syncModes(){},
+    isOpen: () => false, setStatus: (msg, kind) => messages.push({msg, kind}),
+    setAddHelper(){}, toggleAddForm(){}, syncModes(){},
     load: async() => {},
+    fetch: async (url, opts) => {
+      sent.push({url, body:JSON.parse(opts.body)});
+      return {ok:true, json:async () => ({})};
+    },
+    sendSummary: () => ({msg:'Sent', kind:'ok'}),
+    render: () => context.buildItems(),
+    // Model the main remote deferring its redraw while the sheet is open.
+    renderStatus(){},
+    window: {},
+    __uiEventSource: null, __uiEventGeneration: 1,
+    __uiRealtimeSequence: realtime.createSequenceTracker(),
+    _uiEventMarkAlive(){},
+    EventSource: class {
+      addEventListener(name, fn){ events.set(name, fn); }
+    },
   });
-  for (const name of ['itemRow', 'buildItems', 'isSelected', 'selectedNow', 'selectedQueueIndexes',
-    'selectedQueueIds', 'sendRequest', 'open']) {
+  for (const name of ['_t', 'lastStatus', 'playbackActive', 'itemRow', 'buildItems', 'isSelected', 'selectedNow',
+    'selectedQueueIndexes', 'nothingToSend', 'sendRequest', 'sendToPeer', 'api', 'postJson', 'open',
+    'syncPlayback']) {
     vm.runInContext(extract(name), context);
   }
-  // Allow the previous implementation to execute fully during revert proof.
-  for (const name of ['queueRowCount', 'selectionCoversQueue']) {
-    if (source.includes(`function ${name}(`)) vm.runInContext(extract(name), context);
+  for (const name of ['_openUiSseTransport', '_parseUiEventPayload', '_dispatchUiRealtimeEvent', '_applyUiStatusEvent']) {
+    vm.runInContext(extract(name, app), context);
   }
-  return {status, state, context, request: () => JSON.parse(JSON.stringify(
-    vm.runInContext("sendRequest({id:'bedroom'})", context)
-  ))};
+  vm.runInContext('_openUiSseTransport({}, 1)', context);
+  return {
+    status, state, context, sent, messages, peer,
+    request: () => JSON.parse(JSON.stringify(context.sendRequest(peer))),
+    send: () => context.sendToPeer(peer),
+    push: data => events.get('status')({data:JSON.stringify(data)}),
+  };
 }
 
 test('sending the only tile retains its explicit id in the request', () => {
@@ -57,15 +90,63 @@ test('tile selection excludes items arriving while the sheet is open', () => {
   // The selected tile disappears: its replacement must not become selected.
   f.status.queue.shift();
   vm.runInContext('buildItems()', f.context);
-  assert.deepEqual(f.request().body.queue_ids, []);
+  assert.equal(f.request(), null);
 });
 
-test('whole-sheet selection sends only the displayed snapshot', () => {
+test('Send freezes displayed IDs before a status-driven redraw can add picks', async () => {
   const f = fixture();
+  f.status.queue.push(item('b'));
   vm.runInContext('open({})', f.context);
-  const request = f.request();
-  f.status.queue.push({url: 'https://example.com/b', queue_id: 'b'});
-  assert.deepEqual(request.body.queue_ids, ['a']);
+  f.push({queue:[item('b'), item('a'), item('c')]});
+  await f.send();
+  assert.deepEqual(f.sent, [{url:'/peers/bedroom/send', body:{mode:'move', queue_ids:['a', 'b']}}]);
+  assert.deepEqual(Array.from(f.state.items, row => row.queueId), ['b', 'a', 'c']);
+});
+
+test('a delivered status that replaces even one selected row requires another click', async () => {
+  const f = fixture();
+  f.status.queue.push(item('b'));
+  vm.runInContext('open({})', f.context);
+  f.push({queue:[item('c'), item('b')]});
+  await f.send();
+  assert.deepEqual(f.sent, []);
+  assert.match(f.messages.at(-1).msg, /selection changed/i);
+  assert.deepEqual(Array.from(f.state.items, row => row.queueId), ['c', 'b']);
+  await f.send();
+  assert.deepEqual(f.sent, [{url:'/peers/bedroom/send', body:{mode:'move', queue_ids:['c', 'b']}}]);
+});
+
+test('rows without stable IDs stay visible and cannot become positional sends', async () => {
+  const f = fixture();
+  f.status.queue.unshift({...item('legacy'), queue_id:''});
+  vm.runInContext('open({})', f.context);
+  assert.equal(f.state.items[0].sendable, false);
+  await f.send();
+  assert.deepEqual(f.sent, [{url:'/peers/bedroom/send', body:{mode:'move', queue_ids:['a']}}]);
+});
+
+test('a handoff requires the displayed playing item and never falls through to a queue send', async () => {
+  const f = fixture();
+  Object.assign(f.status, {playing:true, now_playing:item('now')});
+  vm.runInContext('open({})', f.context);
+  assert.deepEqual(f.request(), {path:'/peers/bedroom/handoff', body:{keep_local:false, queue_ids:['a']}});
+  f.push({...f.status, now_playing:item('next')});
+  await f.send();
+  assert.deepEqual(f.sent, []);
+  assert.match(f.messages.at(-1).msg, /selection changed/i);
+});
+
+test('a server-side stale queue conflict refreshes without making the peer offline', async () => {
+  const f = fixture();
+  let refreshes = 0;
+  vm.runInContext('open({})', f.context);
+  f.context.fetch = async () => ({ok:false, status:409, json:async () => ({detail:'queue changed; refresh and retry'})});
+  f.context.window.refresh = async () => { refreshes += 1; };
+  await f.send();
+  assert.equal(f.peer.online, true);
+  assert.equal(f.state.sending, '');
+  assert.equal(refreshes, 1);
+  assert.match(f.messages.at(-1).msg, /queue changed/i);
 });
 
 test('room management rows cannot send and the queue still opens in send mode', () => {

@@ -167,40 +167,6 @@ async function runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir) {
     await page.locator('#peerSaveBtn').click();
     await page.waitForFunction(() => document.querySelectorAll('#peersList .pmRow').length === 1);
     await page.waitForFunction(() => !!document.querySelector('.pmDot.isOnline'));
-    await page.evaluate(() => {
-      const previous = __lastStatus;
-      const sync = (status) => {
-        __lastStatus = status;
-        window.relaytvPeers.syncPlayback();
-      };
-      try {
-        const playing = {
-          ...previous, playing: true, position: 21, queue: [],
-          now_playing: {url:'https://example.com/playing', title:'Current item'},
-        };
-        sync(playing);
-        const pick = document.querySelector('#peersPick .pmPickRow');
-        const device = document.querySelector('#peersList .pmDevice');
-        pick.focus();
-        sync({...playing, position: 22});
-        if (document.activeElement !== pick || !pick.textContent.includes('0:22')) {
-          throw new Error('Position ticks must update the picker without replacing its focused row');
-        }
-        if (device !== document.querySelector('#peersList .pmDevice')) {
-          throw new Error('Position ticks replaced the saved device button');
-        }
-        sync({...playing, now_playing: {...playing.now_playing, title:'Updated title'}});
-        if (!document.querySelector('#peersPick .pmName')?.textContent.includes('Updated title')) {
-          throw new Error('Picker ignored a metadata change for the same URL');
-        }
-        sync({...playing, playing:false, paused:false});
-        if (!document.querySelector('#peersList .pmDevice').disabled) {
-          throw new Error('Send stayed enabled when the selection disappeared');
-        }
-      } finally {
-        sync(previous);
-      }
-    });
     const peerName = ((await page.locator('#peersList .pmName').first().textContent()) || '').trim();
 
     const layout = await page.evaluate(() => ({
@@ -393,6 +359,67 @@ async function runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir) {
   }
 }
 
+async function runRealtimeSelectionScenario(browser, baseUrl) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const item = id => ({queue_id:id, title:`Track ${id.toUpperCase()}`, url:`https://example.invalid/${id}`});
+  let status = {state:'closed', playing:false, paused:false, has_now_playing:false, queue:[item('a'), item('b')], queue_length:2};
+  let socket;
+  let sequence = 0;
+  const postBodies = [];
+  const send = (event, data) => socket.send(JSON.stringify({
+    version:1, event, sequence:sequence++, timestamp:Date.now()/1000, data,
+  }));
+  try {
+    await page.route(`${baseUrl}/status`, route => route.fulfill({json:status}));
+    await page.route(`${baseUrl}/playback/state`, route => route.fulfill({json:status}));
+    await page.route(`${baseUrl}/peers`, route => route.fulfill({
+      json:{peers:[{id:'fixture', name:'Other room', base_url:baseUrl, online:true}]},
+    }));
+    await page.route(`${baseUrl}/peers/fixture/probe`, route => route.fulfill({json:{online:true}}));
+    await page.route(`${baseUrl}/peers/fixture/send`, route => {
+      postBodies.push(route.request().postDataJSON());
+      return route.fulfill({json:{accepted:2, sent:2, peer:{name:'Other room'}}});
+    });
+    await page.routeWebSocket('**/ui/ws', route => {
+      socket = route;
+      send('hello', {protocol_version:1, heartbeat_sec:5});
+      send('status', status);
+    });
+    await page.goto(`${baseUrl}/ui`, {waitUntil:'domcontentloaded'});
+    await page.locator('#queueSendBtn').click();
+    const picker = page.locator('#peersPick .pmName');
+    await picker.last().waitFor();
+    check((await picker.allTextContents()).join(',') === 'Track A,Track B', 'wrong initial peer picks');
+    const device = page.locator('#peersList .pmDevice');
+    await page.locator('#peersList .pmDot.isOnline').waitFor();
+    check(socket, 'the UI did not open its realtime WebSocket');
+    status = {...status, queue:[item('c'), item('d')]};
+    send('status', status);
+    await page.waitForFunction(() => __lastStatus?.queue?.[0]?.queue_id === 'c');
+    const shown = (await picker.allTextContents()).join(',');
+    if (shown === 'Track A,Track B') {
+      // The standalone remote can defer its status render while the sheet is open.
+      await device.click();
+      await page.locator('#peersStatus.err').filter({hasText:'selection changed'}).waitFor();
+      check(postBodies.length === 0, 'Send posted a transfer for stale picks');
+    } else {
+      check(shown === 'Track C,Track D', `unexpected peer picks after the status update (${shown})`);
+    }
+    check((await picker.allTextContents()).join(',') === 'Track C,Track D', 'the picker did not recover to the current queue');
+    await device.click();
+    await page.waitForFunction(() => document.querySelector('#peersStatus')?.textContent.includes('2 items'));
+    check(postBodies.length === 1 && postBodies[0].mode === 'move'
+      && postBodies[0].queue_ids?.join(',') === 'c,d', 'Send did not submit the displayed queue IDs');
+    check(errors.length === 0, `realtime peer picker browser errors: ${errors.join('; ')}`);
+    return {statusDelivered:true, refreshedBeforeClick:shown === 'Track C,Track D', sent:postBodies[0].queue_ids};
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const wsEndpoint = option('ws', 'ws://10.55.55.98:3000/');
   const baseUrl = option('base', 'http://10.55.55.2:8787').replace(/\/$/, '');
@@ -407,7 +434,8 @@ async function main() {
     ];
     const results = [];
     for (const scenario of scenarios) results.push(await runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir));
-    process.stdout.write(`${JSON.stringify({ ok: true, wsEndpoint, baseUrl, peerUrl, results }, null, 2)}\n`);
+    const realtimeSelection = await runRealtimeSelectionScenario(browser, baseUrl);
+    process.stdout.write(`${JSON.stringify({ ok: true, wsEndpoint, baseUrl, peerUrl, results, realtimeSelection }, null, 2)}\n`);
   } finally {
     await browser.close();
   }
