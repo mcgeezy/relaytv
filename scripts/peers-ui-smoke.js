@@ -376,7 +376,7 @@ async function runRealtimeSelectionScenario(browser, baseUrl) {
     await page.route(`${baseUrl}/status`, route => route.fulfill({json:status}));
     await page.route(`${baseUrl}/playback/state`, route => route.fulfill({json:status}));
     await page.route(`${baseUrl}/peers`, route => route.fulfill({
-      json:{peers:[{id:'fixture', name:'Other room', base_url:baseUrl, online:true}]},
+      json:{peers:[{id:'fixture', name:'Other room', base_url:baseUrl}]},
     }));
     await page.route(`${baseUrl}/peers/fixture/probe`, route => route.fulfill({json:{online:true}}));
     await page.route(`${baseUrl}/peers/fixture/send`, route => {
