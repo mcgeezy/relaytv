@@ -372,3 +372,79 @@ def test_plex_identity_probe_rejects_changed_selection(plex, monkeypatch, phase,
     if change == "external":
         assert client.post("/integrations/plex/test").json()["reachable"] is True
         assert new.requests == [("/identity", "dummy-new")]
+
+
+@pytest.mark.parametrize("unlink", [False, True])
+def test_plex_parallel_home_requests_share_only_the_same_upgrade(plex, monkeypatch, unlink):
+    client, manager, old, _ = plex
+    payload = manager.store.load()
+    payload["server"]["access_token"] = "dummy.jwt.placeholder"
+    manager.store.save(payload)
+    entered, joined, release = threading.Event(), threading.Event(), threading.Event()
+    lookups = []
+    upgrade = manager._upgrade_selected_server_token
+
+    def observed(**kwargs):
+        if entered.is_set():
+            joined.set()
+        return upgrade(**kwargs)
+
+    def lookup(account, machine):
+        lookups.append(machine)
+        entered.set()
+        assert release.wait(5)
+        return "dummy-upgrade"
+
+    monkeypatch.setattr(manager, "_upgrade_selected_server_token", observed)
+    monkeypatch.setattr(manager, "_server_device_token", lookup)
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(client.get, "/plex/home")
+        try:
+            assert entered.wait(3)
+            second = pool.submit(client.get, "/plex/home")
+            assert joined.wait(3)
+            if unlink:
+                pool.submit(manager.disconnect).result(timeout=3)
+        finally:
+            release.set()
+        results = [future.result(timeout=3) for future in (first, second)]
+    if unlink:
+        assert not old.requests
+        assert [r.status_code for r in results] == [409, 409]
+        assert manager.store.load()["account"] == {}
+    else:
+        assert [r.status_code for r in results] == [200, 200]
+        assert old.requests == [("/hubs", "dummy-upgrade")] * 2
+    assert lookups == ["same-machine"]
+
+
+def test_plex_late_upgrade_waiter_rejects_replaced_successor(plex, monkeypatch):
+    client, manager, old, new = plex
+    payload = manager.store.load()
+    payload["server"]["access_token"] = "dummy.jwt.placeholder"
+    manager.store.save(payload)
+    entered, release = threading.Event(), threading.Event()
+    upgrade = manager._upgrade_selected_server_token
+
+    def paused(**kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return upgrade(**kwargs)
+
+    monkeypatch.setattr(manager, "_upgrade_selected_server_token", paused)
+    monkeypatch.setattr(manager, "_server_device_token", lambda *_: "dummy-upgrade")
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(client.get, "/plex/home")
+        try:
+            assert entered.wait(3)
+            assert client.get("/plex/home").status_code == 200
+            assert old.requests == [("/hubs", "dummy-upgrade")]
+            payload["server"].update(server_url=new.url, access_token="dummy-new")
+            plex_auth.PlexAuthStore(manager.store.path).save(payload)
+        finally:
+            release.set()
+        result = pending.result(timeout=3)
+    assert result.status_code == 409
+    assert old.requests == [("/hubs", "dummy-upgrade")]
+    assert not new.requests

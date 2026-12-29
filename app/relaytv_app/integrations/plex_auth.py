@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from concurrent.futures import Future
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -77,6 +78,7 @@ class PlexAuthError(PlexError):
 
 
 _FileSignature = tuple[int, ...] | None
+_Selection = tuple[int, _FileSignature]
 
 
 def _credentials_changed() -> PlexAuthError:
@@ -266,7 +268,8 @@ class PlexAuthManager:
         self._generation = 0
         self._last_server_test: dict[str, object] = {}
         # Scope negative results to a single selection without retaining its token.
-        self._unupgradable_server: tuple[int, _FileSignature] | None = None
+        self._unupgradable_server: _Selection | None = None
+        self._upgrade_flight: tuple[_Selection, Future[_Selection]] | None = None
 
     @property
     def identity(self) -> PlexClientIdentity:
@@ -578,6 +581,50 @@ class PlexAuthManager:
         with self._lock:
             if self._unupgradable_server == selection:
                 return server_token, generation, signature
+            flight = self._upgrade_flight
+            if flight is None or flight[0] != selection:
+                if generation != self._generation:
+                    raise _credentials_changed()
+                self.store.require_current(signature)
+                future: Future[_Selection] = Future()
+                self._upgrade_flight = (selection, future)
+            else:
+                future = flight[1]
+
+        if flight is not None and flight[0] == selection:
+            # Wait outside the manager lock. Only a verified publication for
+            # this exact input snapshot can supply a successor generation.
+            resolved_generation, resolved_signature = future.result()
+            with self._lock:
+                latest, current = self.store.snapshot()
+                if resolved_generation != self._generation or current != resolved_signature:
+                    raise _credentials_changed()
+                return str(latest["server"]["access_token"]), resolved_generation, current
+
+        try:
+            token, resolved_generation, resolved_signature = self._perform_server_upgrade(
+                generation, signature, payload
+            )
+        except BaseException as exc:
+            with self._lock:
+                if self._upgrade_flight == (selection, future):
+                    self._upgrade_flight = None
+            future.set_exception(exc)
+            raise
+        # Keep only a successful transition's file identities (no tokens) so
+        # a concurrent caller finishing DNS late can join the same upgrade.
+        with self._lock:
+            if resolved_generation == generation and self._upgrade_flight == (selection, future):
+                self._upgrade_flight = None
+        future.set_result((resolved_generation, resolved_signature))
+        return token, resolved_generation, resolved_signature
+
+    def _perform_server_upgrade(
+        self, generation: int, signature: _FileSignature, payload: dict
+    ) -> tuple[str, int, _FileSignature]:
+        server = payload["server"]
+        server_token = str(server["access_token"])
+        selection = (generation, signature)
         machine_id = str(server["machine_id"])
         account_token = str(payload["account"]["auth_token"])
         try:
