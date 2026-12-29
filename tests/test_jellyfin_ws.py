@@ -1827,10 +1827,23 @@ def test_teardown_does_not_hang_on_a_heartbeat_blocked_in_a_publish(monkeypatch)
     monkeypatch.setattr(jellyfin_receiver, "_THREAD", hb)
     monkeypatch.setattr(jellyfin_receiver, "_STOP_EVENT", teardown_holds_lock)
 
+    # Reject an unbounded join before it can deadlock pytest. Wait for the
+    # actual failed lock acquisition, then let Thread.join use the real budget.
+    real_join = hb.join
+
+    def _checked_join(timeout=None):
+        assert transaction.contended.wait(5), "heartbeat never blocked on the transaction"
+        assert timeout is not None and 0 < timeout < 6, f"unsafe heartbeat join: {timeout=}"
+        real_join(timeout=timeout)
+
+    monkeypatch.setattr(hb, "join", _checked_join)
     started = time.monotonic()
-    jellyfin_receiver.disconnect()
-    elapsed = time.monotonic() - started
-    hb.join(timeout=10)
+    try:
+        jellyfin_receiver.disconnect()
+        elapsed = time.monotonic() - started
+    finally:
+        teardown_holds_lock.set()
+        real_join(timeout=10)
 
     assert transaction.contended.is_set()
     assert elapsed < 6.0, f"teardown took {elapsed:.1f}s — the join is no longer bounded"

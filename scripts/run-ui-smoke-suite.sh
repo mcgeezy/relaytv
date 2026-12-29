@@ -102,11 +102,14 @@ echo "main=$BASE peer=$PEER"
 
 # Each script connects with its own contexts. Closing a connected browser
 # disconnects that client, leaving the server alive until the EXIT trap.
+unset WS  # The harness otherwise inherits a remote endpoint on local fallback.
 WS_ENDPOINT=""
 if [[ "${SMOKE_SHARED_BROWSER:-1}" == 1 ]]; then
-  node - <<'JS' >"$TMP/browser.ws" &
-const { chromium } = require('playwright');
+  node - "$ROOT/scripts" <<'JS' >"$TMP/browser.ws" &
+// Resolve from the same directory as the smoke clients, even for node stdin.
+const { chromium } = require(require.resolve('playwright', { paths: [process.argv[2]] }));
 chromium.launchServer({ headless: true, host: '127.0.0.1' }).then((server) => {
+  server.once('close', () => process.exit(0));
   process.once('SIGTERM', () => server.close());
   console.log(server.wsEndpoint());
 }).catch((error) => {
@@ -127,6 +130,13 @@ JS
   fi
 fi
 
+# Chromium can exit before its Node launcher does. Check the loopback listener
+# as well as the PID before every attempt, including retries.
+shared_browser_alive() {
+  kill -0 "$browser_pid" 2>/dev/null &&
+    curl -s --noproxy '*' --max-time 1 -o /dev/null "${WS_ENDPOINT/ws:/http:}"
+}
+
 # jellyfin/plex drive a real media-server catalog (libraries, posters, detail
 # pages) that an empty hermetic server cannot provide, so they only run when
 # the operator opts in with SMOKE_MEDIA_SERVERS=1 (after configuring the
@@ -145,19 +155,23 @@ for name in "${SCRIPTS[@]}"; do
     continue
   fi
   args=("--base=$BASE")
-  if [[ -n "$WS_ENDPOINT" ]]; then
-    args+=("--ws=$WS_ENDPOINT")
-  elif [[ "$name" == "plex-ui-smoke" ]]; then
-    args+=("--ws=launch")
-  else
-    args+=("--local=1")
-  fi
   [ "$name" = "peers-ui-smoke" ] && args+=("--peer=$PEER")
   echo "=== $name"
   t0=$(date +%s)
   ok=0
   for attempt in $(seq 0 "${SMOKE_RETRIES:-1}"); do
-    if node "$ROOT/scripts/$name.js" "${args[@]}"; then ok=1; break; fi
+    if [[ -n "$WS_ENDPOINT" ]] && ! shared_browser_alive; then
+      echo "Shared Chromium stopped, falling back to local launches" >&2
+      WS_ENDPOINT=""
+    fi
+    if [[ -n "$WS_ENDPOINT" ]]; then
+      browser_arg="--ws=$WS_ENDPOINT"
+    elif [[ "$name" == "plex-ui-smoke" ]]; then
+      browser_arg="--ws=launch"
+    else
+      browser_arg="--local=1"
+    fi
+    if node "$ROOT/scripts/$name.js" "${args[@]}" "$browser_arg"; then ok=1; break; fi
     [ "$attempt" -lt "${SMOKE_RETRIES:-1}" ] && echo "--- $name failed on attempt $((attempt + 1)); retrying once (set SMOKE_RETRIES=0 to disable)" >&2
   done
   if [ "$ok" = 1 ]; then
