@@ -515,70 +515,48 @@ def test_an_unlinked_account_reports_no_unresolved_credential(tmp_path) -> None:
     assert plex_auth.PlexAuthManager(store=store).status()["server_token_unresolved"] is False
 
 
-def test_an_impossible_server_token_upgrade_is_attempted_once(tmp_path, monkeypatch) -> None:
-    """A shared server is never in /api/v2/devices, so retrying is pure cost.
-
-    Without the latch this ran a plex.tv round trip per catalog and per artwork
-    request, for an upgrade that cannot succeed.
-    """
-    store = plex_auth.PlexAuthStore(str(tmp_path / "plex_auth.json"))
-    store.save(
-        {
-            "device": {},
-            "account": {"auth_token": "account-token", "id": "acct"},
-            "server": {"machine_id": "m1", "access_token": "header.payload.signature"},
-        }
-    )
-    manager = plex_auth.PlexAuthManager(store=store)
-    lookups: list[str] = []
+def test_an_impossible_server_token_upgrade_is_attempted_once(selected, monkeypatch) -> None:
+    """A shared server is absent from the account's device list."""
+    manager, _ = selected
+    payload = manager.store.load()
+    payload["server"]["access_token"] = _jwt_like()
+    manager.store.save(payload)
+    lookups = []
     monkeypatch.setattr(
         manager,
         "_server_device_token",
         lambda account_token, machine_id: lookups.append(machine_id) or "",
     )
-
     for _ in range(5):
-        token, _gen = manager._upgrade_selected_server_token(
-            generation=manager._generation,
-            account_id="acct",
-            account_token="account-token",
-            machine_id="m1",
-            server_token="header.payload.signature",
-        )
-        assert token == "header.payload.signature"
-
-    assert lookups == ["m1"]
+        assert manager.selected_server_session().client.token == _jwt_like()
+    assert lookups == ["server-123"]
+    assert _jwt_like() not in repr(manager._unupgradable_server)
 
 
-def test_a_different_server_is_still_attempted(tmp_path, monkeypatch) -> None:
-    store = plex_auth.PlexAuthStore(str(tmp_path / "plex_auth.json"))
-    store.save({"device": {}, "account": {}, "server": {}})
-    manager = plex_auth.PlexAuthManager(store=store)
-    lookups: list[str] = []
+def test_a_different_server_is_still_attempted(selected, monkeypatch) -> None:
+    manager, _ = selected
+    payload = manager.store.load()
+    payload["server"]["access_token"] = _jwt_like()
+    lookups = []
     monkeypatch.setattr(
         manager,
         "_server_device_token",
         lambda account_token, machine_id: lookups.append(machine_id) or "",
     )
-    args = dict(
-        generation=manager._generation,
-        account_id="acct",
-        account_token="account-token",
-        server_token="header.payload.signature",
-    )
-
-    manager._upgrade_selected_server_token(machine_id="m1", **args)
-    manager._upgrade_selected_server_token(machine_id="m2", **args)
-
+    for machine_id in ("m1", "m2"):
+        payload["server"]["machine_id"] = machine_id
+        manager.store.save(payload)
+        manager.selected_server_session()
     assert lookups == ["m1", "m2"]
 
 
-def test_an_unreadable_devices_response_is_retried(tmp_path, monkeypatch) -> None:
+def test_an_unreadable_devices_response_is_retried(selected, monkeypatch) -> None:
     """That failure is transient, unlike a server that cannot be in the list."""
-    store = plex_auth.PlexAuthStore(str(tmp_path / "plex_auth.json"))
-    store.save({"device": {}, "account": {}, "server": {}})
-    manager = plex_auth.PlexAuthManager(store=store)
-    attempts: list[str] = []
+    manager, _ = selected
+    payload = manager.store.load()
+    payload["server"]["access_token"] = _jwt_like()
+    manager.store.save(payload)
+    attempts = []
 
     def _boom(account_token, machine_id):
         attempts.append(machine_id)
@@ -586,15 +564,8 @@ def test_an_unreadable_devices_response_is_retried(tmp_path, monkeypatch) -> Non
 
     monkeypatch.setattr(manager, "_server_device_token", _boom)
     for _ in range(3):
-        manager._upgrade_selected_server_token(
-            generation=manager._generation,
-            account_id="acct",
-            account_token="account-token",
-            machine_id="m1",
-            server_token="header.payload.signature",
-        )
-
-    assert attempts == ["m1", "m1", "m1"]
+        manager.selected_server_session()
+    assert attempts == ["server-123"] * 3
 
 
 def test_plex_auth_cache_copies_and_observes_external_changes(tmp_path, monkeypatch):
