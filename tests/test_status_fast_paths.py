@@ -86,7 +86,7 @@ def test_profile_copy_never_holds_refresh_lock(monkeypatch, hit):
             assert release.wait(5)
             return self
 
-    monkeypatch.setattr(video_profile, "_build_profile", lambda: {"value": SlowCopy()})
+    monkeypatch.setattr(video_profile, "_build_profile", lambda **kw: {"value": SlowCopy()})
     video_profile.reset_cache_for_tests()
     if hit:
         release.set()
@@ -179,3 +179,80 @@ def test_queryless_redaction_and_nested_credentials(monkeypatch):
         "url": "rtsp://example.org/live",
         "tags": [{"text": "See https://example.org/movie"}],
     }
+
+
+@pytest.fixture
+def pi_displays(monkeypatch):
+    video_profile.reset_cache_for_tests()
+    monkeypatch.setenv("RELAYTV_PI_GENERATION", "4")
+    monkeypatch.delenv("RELAYTV_DISPLAY_CAP_HEIGHT", raising=False)
+    monkeypatch.delenv("RELAYTV_ARM_DEFAULT_QUALITY", raising=False)
+    monkeypatch.setattr(state, "SETTINGS", dict(state._default_settings(), drm_connector="HDMI-A-1",
+                                                drm_mode="", quality_cap="1080"))
+    monkeypatch.setattr(state, "SESSION_STATE", "idle")
+    monkeypatch.setattr(state, "NOW_PLAYING", None)
+    monkeypatch.setattr(video_profile.host_topology, "hardware_hotplug_fingerprint", lambda: ())
+    monkeypatch.setattr(video_profile.host_topology, "probe_gpu_topology", dict)
+    monkeypatch.setattr(video_profile, "_ffmpeg_hwaccels", list)
+    monkeypatch.setattr(video_profile, "_ffmpeg_decoders", set)
+    monkeypatch.setattr(video_profile, "_display_active_mode_from_sysfs", lambda: ("", None))
+    connectors = [
+        {"connector": "HDMI-A-1", "status": "connected", "modes": ["1920x1080"]},
+        {"connector": "HDMI-A-2", "status": "connected", "modes": ["1280x720"]},
+    ]
+    monkeypatch.setattr(video_profile.devices, "list_drm_connectors", lambda: connectors)
+    yield connectors
+    video_profile.reset_cache_for_tests()
+
+
+def test_delayed_status_cannot_displace_warmed_pi_display(monkeypatch, pi_displays):
+    entered, release = threading.Event(), threading.Event()
+
+    def playing():
+        entered.set()
+        assert release.wait(5)
+        return False
+
+    monkeypatch.setattr(player, "is_playing", playing)
+    with ThreadPoolExecutor(1) as pool:
+        status = pool.submit(routes._status_payload)
+        try:
+            assert entered.wait(2)
+            with state.SETTINGS_LOCK:
+                state.SETTINGS["drm_connector"] = "HDMI-A-2"
+            video_profile.invalidate_cache()
+            current = state.get_settings()
+            assert video_profile.get_profile()["display_cap_height"] == 720
+            assert player._pi_hls_height(current) == 720
+        finally:
+            release.set()
+        assert status.result(timeout=3)
+    assert player._pi_hls_height(current) == 720
+    assert video_profile.playback_display_cap_height(current) == 720
+
+
+@pytest.mark.parametrize("change", ["invalidate", "connector"])
+def test_retired_display_probe_cannot_publish(monkeypatch, pi_displays, change):
+    entered, release = threading.Event(), threading.Event()
+
+    def connectors():
+        entered.set()
+        assert release.wait(5)
+        return pi_displays
+
+    monkeypatch.setattr(video_profile.devices, "list_drm_connectors", connectors)
+    old = state.get_settings()
+    with ThreadPoolExecutor(1) as pool:
+        probe = pool.submit(video_profile.get_profile)
+        try:
+            assert entered.wait(2)
+            if change == "invalidate":
+                video_profile.invalidate_cache()
+            else:
+                with state.SETTINGS_LOCK:
+                    state.SETTINGS["drm_connector"] = "HDMI-A-2"
+        finally:
+            release.set()
+        assert probe.result(timeout=3)["display_cap_height"] == 1080
+    assert video_profile.playback_display_cap_height(old) is None
+    assert video_profile.get_profile()["display_cap_height"] == (1080 if change == "invalidate" else 720)
