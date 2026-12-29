@@ -672,6 +672,10 @@ def reset_ipc_backpressure_state() -> None:
         _retire_generation(g)
 
 
+class _IpcSocketMissing(HTTPException):
+    """Slot acquisition observed a missing endpoint before any bytes were sent."""
+
+
 def _acquire_ipc_slot(
     ipc_path: str, *, is_readonly: bool, timeout: float
 ) -> tuple[_EndpointGeneration, bool, int, float]:
@@ -687,7 +691,7 @@ def _acquire_ipc_slot(
         sig = _stat_ipc_signature(ipc_path)
         if sig is None:
             _retire_ipc_endpoint(ipc_path)
-            raise HTTPException(
+            raise _IpcSocketMissing(
                 status_code=409, detail="mpv IPC socket not available (is it playing?)"
             )
         gen, _ = _get_or_rotate_ipc_generation(ipc_path, sig)
@@ -804,8 +808,10 @@ def _send_ipc_frames(
             gen, is_probe, stall_epoch, eff_timeout = _acquire_ipc_slot(
                 ipc_path, is_readonly=is_readonly, timeout=attempt_timeout
             )
-        except HTTPException as exc:
-            if attempt > 0 and attempt + 1 < max_attempts and _stat_ipc_signature(ipc_path) is None:
+        except _IpcSocketMissing as exc:
+            # The listener may already have rebound. Retry based on the
+            # failed acquisition, without racing it against another stat.
+            if attempt > 0 and attempt + 1 < max_attempts:
                 last_exc = FileNotFoundError(errno.ENOENT, exc.detail)
                 if retry_backoff > 0:
                     sleep_for = min(retry_backoff, max(0.0, overall_deadline - time.monotonic()))

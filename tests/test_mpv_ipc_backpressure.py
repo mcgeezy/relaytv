@@ -1137,3 +1137,42 @@ def test_pending_native_cleanup_survives_transient_gap(native_playlist, monkeypa
         assert len(playlist.items) == 2
     player.prime_mpv_up_next_from_queue()
     assert playlist.items == [a]
+
+
+def test_listener_reappears_between_missing_slot_and_retry(tmp_path, monkeypatch):
+    path = str(tmp_path / "startup.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as dead:
+        dead.bind(path)
+    live = _SwitchableUnixIpcServer(str(tmp_path / "ready.sock"), mode="healthy")
+    connect = socket.socket.connect
+    retire = mpv_ipc._retire_ipc_endpoint
+    refused = threading.Event()
+    rebound = threading.Event()
+
+    def observe_connect(client, address):
+        try:
+            return connect(client, address)
+        except ConnectionRefusedError:
+            if address == path:
+                refused.set()
+                os.unlink(path)
+            raise
+
+    def rebind_after_missing(address):
+        retire(address)
+        if address == path and refused.is_set():
+            # Slot acquisition already observed the gap. The listener is
+            # live again before the caller handles the missing socket.
+            os.replace(live.sock_path, path)
+            rebound.set()
+
+    monkeypatch.setattr(socket.socket, "connect", observe_connect)
+    monkeypatch.setattr(mpv_ipc, "_retire_ipc_endpoint", rebind_after_missing)
+    try:
+        result = mpv_ipc.mpv_ipc_request(
+            path, {"command": ["playlist-next", "force"]}, timeout=1, attempts=3, backoff=0
+        )
+        assert refused.is_set() and rebound.is_set()
+        assert result["error"] == "success" and live.accepted_count == 1
+    finally:
+        live.close()
