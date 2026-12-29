@@ -1286,6 +1286,15 @@ def test_stop_does_not_wait_for_retired_plex_cleanup(harness, monkeypatch, qt):
         assert fail.wait(5)
         return False
 
+    retired = threading.Event()
+    retire = player.retire_playback_intents
+
+    def observe_retirement(reason):
+        intent = retire(reason)
+        retired.set()
+        return intent
+
+    monkeypatch.setattr(player, "retire_playback_intents", observe_retirement)
     monkeypatch.setattr(player, "_load_stream_in_existing_mpv", load)
     item = {"url": "https://plex.invalid/item", "provider": "plex", "plex_item_id": "item"}
     with ThreadPoolExecutor(2) as pool:
@@ -1293,10 +1302,11 @@ def test_stop_does_not_wait_for_retired_plex_cleanup(harness, monkeypatch, qt):
                            clear_queue=False, mode="plex_play")
         try:
             assert loading.wait(3)
-            player.retire_playback_intents("replacement")
+            stop = pool.submit(playback_service.stop_current)
+            assert retired.wait(3)
             fail.set()
             assert stopping.wait(3)
-            pool.submit(playback_service.stop_current).result(timeout=2)
+            stop.result(timeout=2)
             assert not play.done()
         finally:
             fail.set()

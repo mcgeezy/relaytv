@@ -212,7 +212,7 @@ def test_positionless_transition_preserves_paused_session(stores, tracker, path,
     assert (state.SESSION_STATE, state.SESSION_PAUSE_REASON) == ("playing", None)
 
 
-@pytest.mark.parametrize("action", ["stop", "pause", "replace", "start_paused"])
+@pytest.mark.parametrize("action", ["stop", "pause", "replace", "handoff", "start_paused"])
 def test_plex_timeline_after_blocked_history_replace(stores, monkeypatch, action):
     import os
 
@@ -261,10 +261,12 @@ def test_plex_timeline_after_blocked_history_replace(stores, monkeypatch, action
                 pool.submit(playback_service.set_paused, True).result(timeout=2)
             elif action == "replace":
                 player.claim_playback_intent()
+            elif action == "handoff":
+                state.update_session(now_playing={"url": "https://example.org/next.mp4"})
             assert plex_service.flush_pending_timelines()
         finally:
             release.set()
         play.result(timeout=3)
     assert plex_service.flush_pending_timelines()
     assert reports == {"stop": ["stopped"], "pause": ["paused"],
-                       "replace": [], "start_paused": ["paused"]}[action]
+                       "replace": [], "handoff": [], "start_paused": ["paused"]}[action]

@@ -414,12 +414,13 @@ def test_listener_loss_with_a_responsive_old_client(fake):
             with pytest.raises(ConnectionRefusedError):
                 control.connect(str(fake.sock))
         fake.clock.t += 1
-        assert engine.runtime_snapshot(0)["mpv_runtime_sample_detail"].endswith("unresponsive")
+        assert engine.runtime_snapshot(10)["mpv_runtime_sample_detail"].endswith("unresponsive")
         read_volume()
         assert 15 <= _step_until_killed(fake, engine, seconds=40) <= 25
 
 
-def test_rebound_listener_replaces_still_responsive_telemetry(fake, tmp_path):
+@pytest.mark.parametrize("direct", [False, True], ids=["cached", "direct"])
+def test_rebound_listener_replaces_still_responsive_telemetry(fake, tmp_path, direct):
     engine = fake.engine()
     assert engine.runtime_snapshot(10)["mpv_runtime_volume"] == 80
     other = tmp_path / "second"
@@ -433,6 +434,8 @@ def test_rebound_listener_replaces_still_responsive_telemetry(fake, tmp_path):
         # switch together even before the periodic listener check is due.
         assert engine.ipc_request(["get_property", "volume"])["data"] == 17
         assert fake.procs[0].poll() is None
+        if direct:
+            assert engine.get_props(["volume"]) == {"volume": 17}
         assert engine.runtime_snapshot(10)["mpv_runtime_volume"] == 17
         assert engine.get_props(["volume"]) == {"volume": 17}
     finally:

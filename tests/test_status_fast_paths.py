@@ -226,8 +226,10 @@ def test_delayed_status_cannot_displace_warmed_pi_display(monkeypatch, pi_displa
             assert player._pi_hls_height(current) == 720
         finally:
             release.set()
-        assert status.result(timeout=3)
+        profile = status.result(timeout=3)["video_profile"]
     assert player._pi_hls_height(current) == 720
+    assert profile["display_connected_connector"] == "HDMI-A-2"
+    assert profile["display_cap_height"] == 720
     assert video_profile.playback_display_cap_height(current) == 720
 
 
