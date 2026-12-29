@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
+import asyncio
 import socket
+import threading
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -808,3 +811,96 @@ def test_settings_checks_dns_on_url_change_or_enable(monkeypatch, flag, url, ena
     assert response.status_code == 400
     assert dns.call_args.args[0] == ("old.local" if enable_only else "new.local")
     save.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "secret"), [
+    ("shared_api_key", "jellyfin_api_key"),
+    ("user_login", "jellyfin_password"),
+])
+def test_explicit_jellyfin_secret_retry_reconnects_once(monkeypatch, tmp_path, mode, secret):
+    form = {
+        "jellyfin_enabled": True, "jellyfin_server_url": "http://jf.example",
+        "jellyfin_username": "user", "jellyfin_auth_mode": mode,
+    }
+    monkeypatch.setattr(routes.state, "SETTINGS", {**form, secret: "same-secret"})
+    monkeypatch.setattr(routes.state, "SETTINGS_STATE_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.player, "can_apply_live_runtime_settings", lambda: False)
+    receiver = settings_routes.jellyfin_receiver
+    monkeypatch.setattr(receiver, "status", lambda: {"enabled": True, "running": True})
+    connect = Mock()
+    monkeypatch.setattr(receiver, "connect", connect)
+    client = TestClient(create_app(testing=True))
+    assert client.post("/settings", json=form).is_success
+    connect.assert_not_called()
+    response = client.post("/settings", json={**form, secret: "same-secret"})
+    assert response.is_success and "same-secret" not in response.text
+    connect.assert_called_once()
+    assert connect.call_args.kwargs["auth_mode"] == mode
+    assert client.post("/settings", json=form).is_success
+    connect.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_idle_socket_stall_allows_concurrent_settings_save(monkeypatch, tmp_path):
+    monkeypatch.setattr(routes.state, "SETTINGS", {"clock_format": "12h"})
+    monkeypatch.setattr(routes.state, "SETTINGS_STATE_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.player, "can_apply_live_runtime_settings", lambda: False)
+    monkeypatch.setattr(routes.player, "QT_SHELL_PROC", Mock(poll=lambda: None))
+    entered, release = threading.Event(), threading.Event()
+    waited = []
+
+    def stall(*args, **kwargs):
+        entered.set()
+        waited.append(release.wait(4))
+        raise OSError("shell closed")
+
+    monkeypatch.setattr(routes.player.qt_control_ipc, "send_control_command_socket", stall)
+    transport = httpx.ASGITransport(app=create_app(testing=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        saving = asyncio.create_task(client.post("/settings", json={"clock_format": "24h"}))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert routes.player.QT_SHELL_LOCK.acquire(blocking=False)
+            routes.player.QT_SHELL_LOCK.release()
+            other = await asyncio.wait_for(client.post("/settings", json={"volume": 57}), 2)
+            assert other.json()["settings"]["clock_format"] == "24h"
+            assert not saving.done()
+        finally:
+            release.set()
+            response = await saving
+        assert response.is_success
+        assert waited == [True]
+
+
+def test_idle_notification_requires_success_and_running_shell_without_file_fallback(
+    monkeypatch, tmp_path,
+):
+    player = routes.player
+    control = tmp_path / "control.json"
+    control.write_text("pending playback command")
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_CONTROL_FILE", str(control))
+    monkeypatch.setattr(routes.state, "SETTINGS", {"clock_format": "12h"})
+    monkeypatch.setattr(routes.state, "SETTINGS_STATE_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "can_apply_live_runtime_settings", lambda: False)
+    monkeypatch.setattr(player, "QT_SHELL_PROC", None)
+    start = Mock()
+    monkeypatch.setattr(player, "_start_qt_shell", start)
+    send = Mock(wraps=player.qt_control_ipc.send_control_command_socket)
+    monkeypatch.setattr(player.qt_control_ipc, "send_control_command_socket", send)
+    client = TestClient(create_app(testing=True), raise_server_exceptions=False)
+    assert client.post("/settings", json={"clock_format": "24h"}).is_success
+    start.assert_not_called()
+    send.assert_not_called()
+
+    monkeypatch.setattr(player, "QT_SHELL_PROC", Mock(poll=lambda: None))
+    with monkeypatch.context() as patch:
+        patch.setattr(routes.state, "update_settings", Mock(side_effect=OSError("disk full")))
+        assert client.post("/settings", json={"clock_format": "12h"}).status_code == 500
+    send.assert_not_called()
+    assert client.post("/settings", json={"clock_format": "12h"}).is_success
+    send.assert_called_once()
+    assert control.read_text() == "pending playback command"
+    start.assert_not_called()

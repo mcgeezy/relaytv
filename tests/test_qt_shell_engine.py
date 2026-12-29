@@ -1136,15 +1136,15 @@ def native_layers():
     classes = _extract_main_classes("_NativeToastLayer", "_NativeIdleLayer")
 
     class _FakeSignal:
-        def connect(self, _cb) -> None:
-            pass
+        def connect(self, callback) -> None:
+            self.callback = callback
 
     class _FakeTimer:
         def __init__(self, *_a, **_kw) -> None:
             self.timeout = _FakeSignal()
 
-        def setInterval(self, _ms: int) -> None:  # noqa: N802
-            pass
+        def setInterval(self, ms: int) -> None:  # noqa: N802
+            self.interval = ms
 
         def setSingleShot(self, _single: bool) -> None:  # noqa: N802
             pass
@@ -1337,6 +1337,101 @@ def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
     idle._apply_settings({"device_name": "Living Room", "idle_qr_enabled": True, "idle_qr_size": 168})
     idle._apply_host_urls({"public_urls": ["https://tv.custom.example/ui"]})
     assert info_logs == []
+
+
+def test_native_idle_activation_fetches_weather_once_and_repairs_visibility(native_layers):
+    ns, _ = native_layers
+    scheduled = []
+    ns["QTimer"].singleShot = lambda ms, cb: scheduled.append(cb)
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = MagicMock(side_effect=lambda: idle.setVisible(False))
+    idle.activateWindow = MagicMock()
+    idle._request_json = MagicMock()
+    idle._refresh_qr_image = MagicMock()
+    settings = {"idle_panels": {"weather": {"enabled": True}}}
+
+    def requests():
+        return [call.args[0] for call in idle._request_json.call_args_list]
+
+    idle.set_idle_active(True)
+    for callback in scheduled:
+        callback()
+    assert requests() == ["/settings", "/x11/host_urls"]
+    idle._request_json.call_args_list[0].args[1](settings)
+    for _ in range(10):
+        idle.set_idle_active(True)
+    assert requests() == ["/settings", "/x11/host_urls", "/idle/weather"]
+    idle.activateWindow.assert_called_once()
+    idle._refresh_qr_image.assert_called_once()
+
+    idle.set_idle_active(False)
+    idle.set_idle_active(False)
+    idle.hide.assert_called_once()
+    idle._weather_frame.setVisible(True)
+    for payload in (settings, None):
+        idle.setVisible(False)
+        idle._request_json.reset_mock()
+        idle.set_idle_active(True)
+        assert idle.isVisible()
+        assert requests() == ["/settings", "/x11/host_urls"]
+        idle._request_json.call_args_list[0].args[1](payload)
+        assert requests().count("/idle/weather") == 1
+
+
+@pytest.mark.parametrize("coordinate", ["latitude", "longitude"])
+def test_native_idle_zero_coordinate_replaces_default_forecast(native_layers, coordinate):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle._request_json = MagicMock()
+    settings = {"idle_panels": {"weather": {"enabled": True}}}
+    idle._apply_settings(settings)
+    idle._weather_frame.setVisible(True)
+    idle._request_json.reset_mock()
+    updated = {**settings, "weather": {coordinate: 0}}
+    idle._apply_settings(updated)
+    idle._apply_settings(updated)
+    assert [call.args[0] for call in idle._request_json.call_args_list] == ["/idle/weather"]
+
+
+def test_native_idle_timer_failure_and_stale_reply_preserve_newer_settings(native_layers):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = lambda: idle.setVisible(False)
+    pending = []
+    idle._request_json = lambda path, callback: pending.append((path, callback))
+    settings = {"idle_panels": {"weather": {"enabled": True}}, "idle_qr_enabled": False}
+    idle.set_idle_active(True)
+    pending[0][1](settings)
+    pending[-1][1](None)  # Render the unavailable forecast and keep the panel visible.
+    assert idle._qr_refresh.interval == 30000
+    assert idle._weather_refresh.interval == 180000
+    pending.clear()
+    idle._qr_refresh.timeout.callback()
+    stale = pending[0][1]
+    idle.refresh_settings()
+    pending[-1][1]({**settings, "device_name": "New"})
+    stale({**settings, "device_name": "Old"})
+    assert idle._device_name == "New"
+
+    for _ in range(3):
+        pending.clear()
+        idle._qr_refresh.timeout.callback()
+        pending[0][1](None)
+        assert [path for path, _ in pending] == ["/settings", "/x11/host_urls"]
+        assert not idle._qr_enabled
+    idle._weather_refresh.timeout.callback()
+    assert pending[-1][0] == "/idle/weather"
+
+    pending.clear()
+    idle.refresh_settings()
+    idle.set_idle_active(False)
+    pending[0][1]({**settings, "device_name": "Hidden"})
+    assert idle._device_name == "New"
+    idle.set_idle_active(True)
+    pending[1][1](None)
+    assert [path for path, _ in pending].count("/idle/weather") == 1
 
 
 def test_qt_shell_app_wires_qfilesystemwatcher_and_last_recycle_ts() -> None:
@@ -1962,43 +2057,3 @@ def test_qt_overlay_window_flags_follow_click_through(
         qt_widgets.QMainWindow.return_value.setCursor.assert_not_called()
     else:
         qt_widgets.QApplication.return_value.setOverrideCursor.assert_called_once()
-
-
-def test_native_idle_activation_fetches_weather_once_and_repairs_visibility(native_layers):
-    ns, _ = native_layers
-    scheduled = []
-    ns["QTimer"].singleShot = lambda ms, cb: scheduled.append(cb)
-    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
-    idle.show = lambda: idle.setVisible(True)
-    idle.hide = MagicMock(side_effect=lambda: idle.setVisible(False))
-    idle.activateWindow = MagicMock()
-    idle._request_json = MagicMock()
-    idle._refresh_qr_image = MagicMock()
-    settings = {"idle_panels": {"weather": {"enabled": True}}}
-
-    def requests():
-        return [call.args[0] for call in idle._request_json.call_args_list]
-
-    idle.set_idle_active(True)
-    for callback in scheduled:
-        callback()
-    assert requests() == ["/settings", "/x11/host_urls"]
-    idle._request_json.call_args_list[0].args[1](settings)
-    for _ in range(10):
-        idle.set_idle_active(True)
-    assert requests() == ["/settings", "/x11/host_urls", "/idle/weather"]
-    idle.activateWindow.assert_called_once()
-    idle._refresh_qr_image.assert_called_once()
-
-    idle.set_idle_active(False)
-    idle.set_idle_active(False)
-    idle.hide.assert_called_once()
-    idle._weather_frame.setVisible(True)
-    for payload in (settings, None):
-        idle.setVisible(False)
-        idle._request_json.reset_mock()
-        idle.set_idle_active(True)
-        assert idle.isVisible()
-        assert requests() == ["/settings", "/x11/host_urls"]
-        idle._request_json.call_args_list[0].args[1](payload)
-        assert requests().count("/idle/weather") == 1

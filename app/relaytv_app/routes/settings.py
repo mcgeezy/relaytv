@@ -57,6 +57,10 @@ from .overlay import (
 router = APIRouter()
 logger = get_logger("routes.settings")
 _SETTINGS_APPLY_LOCK = threading.RLock()
+_NATIVE_IDLE_SETTINGS = frozenset({
+    "device_name", "locale", "clock_format", "idle_qr_enabled", "idle_qr_size",
+    "idle_panels", "weather",
+})
 
 
 class SettingsReq(BaseModel):
@@ -502,10 +506,15 @@ def update_settings(req: SettingsReq):
 
 def _update_settings(req: SettingsReq):
     with _SETTINGS_APPLY_LOCK:
-        return _update_settings_locked(req)
+        result, changed_keys = _update_settings_locked(req)
+    # This synchronous route runs on a FastAPI worker. Never wait for the
+    # shell under the settings lock or send it the settings payload.
+    if changed_keys.intersection(_NATIVE_IDLE_SETTINGS):
+        player.notify_native_idle_settings_changed()
+    return result
 
 
-def _update_settings_locked(req: SettingsReq):
+def _update_settings_locked(req: SettingsReq) -> tuple[dict, set[str]]:
     if hasattr(req, "model_dump"):
         patch = req.model_dump(exclude_unset=True)
     else:
@@ -947,7 +956,13 @@ def _update_settings_locked(req: SettingsReq):
     if auth_keys:
         try:
             jf_enabled = bool(updated.get("jellyfin_enabled"))
-            reconcile = not changed_keys.isdisjoint(JELLYFIN_CORE_AUTH_KEYS)
+            # Both UI forms omit stored secrets. Retyping one explicitly
+            # retries authentication even when the stored value is identical.
+            retry_auth = jf_enabled and any(
+                str(patch.get(key) or "").strip()
+                for key in ("jellyfin_api_key", "jellyfin_password")
+            )
+            reconcile = retry_auth or not changed_keys.isdisjoint(JELLYFIN_CORE_AUTH_KEYS)
             if not reconcile:
                 status = jellyfin_receiver.status()
                 reconcile = (
@@ -1053,4 +1068,4 @@ def _update_settings_locked(req: SettingsReq):
         "live_apply_failed": live_apply_failed,
         "restart_sensitive_pending": restart_sensitive_pending,
         "restart_recommended": restart_recommended,
-    }
+    }, changed_keys

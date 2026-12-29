@@ -2880,6 +2880,18 @@ def _qt_shell_runtime_resolve_control_file() -> str:
     return path
 
 
+def notify_native_idle_settings_changed() -> None:
+    """Nudge a running shell only. Never start one or overwrite the playback control file."""
+    try:
+        if _qt_shell_running():
+            qt_control_ipc.send_control_command_socket(
+                _qt_shell_runtime_control_file(), {"action": "refresh_idle_settings"}, timeout_sec=0.2
+            )
+    except Exception as exc:
+        # The idle layer also refreshes periodically and on its next activation.
+        logger.debug("qt_idle_settings_notify_failed error=%s", type(exc).__name__)
+
+
 def _qt_shell_send_control_command(
     payload: dict[str, Any], *, timeout_sec: float | None = None
 ) -> dict[str, Any]:

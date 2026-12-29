@@ -931,8 +931,8 @@ def _native_idle_weather_signature(settings_payload: object) -> str:
     weather = settings.get("weather") if isinstance(settings, dict) else {}
     weather = weather if isinstance(weather, dict) else {}
     enabled = bool(isinstance(weather_panel, dict) and weather_panel.get("enabled"))
-    lat = str(weather.get("latitude") or "40.7128").strip()
-    lon = str(weather.get("longitude") or "-74.0060").strip()
+    lat = str(weather.get("latitude", "40.7128")).strip()
+    lon = str(weather.get("longitude", "-74.0060")).strip()
     units = str(weather.get("units") or "imperial").strip().lower()
     days = str(weather.get("forecast_days") or "7").strip()
     locale = _resolve_native_tv_locale(settings)
@@ -1822,6 +1822,7 @@ def _make_socket_control_dispatcher(
     *,
     sync_idle_visibility,
     write_runtime_status,
+    native_idle_host=None,
 ):
     """Build the socket control dispatch handler with guarded post-hooks.
 
@@ -1830,6 +1831,12 @@ def _make_socket_control_dispatcher(
     """
 
     def _dispatch_socket_control(payload: dict[str, object]) -> dict[str, object]:
+        # Already on the Qt thread. This UI-only notification must leave
+        # the playback command acknowledgement and visibility state alone.
+        if payload.get("action") == "refresh_idle_settings":
+            if native_idle_host is not None and native_idle_host.isVisible():
+                native_idle_host.refresh_settings()
+            return {"ok": True}
         ack = runtime_controller.handle_control_request(payload)
         try:
             sync_idle_visibility()
@@ -2570,6 +2577,7 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_controller,
                 sync_idle_visibility=_sync_idle_visibility,
                 write_runtime_status=_write_runtime_status,
+                native_idle_host=native_idle_host,
             )
 
             schedule_main_thread = None
