@@ -78,7 +78,7 @@ def test_tracker_only_flushes_changes(monkeypatch, stores, paused):
         session_position=position,
         persist=False,
     )
-    props = {"pause": paused, "time-pos": position, "duration": 60}
+    props = {"pause": paused, "time-pos": position, "duration": 60, "path": item["url"]}
     monkeypatch.setattr(player, "_is_playing", lambda: True)
     monkeypatch.setattr(player, "mpv_get_many", lambda names: props)
     monkeypatch.setattr(player, "_consume_mpv_queued_next_if_started", lambda props: False)
@@ -158,3 +158,55 @@ def test_playback_flush_allows_retirement_and_preserves_newer_session(
         play.result(timeout=3)
     assert json.loads((stores / "session.json").read_text())["session_state"] == "idle"
     assert json.loads((stores / "history.json").read_text())["history"][0]["title"] == "Test"
+
+
+@pytest.fixture
+def tracker(monkeypatch, stores):
+    item = {"url": "rtsp://example.org/cam", "history_id": "cam"}
+    state.update_session(now_playing=item, session_state="playing", pause_reason=None,
+                         session_position=5)
+    props = {"path": item["url"], "pause": True, "time-pos": 10}
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get_many", lambda names: props)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda item: None)
+    return props
+
+
+def test_tracker_retries_failed_paused_write_once(stores, tracker, monkeypatch):
+    import errno
+    import os
+
+    path = stores / "session.json"
+    replace = os.replace
+    attempts = []
+
+    def fail_once(src, dst):
+        if dst == str(path):
+            attempts.append(dst)
+            if len(attempts) == 1:
+                raise OSError(errno.ENOSPC, "disk full")
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_once)
+    player._session_tracker_tick()
+    assert state.SESSION_STATE == "paused" and state.SESSION_POSITION == 10
+    assert json.loads(path.read_text())["session_position"] == 5
+    for _ in range(3):
+        player._session_tracker_tick()
+    saved = json.loads(path.read_text())
+    assert (saved["session_state"], saved["session_position"]) == ("paused", 10)
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("path,idle", [("", True), ("", False), ("rtsp://example.org/cam", True)])
+def test_positionless_transition_preserves_paused_session(stores, tracker, path, idle):
+    state.update_session(session_state="paused", pause_reason="cec")
+    tracker.update({"path": path, "core-idle": idle, "pause": False, "time-pos": None})
+    player._session_tracker_tick()
+    assert (state.SESSION_STATE, state.SESSION_PAUSE_REASON) == ("paused", "cec")
+    saved = json.loads((stores / "session.json").read_text())
+    assert (saved["session_state"], saved["pause_reason"]) == ("paused", "cec")
+    tracker.update({"path": state.NOW_PLAYING["url"], "core-idle": False})
+    player._session_tracker_tick()
+    assert (state.SESSION_STATE, state.SESSION_PAUSE_REASON) == ("playing", None)

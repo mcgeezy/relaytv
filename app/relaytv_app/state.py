@@ -401,6 +401,7 @@ class _Publisher:
         "_write_lock",
         "_version",
         "_written",
+        "_failed",
         "_on_commit",
     )
 
@@ -413,6 +414,7 @@ class _Publisher:
         self._write_lock = threading.Lock()
         self._version = 0
         self._written = 0
+        self._failed = 0
 
     def reserve(self) -> int:
         """Take the next version. Cheap; safe to call under a store lock."""
@@ -446,7 +448,15 @@ class _Publisher:
                 # Do not take a store lock while holding the counter lock.
                 if self._on_commit is not None:
                     self._on_commit(version, payload)
+            else:
+                with self._counter_lock:
+                    self._failed = max(self._failed, version)
             return ok
+
+    def needs_retry(self) -> bool:
+        """Only an unsuccessful write newer than the last commit needs repair."""
+        with self._counter_lock:
+            return self._failed > self._written
 
     def superseded(self, version: int) -> bool:
         """Whether a successful newer snapshot made ``version`` unnecessary."""
@@ -1115,6 +1125,10 @@ def _session_payload() -> dict:
 def reserve_session_snapshot() -> tuple[dict, int]:
     with SESSION_LOCK:
         return _session_payload(), _SESSION_PUBLISHER.reserve()
+
+
+def session_needs_retry() -> bool:
+    return _SESSION_PUBLISHER.needs_retry()
 
 
 def persist_session(snapshot: tuple[dict, int] | None = None) -> bool:

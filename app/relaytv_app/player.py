@@ -10483,8 +10483,10 @@ def _session_tracker_tick() -> None:
                     if not paused:
                         session_update["pause_reason"] = None
                     state.update_session(**session_update, persist=False)
-            elif path_matches_now and (
-                changed_reason or state.SESSION_STATE != target_state
+            elif (
+                (changed_reason or state.SESSION_STATE != target_state)
+                and props.get("core-idle") is not True
+                and _telemetry_matches_active_playback_path(runtime_path, now, require_match=True)
             ):
                 state.update_session(
                     session_state=target_state,
@@ -10492,7 +10494,8 @@ def _session_tracker_tick() -> None:
                     persist=False,
                 )
                 persist_session = True
-    if persist_session:
+    if persist_session or state.session_needs_retry():
+        # Retry the current session, never the failed (possibly retired) payload.
         state.persist_session()
     if updated is not None:
         update_history_progress(updated)
