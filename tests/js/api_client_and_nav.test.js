@@ -924,7 +924,7 @@ test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes
   assert.match(dom.byId.get('clock').textContent, /^1:25\sPM$/, 'a failed settings response must leave the last good clock settings in place');
 });
 
-test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connected, and resumes on close', async () => {
+test('x11_overlay.js consumes WS playback_state, pauses HTTP polling, and recovers after reconnect', async () => {
   const dom = createFakeDom();
   dom.makeNode('div', 'toasts');
   const frameNavigations = [];
@@ -938,6 +938,8 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
   const pollUrls = [];
   const reports = [];
   const sockets = [];
+  const eventSources = [];
+  let fallbackState = {state:'playing', playing:true, idle_dashboard_enabled:true};
   let deferFast = false;
   let finishFast;
 
@@ -947,6 +949,11 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
       this.proto = proto;
       sockets.push(this);
     }
+    close(){}
+  }
+
+  class FakeEventSource {
+    constructor(){ eventSources.push(this); }
     close(){}
   }
 
@@ -984,6 +991,7 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
       WebSocket: FakeWebSocket,
     },
     WebSocket: FakeWebSocket,
+    EventSource: FakeEventSource,
     setTimeout(fn, ms){
       const id = nextTimer++;
       timers.set(id, { fn, ms });
@@ -1013,7 +1021,7 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
       if (u === '/playback/state' || u === '/status') {
         pollUrls.push(u);
         if (deferFast && u === '/playback/state') return new Promise(resolve => { finishFast = resolve; });
-        return { ok: true, status: 200, json: async () => ({ state: 'playing', playing: true, idle_dashboard_enabled: true }) };
+        return { ok: true, status: 200, json: async () => fallbackState };
       }
       if (u === '/x11/overlay/client_state') {
         assert.equal(options.headers['X-RelayTV-Overlay-Token'], 'test-token');
@@ -1135,17 +1143,46 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling when connec
   assert.equal(vm.runInContext('_overlayWsPlaybackActive', sandbox), false);
   assert.ok(vm.runInContext('_statusPollTimer', sandbox) !== null, 'HTTP poll timer must resume after stale retire');
 
-  // Reconnect scenario / direct close resumes fallback poll cleanly too
+  const runScheduled = name => timers.get(vm.runInContext(name, sandbox)).fn();
+  deferFast = false;
+  fallbackState = {state:'idle', idle_dashboard_enabled:true};
+  await runScheduled('_statusPollTimer');
+  assert.match(frame.src, /^\/idle\?ts=/, 'HTTP fallback must restore the dashboard after the socket goes stale');
+
   ws.onmessage({
     data: JSON.stringify({
-      version: 1,
-      event: 'hello',
-      sequence: 0,
-      timestamp: 5,
-      data: { protocol_version: 1, heartbeat_sec: 5 },
+      version:1, event:'playback_state', sequence:9, timestamp:19,
+      data:{type:'playback_state', state:{state:'playing'}},
     }),
   });
-  ws.onclose();
+  assert.equal(dom.body.classList.contains('idle'), true, 'a late event from the retired socket must leave the HTTP state in place');
+
+  runScheduled('_overlayRealtimeRetryTimer');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(eventSources.length, 1, 'stale WebSocket must reconnect via SSE during cooldown');
+  eventSources[0].onmessage({data:JSON.stringify({type:'hello'})});
+  assert.ok(vm.runInContext('_statusPollTimer', sandbox), 'SSE hello must leave HTTP fallback active');
+
+  sandbox.__nowMs += 300000;
+  eventSources[0].onmessage({data:JSON.stringify({type:'ping'})});
+  await sandbox.setIntervalFns.find(timer => timer.ms === 300000).fn();
+  runScheduled('_overlayRealtimeRetryTimer');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sockets.length, 2, 'capability reprobe must allow a new WebSocket after cooldown');
+  const replacement = sockets[1];
+  replacement.onmessage({data:JSON.stringify({
+    version:1, event:'hello', sequence:14, timestamp:20,
+    data:{protocol_version:1, heartbeat_sec:5},
+  })});
+  assert.ok(vm.runInContext('_statusPollTimer', sandbox), 'reconnect hello alone must leave HTTP fallback active');
+  replacement.onmessage({data:JSON.stringify({
+    version:1, event:'playback_state', sequence:14, timestamp:21,
+    data:{type:'playback_state', state:{state:'playing'}},
+  })});
+  assert.equal(frame.src, 'about:blank', 'the replacement socket’s initial snapshot must override HTTP state');
+  assert.equal(vm.runInContext('_statusPollTimer', sandbox), null);
+
+  replacement.onclose();
   assert.equal(vm.runInContext('_overlayWsPlaybackActive', sandbox), false);
   assert.ok(vm.runInContext('_statusPollTimer', sandbox) !== null);
 });
