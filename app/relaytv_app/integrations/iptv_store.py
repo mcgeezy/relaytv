@@ -513,6 +513,13 @@ class IptvStore:
                 if row["active"]:
                     missing.add(row["channel_id"])
             next_rank = max(existing_ranks.values(), default=0)
+            if next_rank + len(channels) * RANK_STEP >= 2**63:
+                # Reserve space for the entire batch before building its upserts.
+                # Match the manual sort, including ties and inactive channels.
+                ordered = sorted(existing_ranks, key=lambda key: (existing_ranks[key], key))
+                self._renumber(conn, source_id, ordered)
+                existing_ranks = {key: i * RANK_STEP for i, key in enumerate(ordered, 1)}
+                next_rank = len(ordered) * RANK_STEP
             inserted = 0
             params = []
 
@@ -806,6 +813,13 @@ class IptvStore:
                     )
             return removed
 
+    @staticmethod
+    def _renumber(conn: sqlite3.Connection, source_id: str, ordered: list[str]) -> None:
+        conn.executemany(
+            "UPDATE iptv_channels SET manual_rank = ? WHERE source_id = ? AND channel_id = ?",
+            ((idx * RANK_STEP, source_id, item) for idx, item in enumerate(ordered, 1)),
+        )
+
     def reorder_channel(
         self,
         source_id: str,
@@ -873,10 +887,7 @@ class IptvStore:
             ]
             index = ordered.index(anchor) + int(not before_channel_id) if anchor else len(ordered)
             ordered.insert(index, channel_id)
-            conn.executemany(
-                "UPDATE iptv_channels SET manual_rank = ? WHERE source_id = ? AND channel_id = ?",
-                ((idx * RANK_STEP, source_id, item) for idx, item in enumerate(ordered, 1)),
-            )
+            self._renumber(conn, source_id, ordered)
         return True
 
     def mark_channel_check(

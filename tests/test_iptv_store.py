@@ -341,3 +341,18 @@ def test_iptv_status_invalidates_across_overlapping_database_paths(tmp_path, mon
     with monkeypatch.context() as patch:
         patch.setattr(replacement, "_connect", lambda: pytest.fail("unchanged poll opened SQLite"))
         assert iptv_service.status()["sources"][0]["last_error"] == "failed"
+
+
+def test_iptv_refresh_rebases_ranks_before_appending_past_sqlite_limit(catalog):
+    with closing(sqlite3.connect(catalog.path)) as conn:
+        conn.execute(
+            "UPDATE iptv_channels SET manual_rank = ? WHERE channel_id = 'a'",
+            (2**63 - 1,),
+        )
+        conn.commit()
+    catalog.update_channel("s", "a", {"favorite": True})
+    catalog.replace_catalog("s", _channels("a", "c"))
+    rows = catalog.query_channels(visibility="all")["items"]
+    assert [row["name"] for row in rows] == ["b", "a", "c"]
+    assert [row["manual_rank"] for row in rows] == [RANK_STEP, 2 * RANK_STEP, 3 * RANK_STEP]
+    assert not rows[0]["active"] and rows[1]["favorite"]
