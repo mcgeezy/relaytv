@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import socket
+import threading
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -132,7 +133,22 @@ class SeerrConfig:
 
     @classmethod
     def current(cls) -> "SeerrConfig":
-        return cls.from_snapshot(runtime_config.snapshot())
+        global _current_config
+        while True:
+            with _config_lock:
+                snapshot = runtime_config.snapshot()
+                cached = _current_config
+                if cached is not None and cached[0] is snapshot and type(cached[1]) is cls:
+                    return cached[1]
+
+            # URL normalization may block on DNS. Let readers of a newer
+            # snapshot proceed, and discard this result if another reader won.
+            config = cls.from_snapshot(snapshot)
+            with _config_lock:
+                if _current_config is not cached or runtime_config.snapshot() is not snapshot:
+                    continue
+                _current_config = (snapshot, config)
+                return config
 
     @property
     def configured(self) -> bool:
@@ -143,6 +159,10 @@ class SeerrConfig:
     @property
     def api_base_url(self) -> str:
         return f"{self.server_url}/api/v1"
+
+
+_config_lock = threading.Lock()
+_current_config: tuple[SettingsSnapshot, SeerrConfig] | None = None
 
 
 def _origin(url: str) -> tuple[str, str, int] | None:

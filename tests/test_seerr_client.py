@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from concurrent.futures import ThreadPoolExecutor
 import email.message
 import io
 import json
+import threading
 import urllib.error
 import urllib.request
 
@@ -71,6 +73,72 @@ def test_config_snapshot_is_immutable_and_normalized() -> None:
     assert config.request_user_id == 9
     assert config.request_mode == "caller_session"
     assert config.configured is True
+
+
+def test_current_reuses_only_the_same_runtime_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = app_config.RuntimeConfig()
+    monkeypatch.setattr(seerr_client, "runtime_config", runtime)
+    lookups = []
+
+    def resolve(host: str) -> bool:
+        lookups.append(host)
+        return False
+
+    monkeypatch.setattr(seerr_client.url_boundary, "has_forbidden_resolved_address", resolve)
+    settings = {"RELAYTV_SEERR_SERVER_URL": "https://seerr.example/api/v1"}
+    original = runtime.update_values(settings)
+    first = seerr_client.SeerrConfig.current()
+    assert seerr_client.SeerrConfig.current() is first
+    assert lookups == ["seerr.example"]
+
+    replacement = runtime.update_values(settings)
+    assert replacement == original and replacement is not original
+    second = seerr_client.SeerrConfig.current()
+    assert second is not first
+    assert seerr_client.SeerrConfig.current() is second
+    assert lookups == ["seerr.example", "seerr.example"]
+
+    runtime.set_value("RELAYTV_SEERR_SERVER_URL", "file:///invalid")
+    invalid = seerr_client.SeerrConfig.current()
+    assert invalid.server_url == ""
+    assert invalid.configuration_error
+    assert seerr_client.SeerrConfig.current() is invalid
+
+
+@pytest.mark.parametrize(
+    ("replace", "competing_reader"), [(True, False), (True, True), (False, True)]
+)
+def test_current_rechecks_snapshot_and_cache_after_slow_lookup(
+    monkeypatch: pytest.MonkeyPatch, replace: bool, competing_reader: bool
+) -> None:
+    runtime = app_config.RuntimeConfig()
+    monkeypatch.setattr(seerr_client, "runtime_config", runtime)
+    resolving = threading.Event()
+    release = threading.Event()
+
+    def resolve(host: str) -> bool:
+        if not resolving.is_set():
+            resolving.set()
+            assert release.wait(timeout=5)
+        return False
+
+    monkeypatch.setattr(seerr_client.url_boundary, "has_forbidden_resolved_address", resolve)
+    runtime.set_value("RELAYTV_SEERR_SERVER_URL", "https://old.example")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(seerr_client.SeerrConfig.current)
+        try:
+            assert resolving.wait(timeout=5)
+            if replace:
+                runtime.set_value("RELAYTV_SEERR_SERVER_URL", "https://new.example")
+            winner = seerr_client.SeerrConfig.current() if competing_reader else None
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+
+    assert result.server_url == ("https://new.example" if replace else "https://old.example")
+    assert seerr_client.SeerrConfig.current() is result
+    if winner is not None:
+        assert result is winner
 
 
 @pytest.mark.parametrize(
