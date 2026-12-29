@@ -5645,7 +5645,7 @@ def handle_command(
             # Claimed here rather than read back afterwards: a Stop landing
             # between play_now returning and a read would hand us its own
             # generation, and everything below would then overwrite it.
-            play_intent = player.claim_playback_intent()
+            play_intent = playback_service.claim_playback_intent()
             player.clear_last_play_superseded()
             now = playback_service.play_now(
                 play_target,

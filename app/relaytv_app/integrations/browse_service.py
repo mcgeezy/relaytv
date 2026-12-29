@@ -29,6 +29,7 @@ from .. import (
     device_identity,
     media_identity,
     playback_service,
+    player,
     public_media,
     state,
     url_boundary,
@@ -1655,16 +1656,21 @@ def _fetch_server_home_buckets(
             q_fields = _urlparse.quote(fields)
 
             def _fetch_buckets(base: str, token: str, uid: str):
+                res_rows = []
                 if uid:
                     res_url = (
                         f"{base}/Users/{_urlparse.quote(uid)}/Items/Resume"
                         f"?Limit={limit}&Fields={q_fields}"
                     )
-                    res_rows = jellyfin_receiver._extract_items(
-                        _custom_jf_get_json(res_url, token=token, timeout=4.0)
-                    )
-                else:
-                    res_rows = []
+                    try:
+                        res_rows = jellyfin_receiver._extract_items(
+                            _custom_jf_get_json(res_url, token=token, timeout=4.0)
+                        )
+                    except _urlerror.HTTPError as exc:
+                        # Resume is optional. Let the server-level retry handle expired auth.
+                        if exc.code == 401:
+                            raise
+                        exc.close()
                 mov_url = (
                     f"{base}/Items?IncludeItemTypes=Movie&Recursive=true"
                     f"&SortBy=DateCreated&SortOrder=Descending&Limit={limit}&Fields={q_fields}"
@@ -2020,7 +2026,17 @@ def _catalog_prefix(
     result = _CatalogPrefix(base.expires, list(base.items), base.total, base.offset)
     while result.offset is not None and result.offset < target:
         offset = result.offset
-        rows, total, cursor = fetch(offset, min(page_size, target - offset))
+        try:
+            rows, total, cursor = fetch(offset, min(page_size, target - offset))
+        except (_urlerror.HTTPError, PlexError) as exc:
+            status = exc.code if isinstance(exc, _urlerror.HTTPError) else (
+                exc.upstream_status or exc.status_code
+            )
+            if status in (401, 403):
+                with _PREFIX_LOCK:
+                    if base is _PREFIXES.get(key):
+                        del _PREFIXES[key]
+            raise
         result.items.extend(rows)
         result.total = total
         result.offset = int(cursor) if cursor is not None and int(cursor) > offset else None
@@ -3088,6 +3104,7 @@ def perform_unified_action(
             "ok": True,
             "action": "play",
             "now_playing": res.get("now_playing"),
+            **({"superseded": True} if player.last_play_superseded() else {}),
         }
 
     # Custom Jellyfin/Emby or custom Plex server
@@ -3250,6 +3267,7 @@ def perform_unified_action(
         "action": "play",
         "now_playing": now,
         "resolved_resume_pos": start_pos,
+        **({"superseded": True} if player.last_play_superseded() else {}),
     }
 
 
@@ -3319,7 +3337,12 @@ def _play_all_unified_series(series_id: str, *, refresh: bool = False) -> dict[s
         pass
     play_res = perform_unified_action(first_id, "play_now")
     queued = 0
-    cancelled = bool(play_res.get("superseded") or play_res.get("ok") is False)
+    # A suppressed first play neither replaced the active queue nor started a
+    # new session. Leave any existing tail (or stopped queue) untouched.
+    cancelled = play_res.get("ok") is False or any(play_res.get(flag) for flag in (
+        "superseded", "suppressed_duplicate_ui_action", "suppressed_recent_stop_replay",
+        "suppressed_duplicate", "suppressed_duplicate_command",
+    ))
     entries = []
     sources = {}
     plex_session = None
@@ -3341,14 +3364,17 @@ def _play_all_unified_series(series_id: str, *, refresh: bool = False) -> dict[s
             entries.append(_deferred_episode(ep, server, raw_id, plex_session))
         except (ValueError, PlexError):
             continue
+    if entries and plex_session is not None:
+        try:
+            plex_service.catalog_service.auth_manager.assert_server_session_current(plex_session)
+        except PlexError:
+            entries = [item for item in entries if "plex_server_machine_id" not in item]
+            cancelled = not entries
     if entries:
         try:
-            if plex_session is not None:
-                plex_service.catalog_service.auth_manager.assert_server_session_current(plex_session)
-            # queue_items checks the import generation inside the mutation lock.
             playback_service.queue_items(entries)
             queued = len(entries)
-        except (playback_service.QueueImportCancelled, PlexError):
+        except playback_service.QueueImportCancelled:
             cancelled = True
     return {
         "ok": True,

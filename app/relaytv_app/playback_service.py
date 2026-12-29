@@ -55,21 +55,24 @@ _QUEUE_IMPORT_LOCAL = threading.local()
 
 
 class QueueImportCancelled(HTTPException):
-    def __init__(self):
-        super().__init__(409, "Series import cancelled by queue Clear")
+    def __init__(self, detail: str = "Series import cancelled by queue Clear"):
+        super().__init__(409, detail)
 
 
 @contextmanager
 def queue_import():
-    """Bind this synchronous batch to the queue's current Clear generation."""
+    """Bind this synchronous batch to Clear and to the play that owns its tail."""
     previous = getattr(_QUEUE_IMPORT_LOCAL, "generation", None)
+    previous_intent = getattr(_QUEUE_IMPORT_LOCAL, "intent", None)
     with state.QUEUE_LOCK:
         generation = _QUEUE_IMPORT_GENERATION
     _QUEUE_IMPORT_LOCAL.generation = generation
+    _QUEUE_IMPORT_LOCAL.intent = player.current_playback_intent()
     try:
         yield
     finally:
         _QUEUE_IMPORT_LOCAL.generation = previous
+        _QUEUE_IMPORT_LOCAL.intent = previous_intent
 
 
 @contextmanager
@@ -80,6 +83,14 @@ def queue_commit():
         if generation is not None and generation != _QUEUE_IMPORT_GENERATION:
             raise QueueImportCancelled()
         yield
+
+
+def claim_playback_intent() -> int:
+    """Bind a series import to the claim made by its first play, before any I/O."""
+    intent = player.claim_playback_intent()
+    if getattr(_QUEUE_IMPORT_LOCAL, "generation", None) is not None:
+        _QUEUE_IMPORT_LOCAL.intent = intent
+    return intent
 
 
 def play_now(
@@ -101,6 +112,10 @@ def play_now(
     if getattr(_QUEUE_IMPORT_LOCAL, "generation", None) is not None:
         with queue_commit():
             pass
+        if playback_intent is None:
+            playback_intent = claim_playback_intent()
+        else:
+            _QUEUE_IMPORT_LOCAL.intent = playback_intent
     kwargs: dict[str, Any] = {
         "use_resolver": use_resolver,
         "cec": cec,
@@ -283,10 +298,18 @@ def queue_items(items: list[dict]) -> tuple[int, list[dict]]:
     if not items:
         with state.QUEUE_LOCK:
             return len(state.QUEUE), list(state.QUEUE)
-    with queue_commit():
-        state.QUEUE.extend(items)
-        qlen = len(state.QUEUE)
-        snapshot = list(state.QUEUE)
+    snapshot = []
+
+    def append_batch():
+        with queue_commit():
+            state.QUEUE.extend(items)
+            snapshot.extend(state.QUEUE)
+
+    intent = getattr(_QUEUE_IMPORT_LOCAL, "intent", None)
+    if intent is None:
+        append_batch()
+    elif not player.apply_playback_intent(intent, append_batch):
+        raise QueueImportCancelled("Series playback superseded")
     state.persist_queue()
     # Only the head can become the next handoff, so prefetching the rest here
     # buys nothing; the queue worker warms them as they approach the front.
@@ -298,7 +321,7 @@ def queue_items(items: list[dict]) -> tuple[int, list[dict]]:
         player.prime_mpv_up_next_from_queue(force=True)
     except Exception:
         pass
-    return qlen, snapshot
+    return len(snapshot), snapshot
 
 
 def reserve_playlist_action(action: str) -> tuple[str, int | None]:

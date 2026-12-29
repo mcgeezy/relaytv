@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 import pytest
 
-from relaytv_app import player, state
+from relaytv_app import playback_service, player, state
 from relaytv_app.integrations import browse_service
 from relaytv_app.main import create_app
 
@@ -985,7 +989,6 @@ def test_all_overlay_aliases_invalidated_and_cache_bounded(normalized_plex, monk
 
 
 def test_custom_plex_action_survives_player_lifecycle_and_reports_to_source(monkeypatch, tmp_path):
-    import threading
     from relaytv_app import player
     from relaytv_app.integrations import plex_service
 
@@ -1294,8 +1297,6 @@ def test_browse_sanitizes_nested_fields_once_without_promoting_private_urls(monk
 
 
 def test_home_backfill_skips_hung_and_failed_servers(monkeypatch):
-    import threading
-
     entered, release = threading.Event(), threading.Event()
     calls = []
     servers = [{"id": sid, "type": "plex"} for sid in ("slow", "failed", "ok")]
@@ -1366,8 +1367,6 @@ def test_catalog_prefix_respects_identity_refresh_clear_and_expiry(monkeypatch):
 
 
 def test_catalog_refresh_retires_in_flight_prefix(monkeypatch):
-    import threading
-
     entered, release = threading.Event(), threading.Event()
     calls = []
     monkeypatch.setattr(browse_service, "_active_servers", lambda: [{"id": "jf_primary"}])
@@ -1399,7 +1398,7 @@ def test_catalog_refresh_retires_in_flight_prefix(monkeypatch):
 
 
 def test_play_all_queues_mixed_deferred_sources_once(monkeypatch):
-    from relaytv_app import media_identity, playback_service
+    from relaytv_app import media_identity
 
     servers = {"jf_primary": "jellyfin", "backup": "emby", "nas": "plex"}
     monkeypatch.setattr(browse_service, "_find_server_by_id", lambda sid: (
@@ -1434,41 +1433,165 @@ def test_play_all_queues_mixed_deferred_sources_once(monkeypatch):
     assert browse_service.decode_item_id(plex["plex_item_id"]) == ("nas", "/library/metadata/4")
 
 
-def test_superseded_first_episode_never_appends_the_rest(monkeypatch):
-    import threading
-
-    entered, release = threading.Event(), threading.Event()
-    episodes = [{"item_id": "first"}, {"item_id": "second"}]
-    monkeypatch.setattr(browse_service, "list_unified_series_episodes", lambda *a, **kw: {"episodes": episodes})
-    monkeypatch.setattr(browse_service, "_find_server_by_id", lambda sid: {"id": sid, "type": "jellyfin"})
+@pytest.fixture
+def series_queue(monkeypatch):
+    servers = {
+        "jf_primary": "jellyfin", "plex_primary": "plex", "custom_plex": "plex",
+        "custom_jf": "jellyfin", "backup": "emby",
+    }
+    monkeypatch.setattr(browse_service, "_find_server_by_id", lambda sid: {
+        "id": sid, "type": servers[sid],
+    })
     monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
+    monkeypatch.setattr(state, "NOW_PLAYING", {})
     monkeypatch.setattr(state, "persist_queue", lambda: True)
     monkeypatch.setattr(player, "prefetch_queue_item_stream", lambda item: None)
     monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: None)
+    episodes = []
+    monkeypatch.setattr(browse_service, "list_unified_series_episodes",
+                        lambda *a, **kw: {"episodes": episodes})
+    return episodes
 
-    def play(iid, cmd):
-        intent = player.claim_playback_intent()
+
+@pytest.mark.parametrize("source", ["custom_jf", "backup", "custom_plex", "plex_primary"])
+def test_superseded_first_episode_never_appends_the_rest(monkeypatch, series_queue, source):
+    entered, release = threading.Event(), threading.Event()
+    series_queue.extend([
+        {"item_id": browse_service.encode_item_id(source, "/library/metadata/1")},
+        {"item_id": browse_service.encode_item_id("jf_primary", "second")},
+    ])
+    catalog = browse_service.plex_service.catalog_service
+    stream = {"url": "https://example.test/first.mp4"}
+    monkeypatch.setattr(catalog, "durable_item", lambda *a, **kw: stream)
+    monkeypatch.setattr(catalog, "resolve_playback_item", lambda *a, **kw: stream)
+    monkeypatch.setattr(browse_service, "get_unified_item_detail", lambda *a, **kw: {})
+    monkeypatch.setattr(browse_service, "_resolve_custom_jf_playback_url", lambda *a, **kw: stream)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda: None)
+
+    def takeover(*a, **kw):
         entered.set()
         assert release.wait(5)
-        return {"ok": True, "superseded": not player.playback_intent_current(intent)}
 
-    monkeypatch.setattr(browse_service, "perform_unified_action", play)
-    results = []
-    worker = threading.Thread(target=lambda: results.append(browse_service.play_all_unified_series("show")))
-    worker.start()
-    try:
-        assert entered.wait(2)
-        player.claim_playback_intent()
-    finally:
-        release.set()
-        worker.join(5)
-    assert results and results[0]["cancelled"] and results[0]["queued_count"] == 0
+    monkeypatch.setattr(player, "cec_auto_on_switch", takeover)
+    # The action itself must report supersession, even with a second fence at commit.
+    monkeypatch.setattr(playback_service, "queue_items", lambda items: pytest.fail("stale batch"))
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(browse_service.play_all_unified_series, "show")
+        try:
+            assert entered.wait(2)
+            player.claim_playback_intent()
+            state.NOW_PLAYING = {"title": "Newer owner"}
+        finally:
+            release.set()
+        result = future.result(timeout=5)
+    assert result["cancelled"] and result["queued_count"] == 0
     assert not state.QUEUE
 
 
-def test_catalog_does_not_mix_profiles_across_page_fetch(monkeypatch):
-    import threading
+@pytest.mark.parametrize("compete", ["", "before_return", "before_commit"])
+def test_play_all_owns_queue_until_batch_commit(monkeypatch, series_queue, compete):
+    entered, release = threading.Event(), threading.Event()
+    series_queue.extend({"item_id": browse_service.encode_item_id("backup", ep)}
+                        for ep in ("first", "second"))
+    monkeypatch.setattr(browse_service, "get_unified_item_detail", lambda *a, **kw: {})
+    monkeypatch.setattr(browse_service, "_resolve_custom_jf_playback_url",
+                        lambda *a, **kw: {"url": "https://example.test/first.mp4"})
+    append = playback_service.queue_items
 
+    def play(item, **kw):
+        assert player.playback_intent_current(kw["playback_intent"])
+        if compete == "before_return":
+            entered.set()
+            assert release.wait(5)
+        return item
+
+    def blocked_append(items):
+        if compete != "before_return":
+            entered.set()
+            assert release.wait(5)
+        return append(items)
+
+    monkeypatch.setattr(player, "play_item", play)
+    monkeypatch.setattr(playback_service, "queue_items", blocked_append)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(browse_service.play_all_unified_series, "show")
+        try:
+            assert entered.wait(2)
+            if compete:
+                player.claim_playback_intent()
+                append([{"title": "New queue", "url": "https://example.test/new.mp4"}])
+        finally:
+            release.set()
+        result = future.result(timeout=5)
+    assert result["cancelled"] is bool(compete)
+    assert result["queued_count"] == (0 if compete else 1)
+    assert [item["title"] for item in state.QUEUE] == (["New queue"] if compete else ["Episode"])
+
+
+@pytest.mark.parametrize("flag", [
+    "suppressed_duplicate_ui_action", "suppressed_recent_stop_replay",
+    "suppressed_duplicate", "suppressed_duplicate_command",
+])
+def test_suppressed_series_play_preserves_queue(monkeypatch, series_queue, flag):
+    series_queue.extend({"item_id": browse_service.encode_item_id("jf_primary", ep)}
+                        for ep in ("first", "second"))
+    if flag != "suppressed_recent_stop_replay":
+        state.QUEUE.append({"jellyfin_item_id": "second"})
+    before = list(state.QUEUE)
+    monkeypatch.setattr(browse_service.jellyfin_service, "perform_item_action",
+                        lambda *a, **kw: {"ok": True, flag: True})
+    result = browse_service.play_all_unified_series("show")
+    assert result["queued_count"] == 0
+    assert state.QUEUE == before
+
+
+@pytest.mark.parametrize("retired", [True, False])
+def test_retired_primary_plex_keeps_other_episodes(normalized_plex, series_queue, monkeypatch, retired):
+    pms = normalized_plex
+    path = "/library/metadata/3"
+    pms.records[path] = {"key": path, "type": "episode", "title": "Third"}
+    encode = browse_service.encode_item_id
+    series_queue.extend({"item_id": iid} for iid in (
+        encode("jf_primary", "first"), encode("jf_primary", "second"), pms.reference(path),
+        encode("custom_plex", "/library/metadata/4"), encode("backup", "fifth"),
+    ))
+    monkeypatch.setattr(browse_service.jellyfin_service, "perform_item_action",
+                        lambda *a, **kw: {"ok": True})
+    entered, release = threading.Event(), threading.Event()
+    deferred = browse_service._deferred_episode
+    active = pms.session
+
+    def prepare(ep, server, raw_id, session):
+        item = deferred(ep, server, raw_id, session)
+        if server["id"] == "plex_primary":
+            entered.set()
+            assert release.wait(5)
+        return item
+
+    def check_session(session):
+        if session is not active:
+            raise browse_service.PlexError("plex_session_retired", "retired", status_code=409)
+
+    monkeypatch.setattr(browse_service, "_deferred_episode", prepare)
+    monkeypatch.setattr(pms.catalog.auth_manager, "assert_server_session_current", check_session)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(browse_service.play_all_unified_series, "show")
+        try:
+            assert entered.wait(2)
+            if retired:
+                active = None
+        finally:
+            release.set()
+        result = future.result(timeout=5)
+    assert result["queued_count"] == (3 if retired else 4) and not result["cancelled"]
+    second, *primary, fourth, fifth = state.QUEUE
+    assert [i["plex_server_machine_id"] for i in primary] == ([] if retired else ["machine"])
+    assert second["jellyfin_item_id"] == "second"
+    assert fourth["browse_server_id"] == "custom_plex"
+    assert fifth["jellyfin_item_id"] == "fifth"
+
+
+def test_catalog_does_not_mix_profiles_across_page_fetch(monkeypatch):
     receiver = browse_service.jellyfin_receiver
     profile = ["viewer"]
     entered, release = threading.Event(), threading.Event()
@@ -1499,3 +1622,103 @@ def test_catalog_does_not_mix_profiles_across_page_fetch(monkeypatch):
         worker.join(5)
     assert results and not results[0]["items"]
     assert movies(start=120, limit=60)["items"][0]["title"] == "replacement"
+
+
+@pytest.mark.parametrize("kind", ["movie", "series"])
+@pytest.mark.parametrize("failure", ["503", "timeout", "network", "malformed"])
+def test_catalog_prefix_retries_failed_page(monkeypatch, kind, failure):
+    receiver = browse_service.jellyfin_receiver
+    monkeypatch.setattr(receiver, "_STATUS", {})
+    monkeypatch.setattr(receiver, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(receiver, "_catalog_request_inputs", lambda: ("http://jf.test", "t", "u", 1))
+    monkeypatch.setattr(receiver, "_attach_thumb", lambda item: item)
+    offsets = []
+    offline = False
+
+    def get(url, **kw):
+        query = parse_qs(urlsplit(url).query)
+        start = int(query["StartIndex"][0])
+        offsets.append(start)
+        if offline:
+            if failure == "malformed":
+                return {}
+            if failure == "503":
+                raise HTTPError(url, 503, "unavailable", {}, None)
+            if failure == "timeout":
+                raise TimeoutError()
+            raise ConnectionResetError()
+        return {"TotalRecordCount": 250, "Items": [
+            {"Id": str(i), "Name": f"Part {i}", "Type": kind.title()}
+            for i in range(start, start + int(query["Limit"][0]))
+        ]}
+
+    def page(start):
+        return browse_service._fetch_server_catalog_items(
+            {"id": "jf_primary"}, kind=kind, sort="title_asc", start=start, limit=60,
+            starts_with="", refresh=False,
+        )
+
+    monkeypatch.setattr(receiver, "_get_json", get)
+    assert page(0)[1] == 250
+    offline = True
+    page(60)
+    offline = False
+    rows, total = page(60)
+    assert total == 250 and rows[-1]["raw_item_id"] == "120"
+    assert offsets == [0, 120, 120, 120]  # Both URL candidates failed, retry the same page.
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_custom_prefix_denial_evicts_cached_rows(monkeypatch, status):
+    monkeypatch.setattr(browse_service.jellyfin_receiver, "_attach_thumb", lambda item: item)
+    server = {"id": "custom", "type": "emby", "server_url": "http://emby.test",
+              "api_key": "t", "user_id": "u"}
+    denied = False
+
+    def get(url, **kw):
+        if denied:
+            raise HTTPError(url, status, "denied", {}, None)
+        return {"TotalRecordCount": 200, "Items": [
+            {"Id": str(i), "Type": "Movie"} for i in range(120)
+        ]}
+
+    def page(start):
+        return browse_service._fetch_server_catalog_items(
+            server, kind="movie", sort="added", start=start, limit=60, starts_with="", refresh=False,
+        )
+
+    monkeypatch.setattr(browse_service, "_custom_jf_get_json", get)
+    assert page(0)[0]
+    denied = True
+    assert page(60) == ([], 0)
+    assert page(1) == ([], 0)  # Entirely within the previously authorized prefix.
+
+
+@pytest.mark.parametrize("status", [400, 404, 401])
+def test_custom_home_optional_resume_and_backfill(monkeypatch, status):
+    monkeypatch.setattr(browse_service.jellyfin_receiver, "_attach_thumb", lambda item: item)
+    server = {"id": "custom", "type": "emby", "server_url": "http://emby.test",
+              "api_key": "t", "user_id": "u"}
+    monkeypatch.setattr(browse_service, "_collect_configured_servers", lambda **kw: [server])
+    calls = []
+
+    def get(url, **kw):
+        if "/Items/Resume" in url:
+            calls.append("Resume")
+            raise HTTPError(url, status, "error", {}, None)
+        kind = parse_qs(urlsplit(url).query)["IncludeItemTypes"][0]
+        calls.append(kind)
+        if kind == "Series,Episode":
+            return {"Items": []}  # Force the responsive-server backfill path.
+        return {"Items": [{"Id": kind, "Type": kind, "Name": kind}], "TotalRecordCount": 1}
+
+    monkeypatch.setattr(browse_service, "_custom_jf_get_json", get)
+    home = browse_service.get_unified_home()
+    if status == 401:
+        assert calls == ["Resume", "Resume"]  # The server retries authentication once.
+        assert not any(row["items"] for row in home["rows"])
+    else:
+        assert calls == ["Resume", "Movie", "Series,Episode", "Series"]
+        assert {row["id"]: row["items"][0]["title"] for row in home["rows"]} == {
+            "recently_added_movies": "Movie", "recently_added_tv": "Series",
+        }
