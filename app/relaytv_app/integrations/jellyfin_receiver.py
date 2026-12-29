@@ -147,10 +147,14 @@ def _open_http(
     token_used: str = "",
     invalidate_on_401: bool = True,
 ):
-    if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+    # The safe opener validates DNS answers at connect time. A pooled socket
+    # already has a validated peer. Alternate transports still need the full check.
+    if not url_boundary.is_syntactically_allowed_outbound_http_url(req.full_url):
         raise _urlerror.URLError("Blocked unsafe Jellyfin URL target")
     try:
         if _urlrequest.urlopen is not _ORIG_URLOPEN:
+            if not url_boundary.is_allowed_outbound_http_url(req.full_url):
+                raise _urlerror.URLError("Blocked unsafe Jellyfin URL target")
             return _urlrequest.urlopen(req, timeout=timeout)
         return _JELLYFIN_OPENER.open(req, timeout=timeout)
     except _urlerror.HTTPError as exc:
@@ -410,8 +414,18 @@ def clear_user_active_cache() -> None:
         _USER_ACTIVE_CACHE.clear()
 
 
-def _catalog_cache_clear() -> None:
+_CATALOG_EPOCH = 0
+
+
+def catalog_epoch() -> int:
     with _CATALOG_CACHE_LOCK:
+        return _CATALOG_EPOCH
+
+
+def _catalog_cache_clear() -> None:
+    global _CATALOG_EPOCH
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_EPOCH += 1
         _CATALOG_CACHE.clear()
         _CATALOG_CACHE_STATS["catalog_cache_hits"] = 0
         _CATALOG_CACHE_STATS["catalog_cache_misses"] = 0
@@ -725,7 +739,9 @@ def verify_server_user_active(user_id: str) -> bool:
     return verdict
 
 
-def _effective_catalog_user(st: dict[str, object]) -> tuple[str, str, str]:
+def _effective_catalog_user(
+    st: dict[str, object], *, preferred: str | None = None
+) -> tuple[str, str, str]:
     """Resolve the catalog profile, and report a preferred id we had to ignore.
 
     The settings field wants a server user *id*, but a username is the easy
@@ -735,7 +751,8 @@ def _effective_catalog_user(st: dict[str, object]) -> tuple[str, str, str]:
     state. Ignoring an unusable value keeps the authenticated profile working,
     and the third element carries the rejected text so status can say why.
     """
-    preferred = _preferred_catalog_user_id()
+    if preferred is None:
+        preferred = _preferred_catalog_user_id()
     rejected = ""
     if preferred:
         if is_server_user_id(preferred):
@@ -1204,37 +1221,44 @@ def _config_generation_current(generation: int) -> bool:
 
 
 def _request_context() -> _RequestContext:
-    """Capture every input for one network operation under one lock."""
-    with _LOCK:
-        detect_ts = _STATUS.get("last_detect_ts")
-        catalog_user_id, _source, _rejected = _effective_catalog_user(_STATUS)
-        return _RequestContext(
-            generation=int(_CONFIG_GENERATION),
-            enabled=bool(_STATUS.get("enabled")),
-            running=bool(_STATUS.get("running")),
-            server_url=str(_STATUS.get("server_url") or "").strip().rstrip("/"),
-            device_id=str(_STATUS.get("device_id") or "").strip(),
-            device_name=str(_STATUS.get("device_name") or "RelayTV"),
-            client_name=str(_STATUS.get("client_name") or "RelayTV"),
-            client_version=str(_STATUS.get("client_version") or "1.0"),
-            username=str(_AUTH_USERNAME or ""),
-            password=str(_AUTH_PASSWORD or ""),
-            auth_mode=str(_AUTH_MODE or "user_login"),
-            control_token=str(_API_KEY if _AUTH_MODE == "shared_api_key" else _ACCESS_TOKEN),
-            catalog_token=_catalog_token_locked(),
-            catalog_user_id=catalog_user_id,
-            authenticated=bool(_STATUS.get("authenticated")),
-            connected=bool(_STATUS.get("connected")),
-            last_register_ok=_STATUS.get("last_register_ok")
-            if isinstance(_STATUS.get("last_register_ok"), bool)
-            else None,
-            register_retry_failures=int(_REGISTER_RETRY_FAILURES or 0),
-            next_register_retry_ts=float(_NEXT_REGISTER_RETRY_TS or 0.0),
-            last_detect_ok=_STATUS.get("last_detect_ok")
-            if isinstance(_STATUS.get("last_detect_ok"), bool)
-            else None,
-            last_detect_ts=float(detect_ts) if isinstance(detect_ts, (int, float)) else None,
-        )
+    """Never take the settings lock while holding the receiver lock."""
+    while True:
+        with _LOCK:
+            generation = _CONFIG_GENERATION
+        preferred = _preferred_catalog_user_id()
+        with _LOCK:
+            # A server switch during the settings read retires the profile too.
+            if generation != _CONFIG_GENERATION:
+                continue
+            detect_ts = _STATUS.get("last_detect_ts")
+            catalog_user_id, _source, _rejected = _effective_catalog_user(_STATUS, preferred=preferred)
+            return _RequestContext(
+                generation=int(_CONFIG_GENERATION),
+                enabled=bool(_STATUS.get("enabled")),
+                running=bool(_STATUS.get("running")),
+                server_url=str(_STATUS.get("server_url") or "").strip().rstrip("/"),
+                device_id=str(_STATUS.get("device_id") or "").strip(),
+                device_name=str(_STATUS.get("device_name") or "RelayTV"),
+                client_name=str(_STATUS.get("client_name") or "RelayTV"),
+                client_version=str(_STATUS.get("client_version") or "1.0"),
+                username=str(_AUTH_USERNAME or ""),
+                password=str(_AUTH_PASSWORD or ""),
+                auth_mode=str(_AUTH_MODE or "user_login"),
+                control_token=str(_API_KEY if _AUTH_MODE == "shared_api_key" else _ACCESS_TOKEN),
+                catalog_token=_catalog_token_locked(),
+                catalog_user_id=catalog_user_id,
+                authenticated=bool(_STATUS.get("authenticated")),
+                connected=bool(_STATUS.get("connected")),
+                last_register_ok=_STATUS.get("last_register_ok")
+                if isinstance(_STATUS.get("last_register_ok"), bool)
+                else None,
+                register_retry_failures=int(_REGISTER_RETRY_FAILURES or 0),
+                next_register_retry_ts=float(_NEXT_REGISTER_RETRY_TS or 0.0),
+                last_detect_ok=_STATUS.get("last_detect_ok")
+                if isinstance(_STATUS.get("last_detect_ok"), bool)
+                else None,
+                last_detect_ts=float(detect_ts) if isinstance(detect_ts, (int, float)) else None,
+            )
 
 
 def _publish(generation: int, apply) -> bool:
@@ -3095,71 +3119,63 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
         candidates.append(f"{base}/Items?{q_name}")
 
     timeout = float(os.getenv("RELAYTV_JELLYFIN_ITEM_TIMEOUT_SEC", "5"))
-    rows_by_id: dict[str, dict[str, object]] = {}
+    cur_id = str(detail.get("item_id") or iid).strip()
+    episodes: dict[str, dict[str, object]] = {}
+    wanted_name = series_name.lower()
+
+    def add_rows(rows: list[dict[str, object]]) -> set[str]:
+        # Keep only ordering keys and the original record. Building a catalog
+        # item also schedules thumbnail work and extracts all stream metadata.
+        matched = set()
+        for row in rows:
+            rid = str(row.get("Id") or "").strip()
+            if not rid or str(row.get("Type") or "").strip().lower() != "episode":
+                continue
+            if not (
+                (series_id and str(row.get("SeriesId") or "").strip() == series_id)
+                or (wanted_name and str(row.get("SeriesName") or "").strip().lower() == wanted_name)
+            ):
+                continue
+            season = _safe_int(row.get("ParentIndexNumber"))
+            number = _safe_int(row.get("IndexNumber"))
+            if season is None or number is None:
+                continue
+            matched.add(rid)
+            if rid not in episodes:
+                episodes[rid] = {
+                    "item_id": rid, "season_number": season, "episode_number": number, "row": row,
+                }
+
+        return matched
+
+    def neighbors():
+        ordered = sorted(
+            episodes.values(),
+            key=lambda ep: (ep["season_number"], ep["episode_number"], ep["item_id"]),
+        )
+        return _adjacent_from_episodes(
+            ordered, cur_id=cur_id, cur_season=cur_season, cur_episode=cur_episode
+        )
+
     for url in candidates:
         try:
             payload = _get_json(url, timeout=timeout, token=token, generation=generation)
             rows = _extract_items(payload)
-            for row in rows:
-                rid = str(row.get("Id") or row.get("id") or "").strip()
-                if rid and rid not in rows_by_id:
-                    rows_by_id[rid] = row
+            matched = add_rows(rows)
+            # Empty, unrelated, truncated or current-only responses may need
+            # the unscoped or Items fallback. Keep partial rows for rank lookup.
+            if cur_id in matched and len(matched) > 1 and _extract_total_count(payload) <= len(rows):
+                break
         except Exception as e:
             _mark_catalog_error(str(e))
             continue
 
-    rows = list(rows_by_id.values())
-    raw_episodes = [_normalize_catalog_item(row, base=base, token=token) for row in rows]
-    wanted_series_name = series_name.lower().strip()
-
-    def _episode_matches(ep: dict[str, object]) -> bool:
-        if not str(ep.get("item_id") or "").strip():
-            return False
-        if str(ep.get("type") or "").strip().lower() != "episode":
-            return False
-        if (
-            _safe_int(ep.get("season_number")) is None
-            or _safe_int(ep.get("episode_number")) is None
-        ):
-            return False
-        if series_id and str(ep.get("series_id") or "").strip() == series_id:
-            return True
-        if (
-            wanted_series_name
-            and str(ep.get("series_name") or "").strip().lower() == wanted_series_name
-        ):
-            return True
-        return False
-
-    def _episodes_sorted(rows_in: list[dict[str, object]]) -> list[dict[str, object]]:
-        out = [_normalize_catalog_item(row, base=base, token=token) for row in rows_in]
-        out = [ep for ep in out if _episode_matches(ep)]
-        out.sort(
-            key=lambda ep: (
-                int(_safe_int(ep.get("season_number")) or 0),
-                int(_safe_int(ep.get("episode_number")) or 0),
-                str(ep.get("item_id") or ""),
-            )
-        )
-        return out
-
-    episodes = [ep for ep in raw_episodes if _episode_matches(ep)]
-    episodes.sort(
-        key=lambda ep: (
-            int(_safe_int(ep.get("season_number")) or 0),
-            int(_safe_int(ep.get("episode_number")) or 0),
-            str(ep.get("item_id") or ""),
-        )
-    )
     if not episodes:
         payload = {"prev": None, "next": None}
         _catalog_cache_set(cache_key, payload, ttl_sec=_catalog_ttl_sec("detail"))
         return payload
 
-    cur_id = str(detail.get("item_id") or "").strip()
-    prev, nxt = _adjacent_from_episodes(
-        episodes, cur_id=cur_id, cur_season=int(cur_season), cur_episode=int(cur_episode)
-    )
+    prev, nxt = neighbors()
 
     # Some Jellyfin libraries return only the current season on generic episode listings.
     # If we're at a season boundary and a side is missing, probe adjacent seasons explicitly.
@@ -3230,35 +3246,22 @@ def get_adjacent_episodes(item_id: str, *, refresh: bool = False) -> dict[str, o
                         token=token,
                         generation=generation,
                     )
-                changed = False
-                for row in extra_rows:
-                    rid = str(row.get("Id") or row.get("id") or "").strip()
-                    if rid and rid not in rows_by_id:
-                        rows_by_id[rid] = row
-                        changed = True
-                if changed:
-                    episodes = _episodes_sorted(list(rows_by_id.values()))
-                    prev, nxt = _adjacent_from_episodes(
-                        episodes,
-                        cur_id=cur_id,
-                        cur_season=int(cur_season),
-                        cur_episode=int(cur_episode),
-                    )
+                before = len(episodes)
+                add_rows(extra_rows)
+                if len(episodes) != before:
+                    prev, nxt = neighbors()
                 if need_prev and prev is not None:
                     break
                 if (not need_prev) and nxt is not None:
                     break
 
     payload = {
-        "prev": dict(prev) if isinstance(prev, dict) else None,
-        "next": dict(nxt) if isinstance(nxt, dict) else None,
+        key: _normalize_catalog_item(ep["row"], base=base, token=token) if ep else None
+        for key, ep in (("prev", prev), ("next", nxt))
     }
     _catalog_cache_set(cache_key, payload, ttl_sec=_catalog_ttl_sec("detail"))
     _mark_catalog_ok()
-    return {
-        "prev": _attach_thumb(dict(prev)) if isinstance(prev, dict) else None,
-        "next": _attach_thumb(dict(nxt)) if isinstance(nxt, dict) else None,
-    }
+    return {key: dict(ep) if ep else None for key, ep in payload.items()}
 
 
 def search_catalog(query: str, *, limit: int = 30, refresh: bool = False) -> dict[str, object]:
@@ -3963,6 +3966,17 @@ def _context_headers(context: _RequestContext) -> dict[str, str]:
     )
 
 
+def _drain_post_response(resp) -> None:
+    # PlayedItems and UserData can return a small JSON document. Leave larger
+    # bodies to close() (which discards the connection). A read error after
+    # acceptance must never trigger another POST.
+    if getattr(resp, "status", None) == 200:
+        try:
+            resp.read(64 * 1024)
+        except Exception:
+            pass
+
+
 def _post_json_for(
     context: _RequestContext,
     path: str,
@@ -3984,8 +3998,8 @@ def _post_json_for(
         generation=context.generation,
         token_used=context.control_token,
         invalidate_on_401=invalidate_on_401,
-    ):
-        pass
+    ) as resp:
+        _drain_post_response(resp)
     return url
 
 
@@ -4007,8 +4021,8 @@ def _post_no_body_for(
         generation=context.generation,
         token_used=context.control_token,
         invalidate_on_401=invalidate_on_401,
-    ):
-        pass
+    ) as resp:
+        _drain_post_response(resp)
     return url
 
 

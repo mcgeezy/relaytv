@@ -866,6 +866,7 @@ def test_jellyfin_try_set_mpv_track_respects_priority_order(monkeypatch) -> None
                     tr["selected"] = tr["id"] == val
 
     monkeypatch.setattr(player, "mpv_get", lambda prop: list(tracks) if prop == "track-list" else None)
+    monkeypatch.setattr(player, "mpv_get_many", lambda keys, *, fresh: {"track-list": tracks})
     monkeypatch.setattr(player, "mpv_set", _mpv_set)
 
     assert jellyfin_service.try_set_mpv_audio_track(language="ja,es,en") is True
@@ -888,6 +889,7 @@ def _install_mpv_tracks(monkeypatch, tracks: list[dict], *, ignore_set: bool = F
     monkeypatch.setattr(
         player, "mpv_get", lambda prop: [dict(r) for r in tracks] if prop == "track-list" else None
     )
+    monkeypatch.setattr(player, "mpv_get_many", lambda keys, *, fresh: {"track-list": tracks})
     monkeypatch.setattr(player, "mpv_set", _mpv_set)
 
 

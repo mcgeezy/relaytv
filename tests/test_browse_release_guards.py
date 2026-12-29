@@ -189,9 +189,17 @@ def test_artwork_proxy_restricts_upstream_paths(media_server, path):
     assert not calls
 
 
-def test_clear_cancels_play_all_during_real_episode_lookup(media_server, monkeypatch):
-    server, _, _, mode, entered, release = media_server
-    mode["block_episode"] = True
+def test_clear_cancels_play_all_before_batch_commit(media_server, monkeypatch):
+    server, _, calls, _, entered, release = media_server
+    queue_items = playback_service.queue_items
+
+    def blocked_commit(entries):
+        assert [ep["jellyfin_item_id"] for ep in entries] == ["ep2", "ep3"]
+        entered.set()
+        assert release.wait(5)
+        return queue_items(entries)
+
+    monkeypatch.setattr(playback_service, "queue_items", blocked_commit)
     ids = [browse.encode_item_id(server["id"], name) for name in ("ep1", "ep2", "ep3")]
     monkeypatch.setattr(browse, "list_unified_series_episodes", lambda *a, **kw: {
         "episodes": [{"item_id": item_id} for item_id in ids],
@@ -210,7 +218,8 @@ def test_clear_cancels_play_all_during_real_episode_lookup(media_server, monkeyp
     )), daemon=True)
     worker.start()
     try:
-        assert entered.wait(5), "Second episode metadata was never in flight"
+        assert entered.wait(5), "Batch never reached the queue"
+        assert len(calls) == 1 and "/Items/ep1" in calls[0][0]
         assert client.post("/clear").status_code == 200
         newer = {"url": "https://example.test/newer.mp4"}
         playback_service.queue_item(newer)

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from fastapi.testclient import TestClient
 import pytest
 
-from relaytv_app import state
+from relaytv_app import player, state
 from relaytv_app.integrations import browse_service
 from relaytv_app.main import create_app
 
@@ -16,6 +18,7 @@ def _isolated_browse_state(tmp_path, monkeypatch):
         "_servers_path",
         lambda: str(tmp_path / "media_servers.json"),
     )
+    monkeypatch.setattr(browse_service, "_PREFIXES", {})
     browse_service._SERVER_METRICS.clear()
     browse_service._SERIES_GROUPS.clear()
     browse_service._DEDUPED_ITEMS.clear()
@@ -456,9 +459,15 @@ def test_catalog_scroll_reaches_all_upstream_pages(monkeypatch, source) -> None:
             ]}}
 
     monkeypatch.setattr(browse_service.jellyfin_receiver, "list_movies", jf_page)
-    monkeypatch.setattr(browse_service.plex_service.catalog_service, "libraries",
-                        lambda: {"libraries": [{"id": "1", "type": "movie"}]})
-    monkeypatch.setattr(browse_service.plex_service.catalog_service, "library_items", plex_page)
+    catalog = browse_service.plex_service.catalog_service
+    session = SimpleNamespace(machine_id="machine", account_id="user", generation=1, reference_key=b"a" * 32)
+    monkeypatch.setattr(catalog.auth_manager, "selected_server_session", lambda: session)
+    monkeypatch.setattr(catalog.auth_manager, "assert_server_session_current", lambda current: None)
+    monkeypatch.setattr(catalog, "libraries", lambda: {"libraries": [{
+        "id": catalog._reference(session, "section", "/library/sections/1/all", "movie"),
+        "type": "movie",
+    }]})
+    monkeypatch.setattr(catalog, "library_items", plex_page)
     monkeypatch.setattr(browse_service, "_custom_plex_client", lambda _: PlexClient())
     client = TestClient(create_app(testing=True))
     start = 0
@@ -475,8 +484,8 @@ def test_catalog_scroll_reaches_all_upstream_pages(monkeypatch, source) -> None:
     else:
         pytest.fail("Catalog pagination never terminated")
     assert titles == [f"Movie {i:03}" for i in range(300)]
-    if source != "jf_primary":
-        assert 100 in calls and 200 in calls
+    # Every subsequent request continues where the previous one stopped.
+    assert calls == ([0] if source == "jf_primary" else [0, 100]) + [120, 121, 181, 241]
 
 
 def test_status_includes_custom_only_browse_connection(monkeypatch) -> None:
@@ -740,15 +749,26 @@ def test_plex_full_season_and_play_all_follow_real_child_cursors(normalized_plex
     assert [ep["episode_number"] for ep in episodes] == list(range(1, 151))
     assert any(path == "/library/metadata/season/children" and query['X-Plex-Container-Start'] == 100
                for path, query in pms.calls)
-    actions = []
+    actions, snapshots = [], []
+    monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
+    monkeypatch.setattr(state, "persist_queue", lambda: snapshots.append(list(state.QUEUE)))
+    monkeypatch.setattr(player, "prefetch_queue_item_stream", lambda item: None)
+    monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: None)
     monkeypatch.setattr(browse_service, "perform_unified_action",
                         lambda iid, cmd: actions.append((iid, cmd)) or {"now_playing": {}})
     response = client.post(f"/browse/tv/series/{iid}/play_all")
     assert response.status_code == 200
     assert response.json()["queued_count"] == 149
-    assert len(actions) == 150
-    assert actions[0][1] == "play_now"
-    assert all(command == "play_last" for _, command in actions[1:])
+    assert len(actions) == 1 and actions[0][1] == "play_now"
+    assert len(snapshots) == 1 and len(snapshots[0]) == 149
+    assert state.QUEUE[0]["title"] == "Episode 2"
+    catalog = browse_service.plex_service.catalog_service
+    session = catalog.auth_manager.selected_server_session()
+    assert all(item["plex_server_machine_id"] == session.machine_id for item in state.QUEUE)
+    assert [
+        catalog._resolve(session, item["plex_item_id"], expected_kind="item")["path"]
+        for item in state.QUEUE
+    ] == [f"/library/metadata/ep{i}" for i in range(2, 151)]
 
 
 def test_singleton_refresh_invalidates_prior_duplicate_overlay(monkeypatch, normalized_plex):
@@ -893,7 +913,7 @@ def test_plex_catalog_sort_direction_before_paging(monkeypatch, source, sort):
     monkeypatch.setattr(browse_service, 'status_summary', lambda: {})
     monkeypatch.setattr(browse_service, '_custom_plex_client', lambda _: PMS())
     # Exercise the actual primary Plex library adapter and its sort-to-query mapping.
-    session = SimpleNamespace(account_id='account', machine_id='machine',
+    session = SimpleNamespace(account_id='account', machine_id='machine', generation=1,
                               reference_key=b'x' * 32, client=PMS())
     manager = SimpleNamespace(selected_server_session=lambda: session,
                               assert_server_session_current=lambda _: None)
@@ -1195,3 +1215,287 @@ def test_tag_item_source_is_idempotent_on_library_name_and_raw_item_id() -> None
         latency_ms=11.0,
     )
     assert same_lib["library_name"] == "Jellyfin"
+
+
+def test_status_reads_each_source_once_and_store_tracks_replacement(monkeypatch):
+    import json
+    import os
+    from pathlib import Path
+
+    calls = []
+    load = state._load_json
+    monkeypatch.setattr(state, "_load_json", lambda *args: calls.append("file") or load(*args))
+    monkeypatch.setattr(state, "get_settings", lambda: {"jellyfin_enabled": True, "plex_enabled": True})
+    monkeypatch.setattr(browse_service.jellyfin_receiver, "status", lambda: calls.append("jf") or {
+        "enabled": True, "running": True, "server_url": "http://jf.test", "connected": False,
+    })
+    monkeypatch.setattr(browse_service.plex_auth.auth_manager, "status", lambda: calls.append("plex") or {
+        "enabled": True, "linked": True, "server_selected": False, "server": {"machine_id": "plex"},
+    })
+    path = Path(browse_service._servers_path())
+    path.write_text(json.dumps({"servers": [{
+        "id": "a", "server_url": "http://a.test", "password": "secret", "nested": [1],
+    }]}))
+    browse_service._record_latency("a", 3.5)
+    status = browse_service.status_summary()
+    assert calls == ["file", "jf", "plex"]
+    assert status["active_server_count"] == 2
+    assert status["best_latency_ms"] == 3.5
+    assert "secret" not in json.dumps(status)
+    assert [s["id"] for s in status["servers"]] == ["a", "jf_primary", "plex_primary"]
+    browse_service.load_servers_store()["servers"][0]["nested"].clear()
+    assert browse_service.load_servers_store()["servers"][0]["nested"] == [1]
+    assert calls.count("file") == 1
+    other = path.with_suffix(".tmp")
+    other.write_text(path.read_text().replace("secret", "second"))
+    os.utime(other, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+    other.replace(path)
+    assert browse_service.load_servers_store()["servers"][0]["password"] == "second"
+    path.unlink()
+    assert browse_service.load_servers_store()["servers"] == []
+    browse_service.save_servers_store({"servers": [{"id": "new"}]})
+    assert browse_service.load_servers_store()["servers"] == [{"id": "new"}]
+
+
+def test_browse_sanitizes_nested_fields_once_without_promoting_private_urls(monkeypatch):
+    import json
+
+    media = browse_service.public_media
+    sanitize = media.sanitize_public_url
+    seen = []
+    monkeypatch.setattr(media, "sanitize_public_url",
+                        lambda raw, **kw: seen.append(raw) or sanitize(raw, **kw))
+    monkeypatch.setattr(browse_service, "_collect_configured_servers", lambda **kw: [
+        {"id": "jf", "type": "jellyfin", "server_url": "http://jf.test"},
+    ])
+    row = {
+        "url": "https://a.test/movie?token=secret&ok=1",
+        "thumbnail": "http://jf.test/Items/1/Images/Primary?tag=xyz&api_key=secret",
+        "items": [{"provider": "iptv", "input": "https://x.test/secret", "url": "secret"}],
+        "headers": {"cookie": "secret"}, "_private": ["secret"], "Token": "secret",
+        "text": ["see https://a.test/video?api_key=secret", "/browse/stream/secret"],
+        "child": {"_resolved_source_url": "https://a.test/secret", "audio": "secret"},
+    }
+    result = browse_service.public_browse_payload({"rows": [{"items": [row]}]})
+    clean = result["rows"][0]["items"][0]
+    assert "secret" not in json.dumps(result)
+    assert clean["url"] == "https://a.test/movie?ok=1"
+    assert clean["thumbnail"].startswith("/browse/artwork/jf?")
+    assert clean["text"][0] == "see https://a.test/video"
+    assert clean["child"] == {} and clean["items"] == [{"provider": "iptv"}]
+    assert sum("/movie?" in url for url in seen) == 1
+    assert "secret" in row["url"]
+    root = browse_service.public_browse_payload([{
+        "_resolved_source_url": row["url"],
+        "poster": "http://jf.test/Items/1/Images/Primary#fragment",
+    }])
+    assert root[0]["url"] == clean["url"]
+    assert root[0]["poster"] == "/browse/artwork/jf?path=%2FItems%2F1%2FImages%2FPrimary"
+
+
+def test_home_backfill_skips_hung_and_failed_servers(monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    servers = [{"id": sid, "type": "plex"} for sid in ("slow", "failed", "ok")]
+    monkeypatch.setattr(browse_service, "_active_servers", lambda: servers)
+    monkeypatch.setattr(browse_service, "status_summary", lambda: {
+        "connected": True, "active_server_count": 3, "best_latency_ms": None, "servers": [],
+    })
+    monkeypatch.setattr(browse_service, "_FANOUT_TIMEOUT_SEC", 0.25)
+
+    def home(server, **kw):
+        if server["id"] == "slow":
+            entered.set()
+            release.wait(5)
+        if server["id"] == "failed":
+            raise RuntimeError("offline")
+        assert entered.wait(2)
+        return [], 1.0
+
+    def fetch(server, kind, **kw):
+        calls.append((server["id"], kind))
+        return [{"item_id": kind, "type": kind, "title": kind}], 1
+
+    monkeypatch.setattr(browse_service, "_custom_plex_home", home)
+    monkeypatch.setattr(browse_service, "_fetch_server_catalog_items", fetch)
+    try:
+        result = browse_service.get_unified_home()
+        assert entered.is_set()
+        assert calls == [("ok", "movie"), ("ok", "series")]
+        assert [row["items"][0]["title"] for row in result["rows"]] == ["movie", "series"]
+    finally:
+        release.set()
+
+
+def test_catalog_prefix_respects_identity_refresh_clear_and_expiry(monkeypatch):
+    receiver = browse_service.jellyfin_receiver
+    calls = []
+    profile = ["user1", "token1"]
+    monkeypatch.setattr(browse_service, "_active_servers", lambda: [{"id": "jf_primary"}])
+    monkeypatch.setattr(browse_service, "status_summary", lambda: {})
+    monkeypatch.setattr(receiver, "_catalog_request_inputs", lambda: (
+        "http://jf.test", profile[1], profile[0], 1,
+    ))
+
+    def page(start_index, limit, **kw):
+        calls.append(start_index)
+        return {"items": [
+            {"item_id": str(i), "title": f"{profile[0]}-{i:04d}", "type": "movie", "extra": [1]}
+            for i in range(start_index, start_index + limit)
+        ], "count": 1000}
+
+    monkeypatch.setattr(receiver, "list_movies", page)
+    movies = browse_service.list_unified_movies
+    movies(start=0, limit=60)["items"][0]["extra"].clear()
+    assert movies(start=60, limit=60)["items"][0]["title"] == "user1-0060"
+    assert next(iter(browse_service._PREFIXES.values())).items[0]["extra"] == [1]
+    assert calls == [0, 120]
+    profile[0] = "user2"
+    assert movies(start=60, limit=60)["items"][0]["title"] == "user2-0060"
+    profile[1] = "token2"
+    movies(start=60, limit=60)
+    movies(start=60, limit=60, refresh=True)
+    receiver._catalog_cache_clear()
+    movies(start=60, limit=60)
+    for prefix in browse_service._PREFIXES.values():
+        prefix.expires = 0
+    movies(start=60, limit=60)
+    assert calls == [0, 120, 0, 0, 0, 0, 0]
+
+
+def test_catalog_refresh_retires_in_flight_prefix(monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    monkeypatch.setattr(browse_service, "_active_servers", lambda: [{"id": "jf_primary"}])
+    monkeypatch.setattr(browse_service, "status_summary", lambda: {})
+
+    def page(start_index, limit, refresh, **kw):
+        calls.append(start_index)
+        if not refresh:
+            entered.set()
+            release.wait(5)
+        return {"items": [
+            {"item_id": str(i), "title": "fresh" if refresh else "old", "type": "movie"}
+            for i in range(start_index, start_index + limit)
+        ], "count": 1000}
+
+    monkeypatch.setattr(browse_service.jellyfin_receiver, "list_movies", page)
+    movies = browse_service.list_unified_movies
+    worker = threading.Thread(target=lambda: movies(start=0, limit=30))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert movies(start=0, limit=30, refresh=True)["items"][0]["title"] == "fresh"
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert movies(start=30, limit=30)["items"][0]["title"] == "fresh"
+    assert calls == [0, 0]
+
+
+def test_play_all_queues_mixed_deferred_sources_once(monkeypatch):
+    from relaytv_app import media_identity, playback_service
+
+    servers = {"jf_primary": "jellyfin", "backup": "emby", "nas": "plex"}
+    monkeypatch.setattr(browse_service, "_find_server_by_id", lambda sid: (
+        {"id": sid, "type": servers[sid]} if sid in servers else None
+    ))
+    episodes = [
+        {"type": "episode", "source_id": sid, "item_id": browse_service.encode_item_id(sid, raw),
+         "title": "Show", "subtitle": raw, "media_source_id": "version"}
+        for sid, raw in (
+            ("jf_primary", "first"), ("jf_primary", "second"), ("backup", "third"),
+            ("nas", "/library/metadata/4"), ("nas", "/library/../x"), ("deleted", "fifth"),
+        )
+    ]
+    monkeypatch.setattr(browse_service, "list_unified_series_episodes", lambda *a, **kw: {"episodes": episodes})
+    monkeypatch.setattr(browse_service, "perform_unified_action", lambda iid, cmd: {"now_playing": {"title": "Show"}})
+    monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
+    persisted = []
+    monkeypatch.setattr(state, "persist_queue", lambda: persisted.append(len(state.QUEUE)))
+    monkeypatch.setattr(player, "prefetch_queue_item_stream", lambda item: None)
+    monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: None)
+    monkeypatch.setattr(playback_service, "queue_item", lambda *a: pytest.fail("single-item queue write"))
+    result = browse_service.play_all_unified_series("show")
+    assert result["queued_count"] == 3 and not result["cancelled"]
+    assert persisted == [3]
+    primary, custom, plex = state.QUEUE
+    assert primary["url"] == media_identity.build_jellyfin_sentinel_url("second", media_source_id="version")
+    assert primary["channel"] == "second"
+    assert custom["url"] == media_identity.build_jellyfin_sentinel_url(
+        "third", server_id="backup", media_source_id="version",
+    )
+    assert custom["browse_server_id"] == "backup" and custom["_jellyfin_deferred_resolve"]
+    assert browse_service.decode_item_id(plex["plex_item_id"]) == ("nas", "/library/metadata/4")
+
+
+def test_superseded_first_episode_never_appends_the_rest(monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    episodes = [{"item_id": "first"}, {"item_id": "second"}]
+    monkeypatch.setattr(browse_service, "list_unified_series_episodes", lambda *a, **kw: {"episodes": episodes})
+    monkeypatch.setattr(browse_service, "_find_server_by_id", lambda sid: {"id": sid, "type": "jellyfin"})
+    monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
+    monkeypatch.setattr(state, "persist_queue", lambda: True)
+    monkeypatch.setattr(player, "prefetch_queue_item_stream", lambda item: None)
+    monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: None)
+
+    def play(iid, cmd):
+        intent = player.claim_playback_intent()
+        entered.set()
+        assert release.wait(5)
+        return {"ok": True, "superseded": not player.playback_intent_current(intent)}
+
+    monkeypatch.setattr(browse_service, "perform_unified_action", play)
+    results = []
+    worker = threading.Thread(target=lambda: results.append(browse_service.play_all_unified_series("show")))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        player.claim_playback_intent()
+    finally:
+        release.set()
+        worker.join(5)
+    assert results and results[0]["cancelled"] and results[0]["queued_count"] == 0
+    assert not state.QUEUE
+
+
+def test_catalog_does_not_mix_profiles_across_page_fetch(monkeypatch):
+    import threading
+
+    receiver = browse_service.jellyfin_receiver
+    profile = ["viewer"]
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(browse_service, "_active_servers", lambda: [{"id": "jf_primary"}])
+    monkeypatch.setattr(browse_service, "status_summary", lambda: {})
+    monkeypatch.setattr(receiver, "_catalog_request_inputs", lambda: ("http://jf.test", "", profile[0], 1))
+
+    def page(start_index, limit, **kw):
+        if start_index:
+            entered.set()
+            assert release.wait(5)
+        return {"items": [
+            {"item_id": str(i), "title": profile[0], "type": "movie"}
+            for i in range(start_index, start_index + limit)
+        ], "count": 1000}
+
+    monkeypatch.setattr(receiver, "list_movies", page)
+    movies = browse_service.list_unified_movies
+    assert movies(start=0, limit=60)["items"]
+    results = []
+    worker = threading.Thread(target=lambda: results.append(movies(start=120, limit=60)))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        profile[0] = "replacement"
+    finally:
+        release.set()
+        worker.join(5)
+    assert results and not results[0]["items"]
+    assert movies(start=120, limit=60)["items"][0]["title"] == "replacement"
