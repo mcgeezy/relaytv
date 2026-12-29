@@ -45,7 +45,7 @@ async function plex(page) {
 }
 
 async function iptv(page) {
-  const channel = name => ({source_id:'test', channel_id:name, name, active:true, added:true, group_title:'News'});
+  const channel = name => ({source_id:'test', channel_id:name, name, active:true, added:true, group_title:'News', availability:'available'});
   const pinned = {...channel('Pinned'), favorite:true};
   const offsets = {chan:[], disc:[]};
   await page.route('**/iptv/channels?*', route => {
@@ -59,6 +59,15 @@ async function iptv(page) {
       : [pinned, channel('First'), channel('Second')];
     return route.fulfill({json:{items, total:4, has_more:offset === 0 && !params.has('q'), groups:['News']}});
   });
+  let socket;
+  let sequence = 0;
+  const send = (event, data) => socket.send(JSON.stringify({
+    version:1, event, sequence:sequence++, timestamp:Date.now()/1000, data,
+  }));
+  await page.routeWebSocket('**/ui/ws', route => {
+    socket = route;
+    send('hello', {protocol_version:1, heartbeat_sec:5});
+  });
   await page.goto(`${BASE}/ui`, {waitUntil:'domcontentloaded'});
   await page.locator('#iptvOpenBtn').click();
   const channels = '#iptvChannelGrid .iptvChannel';
@@ -66,9 +75,35 @@ async function iptv(page) {
   const first = await page.locator(channels).nth(1).elementHandle();
   const down = await page.locator(channels).nth(2).locator('[data-action="down"]').elementHandle();
   check(await down.isDisabled(), 'My Channels enabled move-down at the page boundary');
+  const card = page.locator(`${channels}[data-channel="First"]`);
+  const badge = card.locator('.iptvAvail');
+  check(await badge.isVisible(), 'the seeded channel has no availability badge');
+  await page.waitForFunction(() => window.__relaytvRealtimeTransport === 'websocket');
+  const sendStatus = async (nowPlaying) => {
+    send('status', {
+      ...(await page.evaluate(() => __lastStatus)), now_playing:nowPlaying,
+      has_now_playing:!!nowPlaying, playing:!!nowPlaying, paused:false, state:nowPlaying ? 'playing' : 'closed',
+    });
+  };
+  await sendStatus({url:'iptv://test/First', iptv_source_id:'test', iptv_channel_id:'First', title:'First', provider:'iptv'});
+  await card.locator('.iptvNowTag').waitFor();
+  check(!(await badge.isVisible()), 'availability must be hidden while a channel plays');
+  await sendStatus(null);
+  await card.locator('.iptvNowTag').waitFor({state:'hidden'});
+  check(await badge.isVisible(), 'availability did not return when playback stopped');
+
+  await sendStatus({url:'iptv://test/Last', iptv_source_id:'test', iptv_channel_id:'Last', title:'Last', provider:'iptv'});
+  await page.waitForFunction(() => __lastStatus?.now_playing?.iptv_channel_id === 'Last');
   await page.locator('#iptvMoreBtn').click();
   await waitForCount(page, channels, 4);
+  const last = page.locator(`${channels}[data-channel="Last"]`);
+  await last.locator('.iptvNowTag').waitFor();
+  check(!(await last.locator('.iptvAvail').isVisible()), 'availability must be hidden on a newly appended playing tile');
+  await sendStatus(null);
+  await last.locator('.iptvNowTag').waitFor({state:'hidden'});
+  check(await last.locator('.iptvAvail').isVisible(), 'availability did not return on a tile added during playback');
   check(await first.evaluate(node => node.isConnected), 'My Channels pagination replaced an existing tile');
+  check(await badge.isVisible(), 'availability disappeared from a retained tile after pagination');
   check(await down.evaluate(node => node.isConnected && !node.disabled), 'My Channels did not update the preceding move-down button');
   check(await page.locator(channels).last().locator('[data-action="down"]').isDisabled(), 'My Channels enabled move-down for the new last tile');
   check(offsets.chan.join(',') === '0,3', `My Channels pagination counted rendered rows as its offset (${offsets.chan})`);

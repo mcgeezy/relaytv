@@ -226,7 +226,7 @@
     let _statusPollTimer = null;
     let _statusPollInFlight = false;
     let _overlayWsPlaybackActive = false;
-    let _overlayWsPlaybackRevision = 0;
+    let _overlayPlaybackRevision = 0;
 
     function stopNowPlayingPoll(){
       if (_statusPollTimer) {
@@ -257,7 +257,7 @@
     async function refreshNowPlaying(){
       if (_statusPollInFlight) return;
       _statusPollInFlight = true;
-      const playbackRevision = _overlayWsPlaybackRevision;
+      const playbackRevision = _overlayPlaybackRevision;
       let timeoutId = null;
       let nextDelay = 900;
       try{
@@ -272,8 +272,8 @@
           const r = await fetch('/status', {cache:'no-store', signal: ctrl.signal});
           j = await r.json();
         }
-        // A poll already in flight can finish after the WebSocket takes over.
-        if (playbackRevision === _overlayWsPlaybackRevision) {
+        // A poll already in flight can finish after a newer playback push.
+        if (playbackRevision === _overlayPlaybackRevision) {
           nextDelay = applyOverlayPlaybackState(j);
         }
       }catch(_e){
@@ -511,13 +511,15 @@
           true
         );
       }
-      if(kind === 'websocket' && event === 'playback_state'){
-        _overlayWsPlaybackActive = true;
-        _overlayWsPlaybackRevision += 1;
-        stopNowPlayingPoll();
+      if(event === 'playback_state'){
+        _overlayPlaybackRevision += 1;
+        if(kind === 'websocket'){
+          _overlayWsPlaybackActive = true;
+          stopNowPlayingPoll();
+        }
+        applyOverlayPlaybackState(msg);
       }
       if(event === 'toast') addToast(msg);
-      else if(event === 'playback_state') applyOverlayPlaybackState(msg);
     }
 
     function scheduleOverlayRealtimeRetry(){

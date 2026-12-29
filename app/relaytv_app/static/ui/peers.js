@@ -661,7 +661,12 @@
     } catch (e) {
       if (e.status === 409) {
         setStatus(e.message, 'err');
-        if (typeof window.refresh === 'function') window.refresh().then(syncPlayback).catch(() => null);
+        // A same-length replacement is invisible to /playback/state.
+        // Retire any in-flight refresh before invalidating the full-status age.
+        if (typeof __uiRealtimeMutationEpoch === 'number') ++__uiRealtimeMutationEpoch;
+        if (typeof __uiRealtimeStatusEpoch === 'number') ++__uiRealtimeStatusEpoch;
+        if (typeof __lastStatusFullFetchTs === 'number') __lastStatusFullFetchTs = 0;
+        if (typeof window.refresh === 'function') await window.refresh().catch(() => null);
         return;
       }
       peer.online = false;

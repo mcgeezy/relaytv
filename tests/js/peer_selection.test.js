@@ -15,7 +15,7 @@ function extract(name, script = source){
     : script.indexOf(`function ${name}(`);
   assert.ok(start >= 0, name);
   let depth = 0;
-  const body = script.indexOf('{', script.indexOf('){', start));
+  const body = script.indexOf('{', script.indexOf(')', start));
   for (let i = body; i < script.length; i++) {
     if (script[i] === '{') depth++;
     else if (script[i] === '}' && --depth === 0) return script.slice(start, i + 1);
@@ -136,17 +136,56 @@ test('a handoff requires the displayed playing item and never falls through to a
   assert.match(f.messages.at(-1).msg, /selection changed/i);
 });
 
-test('a server-side stale queue conflict refreshes without making the peer offline', async () => {
+test('a stale queue conflict retires an older status read and waits for a full refresh', async () => {
   const f = fixture();
-  let refreshes = 0;
   vm.runInContext('open({})', f.context);
   f.context.fetch = async () => ({ok:false, status:409, json:async () => ({detail:'queue changed; refresh and retry'})});
-  f.context.window.refresh = async () => { refreshes += 1; };
-  await f.send();
+  const reads = [];
+  const renders = [];
+  let releaseOld;
+  let releaseNew;
+  Object.assign(f.context, {
+    __lastStatusFullFetchTs:0,
+    __refreshInFlight:null, __refreshFollowupPromise:null, __refreshPendingFollowup:false,
+    __uiRealtimeMutationEpoch:0, __uiRealtimeStatusEpoch:0,
+    _connSignal(){},
+    _hasNowPlayingItem: () => false,
+    renderStatus: status => renders.push(status),
+    _fetchWithTimeout: async url => {
+      reads.push(url);
+      if (url === '/playback/state') {
+        return {ok:true, json:async () => ({queue_length:1, has_now_playing:false, playing:false})};
+      }
+      return new Promise(resolve => {
+        if (releaseOld) releaseNew = resolve;
+        else releaseOld = resolve;
+      });
+    },
+  });
+  for (const name of ['_mergePlaybackStateIntoStatus', '_shouldRefreshFullStatus', '_fetchFastPlaybackState',
+    '_fetchFullStatus', '_uiRealtimeEpoch', '_uiPlaybackEpoch', '_uiStatusEpoch', '_uiQueueEpoch',
+    '_executeRefresh', '_startRefreshRun', 'refresh']) {
+    vm.runInContext(extract(name, app), f.context);
+  }
+  f.context.window.refresh = f.context.refresh;
+  const oldRefresh = f.context.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof releaseOld, 'function', 'old /status must already be in flight');
+  const send = f.send();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(f.messages.at(-1).msg, /queue changed/i);
+  assert.equal(f.state.sending, 'bedroom', 'the send must wait for recovery before allowing a retry');
+  releaseOld({ok:true, json:async () => f.status});
+  await oldRefresh;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(renders, [], 'the older response must not update the remote after a conflict');
+  assert.deepEqual(reads, ['/playback/state', '/status', '/playback/state', '/status']);
+  assert.equal(typeof releaseNew, 'function');
+  releaseNew({ok:true, json:async () => ({queue:[item('b')], queue_length:1})});
+  await send;
+  assert.deepEqual(f.request().body.queue_ids, ['b']);
   assert.equal(f.peer.online, true);
   assert.equal(f.state.sending, '');
-  assert.equal(refreshes, 1);
-  assert.match(f.messages.at(-1).msg, /queue changed/i);
 });
 
 test('room management rows cannot send and the queue still opens in send mode', () => {

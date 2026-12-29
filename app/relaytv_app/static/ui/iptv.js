@@ -503,9 +503,11 @@
     const avail = availabilityLabel(channel);
     if (playing) {
       body.appendChild(buildNowTag());
-    } else if (avail) {
+    }
+    if (avail) {
       const availEl = mkEl('span');
       availEl.className = 'iptvAvail';
+      availEl.classList.toggle('hidden', playing);
       const dot = mkEl('span');
       dot.className = `iptvDot ${avail.cls}`;
       availEl.appendChild(dot);
@@ -772,8 +774,8 @@
         const body = card.querySelector('.iptvChannelBody');
         if (!body) return;
         const existing = body.querySelector('.iptvNowTag');
+        body.querySelector('.iptvAvail')?.classList.toggle('hidden', !!playing);
         if (playing && !existing) {
-          body.querySelector('.iptvAvail')?.remove();
           body.appendChild(buildNowTag());
         } else if (!playing && existing) {
           existing.remove();

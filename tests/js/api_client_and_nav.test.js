@@ -1163,6 +1163,23 @@ test('x11_overlay.js consumes WS playback_state, pauses HTTP polling, and recove
   eventSources[0].onmessage({data:JSON.stringify({type:'hello'})});
   assert.ok(vm.runInContext('_statusPollTimer', sandbox), 'SSE hello must leave HTTP fallback active');
 
+  deferFast = true;
+  finishFast = null;
+  const lateSsePoll = runScheduled('_statusPollTimer');
+  assert.equal(typeof finishFast, 'function', 'HTTP fallback must be in flight before the SSE push');
+  eventSources[0].onmessage({data:JSON.stringify({
+    type:'playback_state', state:{state:'playing', idle_dashboard_enabled:true},
+  })});
+  assert.equal(frame.src, 'about:blank');
+  finishFast({ok:true, json:async () => ({state:'idle', idle_dashboard_enabled:true})});
+  await lateSsePoll;
+  assert.equal(frame.src, 'about:blank', 'a delayed HTTP response must not reopen idle after SSE starts playback');
+  assert.equal(dom.body.classList.contains('playing'), true);
+  assert.ok(vm.runInContext('_statusPollTimer', sandbox), 'SSE playback pushes must leave fallback polling active');
+  deferFast = false;
+  await runScheduled('_statusPollTimer');
+  assert.match(frame.src, /^\/idle\?ts=/, 'a newer HTTP response must still apply during SSE fallback');
+
   sandbox.__nowMs += 300000;
   eventSources[0].onmessage({data:JSON.stringify({type:'ping'})});
   await sandbox.setIntervalFns.find(timer => timer.ms === 300000).fn();
