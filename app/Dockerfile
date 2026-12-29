@@ -30,23 +30,6 @@ ARG RELAYTV_DENO_VERSION=2.9.7
 ARG RELAYTV_INSTALL_IDLE_BROWSER=0
 ARG RELAYTV_INSTALL_OPS_TOOLS=0
 ARG RELAYTV_INSTALL_CJK_FONTS=0
-ARG RELAYTV_IMAGE_SOURCE="https://github.com/mcgeezy/relaytv"
-ARG RELAYTV_IMAGE_REVISION="local"
-ARG RELAYTV_IMAGE_VERSION="local"
-ARG RELAYTV_IMAGE_CREATED=""
-
-LABEL org.opencontainers.image.title="RelayTV" \
-      org.opencontainers.image.description="Local-first TV playback and automation endpoint" \
-      org.opencontainers.image.source="${RELAYTV_IMAGE_SOURCE}" \
-      org.opencontainers.image.revision="${RELAYTV_IMAGE_REVISION}" \
-      org.opencontainers.image.version="${RELAYTV_IMAGE_VERSION}" \
-      org.opencontainers.image.created="${RELAYTV_IMAGE_CREATED}" \
-      org.opencontainers.image.licenses="GPL-3.0-only"
-
-ENV RELAYTV_IMAGE_SOURCE="${RELAYTV_IMAGE_SOURCE}" \
-    RELAYTV_IMAGE_REVISION="${RELAYTV_IMAGE_REVISION}" \
-    RELAYTV_IMAGE_VERSION="${RELAYTV_IMAGE_VERSION}" \
-    RELAYTV_IMAGE_CREATED="${RELAYTV_IMAGE_CREATED}"
 
 RUN set -eux; \
     apt-get update; \
@@ -246,6 +229,25 @@ RUN set -eux; \
 
 # Fail image build if any merge-conflict markers slipped into Python sources.
 RUN ! grep -R -n -E '^(<<<<<<<|=======|>>>>>>>)' /app/relaytv_app
+
+# Keep per-build metadata out of the cache keys for all RUN layers.
+ARG RELAYTV_IMAGE_SOURCE="https://github.com/mcgeezy/relaytv"
+ARG RELAYTV_IMAGE_REVISION="local"
+ARG RELAYTV_IMAGE_VERSION="local"
+ARG RELAYTV_IMAGE_CREATED=""
+
+LABEL org.opencontainers.image.title="RelayTV" \
+      org.opencontainers.image.description="Local-first TV playback and automation endpoint" \
+      org.opencontainers.image.source="${RELAYTV_IMAGE_SOURCE}" \
+      org.opencontainers.image.revision="${RELAYTV_IMAGE_REVISION}" \
+      org.opencontainers.image.version="${RELAYTV_IMAGE_VERSION}" \
+      org.opencontainers.image.created="${RELAYTV_IMAGE_CREATED}" \
+      org.opencontainers.image.licenses="GPL-3.0-only"
+
+ENV RELAYTV_IMAGE_SOURCE="${RELAYTV_IMAGE_SOURCE}" \
+    RELAYTV_IMAGE_REVISION="${RELAYTV_IMAGE_REVISION}" \
+    RELAYTV_IMAGE_VERSION="${RELAYTV_IMAGE_VERSION}" \
+    RELAYTV_IMAGE_CREATED="${RELAYTV_IMAGE_CREATED}"
 
 EXPOSE 8787
 ENTRYPOINT ["python", "-m", "relaytv_app.container_entrypoint"]

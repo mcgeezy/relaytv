@@ -11,10 +11,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      image-unchanged: ${{ steps.image-inputs.outputs.unchanged }}
     env:
       PLAYWRIGHT_VERSION: '1.65.2'
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Check image inputs against the PR merge commit's base parent
+        id: image-inputs
+        if: github.event_name == 'pull_request'
+        run: |
+          # Include every Dockerfile COPY source. Build on an unknown diff.
+          if git diff --quiet HEAD^1 HEAD -- app/ .dockerignore .github/workflows/ci.yml \
+              LICENSE COPYING THIRD_PARTY_LICENSES.md ASSETS.md; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -56,6 +69,7 @@ jobs:
 
   docker-image:
     needs: test
+    if: github.event_name != 'pull_request' || needs.test.outputs.image-unchanged != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -359,7 +359,7 @@ def test_a_media_stream_gets_a_longer_timeout_than_the_json_api() -> None:
     A transcoder pausing to build its buffer routinely exceeds a six-second
     budget, which killed playback mid-stream.
     """
-    client = plex_client.PlexClient("https://pms.local:32400", token="t")
+    client = plex_client.PlexClient("https://pms.test:32400", token="t")
 
     assert client.timeout_sec == plex_client.DEFAULT_TIMEOUT_SEC
     assert client.media_timeout_sec == plex_client.MEDIA_TIMEOUT_SEC
@@ -367,7 +367,7 @@ def test_a_media_stream_gets_a_longer_timeout_than_the_json_api() -> None:
 
 
 def test_a_configured_api_timeout_never_shortens_the_media_timeout() -> None:
-    client = plex_client.PlexClient("https://pms.local:32400", token="t", timeout_sec=1.0)
+    client = plex_client.PlexClient("https://pms.test:32400", token="t", timeout_sec=1.0)
 
     assert client.media_timeout_sec >= plex_client.MEDIA_TIMEOUT_SEC
 

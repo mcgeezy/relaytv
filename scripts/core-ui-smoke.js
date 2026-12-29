@@ -292,11 +292,11 @@ async function queueAndAddLink(ctx, label) {
   // Remove for real: the delete lands once the undo window closes.
   await openFirstTileMenu(page);
   await page.locator('.qPopMenu button.danger, .qPopMenu button:has-text("Remove")').first().click();
-  await page.waitForFunction(async () => (await fetch('/queue').then((r) => r.json())).queue_length === 1, null, { timeout: 15000 });
+  await page.waitForFunction(async () => (await fetch('/queue').then((r) => r.json())).queue_length === 1, null, { polling: 250, timeout: 15000 });
 
   // Clear Queue.
   await page.locator('#queueClearBtn:not(.hidden)').click();
-  await page.waitForFunction(async () => (await fetch('/queue').then((r) => r.json())).queue_length === 0, null, { timeout: 10000 });
+  await page.waitForFunction(async () => (await fetch('/queue').then((r) => r.json())).queue_length === 0, null, { polling: 250, timeout: 10000 });
   await page.waitForFunction(() => document.querySelectorAll('#queue .qTile').length === 0);
 
   // Share target prefill (rtsp) lands in the Add Link modal without playing.

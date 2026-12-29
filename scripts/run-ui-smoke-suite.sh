@@ -7,6 +7,7 @@
 # Needs: python with the project deps, node + the `playwright` package with
 # chromium installed. Override PYTHON, NODE_PATH, SMOKE_ONLY (space-separated
 # script names, e.g. "core-ui-smoke") and SMOKE_RETRIES (default 1) as needed.
+# Set SMOKE_SHARED_BROWSER=0 to launch Chromium separately for each script.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,6 +23,8 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 free_port() {
   "$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
@@ -97,6 +100,33 @@ PEER="http://127.0.0.1:$PEER_PORT"
 PIDS+=("$!")
 echo "main=$BASE peer=$PEER"
 
+# Each script connects with its own contexts. Closing a connected browser
+# disconnects that client, leaving the server alive until the EXIT trap.
+WS_ENDPOINT=""
+if [[ "${SMOKE_SHARED_BROWSER:-1}" == 1 ]]; then
+  node - <<'JS' >"$TMP/browser.ws" &
+const { chromium } = require('playwright');
+chromium.launchServer({ headless: true, host: '127.0.0.1' }).then((server) => {
+  process.once('SIGTERM', () => server.close());
+  console.log(server.wsEndpoint());
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+JS
+  browser_pid=$!
+  PIDS+=("$browser_pid")
+  for _ in {1..300}; do
+    if [[ -s "$TMP/browser.ws" ]] && read -r WS_ENDPOINT <"$TMP/browser.ws"; then break; fi
+    kill -0 "$browser_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ -z "$WS_ENDPOINT" ]]; then
+    echo "Shared Chromium unavailable, falling back to local launches" >&2
+    kill "$browser_pid" 2>/dev/null || true
+  fi
+fi
+
 # jellyfin/plex drive a real media-server catalog (libraries, posters, detail
 # pages) that an empty hermetic server cannot provide, so they only run when
 # the operator opts in with SMOKE_MEDIA_SERVERS=1 (after configuring the
@@ -114,8 +144,14 @@ for name in "${SCRIPTS[@]}"; do
     SKIPPED+=("$name")
     continue
   fi
-  args=("--base=$BASE" "--local=1")
-  [ "$name" = "plex-ui-smoke" ] && args+=("--ws=launch")
+  args=("--base=$BASE")
+  if [[ -n "$WS_ENDPOINT" ]]; then
+    args+=("--ws=$WS_ENDPOINT")
+  elif [[ "$name" == "plex-ui-smoke" ]]; then
+    args+=("--ws=launch")
+  else
+    args+=("--local=1")
+  fi
   [ "$name" = "peers-ui-smoke" ] && args+=("--peer=$PEER")
   echo "=== $name"
   t0=$(date +%s)

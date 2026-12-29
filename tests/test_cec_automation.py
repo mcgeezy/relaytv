@@ -12,11 +12,17 @@ import pytest
 
 from relaytv_app import cec_automation, cec_controller, playback_service, player, state
 from relaytv_app.config import runtime_config
-from relaytv_app.main import create_app
 
 pytestmark = pytest.mark.native
 QUERY = "tx 10:8f\ntx 1f:85\n"
 OFF = "tx 10:36\n"
+
+
+@pytest.fixture
+def client(route_app):
+    client = TestClient(route_app)
+    yield client
+    client.close()
 
 
 @pytest.fixture
@@ -60,10 +66,9 @@ def observe(source="1000", power="on"):
     state.update_tv_state(active_source_phys_addr=source, tv_power_status=power)
 
 
-def test_controls_and_private_history_require_bearer(tv, monkeypatch):
+def test_controls_and_private_history_require_bearer(tv, monkeypatch, client):
     monkeypatch.setenv("RELAYTV_API_TOKEN", "test-only")
     runtime_config.refresh_from_env()
-    client = TestClient(create_app(testing=True))
     cec_controller._handle_monitor_line(player._cec_bindings(), "TRAFFIC: [123] >> 01:90:00")
     assert client.post("/tv/command", json={"action": "standby"}).status_code == 401
     assert client.get("/tv/traffic").status_code == 401
@@ -80,8 +85,7 @@ def test_controls_and_private_history_require_bearer(tv, monkeypatch):
     assert state.get_tv_state()["tv_power_status"] == "on"
 
 
-def test_explicit_commands_do_not_mutate_playback_or_invent_tv_state(tv):
-    client = TestClient(create_app(testing=True))
+def test_explicit_commands_do_not_mutate_playback_or_invent_tv_state(tv, client):
     for action, address, expected in [
         ("wake", None, "tx 10:04\n"),
         ("refresh", None, QUERY),
@@ -98,8 +102,7 @@ def test_explicit_commands_do_not_mutate_playback_or_invent_tv_state(tv):
     assert state.SESSION_STATE == "idle" and not state.get_tv_state().get("tv_power_status")
 
 
-def test_unsafe_commands_rejected_and_controller_loss_reported(tv, monkeypatch):
-    client = TestClient(create_app(testing=True))
+def test_unsafe_commands_rejected_and_controller_loss_reported(tv, monkeypatch, client):
     for payload in [
         {"action": "tx 10:36"},
         *[{"action": "wake", "shortcut": value} for value in (1, 0, "true", "false", None)],
@@ -125,8 +128,7 @@ def assert_unavailable(response):
     assert response.json() == {"detail": "cec_shortcut_unavailable"}
 
 
-def test_status_reports_live_monitor_setting_and_disabled_shortcuts_fail_closed(tv, monkeypatch):
-    client = TestClient(create_app(testing=True))
+def test_status_reports_live_monitor_setting_and_disabled_shortcuts_fail_closed(tv, monkeypatch, client):
     assert client.get("/tv/status").json()["cec_monitor_enabled"] is True
     monkeypatch.setenv("RELAYTV_CEC_MONITOR", "0")
     assert client.get("/tv/status").json()["cec_monitor_enabled"] is False
@@ -135,8 +137,7 @@ def test_status_reports_live_monitor_setting_and_disabled_shortcuts_fail_closed(
     assert not tv.pipe.getvalue()
 
 
-def test_shortcuts_require_recent_tv_evidence_but_explicit_power_does_not(tv):
-    client = TestClient(create_app(testing=True))
+def test_shortcuts_require_recent_tv_evidence_but_explicit_power_does_not(tv, client):
     wake = {"action": "wake", "shortcut": True}
     standby = {"action": "standby", "shortcut": True}
     assert_unavailable(client.post("/tv/command", json=wake))
@@ -168,8 +169,7 @@ def test_shortcuts_require_recent_tv_evidence_but_explicit_power_does_not(tv):
 
 
 @pytest.mark.parametrize("action", ["wake", "standby"])
-def test_shortcuts_require_idle_playback(tv, monkeypatch, action):
-    client = TestClient(create_app(testing=True))
+def test_shortcuts_require_idle_playback(tv, monkeypatch, action, client):
     observe(power="standby" if action == "wake" else "on")
     for module, key, value in [
         (state, "SESSION_STATE", "paused"),
@@ -212,8 +212,7 @@ def test_shortcuts_require_idle_playback(tv, monkeypatch, action):
         ("registration", "standby", "stale"),
     ],
 )
-def test_shortcut_rechecks_after_controller_wait(tv, monkeypatch, phase, action, change):
-    client = TestClient(create_app(testing=True))
+def test_shortcut_rechecks_after_controller_wait(tv, monkeypatch, phase, action, change, client):
     observe(power="standby" if action == "wake" else "on")
     if change == "renewed":
         tv.clock.t += 29
@@ -283,8 +282,7 @@ def test_shortcut_rechecks_after_controller_wait(tv, monkeypatch, phase, action,
 
 
 @pytest.mark.parametrize("change", ["manual", "volume", "expired"])
-def test_shortcut_reserved_before_address_lookup(tv, monkeypatch, change):
-    client = TestClient(create_app(testing=True))
+def test_shortcut_reserved_before_address_lookup(tv, monkeypatch, change, client):
     entered, release = threading.Event(), threading.Event()
     lookup = player._our_phys_addr
     observe()
@@ -314,8 +312,7 @@ def test_shortcut_reserved_before_address_lookup(tv, monkeypatch, change):
     assert OFF not in tv.pipe.getvalue()
 
 
-def test_effective_address_drives_both_status_and_input_selection(tv, monkeypatch):
-    client = TestClient(create_app(testing=True))
+def test_effective_address_drives_both_status_and_input_selection(tv, monkeypatch, client):
     assert client.get("/tv/status").json()["cec_controller"]["effective_phys_addr"] == "1000"
     monkeypatch.setenv("RELAYTV_CEC_PHYS_ADDR", "2.A.0.0")
     controller = client.get("/tv/status").json()["cec_controller"]
@@ -328,9 +325,8 @@ def test_effective_address_drives_both_status_and_input_selection(tv, monkeypatc
 
 
 @pytest.mark.parametrize("action", ["select_input", "wake", "standby", "shortcut"])
-def test_commands_retire_old_reports_for_every_client(tv, action):
-    app = create_app(testing=True)
-    sender, viewer = TestClient(app), TestClient(app)
+def test_commands_retire_old_reports_for_every_client(tv, action, route_app):
+    sender, viewer = TestClient(route_app), TestClient(route_app)
     bus = player._cec_bindings()
     bus.on_playback_event = lambda event: None
     standby = {"action": "standby", "shortcut": True}
@@ -360,8 +356,7 @@ def test_commands_retire_old_reports_for_every_client(tv, action):
 
 
 @pytest.mark.parametrize("frame", [">> 01:90:00", ">> 0f:81:10:00", ">> 1f:82:10:00"])
-def test_pre_command_monitor_line_cannot_restore_confirmation(tv, frame):
-    client = TestClient(create_app(testing=True))
+def test_pre_command_monitor_line_cannot_restore_confirmation(tv, frame, client):
     bus = player._cec_bindings()
     bus.on_playback_event = lambda event: None
     entered, release = threading.Event(), threading.Event()
@@ -386,8 +381,7 @@ def test_pre_command_monitor_line_cannot_restore_confirmation(tv, frame):
     assert not status["tv_power_fresh"] and not status["active_source_fresh"]
 
 
-def test_settings_opt_in_live_and_validated(tv):
-    client = TestClient(create_app(testing=True))
+def test_settings_opt_in_live_and_validated(tv, client):
     keys = dict(
         tv_idle_standby_min=15,
         tv_poll_interval_sec=20,
@@ -539,9 +533,8 @@ def test_idle_standby_loses_authority_while_waiting_to_write(tv, monkeypatch, ch
     assert OFF not in tv.pipe.getvalue()
 
 
-def test_volume_step_postpones_standby_without_flooding_bus(tv):
+def test_volume_step_postpones_standby_without_flooding_bus(tv, client):
     arm(tv)
-    client = TestClient(create_app(testing=True))
     for _ in range(3):
         assert client.post("/tv/command", json={"action": "volume_up"}).is_success
         tv.worker.tick()
@@ -713,7 +706,7 @@ def test_late_confirmation_cannot_trigger_long_expired_standby(tv):
     assert tv.worker.remaining() == 60
 
 
-def test_unconfirmed_tv_request_is_a_playback_hint_only(tv):
+def test_unconfirmed_tv_request_is_a_playback_hint_only(tv, client):
     binding = player._cec_bindings()
     events = []
     binding.on_playback_event = events.append
@@ -721,7 +714,7 @@ def test_unconfirmed_tv_request_is_a_playback_hint_only(tv):
     assert not events
     cec_controller._handle_monitor_line(binding, "TRAFFIC: [3] >> 0f:86:10:00")
     assert events == ["returned"]
-    report = TestClient(create_app(testing=True)).get("/tv/status").json()
+    report = client.get("/tv/status").json()
     assert report["active_source_phys_addr"] == "1000"
     assert not report["active_source_fresh"]
     assert report["active_source_age_sec"] is None

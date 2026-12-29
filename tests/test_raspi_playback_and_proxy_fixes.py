@@ -21,7 +21,6 @@ from relaytv_app import mpv_ipc, url_boundary, youtube_stream as media
 from relaytv_app.config import runtime_config
 from relaytv_app.integrations import browse_service
 from relaytv_app.integrations.plex_client import PlexError
-from relaytv_app.main import create_app
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +33,7 @@ def _clean_media_and_pool(monkeypatch: pytest.MonkeyPatch):
 
 def _start_http_server(handler_cls: type[BaseHTTPRequestHandler]):
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
     thread.start()
     return server, thread
 
@@ -43,11 +42,12 @@ def _stop_http_server(server: ThreadingHTTPServer, thread: threading.Thread) -> 
     server.shutdown()
     server.server_close()
     thread.join(timeout=3.0)
+    assert not thread.is_alive()
 
 
-def _asgi_request(path: str, *, method: str = "GET", headers: dict[str, str] | None = None):
+def _asgi_request(app, path: str, *, method: str = "GET", headers: dict[str, str] | None = None):
     async def _run():
-        transport = httpx.ASGITransport(app=create_app(testing=True), client=("127.0.0.1", 1234))
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 1234))
         async with httpx.AsyncClient(transport=transport, base_url="http://relaytv") as client:
             return await client.request(method, path, headers=headers)
 
@@ -108,6 +108,7 @@ def _patch_https_routing(
 
 
 def test_googlevideo_redirect_preserves_headers_caches_edge_and_keeps_peek_intact(
+    route_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     payload = bytes((i * 17) % 251 for i in range(2500))
@@ -189,7 +190,7 @@ def test_googlevideo_redirect_preserves_headers_caches_edge_and_keeps_peek_intac
         token = proxied.rsplit("/", 1)[-1]
         proxy_path = urlsplit(proxied).path
 
-        resp = _asgi_request(proxy_path, headers={"Range": "bytes=0-2499"})
+        resp = _asgi_request(route_app, proxy_path, headers={"Range": "bytes=0-2499"})
         assert resp.status_code == 206
         assert resp.content == payload
         # Chunk 1 redirected origin -> edge; chunks 2 and 3 used cached edge_url directly.
@@ -209,7 +210,7 @@ def test_googlevideo_redirect_preserves_headers_caches_edge_and_keeps_peek_intac
         assert "originsecret" not in repr(stored)
 
         # A second GET hits the cached edge directly without another origin 302.
-        resp2 = _asgi_request(proxy_path, headers={"Range": "bytes=10-59"})
+        resp2 = _asgi_request(route_app, proxy_path, headers={"Range": "bytes=10-59"})
         assert resp2.status_code == 206
         assert resp2.content == payload[10:60]
         assert len(origin_hits) == 1
@@ -217,14 +218,14 @@ def test_googlevideo_redirect_preserves_headers_caches_edge_and_keeps_peek_intac
 
         # Stale edge failure clears edge_url and falls back to origin -> new redirect.
         edge_mode["status"] = 410
-        resp_stale_fail = _asgi_request(proxy_path, headers={"Range": "bytes=0-9"})
+        resp_stale_fail = _asgi_request(route_app, proxy_path, headers={"Range": "bytes=0-9"})
         assert resp_stale_fail.status_code == 502
         assert len(origin_hits) == 2
         assert media.get_source(token).edge_url == ""
 
         # Once edge recovers, origin redirects again and re-populates edge_url.
         edge_mode["status"] = 206
-        resp3 = _asgi_request(proxy_path, headers={"Range": "bytes=0-9"})
+        resp3 = _asgi_request(route_app, proxy_path, headers={"Range": "bytes=0-9"})
         assert resp3.status_code == 206
         assert resp3.content == payload[:10]
         assert media.get_source(token).edge_url == edge_url
@@ -234,6 +235,7 @@ def test_googlevideo_redirect_preserves_headers_caches_edge_and_keeps_peek_intac
 
 
 def test_googlevideo_redirect_allows_three_hops_and_rejects_fourth(
+    route_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     payload = b"0123456789abcdef"
@@ -294,7 +296,7 @@ def test_googlevideo_redirect_allows_three_hops_and_rejects_fourth(
 
         # 3 hops (hop1 -> hop2 -> hop3 -> hop4) succeeds.
         proxied_ok = media.proxy_url(_url(hop1_host))
-        res_ok = _asgi_request(urlsplit(proxied_ok).path)
+        res_ok = _asgi_request(route_app, urlsplit(proxied_ok).path)
         assert res_ok.status_code == 200
         assert res_ok.content == payload
         assert [hits[f"hop{i}"] for i in range(1, 5)] == [1, 1, 1, 1]
@@ -317,12 +319,21 @@ def test_googlevideo_redirect_allows_three_hops_and_rejects_fourth(
             },
         )
         proxied_too_deep = media.proxy_url(_url(hop1_host))
-        res_fail = _asgi_request(urlsplit(proxied_too_deep).path)
+        res_fail = _asgi_request(route_app, urlsplit(proxied_too_deep).path)
         assert res_fail.status_code == 502
         assert hits["hop5"] == 0
     finally:
         for srv, thread in servers:
             _stop_http_server(srv, thread)
+
+
+@pytest.fixture(scope="module")
+def redirect_servers():
+    origin = _start_http_server(BaseHTTPRequestHandler)
+    target = _start_http_server(BaseHTTPRequestHandler)
+    yield origin[0], target[0]
+    _stop_http_server(*origin)
+    _stop_http_server(*target)
 
 
 @pytest.mark.parametrize(
@@ -352,7 +363,9 @@ def test_googlevideo_redirect_allows_three_hops_and_rejects_fourth(
     ],
 )
 def test_googlevideo_redirect_rejects_unsafe_or_mismatched_targets(
+    route_app,
     monkeypatch: pytest.MonkeyPatch,
+    redirect_servers,
     location: str,
     dns_override: tuple[str, str] | None,
 ) -> None:
@@ -378,30 +391,27 @@ def test_googlevideo_redirect_rejects_unsafe_or_mismatched_targets(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-    target_srv, target_thread = _start_http_server(_TargetHandler)
-    origin_srv, origin_thread = _start_http_server(_OriginHandler)
-    try:
-        origin_host = "rr1---sn-origin.googlevideo.com"
-        host_map: dict[str, tuple[str, int | None]] = {
-            origin_host: ("142.250.190.31", origin_srv.server_port),
-            "rr3---sn-q4fzened.googlevideo.com": ("142.250.190.32", target_srv.server_port),
-            "evil.example": ("142.250.190.33", target_srv.server_port),
-            "googlevideo.com": ("142.250.190.34", target_srv.server_port),
-            "rr3.googlevideo.com.evil": ("142.250.190.35", target_srv.server_port),
-        }
-        if dns_override is not None:
-            host_map[dns_override[0]] = (dns_override[1], None)
-        _patch_https_routing(monkeypatch, host_to_target=host_map)
+    origin_srv, target_srv = redirect_servers
+    monkeypatch.setattr(origin_srv, "RequestHandlerClass", _OriginHandler)
+    monkeypatch.setattr(target_srv, "RequestHandlerClass", _TargetHandler)
+    origin_host = "rr1---sn-origin.googlevideo.com"
+    host_map: dict[str, tuple[str, int | None]] = {
+        origin_host: ("142.250.190.31", origin_srv.server_port),
+        "rr3---sn-q4fzened.googlevideo.com": ("142.250.190.32", target_srv.server_port),
+        "evil.example": ("142.250.190.33", target_srv.server_port),
+        "googlevideo.com": ("142.250.190.34", target_srv.server_port),
+        "rr3.googlevideo.com.evil": ("142.250.190.35", target_srv.server_port),
+    }
+    if dns_override is not None:
+        host_map[dns_override[0]] = (dns_override[1], None)
+    _patch_https_routing(monkeypatch, host_to_target=host_map)
 
-        origin_url = f"https://{origin_host}/videoplayback?mime=video%2Fmp4&clen=16"
-        proxied = media.proxy_url(origin_url)
-        resp = _asgi_request(urlsplit(proxied).path)
-        assert resp.status_code == 502
-        assert resp.json() == {"detail": "upstream media unavailable"}
-        assert edge_hits == 0
-    finally:
-        _stop_http_server(origin_srv, origin_thread)
-        _stop_http_server(target_srv, target_thread)
+    origin_url = f"https://{origin_host}/videoplayback?mime=video%2Fmp4&clen=16"
+    proxied = media.proxy_url(origin_url)
+    resp = _asgi_request(route_app, urlsplit(proxied).path)
+    assert resp.status_code == 502
+    assert resp.json() == {"detail": "upstream media unavailable"}
+    assert edge_hits == 0
 
 
 def test_public_opener_blocks_private_ip_at_connect_time_for_origin_and_cached_edge(
@@ -445,6 +455,7 @@ def test_public_opener_blocks_private_ip_at_connect_time_for_origin_and_cached_e
 
 
 def test_googlevideo_non_stale_edge_error_fails_fast_and_iter_stream_survives_eviction(
+    route_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     payload = bytes((i * 19) % 251 for i in range(2500))
@@ -515,21 +526,21 @@ def test_googlevideo_non_stale_edge_error_fails_fast_and_iter_stream_survives_ev
         proxy_path = urlsplit(proxied).path
 
         # Initial fetch resolves edge_url via origin 302.
-        assert _asgi_request(proxy_path, headers={"Range": "bytes=0-15"}).status_code == 206
+        assert _asgi_request(route_app, proxy_path, headers={"Range": "bytes=0-15"}).status_code == 206
         assert origin_hits == 1
         assert media.get_source(token).edge_url == edge_url
 
         # Non-stale 500 and bad Content-Range fail fast without falling back to origin.
         for bad_kind in ("http500", "bad_range"):
             edge_mode["kind"] = bad_kind
-            res = _asgi_request(proxy_path, headers={"Range": "bytes=0-15"})
+            res = _asgi_request(route_app, proxy_path, headers={"Range": "bytes=0-15"})
             assert res.status_code == 502
             assert origin_hits == 1
             assert media.get_source(token).edge_url == edge_url
 
         # 403 IS stale-eligible and falls back to origin once.
         edge_mode["kind"] = "http403"
-        assert _asgi_request(proxy_path, headers={"Range": "bytes=0-15"}).status_code == 502
+        assert _asgi_request(route_app, proxy_path, headers={"Range": "bytes=0-15"}).status_code == 502
         assert origin_hits == 2
         assert media.get_source(token).edge_url == ""
 
@@ -647,6 +658,7 @@ def test_read_mpv_failure_reason_retains_real_errors_and_unrecovered_probe_fallb
 
 
 def test_browse_artwork_preserves_upstream_404_across_jf_and_custom_servers(
+    route_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
@@ -711,7 +723,7 @@ def test_browse_artwork_preserves_upstream_404_across_jf_and_custom_servers(
             lambda: (base, "jf-primary-secret", "u-primary", browse_service.jellyfin_receiver.config_generation()),
         )
 
-        client = TestClient(create_app(testing=True))
+        client = TestClient(route_app)
         cases = [
             ("jf_primary", "/Items/item123/Images/Primary"),
             ("srv_custom_jf", "/Items/item456/Images/Primary"),
@@ -759,6 +771,7 @@ def test_browse_artwork_preserves_upstream_404_across_jf_and_custom_servers(
 
 
 def test_custom_jf_artwork_reauths_once_on_401_and_preserves_404(
+    route_app,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
@@ -824,7 +837,7 @@ def test_custom_jf_artwork_reauths_once_on_401_and_preserves_404(
         }
         monkeypatch.setattr(browse_service, "_collect_configured_servers", lambda **kw: [server])
         monkeypatch.setattr(browse_service, "_CUSTOM_JF_SESSIONS", sessions)
-        client = TestClient(create_app(testing=True))
+        client = TestClient(route_app)
 
         res_ok = client.get(
             "/browse/artwork/srv_reauth", params={"path": "/Items/m1/Images/Primary"}

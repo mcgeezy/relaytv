@@ -39,7 +39,7 @@ class _FakeClientFactory:
                 "accessToken": "server-secret",
                 "connections": [
                     {
-                        "uri": "https://server-123-168-1-20.example.plex.direct:32400",
+                        "uri": "https://server-123-168-1-20.plex.test:32400",
                         "local": True,
                         "relay": False,
                     },
@@ -182,7 +182,7 @@ def test_select_server_prefers_local_non_relay_and_verifies_identity(manager) ->
     assert selected == {
         "machine_id": "server-123",
         "name": "Home Plex",
-        "server_url": "https://server-123-168-1-20.example.plex.direct:32400",
+        "server_url": "https://server-123-168-1-20.plex.test:32400",
         "local": True,
         "relay": False,
         "secure": True,

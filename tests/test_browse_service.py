@@ -58,7 +58,7 @@ def test_multi_server_crud_and_latency_sorting(monkeypatch) -> None:
         json={
             "type": "jellyfin",
             "name": "Slow Jellyfin",
-            "server_url": "http://slow.jf.lan:8096",
+            "server_url": "http://slow.jf.test:8096",
             "api_key": "secret-1",
             "user_id": "u-1",
         },
@@ -75,7 +75,7 @@ def test_multi_server_crud_and_latency_sorting(monkeypatch) -> None:
         json={
             "type": "plex",
             "name": "Fast Plex",
-            "server_url": "http://fast.plex.lan:32400",
+            "server_url": "http://fast.plex.test:32400",
             "token": "plex-tok",
         },
     )
@@ -88,7 +88,7 @@ def test_multi_server_crud_and_latency_sorting(monkeypatch) -> None:
         json={
             "type": "emby",
             "name": "Backup Emby",
-            "server_url": "http://slow-emby.lan:8096",
+            "server_url": "http://slow-emby.test:8096",
             "api_key": "emby-key",
         },
     )
@@ -178,7 +178,7 @@ def test_unified_home_and_combined_movies_tv_across_services(monkeypatch) -> Non
             "name": "Jellyfin",
             "type": "jellyfin",
             "origin": "primary",
-            "server_url": "http://jf.lan:8096",
+            "server_url": "http://jf.test:8096",
             "enabled": True,
             "connected": True,
         },
@@ -187,7 +187,7 @@ def test_unified_home_and_combined_movies_tv_across_services(monkeypatch) -> Non
             "name": "Plex",
             "type": "plex",
             "origin": "primary",
-            "server_url": "http://plex.lan:32400",
+            "server_url": "http://plex.test:32400",
             "enabled": True,
             "connected": True,
         },
@@ -1099,7 +1099,7 @@ def test_disabled_custom_server_clears_metrics_and_probe_returns_clean_entry(
             "id": "srv_disabled_test",
             "type": "jellyfin",
             "name": "Lab Jellyfin",
-            "server_url": "http://lab.lan:8096",
+            "server_url": "http://lab.test:8096",
             "api_key": "secret",
             "enabled": False,
         }
