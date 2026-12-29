@@ -25,6 +25,7 @@ function _jfLangText(code){
 }
 
 let __jfBusy = false;
+let __jfPendingSeries = null;
 let __jfLastMode = 'home';
 let __jfLastQuery = '';
 let __jfSearchDebounceTimer = 0;
@@ -148,7 +149,7 @@ function _jfSetLaunchVisible(visible){
     btn.disabled = !anyVisible;
   }
   if (typeof syncBrowseLaunchButtons === 'function') syncBrowseLaunchButtons();
-  if (!anyVisible) closeJellyfinShell({fromNav:true, force:true});
+  if (!anyVisible && __jfUiVisible) closeJellyfinShell({fromNav:true, force:true});
 }
 
 function _jfSetShellVisible(visible){
@@ -1261,6 +1262,7 @@ function _jfAbortBrowseRequest(){
   __jfBrowseRequestId += 1;
   // The superseded series-detail load can no longer clear its own busy flag.
   __jfBusy = false;
+  __jfPendingSeries = null;
 }
 
 function _jfBeginBrowseRequest(){
@@ -1726,6 +1728,10 @@ function _jfAppendRows(host, rows){
 }
 
 function _jfSetBrowseUnavailable(reason){
+  _jfSetConn(false, _t('common.unavailable', null, 'Unavailable'));
+  __jfSelectedItem = null;
+  _jfCancelDetailRequest();
+  if (_jfIsDetailOpen()) _jfDetailPlaceholder(_t('common.unavailable', null, 'Unavailable'));
   const host = document.getElementById('jfRows');
   if (!host) return;
   const wrap = document.createElement('div');
@@ -2105,6 +2111,7 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
     : null;
   _jfCancelCatalogPagination();
   const request = _jfBeginBrowseRequest();
+  __jfPendingSeries = {sid, options:opts};
   __jfBusy = true;
   try {
     _jfSetStatus(_t('browse.jellyfin.loading_seasons', null, 'Loading seasons…'), '', {busy: true});
@@ -2113,6 +2120,7 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
       {signal: request.signal},
     );
     if (!_jfBrowseRequestIsCurrent(request) || __jfActiveTab !== 'tv') return;
+    if (seasonRes.connected === false) throw new Error(seasonRes.last_error || _t('common.unavailable', null, 'Unavailable'));
     const seasons = Array.isArray(seasonRes.seasons) ? seasonRes.seasons : [];
     const candidateSeason = _jfHasFiniteNumber(explicitSeason)
       ? explicitSeason
@@ -2140,6 +2148,7 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
     if (epQuery) epUrl += `?${epQuery}`;
     const epRes = await _jfFetchJson(epUrl, {signal: request.signal});
     if (!_jfBrowseRequestIsCurrent(request) || __jfActiveTab !== 'tv') return;
+    if (epRes.connected === false) throw new Error(epRes.last_error || _t('common.unavailable', null, 'Unavailable'));
     const episodes = Array.isArray(epRes.episodes) ? epRes.episodes : [];
 
     const seasonItems = seasons.map((s) => ({
@@ -2189,6 +2198,8 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
     __jfTvSeriesYear = year;
     __jfTvSeasonNumber = _jfHasFiniteNumber(seasonNum) ? Number(seasonNum) : null;
     __jfTvSeasonChooserExpanded = chooserExpanded;
+    _jfSetConn(true);
+    __jfLastMode = 'tv';
     __jfTvViewMode = 'detail';
     if (!_jfIsDetailOpen()) {
       __jfSelectedItemId = _jfHasFiniteNumber(seasonNum) ? `season:${sid}:${Number(seasonNum)}` : '';
@@ -2214,11 +2225,15 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
     _jfSetStatus(_t('browse.jellyfin.series_load_failed', {error: errMsg}, `Series load failed: ${errMsg}`), 'err');
   } finally {
     _jfFinishBrowseRequest(request);
-    if (_jfBrowseRequestIsCurrent(request)) __jfBusy = false;
+    if (_jfBrowseRequestIsCurrent(request)) {
+      __jfBusy = false;
+      __jfPendingSeries = null;
+    }
   }
 }
 
 async function _jfPlayAllSeries(seriesId, title){
+  if (!__jfUiVisible || !__jfConnected) return;
   const sid = String(seriesId || '').trim();
   if (!sid) return;
   if (__jfActionBusy) {
@@ -2312,13 +2327,14 @@ async function loadJellyfinDetail(itemId, opts){
     const fetchOpts = controller ? {signal: controller.signal} : undefined;
     const j = await _jfFetchJson(`/browse/item/${encodeURIComponent(iid)}`, fetchOpts);
     if (!_jfDetailRequestIsCurrent(reqSeq, iid, shellWasVisible)) return;
-    const nextItem = (j && j.item) ? j.item : null;
+    const nextItem = j?.connected !== false && j?.item ? j.item : null;
     if (preloadThumb && nextItem) {
       await _jfPreloadImage(nextItem.thumbnail_local || nextItem.thumbnail || '');
       if (!_jfDetailRequestIsCurrent(reqSeq, iid, shellWasVisible)) return;
     }
     __jfSelectedItem = nextItem;
-    _jfRenderDetail(__jfSelectedItem || {});
+    if (nextItem) _jfRenderDetail(nextItem);
+    else _jfDetailPlaceholder(_t('common.unavailable', null, 'Unavailable'));
     requestAnimationFrame(() => {
       if (_jfDetailRequestIsCurrent(reqSeq, iid, shellWasVisible)) {
         _jfKeepSelectedItemInView(iid);

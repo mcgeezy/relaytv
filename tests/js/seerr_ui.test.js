@@ -76,6 +76,7 @@ function fixture(){
     _uiPushLayer(){},
   });
   vm.runInContext(SOURCE, context, {filename:'seerr.js'});
+  context.updateSeerrStatus({enabled:true, configured:true, request_mode:'shared_admin', writes_allowed:true});
   const realLoadSeerrBrowse = vm.runInContext('loadSeerrBrowse', context);
   vm.runInContext('loadSeerrBrowse = () => {};', context);
   return {
@@ -266,6 +267,9 @@ test('seerr fetches append active UI language and reload on live locale change',
   state.context.loadSeerrBrowse = state.realLoadSeerrBrowse;
   state.context.fetch = async url => {
     urls.push(String(url));
+    if(url === '/integrations/seerr/status') {
+      return {ok:true, json:async () => state.context.window.relaytvSeerr.status};
+    }
     if(String(url).startsWith('/seerr/item/movie/101')){
       const lang = new URL(url, 'http://relaytv.local').searchParams.get('language');
       return {
@@ -360,4 +364,123 @@ test('a locale change during the first detail load re-requests the item', async(
 
   assert.equal(urls.includes('/seerr/item/movie/101?language=es'), true);
   assert.equal(state.evaluate('__seerrDetailItem && __seerrDetailItem.title'), 'Duna');
+});
+
+test('caller revocation clears Seerr detail, retires late results and blocks old request and playback buttons', async () => {
+  const state = fixture();
+  const detail = fakeElement();
+  state.elements.set('seerrDetail', detail);
+  state.elements.set('seerrDetailBackdrop', fakeElement());
+  const access = {enabled:true, configured:true, request_mode:'caller_session', caller_connected:true, writes_allowed:true};
+  const movie = {media_type:'movie', media_id:71, title:'Film A', playback_available:true};
+  const posts = [];
+  let release;
+  state.context.fetch = async (url, opts) => {
+    if (opts.method === 'POST') posts.push(url);
+    if (url.startsWith('/seerr/discover')) return new Promise(resolve => { release = resolve; });
+    return {ok:true, json:async () => movie};
+  };
+  state.context.updateSeerrStatus(access);
+  state.evaluate('__seerrVisible = true');
+  await state.context.openSeerrDetail('movie', 71);
+  const controls = detail.children[1].children.at(-1);
+  const request = controls.children[1];
+  const play = controls.children[0].children[0];
+  assert.equal(request.textContent, 'Request movie');
+  await play.onclick();
+  await request.onclick();
+  assert.deepEqual(posts, ['/seerr/playback','/seerr/requests']);
+  const late = state.realLoadSeerrBrowse();
+  assert.equal(typeof release, 'function');
+  state.context.updateSeerrStatus({...access, caller_connected:false, writes_allowed:false});
+  assert.equal(detail.children.length, 0);
+  release({ok:true, json:async () => ({results:[movie]})});
+  await late;
+  assert.equal(state.evaluate('__seerrItems.length'), 0);
+  state.context.updateSeerrStatus({...access, caller_identity:{id:2}});
+  await play.onclick();
+  await request.onclick();
+  assert.equal(posts.length, 2, 'detached controls are invalid even if a new caller has access');
+});
+
+test('Seerr server changes retire an in-flight detail even when its media ID is reused', async () => {
+  const state = fixture();
+  state.elements.set('seerrDetail', fakeElement());
+  state.elements.set('seerrDetailBackdrop', fakeElement());
+  state.evaluate('__seerrVisible = true');
+  let release;
+  state.context.fetch = () => new Promise(resolve => { release = resolve; });
+  const old = state.context.openSeerrDetail('movie', 7);
+  assert.equal(typeof release, 'function');
+  state.context.updateSeerrStatus({...state.context.window.relaytvSeerr.status, server_url:'https://b.example'});
+  release({ok:true, json:async () => ({media_type:'movie', media_id:7, title:'Old'})});
+  await old;
+  assert.equal(state.evaluate('__seerrDetailItem'), null);
+  assert.equal(state.context.window.relaytvSeerr.isDetailOpen(), false);
+});
+
+test('a late request success cannot reload a replacement Seerr catalog', async () => {
+  const state = fixture();
+  const detail = fakeElement();
+  state.elements.set('seerrDetail', detail);
+  state.elements.set('seerrDetailBackdrop', fakeElement());
+  state.evaluate('__seerrVisible = true');
+  let release, reads = 0;
+  state.context.loadSeerrBrowse = () => { reads++; };
+  state.context.fetch = async (url, opts) => {
+    if (opts.method === 'POST') return new Promise(resolve => { release = resolve; });
+    return {ok:true, json:async () => ({media_type:'movie', media_id:71, title:'Film'})};
+  };
+  await state.context.openSeerrDetail('movie', 71);
+  const old = detail.children[1].children.at(-1).children[0].onclick();
+  assert.equal(typeof release, 'function');
+  state.context.updateSeerrStatus({...state.context.window.relaytvSeerr.status, server_url:'https://b.example'});
+  assert.equal(reads, 1);
+  release({ok:true, json:async () => ({created:true})});
+  await old;
+  assert.equal(reads, 1);
+});
+
+test('a retired Quick Connect poll cannot clear the new flow on failure', async () => {
+  const state = fixture();
+  const access = {enabled:true, configured:true, request_mode:'caller_session', caller_connected:false};
+  state.context.updateSeerrStatus({...access, server_url:'https://a.example'});
+  state.evaluate('__seerrVisible = true');
+  const status = fakeElement();
+  state.elements.set('seerrConnectStatus', status);
+  let flow = 'first', reject;
+  state.context.fetch = async url => {
+    if (url.endsWith('/complete')) return new Promise((_, fail) => { reject = fail; });
+    return {ok:true, json:async () => ({flow_id:flow, code:'123456'})};
+  };
+  await state.context.startSeerrQuickConnect();
+  const old = state.context._seerrPollQuickConnect();
+  assert.equal(typeof reject, 'function');
+  state.context.updateSeerrStatus({...access, server_url:'https://b.example'});
+  flow = 'second';
+  await state.context.startSeerrQuickConnect();
+  reject(new Error('stale error'));
+  await old;
+  assert.equal(state.evaluate('__seerrQuickFlowId'), 'second');
+  assert.doesNotMatch(status.textContent, /stale error/);
+});
+
+test('explicitly denied Seerr writes do not render or submit a request even in shared mode', async () => {
+  const state = fixture();
+  const detail = fakeElement();
+  state.elements.set('seerrDetail', detail);
+  state.elements.set('seerrDetailBackdrop', fakeElement());
+  state.context.updateSeerrStatus({...state.context.window.relaytvSeerr.status, writes_allowed:false});
+  state.evaluate('__seerrVisible = true');
+  const movie = {media_type:'movie', media_id:71, title:'Film'};
+  const calls = [];
+  state.context.fetch = async url => {
+    calls.push(url);
+    return {ok:true, json:async () => movie};
+  };
+  await state.context.openSeerrDetail('movie', 71);
+  const control = detail.children[1].children.at(-1).children[0];
+  assert.equal(control.className, 'seerrDisabledAction');
+  await state.context._seerrSubmitRequest(movie, null, fakeElement(), fakeElement());
+  assert.deepEqual(calls, ['/seerr/item/movie/71']);
 });

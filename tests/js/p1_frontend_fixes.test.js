@@ -261,6 +261,8 @@ test('seerr.js openSeerrDetail guards catch by controller and openSeerrShell re-
     'let __seerrDetailRef = null;',
     'let __seerrDetailController = null;',
     'let __seerrLastFocus = null;',
+    'let __seerrConfigured = true;',
+    extractFunction(SEERR_JS, '_seerrCanBrowse'),
     extractFunction(SEERR_JS, 'openSeerrDetail'),
     extractFunction(SEERR_JS, 'openSeerrShell'),
   ].join('\n'), ctx, {filename: 'seerr.js'});
@@ -546,6 +548,8 @@ test('app.js _submitSettingsSave disables buttons before geocode, prevents dupli
   });
   vm.runInContext([
     extractFunction(APP_JS, '_settingsErrorMessage'),
+    extractFunction(APP_JS, 'providerEdits'),
+    'const _snapshotSettingsControls = () => ({});',
     'let __settingsSaveInFlight = false;',
     fnText,
   ].join('\n'), ctx, {filename: 'app.js'});

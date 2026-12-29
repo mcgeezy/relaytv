@@ -717,6 +717,7 @@ function _parseUiEventPayload(ev){
 // Queue drag state (prevents UI refresh from nuking DOM mid-drag)
 let __draggingQueue = false;
 let __queueRenderSignature = null;
+let __queueArtworkFailed = false;
 
 let __dragStartTs = 0;
 let __queueDnDBound = false;
@@ -1668,6 +1669,11 @@ function qSoftRemove(index, queueId){
     _showToast(_tt('queue.previous_removal_saved', null, 'Previous removal saved — select Remove again'), {duration: 3000});
     return;
   }
+  // Closing the menu may have flushed a reordered queue.
+  if (queueId) {
+    index = (__lastStatus?.queue || []).findIndex(item => item?.queue_id === queueId);
+    if (index < 0) return;
+  }
   const tile = document.querySelector(`.qTile[data-index="${index}"]`);
   if (tile) {
     tile.classList.add('qPendingRemove');
@@ -1805,12 +1811,16 @@ function _updateNowCardClasses(card, opts){
 function renderStatus(st) {
   if (!st) return;
   window.RelayTVRemote?.playback(st);
+  // The peer sheet itself locks the main controls. Keep its selection and
+  // provider availability current while the rest of the remote is locked.
+  if (window.relaytvPeers && window.relaytvPeers.syncPlayback) window.relaytvPeers.syncPlayback();
+
+  if (document.visibilityState !== 'hidden') _jfSetLaunchVisible(_jfCanLaunchFromStatus(st));
   if (_uiRefreshInteractionLockActive()) {
     if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = true;
     return;
   }
   if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = false;
-  _jfSetLaunchVisible(_jfCanLaunchFromStatus(st));
   applyJfBranding(st.jellyfin_server_type, st.jellyfin_server_url_configured);
   if (typeof window.iptvUpdateLaunch === 'function') window.iptvUpdateLaunch(st);
 
@@ -1975,9 +1985,6 @@ function renderStatus(st) {
   const qSend = document.getElementById('queueSendBtn');
   const canSend = Number(st.queue_length) > 0 || !!st.playing || !!st.paused;
   if (qSend) qSend.classList.toggle('hidden', !canSend);
-  // The sheet lists what is playing alongside the queue, so an open sheet has to
-  // hear about playback and queue changes.
-  if (window.relaytvPeers && window.relaytvPeers.syncPlayback) window.relaytvPeers.syncPlayback();
 
   // progress bar fill
   if (!__scrubbing && liveNow) {
@@ -2033,6 +2040,7 @@ function renderStatus(st) {
     // The re-render detaches the tile the menu was anchored to.
     closeQueueMenu();
     ol.innerHTML = '';
+    __queueArtworkFailed = false;
     (st.queue || []).forEach((item, idx) => {
     const li = document.createElement('li');
     li.className = 'qTile';
@@ -2050,7 +2058,7 @@ function renderStatus(st) {
       art.alt = '';
       art.loading = 'lazy';
       art.src = turl;
-      art.onerror = () => { try { art.remove(); } catch(_e) {} };
+      art.onerror = () => { __queueArtworkFailed = true; art.remove(); };
       thumb.appendChild(art);
     }
     const thumbFav = faviconUrl(item);
@@ -2060,7 +2068,7 @@ function renderStatus(st) {
       favBadge.alt = '';
       favBadge.loading = 'lazy';
       favBadge.src = thumbFav;
-      favBadge.onerror = () => { try { favBadge.remove(); } catch(_e) {} };
+      favBadge.onerror = () => { __queueArtworkFailed = true; favBadge.remove(); };
       thumb.appendChild(favBadge);
     }
 
@@ -2322,7 +2330,8 @@ function _applyUiJellyfinEvent(payload, opts){
     return;
   }
 
-  if (__jfBusy) {
+  const pendingSeries = opts?.reconnect && __jfBusy && __jfPendingSeries;
+  if (__jfBusy && !pendingSeries) {
     _applyUiJellyfinEvent._pendingPayload = payload;
     if (!_applyUiJellyfinEvent._retryTimer) {
       _applyUiJellyfinEvent._retryTimer = window.setTimeout(() => {
@@ -2340,7 +2349,9 @@ function _applyUiJellyfinEvent(payload, opts){
     _applyUiJellyfinEvent._pendingPayload = null;
   }
 
-  if (__jfLastMode === 'search' && __jfLastQuery) {
+  if (pendingSeries) {
+    loadJellyfinTvSeriesDetail(pendingSeries.sid, {...pendingSeries.options, refresh:true}).catch(console.warn);
+  } else if (__jfLastMode === 'search' && __jfLastQuery) {
     runJellyfinSearch(true).catch(console.warn);
   } else if (__jfActiveTab === 'tv' && __jfTvViewMode === 'detail' && __jfTvSeriesId) {
     loadJellyfinTvSeriesDetail(__jfTvSeriesId, {
@@ -3481,6 +3492,7 @@ function closeSettings(opts){
   if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
   bd.classList.add('hidden');
   if (typeof __settingsLoadSeq !== 'undefined') ++__settingsLoadSeq;
+  if (typeof __browseServersSeq !== 'undefined') ++__browseServersSeq;
   if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
   if (typeof _followTvStatus === 'function') _followTvStatus([]);
   try {
@@ -3900,7 +3912,6 @@ function _renderPlexSettings(cur, plexStatus, plexServers){
         ? tt('browse.plex.choose_server_finish_setup', null, 'Choose a library server to finish setup.')
         : tt('browse.plex.link_account_discover_servers', null, 'Link a Plex account to discover its servers.'));
   }
-  if (window.relaytvPlex) window.relaytvPlex.updateStatus({...status, enabled});
 }
 
 let __browseServersCache = [];
@@ -5219,13 +5230,12 @@ function _closeBrowseServerForm(){
 let __browseServersSeq = 0;
 async function _refreshBrowseServersSettings(){
   const seq = ++__browseServersSeq;
-  const load = __settingsLoadSeq;
   let data = null;
   try {
     const res = await fetch('/browse/servers', {cache:'no-store'});
     if (res.ok) data = await res.json();
   } catch (_e) {}
-  if (seq === __browseServersSeq && load === __settingsLoadSeq) _renderBrowseServersSettings(data);
+  if (seq === __browseServersSeq) _renderBrowseServersSettings(data);
 }
 
 function _renderBrowseServersSettings(data){
@@ -5504,19 +5514,74 @@ async function loadSettingsUi(){
   };
   const settings = fetch('/settings', {cache:'no-store'}).catch(() => null);
   const snapshot = settings.then(res => res?.ok ? res.json() : null).catch(() => null);
-  const plex = read('/integrations/plex/status');
-  const [devices, setRes, cur, tvStatus, jfStatus, plexStatus, seerr, runtimeCaps,
-    plexServers, users, iptvSourcesBody] = await Promise.all([
+  const plex = globalThis.window?.relaytvPlex;
+  const seerr = globalThis.window?.relaytvSeerr;
+  const plexCurrent = plex?.beginStatusRead?.();
+  const seerrCurrent = seerr?.beginStatusRead?.();
+  const active = current => seq === __settingsLoadSeq && (!current || current());
+
+  // Do not let an unrelated slow list, probe or settings read postpone a
+  // revocation. Grants still wait for the matching snapshot below.
+  const plexRead = read('/integrations/plex/status').then(status => {
+    if (active(plexCurrent) && plex?.status?.enabled && !(status?.enabled && status.linked && status.server_selected)) {
+      plex.updateStatus(status, plexCurrent);
+    }
+    return status;
+  });
+  const seerrRead = read('/integrations/seerr/status').then(status => {
+    if (active(seerrCurrent) && seerr?.status?.enabled
+        && (!status?.enabled || !status.configured || (seerr.status.writes_allowed && !status.writes_allowed))) {
+      seerr.updateStatus(status, seerrCurrent);
+    }
+    return status;
+  });
+  // Neither list carries an owner. Check its identity again after the read.
+  // Use local settings for Seerr to avoid a second upstream connectivity probe.
+  const plexList = plexRead.then(async status => {
+    if (!active(plexCurrent) || !status?.linked) return {status};
+    const servers = await read('/plex/servers');
+    if (!active(plexCurrent)) return {};
+    const after = await read('/integrations/plex/status');
+    const changed = after && plex?.accessKey?.(after) !== plex?.accessKey?.(status);
+    return {servers:after && !changed ? servers : null, changed, status:after};
+  });
+  const userList = snapshot.then(async saved => {
+    if (!active(seerrCurrent) || !saved?.seerr_enabled || saved.seerr_request_mode === 'caller_session') return {};
+    const users = await read('/integrations/seerr/users');
+    if (!active(seerrCurrent)) return {};
+    const after = await read('/settings');
+    const changed = after && ['seerr_enabled', 'seerr_server_url', 'seerr_request_mode', 'seerr_request_user_id']
+      .some(key => after[key] !== saved[key]);
+    return {users:after && !changed ? users : null, changed, verified:!!after};
+  });
+  const [devices, setRes, cur, tvStatus, jfStatus, seerrResult, runtimeCaps,
+    serverList, requestUsers, iptvSourcesBody] = await Promise.all([
     read('/devices'), settings, snapshot, read('/tv/status'),
-    read('/integrations/jellyfin/status'), plex, read('/integrations/seerr/status'),
-    read('/runtime/capabilities'),
-    plex.then(status => seq === __settingsLoadSeq && status?.linked ? read('/plex/servers') : null),
-    // The user-list endpoint uses a shared key and cannot resolve caller sessions.
-    snapshot.then(s => seq === __settingsLoadSeq && s?.seerr_enabled && s.seerr_request_mode !== 'caller_session'
-      ? read('/integrations/seerr/users') : null),
+    read('/integrations/jellyfin/status'), seerrRead,
+    read('/runtime/capabilities'), plexList, userList,
     snapshot.then(s => seq === __settingsLoadSeq && s?.iptv_enabled ? read('/iptv/sources') : null),
   ]);
   if (seq !== __settingsLoadSeq) return;
+  const plexStatus = active(plexCurrent) ? serverList.status : plex.status;
+  const plexServers = active(plexCurrent) ? serverList.servers : null;
+  const status = active(seerrCurrent) ? seerrResult : seerr.status;
+  const seerrMatches = cur && status && !requestUsers.changed && requestUsers.verified !== false
+    && (status.enabled == null || !!status.enabled === !!cur.seerr_enabled)
+    && (status.server_url == null || status.server_url === cur.seerr_server_url)
+    && (!status.request_mode || status.request_mode === cur.seerr_request_mode);
+  const seerrStatus = seerrMatches ? status : null;
+  const seerrUsers = seerrMatches && active(seerrCurrent) ? requestUsers.users : null;
+
+  // Publish access independently of form dirtiness, including a failure to
+  // verify access. A standalone status read may already have superseded us.
+  if (active(plexCurrent)) plex?.updateStatus?.(plexStatus || {}, plexCurrent);
+  if (active(seerrCurrent)) seerr?.updateStatus?.(seerrStatus || {
+    enabled:!!cur?.seerr_enabled && !!status?.enabled, configured:false,
+  }, seerrCurrent);
+  if (!opts?.retried && ((active(seerrCurrent) && requestUsers.changed) || (active(plexCurrent) && serverList.changed))) {
+    return loadSettingsUi({...opts, retried:true, preserveDirty:hasSnapshot});
+  }
+  if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   const dev = devices || {};
   // An error body is not a settings snapshot: rendering it would show blank
   // defaults that a later Save would write over the real configuration.
@@ -5537,7 +5602,6 @@ async function loadSettingsUi(){
     }
   } catch (_e) {}
   if (typeof _refreshBrowseServersSettings === 'function') _refreshBrowseServersSettings();
-  if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   if (!preserveDirty && __settingsDirty) {
     if (!hasSnapshot && typeof _showSettingsError === 'function') {
       const reason = _tt('common.unavailable', null, 'Unavailable');
@@ -5547,16 +5611,6 @@ async function loadSettingsUi(){
     return;
   }
 
-  // A server or identity change can straddle the parallel reads. Never
-  // publish the previous caller's access or users under the new settings.
-  const seerrMatches = !seerr || (
-    (seerr.enabled == null || !!seerr.enabled === !!cur.seerr_enabled)
-    && (seerr.server_url == null || seerr.server_url === cur.seerr_server_url)
-    && (!seerr.request_mode || seerr.request_mode === cur.seerr_request_mode)
-  );
-  const seerrStatus = seerrMatches ? seerr : null;
-  const seerrUsers = seerrMatches ? users : null;
-
   // Capture the current draft at the last synchronous boundary. The user
   // can keep editing other sections while a provider refresh is in flight.
   let preservedEntries = null;
@@ -5565,7 +5619,10 @@ async function loadSettingsUi(){
     const preSnap = _snapshotSettingsControls();
     preservedEntries = {};
     Object.keys(preSnap).forEach((k) => {
-      if (!resetSet.has(k) && Object.prototype.hasOwnProperty.call(__settingsBaseline, k) && preSnap[k] !== __settingsBaseline[k]) {
+      // Only reset what Apply actually submitted. A subsequent edit can
+      // even restore the previous baseline while the save is in flight.
+      const baseline = resetSet.has(k) ? opts.submitted : __settingsBaseline;
+      if (baseline && Object.hasOwn(baseline, k) && preSnap[k] !== baseline[k]) {
         preservedEntries[k] = preSnap[k];
       }
     });
@@ -5646,7 +5703,7 @@ async function loadSettingsUi(){
   if (ytUseInvidious) ytUseInvidious.checked = !!cur.youtube_use_invidious;
   if (ytInvidiousBase) ytInvidiousBase.value = (cur.youtube_invidious_base || '');
   if (ytdlpAutoUpdate) ytdlpAutoUpdate.checked = !!cur.ytdlp_auto_update_enabled;
-  if (ytCookiesFile) ytCookiesFile.value = '';
+  if (!hasSnapshot && ytCookiesFile) ytCookiesFile.value = '';
   if (ytCookiesState && !preserveDirty) {
     ytCookiesState.classList.remove('ok', 'err');
     ytCookiesState.textContent = cur.youtube_cookies_configured ? _tt('settings.yt_cookies_configured', null, 'cookies.txt is configured.') : _tt('settings.yt_cookies_missing', null, 'No cookies.txt uploaded.');
@@ -5820,7 +5877,11 @@ async function loadSettingsUi(){
   }
   if (seerrRequestMode) seerrRequestMode.value = String(cur.seerr_request_mode || (cur.seerr_shared_requests_enabled ? 'shared_admin' : 'disabled'));
   if (typeof syncSeerrRequestModeUi === 'function') syncSeerrRequestModeUi();
-  if (typeof _seerrPopulateRequestUsers === 'function') _seerrPopulateRequestUsers(seerrRequestUser, seerrUsers, cur.seerr_request_user_id);
+  if (typeof _seerrPopulateRequestUsers === 'function') {
+    const draftUrl = preservedEntries?.setSeerrServerUrl;
+    const sameServer = draftUrl == null || draftUrl.trim() === cur.seerr_server_url;
+    _seerrPopulateRequestUsers(seerrRequestUser, sameServer ? seerrUsers : null, cur.seerr_request_user_id);
+  }
   const seerrBadge = document.getElementById('setSeerrStatus');
   if (seerrBadge) {
     const enabled = seerrStatus ? !!seerrStatus.enabled : !!cur.seerr_enabled;
@@ -5841,9 +5902,6 @@ async function loadSettingsUi(){
         ? _tt('settings.seerr_diag_server_api_key', null, 'server API key')
         : _tt('settings.seerr_diag_not_authenticated', null, 'not authenticated'),
     ].filter(Boolean).join(' · ');
-  }
-  if (typeof window !== 'undefined' && window && window.relaytvSeerr) {
-    window.relaytvSeerr.updateStatus(seerrStatus || {enabled:!!cur.seerr_enabled, configured:!!cur.seerr_api_key_configured});
   }
 
   if (typeof _populateAudioDeviceSelect === 'function') {
@@ -6434,7 +6492,7 @@ function bindSettingsUi(){
         return;
       }
       setYtCookiesStatus(_tt('settings.yt_cookies_uploaded', null, 'cookies.txt uploaded and applied.'), 'ok');
-      if (ytCookiesFile) ytCookiesFile.value = '';
+      if (ytCookiesFile?.files?.[0] === file) ytCookiesFile.value = '';
       await loadSettingsUi({preserveDirty: true});
     } catch (e) {
       const detail = e && e.message ? e.message : String(e);
@@ -6457,7 +6515,6 @@ function bindSettingsUi(){
         return;
       }
       setYtCookiesStatus(_tt('settings.yt_cookies_cleared', null, 'cookies.txt configuration cleared.'), 'ok');
-      if (ytCookiesFile) ytCookiesFile.value = '';
       await loadSettingsUi({preserveDirty: true});
     } catch (e) {
       const detail = e && e.message ? e.message : String(e);
@@ -6467,7 +6524,31 @@ function bindSettingsUi(){
     }
   };
 
+  // POST /settings merges a patch. An unrelated edit must never replay
+  // provider access, server identity or attribution from an older form.
+  function providerEdits(payload, submitted, baseline = __settingsBaseline){
+    const fields = {
+      iptv_enabled:'setIptvEnabled',
+      jellyfin_enabled:'setJfEnabled', jellyfin_server_url:'setJfServerUrl',
+      jellyfin_auth_mode:'setJfSharedCastEnabled', jellyfin_cast_watch_attribution:'setJfCastWatchAttribution',
+      jellyfin_username:'setJfUsername', jellyfin_user_id:'setJfUserId',
+      jellyfin_audio_lang:'setJfAudioLang', jellyfin_sub_lang:'setJfSubLang',
+      jellyfin_playback_mode:'setJfPlaybackMode',
+      plex_enabled:'setPlexEnabled', plex_playback_mode:'setPlexPlaybackMode', plex_max_bitrate:'setPlexMaxBitrate',
+      seerr_enabled:'setSeerrEnabled', seerr_server_url:'setSeerrServerUrl',
+      seerr_request_mode:'setSeerrRequestMode', seerr_request_user_id:'setSeerrRequestUser',
+    };
+    for (const [key, id] of Object.entries(fields)) {
+      // Without an explicit mode the legacy API treats a new key as
+      // consent to enable shared Jellyfin casting.
+      if (key === 'jellyfin_auth_mode' && payload.jellyfin_api_key) continue;
+      if (baseline && Object.hasOwn(baseline, id) && submitted[id] === baseline[id]) delete payload[key];
+    }
+    return payload;
+  }
+
   async function applyJellyfinOnly(){
+    const submitted = _snapshotSettingsControls();
     if (jfApplyMsg) {
       jfApplyMsg.classList.remove('ok', 'err');
       jfApplyMsg.textContent = '';
@@ -6514,6 +6595,7 @@ function bindSettingsUi(){
     if (jfApiKey || jfClearApiKey) payload.jellyfin_api_key = jfClearApiKey ? '' : jfApiKey;
     if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
 
+    providerEdits(payload, submitted);
     if (jfApplyBtn) jfApplyBtn.disabled = true;
     try {
       const r = await fetch('/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
@@ -6538,7 +6620,7 @@ function bindSettingsUi(){
         }
       }
       await loadSettingsUi({
-        preserveDirty: true,
+        preserveDirty: true, submitted,
         resetIds: [
           'setJfEnabled', 'setJfServerUrl', 'setJfSharedCastEnabled',
           'setJfCastWatchAttribution', 'setJfApiKey', 'setJfClearApiKey', 'setJfUsername',
@@ -6581,10 +6663,17 @@ function bindSettingsUi(){
   }
 
   async function applyPlexOnly(){
+    const submitted = _snapshotSettingsControls();
     const enabled = !!document.getElementById('setPlexEnabled')?.checked;
     const machineId = String(document.getElementById('setPlexServer')?.value || '').trim();
     const playbackMode = String(document.getElementById('setPlexPlaybackMode')?.value || 'auto').trim().toLowerCase();
     const maxBitrate = Number(document.getElementById('setPlexMaxBitrate')?.value || '0');
+    const payload = providerEdits({
+      plex_enabled:enabled,
+      plex_playback_mode:['direct', 'transcode'].includes(playbackMode) ? playbackMode : 'auto',
+      plex_max_bitrate:[4000, 8000, 12000, 20000].includes(maxBitrate) ? maxBitrate : 0,
+      apply_now:true,
+    }, submitted);
     if (plexApplyBtn) plexApplyBtn.disabled = true;
     if (plexTestBtn) plexTestBtn.disabled = true;
     setPlexMessage(_tt('browse.plex.applying_settings', null, 'Applying Plex settings…'));
@@ -6593,12 +6682,7 @@ function bindSettingsUi(){
       const settingsResponse = await fetch('/settings', {
         method:'POST',
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({
-          plex_enabled:enabled,
-          plex_playback_mode:['direct', 'transcode'].includes(playbackMode) ? playbackMode : 'auto',
-          plex_max_bitrate:[4000, 8000, 12000, 20000].includes(maxBitrate) ? maxBitrate : 0,
-          apply_now:true,
-        }),
+        body:JSON.stringify(payload),
       });
       const settingsBody = await settingsResponse.json().catch(() => ({}));
       if (!settingsResponse.ok) throw new Error(_plexErrorMessage(settingsBody, settingsResponse.status));
@@ -6607,7 +6691,7 @@ function bindSettingsUi(){
         return false;
       }
       await loadSettingsUi({
-        preserveDirty: true,
+        preserveDirty: true, submitted,
         resetIds: ['setPlexEnabled', 'setPlexServer', 'setPlexPlaybackMode', 'setPlexMaxBitrate'],
       });
       setPlexMessage(
@@ -6765,6 +6849,7 @@ function bindSettingsUi(){
   };
 
   async function applySeerrOnly(){
+    const submitted = _snapshotSettingsControls();
     if (seerrApplyMsg) { seerrApplyMsg.classList.remove('ok', 'err'); seerrApplyMsg.textContent = ''; }
     const enabled = !!document.getElementById('setSeerrEnabled')?.checked;
     const serverUrl = String(document.getElementById('setSeerrServerUrl')?.value || '').trim();
@@ -6784,6 +6869,7 @@ function bindSettingsUi(){
     };
     if (apiKey) payload.seerr_api_key = apiKey;
     if (clearKey) payload.seerr_api_key_clear = true;
+    providerEdits(payload, submitted);
     if (seerrApplyBtn) seerrApplyBtn.disabled = true;
     if (seerrTestBtn) seerrTestBtn.disabled = true;
     try {
@@ -6794,14 +6880,13 @@ function bindSettingsUi(){
         ? _tt('browse.seerr.settings_applied', null, 'Seerr settings applied.')
         : _tt('browse.seerr.settings_disabled', null, 'Seerr disabled.');
       await loadSettingsUi({
-        preserveDirty: true,
+        preserveDirty: true, submitted,
         resetIds: [
           'setSeerrEnabled', 'setSeerrServerUrl', 'setSeerrApiKey',
           'setSeerrClearApiKey', 'setSeerrRequestMode', 'setSeerrRequestUser',
         ],
       });
       if (seerrApplyMsg) { seerrApplyMsg.classList.add('ok'); seerrApplyMsg.textContent = message; }
-      if (window.relaytvSeerr) window.relaytvSeerr.refreshStatus();
       return true;
     } catch (error) {
       if (seerrApplyMsg) { seerrApplyMsg.classList.add('err'); seerrApplyMsg.textContent = error && error.message ? error.message : _tt('browse.seerr.apply_failed', null, 'Seerr apply failed.'); }
@@ -6871,6 +6956,8 @@ function bindSettingsUi(){
   let __settingsSaveInFlight = false;
   async function _submitSettingsSave(){
     if (__settingsSaveInFlight || !__settingsBaseline) return false;
+    const submitted = _snapshotSettingsControls();
+    const baseline = __settingsBaseline;
     __settingsSaveInFlight = true;
     if (saveBtn) saveBtn.disabled = true;
     const panel = document.getElementById('settingsTabPanel');
@@ -7057,6 +7144,7 @@ function bindSettingsUi(){
       if (jfPass || jfClearPw) payload.jellyfin_password = jfClearPw ? '' : jfPass;
       if (seerrApiKey) payload.seerr_api_key = seerrApiKey;
       if (seerrClearApiKey) payload.seerr_api_key_clear = true;
+      providerEdits(payload, submitted, baseline);
 
       try {
         await selectPlexServerIfChanged(plexMachineId);
@@ -7156,9 +7244,12 @@ function syncBrowseLaunchButtons(){
   const _tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
   const jfBtn = document.getElementById('jellyfinOpenBtn');
   const plexBtn = document.getElementById('plexOpenBtn');
-  const jfReady = (typeof __jfLaunchVisible !== 'undefined' && !!__jfLaunchVisible) || !!(jfBtn && jfBtn.classList.contains('show'));
-  const plexReady = (typeof __plexReady !== 'undefined' && !!__plexReady) || !!(plexBtn && plexBtn.classList.contains('show'));
+  const jfReady = typeof __jfLaunchVisible !== 'undefined' && __jfLaunchVisible;
+  const plexReady = typeof __plexReady !== 'undefined' && __plexReady;
   const anyReady = jfReady || plexReady;
+  if (!anyReady && typeof __jfUiVisible !== 'undefined' && __jfUiVisible) {
+    closeJellyfinShell({fromNav:true, force:true});
+  }
   if (jfBtn) {
     jfBtn.classList.toggle('show', anyReady);
     jfBtn.classList.remove('browseAltHidden');
@@ -7444,18 +7535,23 @@ window.addEventListener('DOMContentLoaded', () => {
 // queue replacement. Revalidate on wake even if the transport stayed healthy.
 function _refreshUiAfterReconnect(){
   if (document.visibilityState !== 'visible') return;
+  // Retire both halves of an in-flight poll. Its trailing refresh must
+  // still fetch full status unless a newer full push already supplied it.
+  ++__uiRealtimeMutationEpoch;
+  ++__uiRealtimeStatusEpoch;
   __lastStatusFullFetchTs = 0;
+  if (__queueArtworkFailed) __queueRenderSignature = null;
+  _flushDeferredStatusRender();
   refresh().catch(() => {});
   const settings = document.getElementById('settingsBackdrop');
-  if (!_isHiddenEl(settings) && !__settingsDirty && !_isSettingsControlFocused(settings)) {
-    loadSettingsUi().catch(console.warn);
+  if (!_isHiddenEl(settings) || settingsChild) {
+    loadSettingsUi({preserveDirty:true}).catch(console.warn);
   } else {
-    if (!_isHiddenEl(settings)) _refreshApiTokenSettingsUi().catch(() => {});
     window.relaytvPlex?.refreshStatus?.();
     window.relaytvSeerr?.refreshStatus?.();
   }
   if (__jfUiVisible) {
-    _applyUiJellyfinEvent({refresh_active_tab:true}, {deferred:true});
+    _applyUiJellyfinEvent({refresh_active_tab:true}, {deferred:true, reconnect:true});
   }
 }
 

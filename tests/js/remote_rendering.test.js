@@ -166,8 +166,8 @@ test('hidden polling and retries stop, then wake and transport recovery refresh 
   assert.equal(intervals.size, 4);
   ctx.__settingsDirty = true;
   listeners.online({type:'online'});
-  assert.equal(settingsReads, 2);
-  assert.equal(providerReads, 2, 'refresh access independently of unsaved settings');
+  assert.equal(settingsReads, 3, 'merge fresh settings around drafts on recovery');
+  assert.equal(providerReads, 1, 'Settings already reads provider access');
 });
 
 test('About is the first and only assignment of the external support image', () => {
@@ -215,4 +215,102 @@ test('hidden queue and provider pushes avoid background reads and rendering, inc
   poll();
   await ctx._refreshTvStatus();
   assert.deepEqual(calls, ['plex', '/tv/status']);
+});
+
+test('realtime status syncs an open peer picker while the main queue stays locked', () => {
+  const {ctx, elements} = fixture();
+  ctx._applyUiStatusEvent(status);
+  elements.peersBackdrop = element();
+  let ids;
+  ctx.relaytvPeers = {syncPlayback(){
+    ids = Array.from(vm.runInContext('__lastStatus.queue', ctx), item => item.queue_id);
+  }};
+  ctx._applyUiQueueEvent({queue:[{queue_id:'c'}, {queue_id:'d'}]});
+  assert.deepEqual(ids, ['c', 'd']);
+  assert.equal(elements.queue.children[0].dataset.queueId, 'a');
+});
+
+test('wake exposes the newest pushed queue before its first playback read settles', async () => {
+  const {ctx, elements} = fixture();
+  ctx._applyUiStatusEvent(status);
+  ctx.document.visibilityState = 'hidden';
+  const next = {...status, queue:status.queue.slice().reverse()};
+  ctx._applyUiStatusEvent(next);
+  assert.equal(elements.queue.children[0].dataset.queueId, 'a');
+  let release;
+  ctx.fetch = url => url === '/playback/state' ? new Promise(resolve => { release = resolve; })
+    : Promise.resolve({ok:true, json:async () => next});
+  ctx.document.visibilityState = 'visible';
+  ctx._refreshUiAfterReconnect();
+  assert.equal(typeof release, 'function');
+  assert.equal(elements.queue.children[0].dataset.queueId, 'b');
+  release({ok:true, json:async () => next});
+  await ctx.__refreshInFlight;
+});
+
+test('a full read started before wake cannot mark a same-length replacement fresh', async () => {
+  const {ctx, elements} = fixture();
+  const next = {...status, queue:[{queue_id:'c'}, {queue_id:'d'}]};
+  const reads = [];
+  ctx._applyUiStatusEvent(status);
+  let release, started;
+  const held = new Promise(resolve => { started = resolve; });
+  ctx.fetch = async url => {
+    reads.push(url);
+    if (reads.length === 1) return {ok:false};
+    if (reads.length === 2) return new Promise(resolve => { release = resolve; started(); });
+    return {ok:true, json:async () => url === '/status' ? next : {playing:true, has_now_playing:true, queue_length:2}};
+  };
+  const before = ctx.refresh();
+  await held;
+  ctx._refreshUiAfterReconnect();
+  const followup = ctx.__refreshFollowupPromise;
+  release({ok:true, json:async () => status});
+  await Promise.all([before, followup]);
+  assert.deepEqual(reads, ['/playback/state','/status','/playback/state','/status']);
+  assert.equal(elements.queue.children[0].dataset.queueId, 'c');
+});
+
+test('recovery retries failed artwork once while ordinary playback ticks reuse healthy nodes', async () => {
+  const {ctx, elements} = fixture();
+  ctx.fetch = async () => ({ok:true, json:async () => status});
+  ctx._applyUiStatusEvent(status);
+  const tile = () => elements.queue.children[0];
+  const first = tile();
+  const thumb = first.children[0];
+  const image = thumb.children[0];
+  image.remove = () => thumb.children.splice(0, 1);
+  image.onerror();
+  ctx._applyUiPlaybackEvent({position:5});
+  assert.equal(tile(), first);
+  ctx._refreshUiAfterReconnect();
+  await ctx.__refreshInFlight;
+  const healthy = tile();
+  assert.equal(healthy.children[0].children[0]?.src, image.src);
+  ctx._refreshUiAfterReconnect();
+  await ctx.__refreshInFlight;
+  assert.equal(tile(), healthy);
+});
+
+test('losing Plex last withdraws unified Browse immediately, even with its button already shown', () => {
+  const {ctx, elements} = fixture();
+  elements.jellyfinOpenBtn = element();
+  vm.runInContext(fs.readFileSync(path.join(ui, 'plex.js'), 'utf8'), ctx);
+  ctx.updatePlexStatus({enabled:true, linked:true, server_selected:true});
+  vm.runInContext('__jfUiVisible = true', ctx);
+  ctx._applyUiStatusEvent({...status, browse_connected:false});
+  assert.equal(elements.jellyfinOpenBtn.disabled, false);
+  ctx.updatePlexStatus({enabled:false});
+  assert.equal(elements.jellyfinOpenBtn.disabled, true);
+  assert.equal(vm.runInContext('__jfUiVisible', ctx), false);
+});
+
+test('a visible interaction lock cannot defer withdrawal of the last Browse provider', () => {
+  const {ctx, elements} = fixture();
+  elements.jellyfinOpenBtn = element();
+  ctx._applyUiStatusEvent(status);
+  assert.equal(elements.jellyfinOpenBtn.disabled, false);
+  elements.settingsBackdrop.classList.remove('hidden');
+  ctx._applyUiStatusEvent({...status, browse_connected:false});
+  assert.equal(elements.jellyfinOpenBtn.disabled, true);
 });

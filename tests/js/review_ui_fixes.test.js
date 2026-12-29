@@ -195,7 +195,7 @@ test('Plex openPlexDetail pushes layer only when opening from hidden and play_no
   assert.equal(pushCount, 2, 'opening detail while already open must not push a duplicate layer');
 
   // play_now force-closes both detail and shell immediately and pops both layers
-  await ctx._plexRunAction({ id: 'item-2' }, 'play_now', null, '', '', '');
+  await ctx._plexRunAction(vm.runInContext('__plexDetailItem', ctx), 'play_now', null, '', '', '');
   assert.equal(ctx.window.relaytvPlex.isOpen(), false);
   assert.equal(ctx.window.relaytvPlex.isDetailOpen(), false);
   assert.equal(elements.get('plexShell').classList.contains('hidden'), true);

@@ -50,7 +50,7 @@ function fixture(){
     JSON,
     __pendingRemove: null,
     __removeFlushPromise: null,
-    __lastStatus: {queue: []},
+    __lastStatus: {get queue(){ return queue.map(item => ({queue_id:item.id})); }},
     clearTimeout(){},
     setTimeout(){ return 1; },
     document: {
@@ -160,4 +160,21 @@ test('play-now and drag requests carry stable queue targets', async() => {
       body: {from_index: 2, to_index: 0, queue_id: 'id-c', to_queue_id: 'id-a'},
     },
   ]);
+});
+
+test('Remove from a menu opened before a reorder hides and submits the same ID', async () => {
+  const state = fixture();
+  const hidden = [];
+  state.context.document.querySelector = selector => ({
+    classList:{add(){ hidden.push(selector); }},
+  });
+  state.queue.reverse();
+  state.context.qSoftRemove(0, 'id-a');
+  assert.deepEqual(hidden, ['.qTile[data-index="2"]']);
+  const commit = state.context._flushPendingRemove();
+  state.releaseFirst();
+  await commit;
+  assert.deepEqual(state.requests, [{index:2, queueId:'id-a'}]);
+  state.context.qSoftRemove(0, 'id-a');
+  assert.equal(state.context.__pendingRemove, null, 'a removed item must not hide its replacement');
 });

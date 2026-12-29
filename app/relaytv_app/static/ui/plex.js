@@ -76,10 +76,41 @@ function _plexSetStatus(text, error){
   node.classList.toggle('err', !!error);
 }
 
-function updatePlexStatus(status){
+// Settings and standalone refreshes share one publication order. A locale
+// repaint uses the existing snapshot without superseding a pending read.
+let __plexStatusSeq = 0;
+function _plexBeginStatusRead(){
+  const seq = ++__plexStatusSeq;
+  return () => seq === __plexStatusSeq;
+}
+
+function _plexAccessKey(value){
+  return JSON.stringify([value.enabled, value.linked, value.server_selected,
+    value.account?.id || value.account?.username, value.server?.machine_id]);
+}
+
+function updatePlexStatus(status, current = _plexBeginStatusRead()){
+  if (!current()) return null;
   const value = status && typeof status === 'object' ? status : {};
+  const changed = __plexLastStatus && _plexAccessKey(value) !== _plexAccessKey(__plexLastStatus);
   __plexLastStatus = value;
   __plexReady = !!(value.enabled && value.linked && value.server_selected);
+  if (changed) {
+    if (__plexVisible) closePlexShell({fromNav:true, force:true});
+    __plexHomeRows = [];
+    __plexLibrariesList = [];
+    __plexItems = [];
+    __plexLibrary = null;
+    __plexNextStart = null;
+    document.getElementById('plexContent')?.replaceChildren();
+    _plexSetMoreVisible(false);
+    _plexSetStatus('', false);
+  }
+  _plexPaintStatus(value);
+  return value;
+}
+
+function _plexPaintStatus(value){
   const launch = document.getElementById('plexOpenBtn');
   if (launch) {
     launch.classList.toggle('show', __plexReady);
@@ -98,16 +129,15 @@ function updatePlexStatus(status){
         ? _t('browse.plex.setup_required', null, 'Setup required in Settings')
         : _t('common.disabled', null, 'Disabled'));
   }
-  if (!__plexReady && __plexVisible) closePlexShell({fromNav:true, force:true});
-  return value;
 }
 
 async function refreshPlexStatus(){
+  const current = _plexBeginStatusRead();
   try {
     const controller = new AbortController();
-    return updatePlexStatus(await _plexFetchJson('/integrations/plex/status', controller));
+    return updatePlexStatus(await _plexFetchJson('/integrations/plex/status', controller), current);
   } catch (_error) {
-    return updatePlexStatus({enabled:true, linked:false, server_selected:false});
+    return updatePlexStatus({enabled:true, linked:false, server_selected:false}, current);
   }
 }
 
@@ -704,6 +734,7 @@ function _plexRenderDetail(item){
 }
 
 async function _plexRunAction(item, command, source, versionId, audioId, subtitleId){
+  if (!__plexReady || !__plexVisible || item !== __plexDetailItem) return;
   const actions = source && source.parentElement;
   const result = actions && actions.querySelector('.plexActionResult');
   const buttons = actions ? Array.from(actions.querySelectorAll('button')) : [];
@@ -727,6 +758,7 @@ async function _plexRunAction(item, command, source, versionId, audioId, subtitl
       }),
     });
     const body = await response.json().catch(() => ({}));
+    if (item !== __plexDetailItem) return;
     if (!response.ok) throw new Error(_plexBrowseErrorMessage(body, response.status));
     if (command === 'play_next' || command === 'play_last') {
       if (result) {
@@ -769,7 +801,8 @@ async function _plexLoadChildren(itemId, host){
 async function openPlexDetail(itemId, fallbackTitle, source){
   const detail = document.getElementById('plexDetail');
   const backdrop = document.getElementById('plexDetailBackdrop');
-  if (!detail || !backdrop || !itemId) return;
+  if (!__plexReady || !__plexVisible || source?.isConnected === false || !detail || !backdrop || !itemId) return;
+  __plexDetailItem = null;
   if (__plexDetailController) {
     try { __plexDetailController.abort(); } catch (_error) {}
   }
@@ -867,7 +900,7 @@ function closePlexShell(options){
 }
 
 function _plexRerenderOnLocaleChange(){
-  if (__plexLastStatus) updatePlexStatus(__plexLastStatus);
+  if (__plexLastStatus) _plexPaintStatus(__plexLastStatus);
   if (!__plexVisible) return;
   if (__plexView === 'home') {
     _plexRenderRows(__plexHomeRows);
@@ -931,4 +964,7 @@ window.relaytvPlex = {
   closeDetail: closePlexDetail,
   refreshStatus: refreshPlexStatus,
   updateStatus: updatePlexStatus,
+  beginStatusRead: _plexBeginStatusRead,
+  accessKey: _plexAccessKey,
+  get status(){ return __plexLastStatus; },
 };
