@@ -1050,6 +1050,9 @@ def test_failed_native_trim_reconciles_on_ordinary_prime(native_playlist, operat
     assert sum(cmd[0] == "loadfile" for cmd in playlist.edits) == int(
         operation in ("replace", "duplicate")
     )
+    reads = playlist.reads
+    player.prime_mpv_up_next_from_queue()
+    assert playlist.reads == reads  # once repaired, ordinary ticks need no more live reads
 
 
 def test_failed_native_append_may_have_landed_before_queue_removal(native_playlist):
@@ -1060,6 +1063,7 @@ def test_failed_native_append_may_have_landed_before_queue_removal(native_playli
     playlist.fail = "append"
     playback_service.queue_item(old)
     assert len(playlist.items) == 2
+    assert not player._MPV_UPNEXT_ARMED_ID
     playlist.fail = ""
     playback_service.remove_queue_items_by_id({state.queue_item_id(old)})
     player.prime_mpv_up_next_from_queue()
