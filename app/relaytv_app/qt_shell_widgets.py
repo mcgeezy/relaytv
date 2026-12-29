@@ -29,6 +29,7 @@ from .qt_shell_app import (
     _eprint,
     _libmpv_frame_interval_ms,
     _native_idle_device_name,
+    _native_idle_forecast_key,
     _native_idle_logo_path,
     _native_idle_qr_enabled,
     _native_idle_qr_size,
@@ -361,6 +362,7 @@ class _NativeIdleLayer(QWidget):
         self._logo_path = _native_idle_logo_path()
         self._last_settings_payload: dict[str, object] | None = None
         self._last_weather_payload: dict[str, object] | None = None
+        self._last_forecast_key = ""
         self._weather_signature = ""
         self._pending_weather_signature = ""
         self._settings_pending = False
@@ -769,10 +771,12 @@ class _NativeIdleLayer(QWidget):
             if redraw:
                 self._apply_weather(self._last_weather_payload, payload)
             return
-        # Only completed forecasts may be redrawn under their original units.
         if sig != self._weather_signature:
             self._weather_signature = ""
-            self._apply_weather(None, payload)
+            # Translate the current forecast immediately on locale changes.
+            # A new location or unit system needs its own measurements.
+            compatible = self._last_forecast_key == _native_idle_forecast_key(payload)
+            self._apply_weather(self._last_weather_payload if compatible else None, payload)
         self._pending_weather_signature = sig
         self._weather_req_gen += 1
         req_gen = self._weather_req_gen
@@ -822,6 +826,7 @@ class _NativeIdleLayer(QWidget):
             self._weather_frame.setVisible(True)
             self._forecast_frame.setVisible(False)
             return
+        self._last_forecast_key = _native_idle_forecast_key(settings)
         self._last_weather_payload = dict(payload)
         current = payload.get("current") if isinstance(payload, dict) else {}
         current = current if isinstance(current, dict) else {}

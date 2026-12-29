@@ -457,7 +457,11 @@ def test_qt_shell_clock_date_weekday_and_rtl_helpers_across_locales(
     midnight = datetime(2026, 11, 28, 0, 5, 0)
 
     # Clock formatting across en, de, es, ja, ar and auto / 12h / 24h
-    assert qt_shell_app.format_native_idle_clock(sample, locale="en", clock_format="auto") == "2:05 PM"
+    # Native QLocale uses a narrow space before AM/PM and Arabic-Indic digits.
+    # The pure Python fallback uses ASCII spacing and digits.
+    native = qt_shell_app._qt_locale_classes() is not None
+    en_auto = qt_shell_app.format_native_idle_clock(sample, locale="en", clock_format="auto")
+    assert en_auto == ("2:05\u202fPM" if native else "2:05 PM")
     assert qt_shell_app.format_native_idle_clock(sample, locale="en", clock_format="12h") == "2:05 PM"
     assert qt_shell_app.format_native_idle_clock(sample, locale="en", clock_format="24h") == "14:05"
     assert qt_shell_app.format_native_idle_clock(midnight, locale="en", clock_format="12h") == "12:05 AM"
@@ -477,15 +481,17 @@ def test_qt_shell_clock_date_weekday_and_rtl_helpers_across_locales(
     assert qt_shell_app.format_native_idle_clock(sample, locale="ja", clock_format="24h") == "14:05"
 
     ar_auto = qt_shell_app.format_native_idle_clock(sample, locale="ar", clock_format="auto")
-    assert "2:05" in ar_auto and "م" in ar_auto
-    assert qt_shell_app.format_native_idle_clock(sample, locale="ar", clock_format="24h") == "14:05"
+    assert ("٢:٠٥" if native else "2:05") in ar_auto and "م" in ar_auto
+    ar_24h = qt_shell_app.format_native_idle_clock(sample, locale="ar", clock_format="24h")
+    assert ar_24h == ("١٤:٠٥" if native else "14:05")
 
     # Date formatting across en, de, es, ja, ar (no English word-order assumptions)
     assert qt_shell_app.format_native_idle_date(sample, locale="en") == "Saturday, November 28"
     assert qt_shell_app.format_native_idle_date(sample, locale="de") == "Samstag, 28. November"
     assert qt_shell_app.format_native_idle_date(sample, locale="es") == "sábado, 28 de noviembre"
     assert qt_shell_app.format_native_idle_date(sample, locale="ja") == "11月28日(土曜日)"
-    assert qt_shell_app.format_native_idle_date(sample, locale="ar") == "السبت، 28 نوفمبر"
+    ar_date = qt_shell_app.format_native_idle_date(sample, locale="ar")
+    assert ar_date == ("السبت، ٢٨ نوفمبر" if native else "السبت، 28 نوفمبر")
 
     # Forecast weekday formatting
     assert qt_shell_app.format_native_idle_weekday("2026-11-28", locale="en") == "Sat"

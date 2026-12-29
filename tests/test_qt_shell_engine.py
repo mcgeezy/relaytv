@@ -1425,6 +1425,27 @@ def test_native_idle_forecast_tracks_completed_location_and_units(native_layers)
     assert idle._weather_temp.text == "--"
 
 
+@pytest.mark.parametrize("change", [{"units": "metric"}, {"latitude": 51.5}, {"longitude": -0.12}])
+def test_cached_forecast_can_be_translated_but_not_reassigned(native_layers, change):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.setVisible(True)
+    idle._request_json = MagicMock()
+    original = {"latitude": 40.7, "longitude": -74, "units": "imperial"}
+    settings = {
+        "locale": "en", "idle_panels": {"weather": {"enabled": True, "layout": "minimal"}},
+        "weather": original,
+    }
+    idle._apply_settings(settings)
+    idle._request_json.call_args.args[1]({"current": {"temperature_2m": 73, "weather_code": 0}})
+    summary = idle._weather_summary.text
+    idle._apply_settings({**settings, "locale": "es"})
+    assert idle._weather_temp.text == "73°F"
+    assert idle._weather_summary.text != summary
+    idle._apply_settings({**settings, "locale": "de", "weather": {**original, **change}})
+    assert idle._weather_temp.text == "--"
+
+
 def test_idle_reentry_invalidates_pending_forecast_before_settings_reply(native_layers):
     ns, _ = native_layers
     idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")

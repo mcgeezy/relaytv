@@ -924,7 +924,7 @@ def _native_idle_weather_url(settings_payload: object) -> str:
     return "https://api.open-meteo.com/v1/forecast?" + urlencode(params)
 
 
-def _native_idle_weather_signature(settings_payload: object) -> str:
+def _native_idle_forecast_key(settings_payload: object) -> str:
     settings = settings_payload if isinstance(settings_payload, dict) else {}
     idle_panels = settings.get("idle_panels") if isinstance(settings, dict) else {}
     weather_panel = idle_panels.get("weather") if isinstance(idle_panels, dict) else {}
@@ -935,9 +935,14 @@ def _native_idle_weather_signature(settings_payload: object) -> str:
     lon = str(weather.get("longitude", "-74.0060")).strip()
     units = str(weather.get("units") or "imperial").strip().lower()
     days = str(weather.get("forecast_days") or "7").strip()
+    return f"{enabled}|{lat}|{lon}|{units}|{days}"
+
+
+def _native_idle_weather_signature(settings_payload: object) -> str:
+    settings = settings_payload if isinstance(settings_payload, dict) else {}
     locale = _resolve_native_tv_locale(settings)
     clock_format = _resolve_native_tv_clock_format(settings)
-    return f"{enabled}|{lat}|{lon}|{units}|{days}|{locale}|{clock_format}"
+    return f"{_native_idle_forecast_key(settings)}|{locale}|{clock_format}"
 
 
 def _native_idle_weather_layout(settings_payload: object) -> str:
