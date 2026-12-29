@@ -259,13 +259,9 @@ def _cursor_hidden_refresh_ms(default: int = 1000) -> int:
         return int(default)
 
 
-def _cursor_autohide_debug_enabled() -> bool:
-    return _env_bool("RELAYTV_QT_CURSOR_DEBUG", False)
-
-
-def _cursor_debug(msg: str) -> None:
-    if _cursor_autohide_debug_enabled():
-        _eprint(f"qt-shell cursor: {msg}")
+# _CursorActivityFilter encodes QEvent.MouseMove as its numeric Qt event type.
+_CURSOR_MOUSE_MOVE_REASON = "event:5"
+_CURSOR_REHIDE_COOLDOWN_SEC = 0.250
 
 
 def _split_env_args(name: str) -> list[str]:
@@ -1470,11 +1466,19 @@ def _setup_cursor_management(
     cursor_autohide_enabled = cursor_management_enabled and cursor_mode == "autohide"
     cursor_autohide_timeout_ms = _cursor_autohide_timeout_ms()
     cursor_hidden_refresh_ms = _cursor_hidden_refresh_ms()
+    blank = qcursor_cls(qt_ns.BlankCursor) if cursor_management_enabled else None
+    debug = _env_bool("RELAYTV_QT_CURSOR_DEBUG", False)
+    last_hide = 0.0
     cursor_hidden = False
     cursor_hide_timer = None
     cursor_force_hide_timer = None
     cursor_sweep_timer = None
     cursor_force_hide_remaining = 0
+
+    def _cursor_debug(msg: str) -> None:
+        if debug:
+            _eprint(f"qt-shell cursor: {msg}")
+
     _cursor_debug(
         "startup "
         f"mode={cursor_mode} enabled={cursor_management_enabled} "
@@ -1507,10 +1511,10 @@ def _setup_cursor_management(
         except Exception:
             return []
 
-    def _live_cursor_windows() -> list[tuple[object, str]]:
+    def _live_cursor_windows(widgets: list) -> list[tuple[object, str]]:
         out: list[tuple[object, str]] = []
         seen: set[int] = set()
-        for widget in _live_cursor_widgets():
+        for widget in widgets:
             try:
                 handle = widget.windowHandle()
             except Exception:
@@ -1524,7 +1528,7 @@ def _setup_cursor_management(
             if hid in seen:
                 continue
             seen.add(hid)
-            label = f"{widget.__class__.__name__}:{widget.objectName() or '-'}"
+            label = f"{widget.__class__.__name__}:{widget.objectName() or '-'}" if debug else ""
             out.append((handle, label))
         try:
             for handle in qgui_cls.topLevelWindows():
@@ -1542,7 +1546,6 @@ def _setup_cursor_management(
         return out
 
     def _set_app_blank_cursor() -> None:
-        blank = qcursor_cls(qt_ns.BlankCursor)
         try:
             if qapp_cls.overrideCursor() is None:
                 app.setOverrideCursor(blank)
@@ -1566,6 +1569,37 @@ def _setup_cursor_management(
             except Exception:
                 pass
 
+    def _apply_cursor(*, hide: bool, reason: str) -> int:
+        widgets = _live_cursor_widgets()
+        action = "set-blank" if hide else "unset"
+        for widget in widgets:
+            try:
+                if hide:
+                    widget.setCursor(blank)
+                else:
+                    widget.unsetCursor()
+                if debug:
+                    _cursor_debug(
+                        f"{action}-cursor reason={reason} class={widget.__class__.__name__} "
+                        f"name={widget.objectName() or '-'}"
+                    )
+            except Exception as exc:
+                _cursor_debug(f"{action}-cursor-failed reason={reason} err={exc!r}")
+        for window, owner in _live_cursor_windows(widgets):
+            try:
+                if hide:
+                    window.setCursor(blank)
+                else:
+                    window.unsetCursor()
+                if debug:
+                    _cursor_debug(
+                        f"{action}-window-cursor reason={reason} class={window.__class__.__name__} "
+                        f"owner={owner}"
+                    )
+            except Exception as exc:
+                _cursor_debug(f"{action}-window-cursor-failed reason={reason} owner={owner} err={exc!r}")
+        return len(widgets)
+
     def _show_cursor(reason: str = "activity") -> None:
         nonlocal cursor_hidden, cursor_force_hide_remaining
         if not cursor_management_enabled:
@@ -1581,34 +1615,9 @@ def _setup_cursor_management(
             pass
         if cursor_hidden:
             _restore_app_cursor()
-            widgets = _live_cursor_widgets()
-            for widget in widgets:
-                try:
-                    widget.unsetCursor()
-                    _cursor_debug(
-                        "unset-cursor "
-                        f"reason={reason} class={widget.__class__.__name__} name={widget.objectName() or '-'}"
-                    )
-                except Exception:
-                    _cursor_debug(
-                        "unset-cursor-failed "
-                        f"reason={reason} class={widget.__class__.__name__} "
-                        f"name={widget.objectName() or '-'}"
-                    )
-            for window, owner in _live_cursor_windows():
-                try:
-                    window.unsetCursor()
-                    _cursor_debug(
-                        f"unset-window-cursor reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner}"
-                    )
-                except Exception as exc:
-                    _cursor_debug(
-                        f"unset-window-cursor-failed reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner} err={exc!r}"
-                    )
+            count = _apply_cursor(hide=False, reason=reason)
             cursor_hidden = False
-            _cursor_debug(f"show reason={reason} widgets={len(widgets)}")
+            _cursor_debug(f"show reason={reason} widgets={count}")
         try:
             if cursor_hide_timer is not None:
                 cursor_hide_timer.start(cursor_autohide_timeout_ms)
@@ -1619,41 +1628,22 @@ def _setup_cursor_management(
             pass
 
     def _hide_cursor(reason: str = "timer") -> None:
-        nonlocal cursor_hidden, cursor_force_hide_remaining
+        nonlocal cursor_hidden, cursor_force_hide_remaining, last_hide
         if not cursor_management_enabled:
+            return
+        if (
+            cursor_persistent_hidden
+            and cursor_hidden
+            and reason == _CURSOR_MOUSE_MOVE_REASON
+            and time.monotonic() - last_hide < _CURSOR_REHIDE_COOLDOWN_SEC
+        ):
             return
         try:
             _set_app_blank_cursor()
-            widgets = _live_cursor_widgets()
-            for widget in widgets:
-                try:
-                    widget.setCursor(qcursor_cls(qt_ns.BlankCursor))
-                    _cursor_debug(
-                        "set-blank-cursor "
-                        f"reason={reason} class={widget.__class__.__name__} name={widget.objectName() or '-'}"
-                    )
-                except Exception:
-                    _cursor_debug(
-                        "set-blank-cursor-failed "
-                        f"reason={reason} class={widget.__class__.__name__} "
-                        f"name={widget.objectName() or '-'}"
-                    )
-            for window, owner in _live_cursor_windows():
-                try:
-                    window.setCursor(qcursor_cls(qt_ns.BlankCursor))
-                    _cursor_debug(
-                        f"set-blank-window-cursor reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner}"
-                    )
-                except Exception as exc:
-                    _cursor_debug(
-                        f"set-blank-window-cursor-failed reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner} err={exc!r}"
-                    )
-            if not cursor_hidden:
-                _cursor_debug(f"hide reason={reason} widgets={len(widgets)}")
-            else:
-                _cursor_debug(f"rehide reason={reason} widgets={len(widgets)}")
+            count = _apply_cursor(hide=True, reason=reason)
+            action = "rehide" if cursor_hidden else "hide"
+            _cursor_debug(f"{action} reason={reason} widgets={count}")
+            last_hide = time.monotonic()
             cursor_hidden = True
             try:
                 if (
