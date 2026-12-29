@@ -8801,7 +8801,15 @@ def _play_item_owned(
             state.persist_session()
     finally:
         _end_playback_load(intent)
-    _emit_plex_timeline_from_now(now, "playing")
+    # The disk flush can outlast Stop, another Play, or an in-place
+    # pause. Serialize only the asynchronous hint enqueue with both writers.
+    with _INTENT_LOCK, state.SESSION_LOCK:
+        if (
+            intent == _PLAYBACK_INTENT
+            and state.NOW_PLAYING is now
+            and state.SESSION_STATE == target_session_state
+        ):
+            _emit_plex_timeline_from_now(now, target_session_state)
 
     if provider in ("jellyfin", "emby") and now.get("jellyfin_item_id"):
         from .integrations import jellyfin_service

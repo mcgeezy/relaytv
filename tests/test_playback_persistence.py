@@ -210,3 +210,61 @@ def test_positionless_transition_preserves_paused_session(stores, tracker, path,
     tracker.update({"path": state.NOW_PLAYING["url"], "core-idle": False})
     player._session_tracker_tick()
     assert (state.SESSION_STATE, state.SESSION_PAUSE_REASON) == ("playing", None)
+
+
+@pytest.mark.parametrize("action", ["stop", "pause", "replace", "start_paused"])
+def test_plex_timeline_after_blocked_history_replace(stores, monkeypatch, action):
+    import os
+
+    from relaytv_app import playback_service
+    from relaytv_app.integrations import plex_service
+
+    state.update_session(now_playing=None, session_state="idle", persist=False)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *a, **kw: True)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda now: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda: None)
+    monkeypatch.setattr(player, "cec_auto_on_switch", lambda cec: False)
+    monkeypatch.setattr(player, "_wait_for_resolved_media_availability", lambda item: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda *a, **kw: None)
+    monkeypatch.setattr(player, "prefetch_now_playing_metadata", lambda now: None)
+    monkeypatch.setattr(player, "mpv_set_result", lambda *a: {"error": "success"})
+    monkeypatch.setattr(playback_service, "stop_all", lambda: None)
+    monkeypatch.setattr(playback_service, "_sample_active_pos_and_duration",
+                        lambda *a, **kw: (5, 50))
+    monkeypatch.setattr(plex_service.catalog_service, "resolve_playback_item",
+                        lambda item, **kw: dict(item, plex_stream_mode="direct"))
+    reports = []
+    monkeypatch.setattr(plex_service.catalog_service, "report_timeline",
+                        lambda now, **kw: reports.append(kw["playback_state"]))
+    entered, release = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def blocked(src, dst):
+        if dst == str(stores / "history.json"):
+            entered.set()
+            assert release.wait(8)
+        return replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", blocked)
+    item = {"url": "https://plex.invalid/movie.mp4", "provider": "plex", "plex_item_id": "film"}
+    with ThreadPoolExecutor(2) as pool:
+        play = pool.submit(player.play_item, item, use_resolver=False, cec=False,
+                           clear_queue=False, mode="plex_play", pause=action == "start_paused")
+        try:
+            assert entered.wait(3)
+            if action == "stop":
+                pool.submit(playback_service.stop_current).result(timeout=2)
+            elif action == "pause":
+                pool.submit(playback_service.set_paused, True).result(timeout=2)
+            elif action == "replace":
+                player.claim_playback_intent()
+            assert plex_service.flush_pending_timelines()
+        finally:
+            release.set()
+        play.result(timeout=3)
+    assert plex_service.flush_pending_timelines()
+    assert reports == {"stop": ["stopped"], "pause": ["paused"],
+                       "replace": [], "start_paused": ["paused"]}[action]
