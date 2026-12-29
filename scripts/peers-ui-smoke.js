@@ -369,6 +369,7 @@ async function runRealtimeSelectionScenario(browser, baseUrl) {
   let socket;
   let sequence = 0;
   let fullReads = 0;
+  let peerProbes = 0;
   const postBodies = [];
   const send = (event, data) => socket.send(JSON.stringify({
     version:1, event, sequence:sequence++, timestamp:Date.now()/1000, data,
@@ -383,9 +384,11 @@ async function runRealtimeSelectionScenario(browser, baseUrl) {
       return route.fulfill({json:playback});
     });
     await page.route(`${baseUrl}/peers`, route => route.fulfill({
-      json:{peers:[{id:'fixture', name:'Other room', base_url:baseUrl}]},
+      json:{peers:[{id:'fixture', base_url:baseUrl}]},
     }));
-    await page.route(`${baseUrl}/peers/fixture/probe`, route => route.fulfill({json:{online:true}}));
+    await page.route(`${baseUrl}/peers/fixture/probe`, route => route.fulfill({
+      json:{online:true, device_name:`Room probe ${++peerProbes}`},
+    }));
     await page.route(`${baseUrl}/peers/fixture/send`, route => {
       const body = route.request().postDataJSON();
       postBodies.push(body);
@@ -443,10 +446,15 @@ async function runRealtimeSelectionScenario(browser, baseUrl) {
     status = {...status, state:'playing', playing:true, has_now_playing:true, now_playing:item('playing'), position:21};
     send('status', status);
     await page.waitForFunction(() => __lastStatus?.position === 21);
+    const probeName = `Room probe ${peerProbes + 1}`;
     await page.locator('#queueSendBtn').click();
+    // Wait for this opening's peer load and probe to finish before taking a row handle.
+    await page.locator('#peersList .pmName').filter({hasText:probeName}).waitFor();
     const nowRow = page.locator('#peersPick .pmPickRow').filter({hasText:'Track PLAYING'});
-    const focused = await nowRow.elementHandle();
-    await focused.focus();
+    const focused = await nowRow.evaluateHandle(row => {
+      row.focus();
+      return row;
+    });
     status = {...status, position:22};
     send('status', status);
     await page.waitForFunction(() => __lastStatus?.position === 22);
