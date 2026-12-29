@@ -55,6 +55,8 @@ let __jfTvSeriesOverview = '';
 let __jfTvSeriesYear = '';
 let __jfTvSeasonNumber = null;
 let __jfTvSeasonChooserExpanded = false;
+// Only the current browse request owns this row. Episodes stay mounted on toggle.
+let __jfTvSeasonChooserRow = null;
 let __jfTvSeasonChooserToggleTimer = 0;
 let __jfTvViewMode = 'series';
 let __jfLastFocus = null;
@@ -590,14 +592,21 @@ function _jfToggleTvSeasonChooser(){
     }
     return;
   }
-  __jfTvSeasonChooserExpanded = !__jfTvSeasonChooserExpanded;
-  loadJellyfinTvSeriesDetail(__jfTvSeriesId, {
-    title: __jfTvSeriesTitle,
-    thumbnail: __jfTvSeriesThumb,
-    thumbnail_local: __jfTvSeriesThumb,
-    chooserExpanded: __jfTvSeasonChooserExpanded,
-    focusChooser: true,
-  });
+  const row = __jfTvSeasonChooserRow;
+  const host = document.getElementById('jfRows');
+  if (!host || !row || row.seriesId !== __jfTvSeriesId || __jfActiveTab !== 'tv') return;
+  const expanded = !__jfTvSeasonChooserExpanded;
+  __jfTvSeasonChooserExpanded = expanded;
+  document.getElementById('jellyfinShell')?.classList.toggle('jfSeasonChooserOpen', expanded);
+  const button = host.querySelector('.jfSeasonChooseBtn');
+  button?.setAttribute('aria-expanded', String(expanded));
+  if (expanded) {
+    _jfAppendRows(host, [row]);
+    host.querySelector('.jfSeasonOption.active, .jfSeasonModalClose')?.focus();
+  } else {
+    host.querySelector('.jfSeasonModalRow')?.remove();
+    button?.focus({preventScroll:true});
+  }
 }
 
 function _jfIsSeriesNavType(rich){
@@ -1234,6 +1243,16 @@ function _jfCancelCatalogPagination(){
 }
 
 function _jfAbortBrowseRequest(){
+  if (__jfTvSeasonChooserToggleTimer) {
+    clearTimeout(__jfTvSeasonChooserToggleTimer);
+    __jfTvSeasonChooserToggleTimer = 0;
+  }
+  if (__jfTvSeasonChooserRow) {
+    __jfTvSeasonChooserRow = null;
+    __jfTvSeasonChooserExpanded = false;
+    document.querySelector('#jfRows .jfSeasonModalRow')?.remove();
+    document.getElementById('jellyfinShell')?.classList.remove('jfSeasonChooserOpen');
+  }
   if (__jfBrowseController) {
     try { __jfBrowseController.abort(); } catch (_e) {}
     __jfBrowseController = null;
@@ -1376,7 +1395,8 @@ async function _jfLoadNextCatalogPage(kind){
   const expectedSort = kind === 'movies' ? __jfMoviesSort : __jfTvSort;
   if (state.sort !== expectedSort) return;
   const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-  __jfCatalogPageController = controller || {abort: () => {}};
+  const page = controller || {abort: () => {}};
+  __jfCatalogPageController = page;
   const sentinel = document.querySelector(`.jfCatalogSentinel[data-jf-catalog="${kind}"]`);
   if (sentinel) sentinel.classList.add('loading');
   try {
@@ -1387,7 +1407,8 @@ async function _jfLoadNextCatalogPage(kind){
     const j = await _jfFetchJson(`${_jfCatalogEndpoint(kind)}?${qs.toString()}`, {
       signal: controller ? controller.signal : undefined,
     });
-    if (!_jfCatalogKindIsActive(kind) || state.sort !== expectedSort || state.nextStart !== start) return;
+    // A refreshed catalog may have exactly the same sort and page offset.
+    if (__jfCatalogPageController !== page || !_jfCatalogKindIsActive(kind) || state.sort !== expectedSort || state.nextStart !== start) return;
     const added = _jfAddCatalogItems(state, j.items);
     state.count = Math.max(0, Number(j.count || state.items.length));
     const nextStart = _jfNextStart(j.next_start_index);
@@ -1400,14 +1421,15 @@ async function _jfLoadNextCatalogPage(kind){
     _jfUpdateCatalogSentinel(kind);
     _jfSetStatus(_jfCatalogStatus(kind, state.items.length, state.count), 'ok');
   } catch (e) {
-    if (!_jfIsAbortError(e)) {
+    if (__jfCatalogPageController === page && !_jfIsAbortError(e)) {
       const errMsg = String(e?.message || e);
       _jfSetStatus(_t('browse.jellyfin.more_items_failed', {error: errMsg}, `More items failed: ${errMsg}`), 'err');
     }
   } finally {
-    if (__jfCatalogPageController === controller || !controller) __jfCatalogPageController = null;
-    const liveSentinel = document.querySelector(`.jfCatalogSentinel[data-jf-catalog="${kind}"]`);
-    if (liveSentinel) liveSentinel.classList.remove('loading');
+    if (__jfCatalogPageController === page) {
+      __jfCatalogPageController = null;
+      sentinel?.classList.remove('loading');
+    }
   }
 }
 
@@ -1446,6 +1468,11 @@ function _jfRenderRows(rows){
     host.appendChild(empty);
     return;
   }
+  _jfAppendRows(host, rows);
+  _jfApplySelectionUi();
+}
+
+function _jfAppendRows(host, rows){
   const hostFrag = document.createDocumentFragment();
   rows.forEach((row) => {
     const rowId = String((row && row.id) || '').trim();
@@ -1696,7 +1723,6 @@ function _jfRenderRows(rows){
     }
   });
   host.appendChild(hostFrag);
-  _jfApplySelectionUi();
 }
 
 function _jfSetBrowseUnavailable(reason){
@@ -1847,7 +1873,7 @@ async function loadJellyfinHome(force){
       j.connected ? 'ok' : '',
     );
   } catch (e) {
-    if (_jfIsAbortError(e)) return;
+    if (_jfIsAbortError(e) || !_jfBrowseRequestIsCurrent(request)) return;
     const msg = String(e?.message || e);
     _jfSetBrowseUnavailable(msg);
     const brand = jfBrandName();
@@ -1886,7 +1912,7 @@ async function runJellyfinSearch(force){
     const count = scopedItems.length;
     _jfSetStatus(_t('browse.jellyfin.result_count', {count}, `${count} ${count === 1 ? 'result' : 'results'}`), 'ok');
   } catch (e) {
-    if (_jfIsAbortError(e)) return;
+    if (_jfIsAbortError(e) || !_jfBrowseRequestIsCurrent(request)) return;
     const errMsg = String(e?.message || e);
     _jfSetBrowseUnavailable(errMsg);
     _jfSetConn(false, _t('common.unavailable', null, 'Unavailable'));
@@ -1928,7 +1954,7 @@ async function loadJellyfinMovies(force){
     _jfSetStatus(_jfCatalogStatus('movies', state.items.length, state.count), up ? 'ok' : '');
     _jfSyncTabControls();
   } catch (e) {
-    if (_jfIsAbortError(e)) return;
+    if (_jfIsAbortError(e) || !_jfBrowseRequestIsCurrent(request)) return;
     const msg = String(e?.message || e);
     _jfSetBrowseUnavailable(msg);
     _jfSetConn(false, _t('common.unavailable', null, 'Unavailable'));
@@ -1980,7 +2006,7 @@ async function loadJellyfinTvSeries(force){
     _jfSetStatus(_jfCatalogStatus('tv', state.items.length, state.count), up ? 'ok' : '');
     _jfSyncTabControls();
   } catch (e) {
-    if (_jfIsAbortError(e)) return;
+    if (_jfIsAbortError(e) || !_jfBrowseRequestIsCurrent(request)) return;
     const msg = String(e?.message || e);
     _jfSetBrowseUnavailable(msg);
     _jfSetConn(false, _t('common.unavailable', null, 'Unavailable'));
@@ -2142,15 +2168,14 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
       seasonLabel,
       expanded: chooserExpanded,
     }];
-    if (chooserExpanded) {
-      rows.push({
-        id: 'tv_season_chooser',
-        title,
-        seriesId: sid,
-        selectedSeason: seasonNum,
-        items: seasonItems,
-      });
-    }
+    __jfTvSeasonChooserRow = {
+      id: 'tv_season_chooser',
+      title,
+      seriesId: sid,
+      selectedSeason: seasonNum,
+      items: seasonItems,
+    };
+    if (chooserExpanded) rows.push(__jfTvSeasonChooserRow);
     rows.push({
       id:'tv_episodes',
       title: _t('browse.jellyfin.season_episodes_heading', {season: seasonLabel}, `${seasonLabel} Episodes`),
@@ -2165,7 +2190,9 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
     __jfTvSeasonNumber = _jfHasFiniteNumber(seasonNum) ? Number(seasonNum) : null;
     __jfTvSeasonChooserExpanded = chooserExpanded;
     __jfTvViewMode = 'detail';
-    __jfSelectedItemId = _jfHasFiniteNumber(seasonNum) ? `season:${sid}:${Number(seasonNum)}` : '';
+    if (!_jfIsDetailOpen()) {
+      __jfSelectedItemId = _jfHasFiniteNumber(seasonNum) ? `season:${sid}:${Number(seasonNum)}` : '';
+    }
     _jfRenderRows(rows);
     document.getElementById('jellyfinShell')?.classList.toggle('jfSeasonChooserOpen', chooserExpanded);
     _jfApplySelectionUi();
@@ -2183,6 +2210,7 @@ async function loadJellyfinTvSeriesDetail(seriesId, opts){
   } catch (e) {
     if (_jfIsAbortError(e) || !_jfBrowseRequestIsCurrent(request)) return;
     const errMsg = String(e?.message || e);
+    _jfSetBrowseUnavailable(errMsg);
     _jfSetStatus(_t('browse.jellyfin.series_load_failed', {error: errMsg}, `Series load failed: ${errMsg}`), 'err');
   } finally {
     _jfFinishBrowseRequest(request);
@@ -2228,6 +2256,8 @@ async function _jfPlayAllSeries(seriesId, title){
 
 async function reconnectJellyfin(){
   if (__jfBusy) return;
+  _jfAbortBrowseRequest();
+  const generation = __jfBrowseRequestId;
   _jfSetStatus(_t('header.reconnecting', null, 'Reconnecting…'), '', {busy: true});
   try {
     try {
@@ -2239,6 +2269,7 @@ async function reconnectJellyfin(){
       body: JSON.stringify({}),
     }, __JF_REQ_TIMEOUT_MS);
     const body = await r.json().catch(() => ({}));
+    if (generation !== __jfBrowseRequestId) return;
     if (!r.ok || (body && body.ok === false)) {
       const msg = String((body && (body.reason || body.error || body.detail)) || `HTTP ${r.status}`);
       _jfSetConn(false, _t('common.unavailable', null, 'Unavailable'));
@@ -2252,6 +2283,7 @@ async function reconnectJellyfin(){
     }
     await _jfLoadActiveTabDefault(true);
   } catch (e) {
+    if (generation !== __jfBrowseRequestId) return;
     const msg = String(e?.message || e);
     _jfSetConn(false, _t('common.unavailable', null, 'Unavailable'));
     _jfSetStatus(_t('browse.jellyfin.reconnect_failed', {error: msg}, `Reconnect failed: ${msg}`), 'err');

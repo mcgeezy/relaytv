@@ -804,3 +804,157 @@ test('CEC diagnostics and playback mode reflect device state and save only edits
   await h.context.loadSettingsUi();
   assert.equal(mode.value, 'switch_only');
 });
+
+test('Settings gates dependent reads on the fresh snapshot and clears prior results without losing attribution', async () => {
+  const h = createSettingsHarness({iptv_enabled:false, seerr_enabled:false, seerr_request_user_id:7});
+  vm.runInContext(fs.readFileSync(path.join(UI_DIR, 'seerr.js'), 'utf8'), h.context);
+  const calls = [];
+  const fetch = h.context.fetch;
+  h.context.fetch = async (url, options) => {
+    if (url === '/iptv/sources' || url === '/integrations/seerr/users') calls.push(url);
+    if (url === '/integrations/seerr/users') {
+      return {ok:true, json:async () => ({users:[{id:7, username:'old-account'}]})};
+    }
+    return fetch(url, options);
+  };
+  const user = h.el('setSeerrRequestUser');
+  const summary = h.el('setIptvSummary');
+  await h.context.loadSettingsUi();
+  assert.deepEqual(calls, []);
+  assert.equal(user.value, '7');
+  assert.equal(summary.textContent, '');
+
+  const settings = h.getServerSettings();
+  Object.assign(settings, {iptv_enabled:true, seerr_enabled:true, seerr_request_mode:'shared_admin'});
+  await h.context.loadSettingsUi();
+  assert.deepEqual(calls.sort(), ['/integrations/seerr/users', '/iptv/sources']);
+  assert.match(user.textContent, /old-account/);
+  assert.match(summary.textContent, /42 channels/);
+
+  calls.length = 0;
+  Object.assign(settings, {iptv_enabled:false, seerr_server_url:'https://another.example', seerr_request_mode:'caller_session'});
+  await h.context.loadSettingsUi();
+  assert.deepEqual(calls, []);
+  assert.doesNotMatch(user.textContent, /old-account/);
+  assert.equal(user.value, '7');
+  assert.equal(summary.textContent, '');
+});
+
+test('a delayed settings snapshot cannot publish old permissions, boot settings or dependent lists', async () => {
+  const h = createSettingsHarness({device_name:'New', iptv_enabled:false});
+  const fetch = h.context.fetch;
+  const published = [], permissions = [], dependent = [];
+  h.win.RelayTvApi = {setBootSettings:s => published.push(s.device_name)};
+  h.win.relaytvSeerr.updateStatus = status => permissions.push(status.writes_allowed);
+  let release, started;
+  const reading = new Promise(resolve => { started = resolve; });
+  const slow = new Promise(resolve => { release = resolve; });
+  let first = true;
+  h.context.fetch = async (url, options) => {
+    if (url === '/settings' && first) {
+      first = false;
+      return {ok:true, json:async () => { started(); return slow; }};
+    }
+    if (url === '/integrations/seerr/status') return {ok:true, json:async () => ({writes_allowed:false})};
+    if (url === '/iptv/sources' || url === '/integrations/seerr/users') dependent.push(url);
+    return fetch(url, options);
+  };
+  const old = h.context.loadSettingsUi();
+  await reading;
+  await h.context.loadSettingsUi();
+  release({device_name:'Old', seerr_enabled:true, iptv_enabled:true});
+  await old;
+  assert.deepEqual(published, ['New']);
+  assert.deepEqual(permissions, [false]);
+  assert.deepEqual(dependent, []);
+  assert.equal(h.el('setDeviceName').value, 'New');
+});
+
+test('late server list and token probe cannot replace newer settings results', async () => {
+  const h = createSettingsHarness();
+  let releaseServers, releaseProbe;
+  h.context.fetch = () => new Promise(resolve => { releaseServers = resolve; });
+  h.win.RelayTVClientAuth.probeStatus = () => new Promise(resolve => { releaseProbe = resolve; });
+  const servers = h.context._refreshBrowseServersSettings();
+  const probe = h.context._refreshApiTokenSettingsUi();
+  h.context.fetch = async () => ({ok:true, json:async () => ({servers:[{name:'Current server'}]})});
+  h.win.RelayTVClientAuth.probeStatus = async () => ({hasStored:false, authorized:false, tokenRequired:true});
+  await h.context._refreshBrowseServersSettings();
+  await h.context._refreshApiTokenSettingsUi();
+  releaseServers({ok:true, json:async () => ({servers:[{name:'Stale server'}]})});
+  releaseProbe({hasStored:true, authorized:true, tokenRequired:true});
+  await Promise.all([servers, probe]);
+  assert.match(h.el('setBrowseServerList').textContent, /Current server/);
+  assert.ok(h.el('setApiTokenStatus').classList.contains('err'));
+  assert.ok(h.el('setApiTokenClearBtn').classList.contains('hidden'));
+});
+
+test('closing Settings retires an in-flight request before it can grant old provider access', async () => {
+  const h = createSettingsHarness();
+  const fetch = h.context.fetch;
+  let release;
+  const published = [];
+  h.win.relaytvSeerr.updateStatus = status => published.push(status);
+  h.context.fetch = url => url === '/settings'
+    ? new Promise(resolve => { release = resolve; }) : fetch(url);
+  h.el('settingsBackdrop').classList.remove('hidden');
+  const loading = h.context.loadSettingsUi();
+  h.context.closeSettings({fromNav:true});
+  release({ok:true, json:async () => ({device_name:'Gone'})});
+  await loading;
+  assert.deepEqual(published, []);
+});
+
+test('a provider status from the prior server cannot authorize or populate the new server', async () => {
+  const h = createSettingsHarness({
+    seerr_enabled:true, seerr_server_url:'https://new.example', seerr_request_mode:'shared_admin',
+  });
+  const fetch = h.context.fetch;
+  let access, users;
+  h.win.relaytvSeerr.updateStatus = status => { access = status; };
+  h.context._seerrPopulateRequestUsers = (_el, body) => { users = body; };
+  h.context.fetch = async (url, options) => {
+    if (url === '/integrations/seerr/status') return {ok:true, json:async () => ({
+      enabled:true, server_url:'https://old.example', request_mode:'shared_admin', writes_allowed:true,
+    })};
+    if (url === '/integrations/seerr/users') return {ok:true, json:async () => ({users:[{id:1}]})};
+    return fetch(url, options);
+  };
+  await h.context.loadSettingsUi();
+  assert.equal(access.enabled, true);
+  assert.ok(!access.writes_allowed && !access.request_mode);
+  assert.equal(users, null);
+});
+
+test('return from playlist manager refreshes only the source summary, newest visit wins', async () => {
+  const h = createSettingsHarness();
+  await h.context.loadSettingsUi();
+  h.el('settingsBackdrop').classList.remove('hidden');
+  const fetch = h.context.fetch;
+  let release;
+  h.context.fetch = (url, opts) => url === '/settings'
+    ? new Promise(resolve => { release = resolve; }) : fetch(url, opts);
+  const background = h.context.loadSettingsUi();
+  h.el('setDeviceName').value = 'Draft room';
+  const trigger = h.el('setIptvManageSourcesBtn');
+  const reads = [];
+  h.context.fetch = url => new Promise(resolve => {
+    reads.push({url, finish:n => resolve({ok:true, json:async () => ({items:[{channel_count:n}]})})});
+  });
+  for (let i = 0; i < 2; i++) {
+    h.context.suspendSettings(trigger);
+    h.context.resumeSettings(trigger);
+  }
+  assert.deepEqual(reads.map(r => r.url), ['/iptv/sources', '/iptv/sources']);
+  reads[1].finish(83);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.el('setIptvSummary').textContent, /83 channels/);
+  reads[0].finish(9);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.el('setIptvSummary').textContent, /83 channels/);
+  h.context.fetch = fetch;
+  release({ok:true, json:async () => ({iptv_enabled:false})});
+  await background;
+  assert.match(h.el('setIptvSummary').textContent, /83 channels/);
+  assert.equal(h.el('setDeviceName').value, 'Draft room');
+});

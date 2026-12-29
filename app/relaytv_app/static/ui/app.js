@@ -695,7 +695,7 @@ function _commandRejected(message){
 }
 
 function _scheduleUiEventReconnect(){
-  if (__uiEventReconnectTimer) return;
+  if (document.visibilityState !== 'visible' || __uiEventReconnectTimer) return;
   __uiEventFailureCount += 1;
   const exponent = Math.min(5, Math.max(0, __uiEventFailureCount - 1));
   const baseDelay = Math.min(30000, 1000 * (2 ** exponent));
@@ -716,6 +716,7 @@ function _parseUiEventPayload(ev){
 
 // Queue drag state (prevents UI refresh from nuking DOM mid-drag)
 let __draggingQueue = false;
+let __queueRenderSignature = null;
 
 let __dragStartTs = 0;
 let __queueDnDBound = false;
@@ -848,6 +849,7 @@ function _isHiddenEl(el){
 }
 
 function _uiRefreshInteractionLockActive(){
+  if (document.visibilityState === 'hidden') return true;
   if (__draggingQueue) return true;
   if (__queueMenuEl) return true;
   if (__pendingRemove) return true;
@@ -1667,7 +1669,11 @@ function qSoftRemove(index, queueId){
     return;
   }
   const tile = document.querySelector(`.qTile[data-index="${index}"]`);
-  if (tile) tile.classList.add('qPendingRemove');
+  if (tile) {
+    tile.classList.add('qPendingRemove');
+    // A rejected removal must restore this tile even if the snapshot is identical.
+    __queueRenderSignature = null;
+  }
   const timer = setTimeout(() => {
     const pending = __pendingRemove;
     __pendingRemove = null;
@@ -2020,7 +2026,10 @@ function renderStatus(st) {
     try { if (typeof __queueDnDCleanup === 'function') __queueDnDCleanup(); } catch(_e) {}
   }
 
-  if (!__draggingQueue) {
+  // Include ordered metadata and action IDs, even for same-length replacements.
+  // Keep this after the interaction lock and outside playback/peer updates.
+  const signature = JSON.stringify([__jfServerType, st.queue || []]);
+  if (!__draggingQueue && signature !== __queueRenderSignature) {
     // The re-render detaches the tile the menu was anchored to.
     closeQueueMenu();
     ol.innerHTML = '';
@@ -2123,6 +2132,7 @@ function renderStatus(st) {
     li.appendChild(menuBtn);
     ol.appendChild(li);
   });
+    __queueRenderSignature = signature;
   }
 
   // Bind once (event delegation on the <ol>)
@@ -2270,7 +2280,7 @@ function _applyUiQueueEvent(payload){
   if (applied && typeof __uiRealtimeMutationEpoch === 'number') __uiRealtimeMutationEpoch += 1;
   if (applied && typeof __uiRealtimeQueueEpoch === 'number') __uiRealtimeQueueEpoch += 1;
   if (applied && __lastStatus) renderStatus(__lastStatus);
-  if (!applied || _uiRefreshInteractionLockActive()) {
+  if (document.visibilityState !== 'hidden' && (!applied || _uiRefreshInteractionLockActive())) {
     refresh().catch(() => {});
   }
 }
@@ -2297,9 +2307,9 @@ function _isSettingsControlFocused(settingsBd){
 function _applyUiJellyfinEvent(payload, opts){
   if (!payload || typeof payload !== 'object') return;
   const isDeferred = !!(opts && opts.deferred);
+  if (!isDeferred) _uiEventMarkAlive();
+  if (document.visibilityState === 'hidden') return;
   if (!isDeferred) {
-    _uiEventMarkAlive();
-
     const settingsBd = document.getElementById('settingsBackdrop');
     const settingsOpen = !!(settingsBd && !settingsBd.classList.contains('hidden'));
     if (payload.refresh_settings && settingsOpen && !__settingsDirty && !_isSettingsControlFocused(settingsBd)) {
@@ -2339,6 +2349,11 @@ function _applyUiJellyfinEvent(payload, opts){
       thumbnail_local: __jfTvSeriesThumb,
       refresh: true,
     }).catch(console.warn);
+  } else if (_jfIsDetailOpen()) {
+    // Refreshing a list behind a detail must not pop its history entry.
+    if (__jfActiveTab === 'movies') loadJellyfinMovies(true);
+    else if (__jfActiveTab === 'tv') loadJellyfinTvSeries(true);
+    else loadJellyfinHome(true);
   } else {
     _jfLoadActiveTabDefault(true);
   }
@@ -2376,10 +2391,12 @@ function _dispatchUiRealtimeEvent(eventName, payload, sequence, meta){
   const sequenceDecision = (meta && meta.replay)
     ? __uiRealtimeSequence.accept(name, sequence, meta)
     : __uiRealtimeSequence.accept(name, sequence);
-  if (sequenceDecision.gap) refresh().catch(() => {});
+  if (sequenceDecision.gap && document.visibilityState === 'visible') refresh().catch(() => {});
   if (!sequenceDecision.apply) return;
   if (name === 'hello') {
-    if (!__lastStatus) refresh().catch(() => {});
+    if (document.visibilityState !== 'visible') return;
+    if (__uiEventGeneration > 1) _refreshUiAfterReconnect();
+    else if (!__lastStatus) refresh().catch(() => {});
   } else if (name === 'ping') {
     return;
   } else if (name === 'playback') {
@@ -2491,7 +2508,7 @@ async function _connectUiRealtimeGeneration(generation){
 }
 
 function connectUiEventStream(){
-  if (__uiEventSource || __uiEventConnectInFlight) return;
+  if (document.visibilityState !== 'visible' || __uiEventSource || __uiEventConnectInFlight) return;
   if (__uiEventReconnectTimer) {
     try { window.clearTimeout(__uiEventReconnectTimer); } catch (_e) {}
     __uiEventReconnectTimer = 0;
@@ -3059,6 +3076,8 @@ function openAbout(){
   const bd = document.getElementById('aboutBackdrop');
   if (!bd || !bd.classList.contains('hidden')) return;
   bd.classList.remove('hidden');
+  const support = bd.querySelector('.aboutSupportImg[data-src]');
+  if (support && !support.hasAttribute('src')) support.src = support.dataset.src;
   loadAboutInfo(false);
   _uiPushLayer();
 }
@@ -3461,6 +3480,7 @@ function closeSettings(opts){
   __settingsDirty = false;
   if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
   bd.classList.add('hidden');
+  if (typeof __settingsLoadSeq !== 'undefined') ++__settingsLoadSeq;
   if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
   if (typeof _followTvStatus === 'function') _followTvStatus([]);
   try {
@@ -4172,14 +4192,54 @@ function suspendSettings(trigger){
   const bd = document.getElementById('settingsBackdrop');
   if (!bd || bd.classList.contains('hidden')) return;
   settingsChild = trigger;
+  // Retire reads started before the playlist manager changed the sources.
+  if (trigger?.id === 'setIptvManageSourcesBtn') ++__settingsLoadSeq;
   bd.classList.add('hidden');
   if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
+}
+
+function _renderIptvSummary(enabled, body){
+  const iptvBadge = document.getElementById('setIptvStatus');
+  if (iptvBadge) {
+    iptvBadge.textContent = enabled ? _t('common.enabled', null, 'Enabled') : _t('common.disabled', null, 'Disabled');
+    iptvBadge.classList.remove('up', 'down', 'warn', 'unknown');
+    iptvBadge.classList.add(enabled ? 'up' : 'unknown');
+  }
+  const summary = document.getElementById('setIptvSummary');
+  if (!summary) return;
+  if (!enabled) {
+    summary.textContent = '';
+  } else if (!Array.isArray(body?.items)) {
+    summary.textContent = _t('common.unavailable', null, 'Unavailable');
+  } else if (!body.items.length) {
+    summary.textContent = _t('settings.iptv_sources_empty', null, 'No playlists configured yet.');
+  } else {
+    const active = body.items.filter(s => s && s.enabled !== false);
+    const sources = active.length;
+    const channels = active.reduce((sum, s) => sum + Number(s.channel_count || 0), 0);
+    summary.textContent = _t('settings.iptv_sources_summary', {sources, channels}, `${sources} playlist(s) · ${channels} channels`);
+  }
+}
+
+async function _refreshIptvSummary(){
+  const load = __settingsLoadSeq;
+  let body = null;
+  try {
+    const res = await fetch('/iptv/sources', {cache:'no-store'});
+    if (res.ok) body = await res.json();
+  } catch (_e) {}
+  if (load === __settingsLoadSeq) _renderIptvSummary(true, body);
 }
 
 function resumeSettings(trigger){
   if (!settingsChild || settingsChild !== trigger) return false;
   settingsChild = null;
   document.getElementById('settingsBackdrop').classList.remove('hidden');
+  // The playlist manager may have enabled IPTV and edited sources. Preserve
+  // the rest of the suspended form, including local drafts and file inputs.
+  if (trigger.id === 'setIptvManageSourcesBtn' && __settingsBaseline?.setIptvEnabled) {
+    _refreshIptvSummary();
+  }
   if (typeof _syncTvTraffic === 'function') _syncTvTraffic();
   trigger.focus({preventScroll:true});
   return true;
@@ -4782,6 +4842,7 @@ function _renderCecStatus(tvStatus){
 }
 
 async function _refreshTvStatus(){
+  if (document.visibilityState === 'hidden') return;
   const seq = ++__tvStatusSeq;
   try {
     const response = await _fetchWithTimeout('/tv/status', {cache: 'no-store'}, 8000);
@@ -5055,11 +5116,15 @@ function _startPlexAutoPoll(pollOnceFn){
       _stopPlexAutoPoll();
       return;
     }
+    if (document.visibilityState !== 'visible') return;
     pollOnceFn({silentWaiting: true}).catch(() => {});
   }, 3000);
 }
 
+let __tokenProbeSeq = 0;
 async function _refreshApiTokenSettingsUi(){
+  const seq = ++__tokenProbeSeq;
+  const load = __settingsLoadSeq;
   const wrap = document.getElementById('setApiTokenWrap');
   if (!wrap) return;
   const tt = (typeof _t === 'function') ? _t : (_k, _v, f) => (typeof f === 'string' ? f : String(_k));
@@ -5075,6 +5140,7 @@ async function _refreshApiTokenSettingsUi(){
       hasStored = !!st.hasStored;
     } catch (_e) {}
   }
+  if (seq !== __tokenProbeSeq || load !== __settingsLoadSeq) return;
   const show = tokenRequired || hasStored;
   if (wrap.classList) wrap.classList.toggle('hidden', !show);
   const statusEl = document.getElementById('setApiTokenStatus');
@@ -5150,14 +5216,16 @@ function _closeBrowseServerForm(){
   if (form) form.classList.add('hidden');
 }
 
+let __browseServersSeq = 0;
 async function _refreshBrowseServersSettings(){
+  const seq = ++__browseServersSeq;
+  const load = __settingsLoadSeq;
+  let data = null;
   try {
-    const res = await fetch('/browse/servers');
-    if (res && res.ok) {
-      const data = await res.json();
-      _renderBrowseServersSettings(data);
-    }
+    const res = await fetch('/browse/servers', {cache:'no-store'});
+    if (res.ok) data = await res.json();
   } catch (_e) {}
+  if (seq === __browseServersSeq && load === __settingsLoadSeq) _renderBrowseServersSettings(data);
 }
 
 function _renderBrowseServersSettings(data){
@@ -5168,7 +5236,8 @@ function _renderBrowseServersSettings(data){
   const enabledCount = servers.filter(s => s && s.enabled).length;
   const badge = document.getElementById('setBrowseStatus');
   if (badge) {
-    badge.textContent = connectedCount > 0
+    badge.textContent = !data ? tt('common.unavailable', null, 'Unavailable')
+      : connectedCount > 0
       ? tt('browse.jellyfin.servers_connected_count', {count: connectedCount}, `${connectedCount} connected`)
       : (enabledCount > 0
         ? tt('browse.jellyfin.servers_configured_count', {count: enabledCount}, `${enabledCount} configured`)
@@ -5179,6 +5248,7 @@ function _renderBrowseServersSettings(data){
   const host = document.getElementById('setBrowseServerList');
   if (!host || typeof host.replaceChildren !== 'function' || typeof document.createElement !== 'function') return;
   host.replaceChildren();
+  if (!data) return;
   if (!servers.length) {
     const empty = document.createElement('div');
     empty.className = 'hint';
@@ -5424,27 +5494,34 @@ async function loadSettingsUi(){
     if (loadSaveBtn) loadSaveBtn.disabled = true;
     if (panel) panel.inert = true;
   }
-  const safeWrap = (fn) => Promise.resolve().then(fn).catch(() => null);
-  const [devRes, setRes, tvRes, jfRes, plexRes, seerrRes, seerrUsersRes, capsRes, iptvSourcesRes] = await Promise.all([
-    safeWrap(() => fetch('/devices')),
-    fetch('/settings').catch(() => null),
-    safeWrap(() => fetch('/tv/status')),
-    safeWrap(() => fetch('/integrations/jellyfin/status')),
-    safeWrap(() => fetch('/integrations/plex/status')),
-    safeWrap(() => fetch('/integrations/seerr/status')),
-    safeWrap(() => fetch('/integrations/seerr/users')),
-    safeWrap(() => fetch('/runtime/capabilities')),
-    safeWrap(() => fetch('/iptv/sources')),
+  // Use this load's persisted flags, never a boot snapshot or unsaved draft.
+  // Start dependent reads as soon as their prerequisite resolves.
+  const read = async path => {
+    try {
+      const res = await fetch(path, {cache:'no-store'});
+      return res.ok ? await res.json() : null;
+    } catch (_e) { return null; }
+  };
+  const settings = fetch('/settings', {cache:'no-store'}).catch(() => null);
+  const snapshot = settings.then(res => res?.ok ? res.json() : null).catch(() => null);
+  const plex = read('/integrations/plex/status');
+  const [devices, setRes, cur, tvStatus, jfStatus, plexStatus, seerr, runtimeCaps,
+    plexServers, users, iptvSourcesBody] = await Promise.all([
+    read('/devices'), settings, snapshot, read('/tv/status'),
+    read('/integrations/jellyfin/status'), plex, read('/integrations/seerr/status'),
+    read('/runtime/capabilities'),
+    plex.then(status => seq === __settingsLoadSeq && status?.linked ? read('/plex/servers') : null),
+    // The user-list endpoint uses a shared key and cannot resolve caller sessions.
+    snapshot.then(s => seq === __settingsLoadSeq && s?.seerr_enabled && s.seerr_request_mode !== 'caller_session'
+      ? read('/integrations/seerr/users') : null),
+    snapshot.then(s => seq === __settingsLoadSeq && s?.iptv_enabled ? read('/iptv/sources') : null),
   ]);
-  if (typeof _refreshBrowseServersSettings === 'function') _refreshBrowseServersSettings();
-  if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
-  const dev = (devRes && devRes.ok) ? await devRes.json().catch(() => ({})) : {};
+  if (seq !== __settingsLoadSeq) return;
+  const dev = devices || {};
   // An error body is not a settings snapshot: rendering it would show blank
   // defaults that a later Save would write over the real configuration.
-  const cur = (setRes && setRes.ok) ? await setRes.json().catch(() => null) : null;
   const errorBanner = document.getElementById('settingsErrorBanner');
-  if (!cur || typeof cur !== 'object') {
-    if (seq !== __settingsLoadSeq) return;
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) {
     if (typeof _showSettingsError === 'function') {
       const reason = (setRes && setRes.status) ? `HTTP ${setRes.status}` : _tt('common.unavailable', null, 'Unavailable');
       _showSettingsError(_tt('settings.load_failed', {error: reason}, `Could not load settings (${reason}).`));
@@ -5459,19 +5536,8 @@ async function loadSettingsUi(){
       window.RelayTvApi.setBootSettings(cur);
     }
   } catch (_e) {}
-  const tvStatus = (tvRes && tvRes.ok) ? await tvRes.json().catch(() => null) : null;
-  const jfStatus = (jfRes && jfRes.ok) ? await jfRes.json().catch(() => null) : null;
-  const plexStatus = (plexRes && plexRes.ok) ? await plexRes.json().catch(() => null) : null;
-  let plexServers = null;
-  if (plexStatus && plexStatus.linked) {
-    const plexServersRes = await safeWrap(() => fetch('/plex/servers'));
-    plexServers = (plexServersRes && plexServersRes.ok) ? await plexServersRes.json().catch(() => null) : null;
-  }
-  const seerrStatus = (seerrRes && seerrRes.ok) ? await seerrRes.json().catch(() => null) : null;
-  const seerrUsers = (seerrUsersRes && seerrUsersRes.ok) ? await seerrUsersRes.json().catch(() => null) : null;
-  const runtimeCaps = (capsRes && capsRes.ok) ? await capsRes.json().catch(() => null) : null;
-  const iptvSourcesBody = (iptvSourcesRes && iptvSourcesRes.ok) ? await iptvSourcesRes.json().catch(() => null) : null;
-  if (seq !== __settingsLoadSeq) return;
+  if (typeof _refreshBrowseServersSettings === 'function') _refreshBrowseServersSettings();
+  if (typeof _refreshApiTokenSettingsUi === 'function') _refreshApiTokenSettingsUi().catch(() => {});
   if (!preserveDirty && __settingsDirty) {
     if (!hasSnapshot && typeof _showSettingsError === 'function') {
       const reason = _tt('common.unavailable', null, 'Unavailable');
@@ -5480,6 +5546,16 @@ async function loadSettingsUi(){
     }
     return;
   }
+
+  // A server or identity change can straddle the parallel reads. Never
+  // publish the previous caller's access or users under the new settings.
+  const seerrMatches = !seerr || (
+    (seerr.enabled == null || !!seerr.enabled === !!cur.seerr_enabled)
+    && (seerr.server_url == null || seerr.server_url === cur.seerr_server_url)
+    && (!seerr.request_mode || seerr.request_mode === cur.seerr_request_mode)
+  );
+  const seerrStatus = seerrMatches ? seerr : null;
+  const seerrUsers = seerrMatches ? users : null;
 
   // Capture the current draft at the last synchronous boundary. The user
   // can keep editing other sections while a provider refresh is in flight.
@@ -5535,7 +5611,6 @@ async function loadSettingsUi(){
   const uploadMaxSize = document.getElementById('setUploadMaxSize');
   const uploadRetentionHours = document.getElementById('setUploadRetentionHours');
   const iptvEnabled = document.getElementById('setIptvEnabled');
-  const iptvSummary = document.getElementById('setIptvSummary');
   const jfEnabled = document.getElementById('setJfEnabled');
   const jfServerUrl = document.getElementById('setJfServerUrl');
   const jfSharedCast = document.getElementById('setJfSharedCastEnabled');
@@ -5567,20 +5642,7 @@ async function loadSettingsUi(){
   if (deviceName) deviceName.value = (cur.device_name || 'RelayTV');
   if (typeof _populateLocaleSelects === 'function') _populateLocaleSelects(cur);
   if (iptvEnabled) iptvEnabled.checked = !!cur.iptv_enabled;
-  const iptvBadge = document.getElementById('setIptvStatus');
-  if (iptvBadge) {
-    iptvBadge.textContent = cur.iptv_enabled ? _tt('common.enabled', null, 'Enabled') : _tt('common.disabled', null, 'Disabled');
-    iptvBadge.classList.remove('up', 'down', 'warn', 'unknown');
-    iptvBadge.classList.add(cur.iptv_enabled ? 'up' : 'unknown');
-  }
-  if (iptvSummary) {
-    const srcItems = iptvSourcesBody && Array.isArray(iptvSourcesBody.items) ? iptvSourcesBody.items : [];
-    const enabledSrcs = srcItems.filter((s) => s && s.enabled !== false).length;
-    const totalCh = srcItems.reduce((acc, s) => acc + (s && s.enabled !== false ? Number(s.channel_count || 0) : 0), 0);
-    iptvSummary.textContent = srcItems.length > 0
-      ? _tt('settings.iptv_sources_summary', {sources: enabledSrcs, channels: totalCh}, `${enabledSrcs} playlist(s) · ${totalCh} channels`)
-      : _tt('settings.iptv_sources_empty', null, 'No playlists configured yet.');
-  }
+  _renderIptvSummary(cur.iptv_enabled, iptvSourcesBody);
   if (ytUseInvidious) ytUseInvidious.checked = !!cur.youtube_use_invidious;
   if (ytInvidiousBase) ytInvidiousBase.value = (cur.youtube_invidious_base || '');
   if (ytdlpAutoUpdate) ytdlpAutoUpdate.checked = !!cur.ytdlp_auto_update_enabled;
@@ -7009,8 +7071,12 @@ function bindSettingsUi(){
       if (!r.ok) {
         return failValidation(_settingsErrorMessage(settingsBody, r.status));
       }
+      ++__settingsLoadSeq;
       __settingsDirty = false;
+      if (settingsBody.settings) window.RelayTvApi?.setBootSettings?.(settingsBody.settings);
       window.RelayTVRemote?.refresh();
+      window.relaytvPlex?.refreshStatus?.();
+      window.relaytvSeerr?.refreshStatus?.();
       if (typeof _disarmSettingsDiscardGuard === 'function') _disarmSettingsDiscardGuard();
       // Server-type detection runs during apply; rebrand right away instead of
       // waiting for the next status poll.
@@ -7245,6 +7311,7 @@ function _readDeviceLocaleSettings(){
 
 // Re-render text that JS owns (status, queue, open modals) after a locale switch.
 function _rerenderLocalizedUi(){
+  __queueRenderSignature = null;
   const api = _i18nApi();
   try { if (api && typeof api.applyTranslations === 'function') api.applyTranslations(document); } catch(_e) {}
   try { syncBrowseLaunchButtons(); } catch(_e) {}
@@ -7367,33 +7434,73 @@ window.addEventListener('DOMContentLoaded', () => {
     if (__uiNavDepth > 0) __uiNavDepth = Math.max(0, __uiNavDepth - 1);
     _uiCloseTopLayerFromNav();
   });
-  const wakeReconnect = () => {
-    if (document.visibilityState !== 'visible') return;
-    const wasHealthy = _uiEventHealthy();
-    _ensureUiEventStream();
-    if (!wasHealthy) refresh().catch(() => {});
-  };
-  document.addEventListener('visibilitychange', wakeReconnect);
-  window.addEventListener('online', wakeReconnect);
-  window.addEventListener('pageshow', wakeReconnect);
-  connectUiEventStream();
+  _bindUiPolling();
   refresh();
   primeRemoteVolumeSlider().catch(() => {});
   consumeShareParam().catch(() => {});
-  setInterval(() => {
+});
+
+// Realtime replay need not include settings, provider access or a same-length
+// queue replacement. Revalidate on wake even if the transport stayed healthy.
+function _refreshUiAfterReconnect(){
+  if (document.visibilityState !== 'visible') return;
+  __lastStatusFullFetchTs = 0;
+  refresh().catch(() => {});
+  const settings = document.getElementById('settingsBackdrop');
+  if (!_isHiddenEl(settings) && !__settingsDirty && !_isSettingsControlFocused(settings)) {
+    loadSettingsUi().catch(console.warn);
+  } else {
+    if (!_isHiddenEl(settings)) _refreshApiTokenSettingsUi().catch(() => {});
+    window.relaytvPlex?.refreshStatus?.();
+    window.relaytvSeerr?.refreshStatus?.();
+  }
+  if (__jfUiVisible) {
+    _applyUiJellyfinEvent({refresh_active_tab:true}, {deferred:true});
+  }
+}
+
+function _bindUiPolling(){
+  let timers = [];
+  function syncVisibility(event){
+    if (document.visibilityState !== 'visible') {
+      timers.forEach(clearInterval);
+      timers = [];
+      if (__uiEventReconnectTimer) {
+        window.clearTimeout(__uiEventReconnectTimer);
+        __uiEventReconnectTimer = 0;
+      }
+      return;
+    }
+    if (!timers.length) timers = _startUiPolling();
+    if (!event) {
+      connectUiEventStream();
+      return;
+    }
+    if (event.type === 'pageshow' && !event.persisted) return;
+    _ensureUiEventStream();
+    _refreshUiAfterReconnect();
+  }
+  document.addEventListener('visibilitychange', syncVisibility);
+  window.addEventListener('online', syncVisibility);
+  window.addEventListener('pageshow', syncVisibility);
+  syncVisibility();
+}
+
+function _startUiPolling(){
+  const fallback = setInterval(() => {
     if (_uiEventHealthy()) return;
     refresh().catch(() => {});
   }, __UI_FALLBACK_REFRESH_MS);
-  setInterval(() => {
+  const watchdog = setInterval(() => {
     _ensureUiEventStream();
   }, __UI_EVENT_RECONNECT_MS);
-  setInterval(async() => {
+  const upgrade = setInterval(async() => {
     const active = __uiEventSource;
     if (!active || active.kind !== 'sse') return;
     if (document.visibilityState !== 'visible') return;
     const generation = active.generation;
     const capabilities = await _loadUiRealtimeCapabilities({force:true});
-    if (__uiEventSource !== active || generation !== __uiEventGeneration) return;
+    if (document.visibilityState !== 'visible' || __uiEventSource !== active || generation !== __uiEventGeneration) return;
     const selected = __uiRealtimePolicy.select(capabilities, {
       websocketAvailable:typeof window.WebSocket === 'function',
     });
@@ -7401,11 +7508,12 @@ window.addEventListener('DOMContentLoaded', () => {
     _closeUiEventStream('upgrade');
     connectUiEventStream();
   }, __UI_TRANSPORT_UPGRADE_MS);
-  setInterval(() => {
+  const dashboard = setInterval(() => {
     if (document.visibilityState !== 'visible') return;
     if (!__jfUiVisible) return;
     if (__jfActiveTab !== 'dashboard') return;
     if (__jfLastMode === 'search' && __jfLastQuery) return;
     loadJellyfinHome(false);
   }, __JF_DASHBOARD_REFRESH_MS);
-});
+  return [fallback, watchdog, upgrade, dashboard];
+}
