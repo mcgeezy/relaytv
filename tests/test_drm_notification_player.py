@@ -727,6 +727,9 @@ def test_idle_recovery_survives_lock_contention(stalled_playback, monkeypatch, o
 @pytest.mark.parametrize("cold_start", [False, True])
 def test_autoplay_eof_cannot_clear_successor(stalled_playback, monkeypatch, blocked_step, cold_start):
     if cold_start:
+        # An empty idle queue no longer needs an EOF check. Queue work
+        # so the cold-start race still reaches both publication barriers.
+        state.QUEUE.append({"url": "https://example.org/queued"})
         player.MPV_PROC = None
         state.NOW_PLAYING = None
         state.SESSION_STATE = "idle"

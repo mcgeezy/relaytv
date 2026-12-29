@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import os
+import stat
 import hashlib
 import threading
 import tempfile
@@ -113,7 +114,40 @@ def wait_for_pending_thumbnail(tid: str, timeout_s: float) -> None:
         _THUMB_FINISHED.wait_for(lambda: tid not in _INFLIGHT, timeout=timeout_s)
 
 
+_PRESENCE_LOCK = threading.Lock()
+_PRESENT_UNTIL: dict[str, float] = {}
+_PRESENCE_GENERATION = 0
+
+
+def _nonempty_file(path: str) -> bool:
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
+def _thumbnail_present(path: str) -> bool:
+    # Only cache positive annotation checks. Downloads must be visible immediately.
+    now = time.monotonic()
+    with _PRESENCE_LOCK:
+        if _PRESENT_UNTIL.get(path, 0) > now:
+            return True
+        generation = _PRESENCE_GENERATION
+    if not _nonempty_file(path):
+        return False
+    with _PRESENCE_LOCK:
+        if generation != _PRESENCE_GENERATION:
+            return False
+        if len(_PRESENT_UNTIL) >= 512:
+            _PRESENT_UNTIL.pop(next(iter(_PRESENT_UNTIL)))
+        _PRESENT_UNTIL[path] = now + 1.0
+    return True
+
+
 def reset_thumb_tracking_for_tests() -> None:
+    with _PRESENCE_LOCK:
+        _PRESENT_UNTIL.clear()
     with _INFLIGHT_LOCK:
         _INFLIGHT.clear()
         _FAILED_AT.clear()
@@ -130,10 +164,15 @@ def _ensure_dir() -> None:
 
 
 def _safe_rm(path: str) -> None:
+    global _PRESENCE_GENERATION
     try:
         os.remove(path)
     except Exception:
         pass
+    if str(path).endswith(".jpg"):
+        with _PRESENCE_LOCK:
+            _PRESENCE_GENERATION += 1
+            _PRESENT_UNTIL.pop(str(path), None)
 
 
 def _touch(path: str) -> None:
@@ -200,7 +239,7 @@ def _commit_file(src: str, dst: str) -> bool:
         pass
     try:
         os.replace(src, dst)
-        return os.path.isfile(dst) and os.path.getsize(dst) > 0
+        return _nonempty_file(dst)
     except OSError:
         pass
     staging = ""
@@ -215,7 +254,7 @@ def _commit_file(src: str, dst: str) -> bool:
         os.replace(staging, dst)
         staging = ""
         _safe_rm(src)
-        return os.path.isfile(dst) and os.path.getsize(dst) > 0
+        return _nonempty_file(dst)
     except Exception:
         return False
     finally:
@@ -257,7 +296,7 @@ def _prune_thumb_dir(*, force: bool = False) -> None:
         for path, mtime, _size in entries:
             if mtime < cutoff:
                 _safe_rm(path)
-        entries = [(p, m, s) for (p, m, s) in entries if m >= cutoff and os.path.exists(p)]
+        entries = [(p, m, s) for (p, m, s) in entries if m >= cutoff]
 
     if THUMB_MAX_FILES > 0 and len(entries) > THUMB_MAX_FILES:
         entries.sort(key=lambda x: x[1], reverse=True)  # newest first
@@ -424,7 +463,7 @@ def _normalize_to_jpg(src_fp: str, dst_fp: str) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         _safe_rm(dst_fp)
         return False
-    return p.returncode == 0 and os.path.isfile(dst_fp) and os.path.getsize(dst_fp) > 0
+    return p.returncode == 0 and _nonempty_file(dst_fp)
 
 
 def _owns_worker_generation(generation: int | None) -> bool:
@@ -471,7 +510,7 @@ def _worker(
         failed = True
         try:
             dst = local_abs_path(tid)
-            if os.path.exists(dst) and os.path.getsize(dst) > 0:
+            if _nonempty_file(dst):
                 _touch(dst)
                 _prune_thumb_dir()
                 failed = False
@@ -585,7 +624,7 @@ def attach_local_thumbnail(item: dict) -> dict:
         _remember_src(tid, clean_thumb, allow_private=allow_private)
 
         # Enqueue generation if missing, once.
-        if not (os.path.exists(dst) and os.path.getsize(dst) > 0):
+        if not _thumbnail_present(dst):
             item.pop("thumbnail_local", None)
             if _claim_thumb(tid):
                 try:
@@ -628,9 +667,9 @@ def sync_local_thumbnail(item: dict) -> dict:
             _remember_src(tid, clean_thumb, allow_private=allow_private)
             expected_rel = local_rel_path(tid)
             dst = local_abs_path(tid)
-            if os.path.exists(dst) and os.path.getsize(dst) > 0:
+            if _thumbnail_present(dst):
                 item["thumbnail_local"] = expected_rel
-            elif item.get("thumbnail_local") and item.get("thumbnail_local") != expected_rel:
+            else:
                 item.pop("thumbnail_local", None)
     except Exception:
         pass
@@ -654,7 +693,7 @@ def ensure_cached_sync(thumb_id: str, timeout_s: float = 3.0) -> bool:
     synchronously (used by the /thumbs endpoint when HA requests a file that's not ready yet).
     """
     p = thumb_path_for_id(thumb_id)
-    if os.path.exists(p):
+    if _nonempty_file(p):
         _touch(p)
         _prune_thumb_dir()
         return True
@@ -667,7 +706,7 @@ def ensure_cached_sync(thumb_id: str, timeout_s: float = 3.0) -> bool:
         # download and never bypass the failure budget.
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
-            if os.path.exists(p) and os.path.getsize(p) > 0:
+            if _nonempty_file(p):
                 _touch(p)
                 return True
             with _INFLIGHT_LOCK:
@@ -698,7 +737,7 @@ def ensure_cached_sync(thumb_id: str, timeout_s: float = 3.0) -> bool:
                 return False
         _touch(p)
         _prune_thumb_dir()
-        failed = not (os.path.isfile(p) and os.path.getsize(p) > 0)
+        failed = not _nonempty_file(p)
         return not failed
     except Exception:
         return False

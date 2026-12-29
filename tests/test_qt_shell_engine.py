@@ -1956,3 +1956,107 @@ def test_qt_overlay_window_flags_follow_click_through(
         qt_widgets.QMainWindow.return_value.setCursor.assert_not_called()
     else:
         qt_widgets.QApplication.return_value.setOverrideCursor.assert_called_once()
+
+
+def test_snapshot_batches_reuse_socket_ignore_events_and_reconnect(tmp_path, monkeypatch):
+    path = tmp_path / "mpv.sock"
+    server = _MockMpvUnixServer(path, {"path": "movie", "volume": 7, "track-list": [{"id": 1}]})
+    server.emit_event_before_reply = True
+    engine = SubprocessMpvEngine(ipc_path=str(path), proc=_FakeRunningProc())
+    batches = []
+    read = engine.get_props
+
+    def observe(names):
+        batches.append(names)
+        return read(names)
+
+    monkeypatch.setattr(engine, "get_props", observe)
+    try:
+        assert engine.runtime_snapshot(0)["mpv_runtime_volume"] == 7
+        assert len(batches) == 1 and "track-list" in batches[0]
+        server.props["volume"] = 8
+        assert engine.runtime_snapshot(0)["mpv_runtime_volume"] == 8
+        assert len(batches) == 2 and server.connection_count == 1
+        server.close()
+        server = _MockMpvUnixServer(path, {"volume": 9})
+        assert read(["volume"]) == {"volume": 9}
+        client = engine._props_socket
+        engine.terminate()
+        assert client.fileno() == -1
+    finally:
+        engine.terminate()
+        server.close()
+
+
+def test_heartbeat_shares_visibility_sample_and_refreshes_idle_status(tmp_path, monkeypatch):
+    clock = SimpleNamespace(t=0)
+    monkeypatch.setattr(qt_shell_app, "time", SimpleNamespace(
+        monotonic=lambda: clock.t, time=lambda: clock.t
+    ))
+    path = tmp_path / "status.json"
+    writer = qt_shell_app._RuntimeStatusWriter(str(path))
+    samples = []
+    active = False
+
+    def snapshot():
+        samples.append(clock.t)
+        return {"mpv_runtime_playback_active": active}
+
+    engine = SimpleNamespace(runtime_snapshot=snapshot)
+
+    def publish():
+        writer.write(qt_shell_app._build_runtime_status_payload(
+            runtime_control_file="", control_state={}, overlay_health={}, overlay=None,
+            native_idle_host=None, libmpv_player=engine, subprocess_engine=None,
+        ))
+
+    def sync():
+        assert qt_shell_app._playback_surface_active(engine, None) is active
+
+    stamps = []
+    for clock.t in (0, 0.3, 0.6, 0.9, 1.2, 1.5):
+        active = clock.t >= 1.2
+        qt_shell_app._publish_heartbeat(sync, publish)
+        stamps.append(json.loads(path.read_text())["ts"])
+    assert samples == [0, 0.3, 0.6, 0.9, 1.2, 1.5]
+    assert stamps == [0, 0, 0, 0.9, 1.2, 1.5]
+
+
+def test_event_with_request_id_is_ignored(tmp_path):
+    left, right = socket.socketpair()
+    engine = SubprocessMpvEngine(ipc_path=str(tmp_path / "mpv.sock"))
+    left.bind(engine.ipc_path)
+    engine._props_socket = left
+    with left, right:
+        right.sendall(b'{"event":"property-change","request_id":0,"data":88}\n')
+        right.shutdown(socket.SHUT_WR)
+        with pytest.raises(RuntimeError, match="mpv_ipc_no_response"):
+            engine.get_props(["pause"])
+
+
+def test_failed_spawn_drops_old_socket(tmp_path):
+    left, right = socket.socketpair()
+    engine = SubprocessMpvEngine(
+        ipc_path=str(tmp_path / "socket"), popen_factory=MagicMock(side_effect=OSError)
+    )
+    engine._props_socket = left
+    with left, right:
+        with pytest.raises(OSError):
+            engine.spawn("movie")
+        assert left.fileno() == -1
+
+
+def test_preencoded_snapshot(monkeypatch, tmp_path):
+    left, right = socket.socketpair()
+    engine = SubprocessMpvEngine(ipc_path=str(tmp_path / "mpv.sock"))
+    left.bind(engine.ipc_path)
+    engine._props_socket = left
+    encode = MagicMock(wraps=qt_shell_engine._property_batch)
+    monkeypatch.setattr(qt_shell_engine, "_property_batch", encode)
+    with left, right:
+        for keys in (qt_shell_engine.SUBPROCESS_SNAPSHOT_PROPS, qt_shell_engine._SNAPSHOT_WITH_TRACKS):
+            for i in range(len(keys)):
+                right.sendall(('{"request_id":%d,"error":"success","data":1}\n' % i).encode())
+            assert engine.get_props(list(keys)) == dict.fromkeys(keys, 1)
+            assert len(right.recv(65536).splitlines()) == len(keys)
+        encode.assert_not_called()

@@ -85,6 +85,22 @@ SUBPROCESS_SNAPSHOT_PROPS: tuple[str, ...] = (
     "demuxer-cache-state",
 )
 
+def _property_batch(names) -> bytes:
+    return b"".join(
+        json.dumps(
+            {"command": ["get_property", name], "request_id": idx}, separators=(",", ":")
+        ).encode() + b"\n"
+        for idx, name in enumerate(names)
+    )
+
+
+_SNAPSHOT_WITH_TRACKS = (*SUBPROCESS_SNAPSHOT_PROPS, "track-list")
+_SNAPSHOT_BATCHES = {
+    names: _property_batch(names)
+    for names in (SUBPROCESS_SNAPSHOT_PROPS, _SNAPSHOT_WITH_TRACKS)
+}
+
+
 # Sustained IPC silence (after the first reply) before a subprocess mpv is
 # declared hung, and the longer window allowed before it has ever replied.
 MPV_IPC_HANG_AFTER_SEC = 15.0
@@ -1486,6 +1502,7 @@ class SubprocessMpvEngine:
         self._hang_probe_sock: socket.socket | None = None
         self._last_get_props_replied: set[str] | None = None
         self._loaded_path = ""
+        self._props_socket: socket.socket | None = None
         self._hang_reset(proc)
 
     # -- IPC hang watchdog -------------------------------------------------
@@ -1499,6 +1516,7 @@ class SubprocessMpvEngine:
     # probe, past the startup grace, kills the process it was opened against.
 
     def _hang_reset(self, proc: Any) -> None:
+        self._close_props_socket()
         self._hang_close_probe()
         self._hang_proc: Any = proc
         self._hang_spawned_at = self._clock()
@@ -1693,6 +1711,7 @@ class SubprocessMpvEngine:
         path = str(self._last_good_props.get("path") or self._loaded_path or "").strip()
         last_good = dict(self._last_good_props)
         self._hang_close_probe()
+        self._close_props_socket()
         self.proc = None
         self._hang_proc = None
         self._hang_suspect_since = 0.0
@@ -1918,6 +1937,45 @@ class SubprocessMpvEngine:
             raise RuntimeError("mpv_ipc_invalid_response")
         return responses[0]
 
+    def _close_props_socket(self) -> None:
+        client, self._props_socket = self._props_socket, None
+        if client is not None:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+    def _read_props_batch(self, names, payload, timeout, results) -> None:
+        client = self._props_socket
+        if client is None:
+            self._props_socket = client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(timeout)
+            client.connect(self.ipc_path)
+        client.settimeout(timeout)
+        client.sendall(payload)
+        deadline = time.monotonic() + timeout
+        buf = b""
+        while len(results) < len(names):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            client.settimeout(remaining)
+            chunk = client.recv(65536)
+            if not chunk:
+                raise ConnectionResetError
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    obj = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if not isinstance(obj, dict) or "event" in obj:
+                    continue
+                rid = obj.get("request_id")
+                if isinstance(rid, int) and 0 <= rid < len(names):
+                    results[rid] = obj.get("data") if obj.get("error") == "success" else None
+
     def get_props(self, names: list[str], *, timeout_sec: float = 0.5) -> dict[str, object]:
         """Read properties in one connection.
 
@@ -1928,58 +1986,27 @@ class SubprocessMpvEngine:
         self._last_get_props_replied = set()
         if not names:
             return {}
+        self._hang_tracking()
+        # An unlinked socket may still answer this client while control
+        # connections cannot reach the player. Keep the watchdog authoritative.
         if not self.ipc_path or not os.path.exists(self.ipc_path):
-            # A running child that never binds its socket is silent too.
+            self._close_props_socket()
             self._note_ipc_silence()
             raise RuntimeError("mpv_ipc_unavailable")
         results: dict[int, object] = {}
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            eff_timeout = max(0.2, float(timeout_sec or 0.0))
-            client.settimeout(eff_timeout)
-            client.connect(self.ipc_path)
-            payload = b"".join(
-                json.dumps(
-                    {"command": ["get_property", name], "request_id": idx},
-                    ensure_ascii=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                + b"\n"
-                for idx, name in enumerate(names)
-            )
-            client.sendall(payload)
-            buf = b""
-            deadline = time.monotonic() + eff_timeout
-            while len(results) < len(names) and time.monotonic() < deadline:
-                remaining = max(0.05, deadline - time.monotonic())
-                client.settimeout(remaining)
-                try:
-                    chunk = client.recv(65536)
-                except TimeoutError:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line.decode("utf-8"))
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    rid = obj.get("request_id")
-                    if isinstance(rid, int) and 0 <= rid < len(names):
-                        results[rid] = obj.get("data") if obj.get("error") == "success" else None
-        except OSError:
-            pass
-        finally:
+        payload = _SNAPSHOT_BATCHES.get(tuple(names)) or _property_batch(names)
+        timeout = max(0.2, float(timeout_sec or 0.0))
+        # Only retry a stale reused connection. A timeout belongs to the hang
+        # watchdog. Discard partial batches before reusing request IDs.
+        reused = self._props_socket is not None
+        for _ in range(2 if reused else 1):
             try:
-                client.close()
-            except Exception:
-                pass
+                self._read_props_batch(names, payload, timeout, results)
+                break
+            except OSError as exc:
+                self._close_props_socket()
+                if results or isinstance(exc, TimeoutError):
+                    break
         if not results:
             self._note_ipc_silence()
             raise RuntimeError("mpv_ipc_no_response")
@@ -2017,7 +2044,9 @@ class SubprocessMpvEngine:
 
         self._last_get_props_replied = None
         try:
-            props = self.get_props(list(SUBPROCESS_SNAPSHOT_PROPS))
+            cache = self._track_list_cache
+            due = not cache.tracks or cache.ts <= 0 or now - cache.ts >= cache.refresh_sec
+            props = self.get_props(list(_SNAPSHOT_WITH_TRACKS if due else SUBPROCESS_SNAPSHOT_PROPS))
         except Exception:
             if self.ipc_suspect():
                 return self._unresponsive_snapshot()
@@ -2060,6 +2089,9 @@ class SubprocessMpvEngine:
         demuxer_cache_state = props.get("demuxer-cache-state")
 
         def _fetch_tracks() -> object:
+            if due:
+                return props.get("track-list")
+            # A playlist or audio selection change discovered in this batch.
             try:
                 return self.get_props(["track-list"]).get("track-list")
             except Exception:
@@ -2163,6 +2195,7 @@ class SubprocessMpvEngine:
             raise RuntimeError("stream_empty")
         self.invalidate_snapshot_cache()
         self._track_list_cache.clear()
+        self._close_props_socket()
         if self.ipc_path:
             try:
                 if os.path.exists(self.ipc_path):

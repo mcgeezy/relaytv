@@ -853,3 +853,31 @@ def test_coalesced_220ms_budget_distinct_errors_write_overlap_and_cross_socket_f
     cs_go.set()
     t_old_sock.join(timeout=1.5)
     assert shared_cache.get("time-pos", max_age_sec=10.0, now=hb.now) == 88.0
+
+
+@pytest.mark.parametrize("prop", ["duration", "eof-reached"])
+def test_unavailable_property_poll_cache_preserves_live_and_fresh_reads(tmp_path, prop):
+    h = _PropsHarness(str(tmp_path / "mpv.sock"))
+    h.host = {"path": "media", prop: None, "volume": 20}
+    h.live = {prop: None}
+    assert h.get_many([prop, "volume"]) == {prop: None, "volume": 20}
+    h.host["volume"] = 30
+    assert h.get_many([prop, "volume"]) == {prop: None, "volume": 30}
+    assert len(h.batch_calls) == 1
+    h.now += 1
+    assert h.get_many([prop])[prop] is None
+    h.live[prop] = 1
+    assert h.get_many([prop], fresh=True)[prop] == 1
+    assert len(h.batch_calls) == 3
+
+
+def test_complete_ipc_batch_skips_host_fallback(tmp_path):
+    h = _PropsHarness(str(tmp_path / "mpv.sock"))
+
+    class NoFallback(dict):
+        def get(self, name):
+            pytest.fail(f"unexpected host read for {name}")
+
+    h.host = NoFallback()
+    h.live = {"pause": False, "volume": 31}
+    assert h.get_many(list(h.live), prefer_host=False) == h.live

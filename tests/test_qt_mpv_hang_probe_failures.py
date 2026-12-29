@@ -51,12 +51,17 @@ def handle(conn):
                 conn.close()
                 return
             chunk = conn.recv(65536)
-            if not chunk:
+            # An accepted connection survives listener shutdown. Apply the
+            # requested failure even when this client was already in recv().
+            if not chunk or read("mode", "ok") in ("eof", "refuse"):
+                conn.close()
                 return
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 req = json.loads(line)
+                if req.get("request_id") == 0:
+                    served = 0  # Partial failures start at the current batch.
                 cmd = req.get("command") or [""]
                 log(str(cmd[1] if cmd[0] == "get_property" else cmd[0]))
                 mode = read("mode", "ok")

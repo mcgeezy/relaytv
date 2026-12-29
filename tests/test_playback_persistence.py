@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Ordered persistence without holding up playback and queue mutations."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import threading
+from unittest.mock import Mock
+
+import pytest
+
+from relaytv_app import player, state
+
+
+@pytest.fixture
+def stores(tmp_path, monkeypatch):
+    for key in ("queue", "history", "session"):
+        path = tmp_path / f"{key}.json"
+        publisher = state._Publisher(key, lambda path=path: str(path))
+        monkeypatch.setattr(state, f"_{key.upper()}_PUBLISHER", publisher)
+    for key in (
+        "SESSION_CONTROL_REVISION",
+        "SESSION_PAUSE_REVISION",
+        "SESSION_PAUSE_REASON",
+        "SESSION_STATE",
+        "SESSION_POSITION",
+        "NOW_PLAYING",
+    ):
+        monkeypatch.setattr(state, key, getattr(state, key))
+    monkeypatch.setattr(state, "HISTORY", [])
+    monkeypatch.setattr(state, "QUEUE", [])
+    return tmp_path
+
+
+@pytest.mark.parametrize("key", ["queue", "history"])
+def test_normalization_runs_after_versioned_snapshot(monkeypatch, stores, key):
+    entries = getattr(state, key.upper())
+    lock = getattr(state, key.upper() + "_LOCK")
+    entries.append({"url": "https://example.org/film", "title": "old"})
+    persist = getattr(state, "persist_" + key)
+    attr = f"_persistable_{key}_item"
+    normalize = getattr(state, attr)
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+
+    def blocked(item):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+            seen.append(item["title"])
+        return normalize(item)
+
+    monkeypatch.setattr(state, attr, blocked)
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(persist)
+        try:
+            assert entered.wait(2)
+            assert lock.acquire(timeout=1)
+            try:
+                entries[0]["title"] = "new"
+            finally:
+                lock.release()
+            assert persist()
+        finally:
+            release.set()
+        assert not old.result()
+    assert seen == ["old"]
+    assert json.loads((stores / f"{key}.json").read_text())[key][0]["title"] == "new"
+
+
+@pytest.mark.parametrize("paused", [True, False], ids=["standby", "rtsp"])
+def test_tracker_only_flushes_changes(monkeypatch, stores, paused):
+    item = {"url": "rtsp://example.org/cam", "history_id": "cam", "duration_sec": 60}
+    position = 7.0 if paused else None
+    state.update_session(
+        now_playing=item,
+        session_state="paused" if paused else "playing",
+        pause_reason="cec" if paused else None,
+        session_position=position,
+        persist=False,
+    )
+    props = {"pause": paused, "time-pos": position, "duration": 60}
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get_many", lambda names: props)
+    monkeypatch.setattr(player, "_consume_mpv_queued_next_if_started", lambda props: False)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda: None)
+    monkeypatch.setattr(player, "update_history_progress", lambda item: None)
+    persist = Mock(wraps=state.persist_session)
+    monkeypatch.setattr(state, "persist_session", persist)
+    for _ in range(3):
+        player._session_tracker_tick()
+    persist.assert_not_called()
+    if paused:
+        props["time-pos"] = 7.02
+        player._session_tracker_tick()
+        persist.assert_not_called()
+        props["time-pos"] = 7.06
+        player._session_tracker_tick()
+        assert state.SESSION_POSITION == 7.06
+        props["duration"] = 61
+        player._session_tracker_tick()
+        assert state.NOW_PLAYING["duration_sec"] == 61
+        props["pause"] = False
+    else:
+        state.update_session(pause_reason="cec", persist=False)
+    player._session_tracker_tick()
+    player._session_tracker_tick()
+    assert state.SESSION_PAUSE_REASON is None
+    assert persist.call_count == (3 if paused else 1)
+
+
+@pytest.mark.parametrize("blocked_store", ["history", "session"])
+def test_playback_flush_allows_retirement_and_preserves_newer_session(
+    stores, monkeypatch, blocked_store
+):
+    state.update_session(now_playing=None, session_state="idle", persist=False)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: False)
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", lambda *a, **kw: True)
+    monkeypatch.setattr(player, "_arm_playback_start_watchdog", lambda now: None)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **kw: None)
+    monkeypatch.setattr(player, "_mark_playback_transition", lambda: None)
+    monkeypatch.setattr(player, "cec_auto_on_switch", lambda cec: False)
+    monkeypatch.setattr(player, "_wait_for_resolved_media_availability", lambda item: None)
+    entered, release = threading.Event(), threading.Event()
+    reserve = state._Publisher.reserve
+    publication = []
+
+    def observe(pub):
+        publication.append((pub._name, player._INTENT_LOCK.locked()))
+        return reserve(pub)
+
+    monkeypatch.setattr(state._Publisher, "reserve", observe)
+    publish = state._Publisher.publish
+
+    def blocked(pub, version, payload):
+        if pub._name == blocked_store and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return publish(pub, version, payload)
+
+    monkeypatch.setattr(state._Publisher, "publish", blocked)
+    with ThreadPoolExecutor(2) as pool:
+        play = pool.submit(
+            player.play_item,
+            {"url": "https://example.org/movie.mp4", "title": "Test"},
+            use_resolver=False,
+            cec=False,
+            clear_queue=False,
+            mode="test",
+        )
+        try:
+            assert entered.wait(2)
+            assert state.NOW_PLAYING["history_id"] == state.HISTORY[0]["history_id"]
+            assert publication == [("history", True), ("session", True)]
+            pool.submit(player.retire_playback_intents, "stop").result(timeout=1)
+            state.update_session(now_playing=None, session_state="idle")
+        finally:
+            release.set()
+        play.result(timeout=3)
+    assert json.loads((stores / "session.json").read_text())["session_state"] == "idle"
+    assert json.loads((stores / "history.json").read_text())["history"][0]["title"] == "Test"

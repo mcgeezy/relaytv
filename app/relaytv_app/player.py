@@ -113,11 +113,12 @@ def _idle_dashboard_enabled() -> bool:
     return True
 
 
-def _idle_notifications_enabled() -> bool:
-    try:
-        settings = state.get_settings() if hasattr(state, "get_settings") else {}
-    except Exception:
-        settings = {}
+def _idle_notifications_enabled(settings: dict | None = None) -> bool:
+    if settings is None:
+        try:
+            settings = state.get_settings()
+        except Exception:
+            settings = {}
     if isinstance(settings, dict) and settings.get("idle_notifications_enabled") is False:
         return False
     raw = (
@@ -128,8 +129,8 @@ def _idle_notifications_enabled() -> bool:
     return True
 
 
-def idle_notifications_enabled() -> bool:
-    return _idle_notifications_enabled()
+def idle_notifications_enabled(settings: dict | None = None) -> bool:
+    return _idle_notifications_enabled() if settings is None else _idle_notifications_enabled(settings)
 
 
 def _x11_idle_notifications_available() -> bool:
@@ -2226,17 +2227,20 @@ def _mpv_start_option_value(start_pos: float | None) -> str | None:
     return f"{pos:.3f}".rstrip("0").rstrip(".")
 
 
-def _effective_ytdl_format(settings: dict | None = None, provider: str | None = None) -> str:
+def _effective_ytdl_format(
+    settings: dict | None = None, provider: str | None = None, *, profile: dict | None = None,
+) -> str:
     """Resolve effective ytdl format from settings + runtime video profile."""
     s = settings if isinstance(settings, dict) else getattr(state, "get_settings", lambda: {})()
     prov = str(provider or "").strip().lower()
     if not prov:
         now = state.get_now_playing() if hasattr(state, "get_now_playing") else {}
         prov = str((now or {}).get("provider") or "other").strip().lower() or "other"
-    try:
-        profile = dict(video_profile.get_profile() or {})
-    except Exception:
-        profile = {}
+    if profile is None:
+        try:
+            profile = dict(video_profile.get_profile() or {})
+        except Exception:
+            profile = {}
     return ytdlp_format_policy.effective_ytdlp_format(s, provider=prov, profile=profile)
 
 
@@ -3382,15 +3386,15 @@ def _is_playing() -> bool:
         if _qt_shell_running() and playback_transitioning():
             return True
         # In Qt backend, an idle shell may be running without active media.
-        # Prefer core-idle/eof probes over raw socket existence to avoid
+        # Prefer core-idle probes over raw socket existence to avoid
         # misclassifying a black idle surface as active playback.
         if _qt_shell_running() and os.path.exists(IPC_PATH):
             try:
-                props = mpv_get_many(["core-idle", "eof-reached", "path"])
+                props = mpv_get_many(["core-idle"])
                 core_idle = props.get("core-idle")
                 if core_idle is True:
                     return _qt_runtime_active(require_active_session=True)
-                if core_idle is None and not props.get("path"):
+                if core_idle is None and not mpv_get_many(["path"]).get("path"):
                     snap, _ = _qt_mpv_sample(["path"])
                     if _qt_ipc_recovering(snap):
                         return _qt_runtime_active(require_active_session=True)
@@ -5246,8 +5250,8 @@ def native_qt_runtime_active() -> bool:
     return _qt_runtime_active(require_active_session=False)
 
 
-def native_qt_playback_explicitly_ended() -> bool:
-    snap = _qt_shell_runtime_snapshot(max_age_sec=3.0)
+def native_qt_playback_explicitly_ended(*, snapshot=...) -> bool:
+    snap = _qt_shell_runtime_snapshot(max_age_sec=3.0) if snapshot is ... else snapshot
     if not isinstance(snap, dict):
         return False
     eof_reached = snap.get("mpv_runtime_eof_reached")
@@ -5259,6 +5263,9 @@ def native_qt_playback_explicitly_ended() -> bool:
     if core_idle is True and (stream_loaded is not True) and (playback_started is not True):
         return True
     return False
+
+
+_DEFAULT_QT_END_CHECK = native_qt_playback_explicitly_ended
 
 
 def queue_handoff_suppress_sec() -> float:
@@ -5416,7 +5423,7 @@ def _item_should_prefetch_stream(item: object) -> bool:
         provider = ""
     if not provider:
         provider = str(provider_from_url(url) or "").strip().lower()
-    if _provider_item_is_live_stream(item, url, provider):
+    if _item_looks_like_live_stream(item):
         return False
     prefer_mpv_ytdl = _env_bool("RELAYTV_MPV_YTDL", True)
     force_resolve_provider = provider in _providers_forced_to_resolve()
@@ -5608,6 +5615,9 @@ def _prefetch_queue_item_worker(item: dict[str, Any], url: str) -> None:
         with resolve_cancel_scope(
             lambda: _queue_prefetch_should_cancel(url, last_queued_state)
         ):
+            provider = str(item.get("provider") or provider_from_url(url)).strip().lower()
+            if _provider_item_is_live_stream(item, url, provider):
+                return
             result = resolve_streams(url)
         _resolved_playback_source(item, url, result)
         debug_log(
@@ -7248,13 +7258,14 @@ def _providers_forced_to_resolve() -> set[str]:
     return {p.strip() for p in raw.split(",") if p.strip()}
 
 
-def _add_history_entry(now: dict) -> None:
+def _add_history_entry(now: dict, *, persist: bool = True) -> None:
     """Attach one durable history record to a playback instance."""
     history_id = str(now.get("history_id") or "").strip() or uuid.uuid4().hex
     now["history_id"] = history_id
+    options = {} if persist else {"persist": False}
     # Resume paths retain the same history record instead of creating a duplicate.
     if state.history_contains(history_id):
-        state.history_update(history_id, {"completed": False})
+        state.history_update(history_id, {"completed": False}, **options)
         return
     entry = {
         "history_id": history_id,
@@ -7316,7 +7327,7 @@ def _add_history_entry(now: dict) -> None:
             resolved_at = 0.0
         if resolved_at > 0.0:
             entry["_resolved_at"] = resolved_at
-    state.history_add(entry)
+    state.history_add(entry, **options)
 
 
 def prune_history_progress_tracking() -> None:
@@ -8434,6 +8445,11 @@ def _play_item_owned(
                     delay_sec = max(0.01, min(1.0, delay_sec))
                     for _ in range(retries):
                         time.sleep(delay_sec)
+                        _require_owned(
+                            "retry_load",
+                            relay_stream=stream if relay_playback else "",
+                            plex_stream=stream if plex_playback else "",
+                        )
                         reused_runtime = _load_stream_in_existing_mpv(
                             stream,
                             audio_url=audio,
@@ -8449,6 +8465,11 @@ def _play_item_owned(
                     # transitions from idle surface to the newly loaded stream.
                     _mark_playback_transition()
                 if not reused_runtime:
+                    _require_owned(
+                        "cold_start",
+                        relay_stream=stream if relay_playback else "",
+                        plex_stream=stream if plex_playback else "",
+                    )
                     start_mpv(
                         stream,
                         audio_url=audio,
@@ -8694,19 +8715,26 @@ def _play_item_owned(
         # Stop/Close retire intents without MPV_LOCK, so either this complete
         # history/session publication wins first and the terminal transition
         # overwrites it, or retirement wins and none of it lands.
-        def _publish_playback() -> None:
+        def _publish_playback():
             global _PLAYBACK_PUBLISHED_INTENT
             _PLAYBACK_PUBLISHED_INTENT = intent
-            _add_history_entry(now)
+            if _accepts_kwarg(_add_history_entry, "persist"):
+                _add_history_entry(now, persist=False)
+            else:
+                _add_history_entry(now)
+            history_snapshot = state.reserve_history_snapshot()
             state.update_session(
+                persist=False,
                 now_playing=now,
                 session_state=target_session_state,
                 new_control=True,
                 pause_reason=None,
                 session_position=float(start_pos) if start_pos is not None else 0.0,
             )
+            session_snapshot = state.reserve_session_snapshot()
             _PLAY_ITEM_LOCAL.published = True
             _arm_playback_start_watchdog(now)
+            return history_snapshot, session_snapshot
 
         # Replacing an item is a stop for whatever was on screen. Auto-advance
         # reports that itself before it gets here, but a user picking something
@@ -8763,12 +8791,17 @@ def _play_item_owned(
                 )
             ):
                 _emit_jellyfin_stopped_from_now(_outgoing_now)
-        _run_owned(
+        history_snapshot, session_snapshot = _run_owned(
             "publish",
             _publish_playback,
             relay_stream=stream if relay_playback else "",
             plex_stream=stream if plex_playback else "",
         )
+        state.persist_history(history_snapshot)
+        if _accepts_kwarg(state.persist_session, "snapshot"):
+            state.persist_session(snapshot=session_snapshot)
+        else:
+            state.persist_session()
     finally:
         _end_playback_load(intent)
     _emit_plex_timeline_from_now(now, "playing")
@@ -9267,6 +9300,13 @@ def _live_stream_end_stalled(
     return True
 
 
+def _qt_end_sample() -> tuple[bool, bool]:
+    snap = _qt_shell_runtime_snapshot(max_age_sec=3.0)
+    check = native_qt_playback_explicitly_ended
+    ended = check(snapshot=snap) if check is _DEFAULT_QT_END_CHECK else check()
+    return ended, isinstance(snap, dict) and snap.get("mpv_runtime_eof_reached") is True
+
+
 def _playback_runtime_idle_or_ended() -> bool:
     """Return True when playback should be treated as ended/idle for auto-next."""
     global _PLAYBACK_IDLE_CANDIDATE_SINCE
@@ -9299,13 +9339,9 @@ def _playback_runtime_idle_or_ended() -> bool:
             _clear_idle_candidate()
             return False
         if has_now and sess != "closed":
-            explicitly_ended = bool(
-                _qt_shell_backend_enabled() and native_qt_playback_explicitly_ended()
+            explicitly_ended, snap_eof = (
+                _qt_end_sample() if _qt_shell_backend_enabled() else (False, False)
             )
-            snap_eof = False
-            if _qt_shell_backend_enabled():
-                snap = _qt_shell_runtime_snapshot(max_age_sec=3.0)
-                snap_eof = bool(isinstance(snap, dict) and snap.get("mpv_runtime_eof_reached") is True)
             if (
                 live_stream
                 and _qt_shell_backend_enabled()
@@ -9360,11 +9396,10 @@ def _playback_runtime_idle_or_ended() -> bool:
             return True
         _clear_idle_candidate()
         return False
-    if native_qt_playback_explicitly_ended():
+    explicitly_ended, snap_eof = _qt_end_sample()
+    if explicitly_ended:
         _reset_live_stream_stall_state()
         now = getattr(state, "NOW_PLAYING", None)
-        snap = _qt_shell_runtime_snapshot(max_age_sec=3.0)
-        snap_eof = bool(isinstance(snap, dict) and snap.get("mpv_runtime_eof_reached") is True)
         if isinstance(now, dict):
             _record_playback_eof_observation(now, eof_reached=snap_eof, explicitly_ended=True)
             if not _runtime_gap_completion_plausible(
@@ -9505,6 +9540,8 @@ def _autoplay_next_worker(stop_event: threading.Event | None = None):
             continue
         # If user intentionally closed the session, do not auto-advance.
         if getattr(state, "SESSION_STATE", "idle") == "closed":
+            continue
+        if _session_already_idle_without_queue() and not state.QUEUE:
             continue
         # EOF belongs to the playback we sample. A seamless load may reuse
         # the process before the transition checks below finish.
@@ -10431,18 +10468,32 @@ def _session_tracker_tick() -> None:
             paused = props.get("pause")
             if paused is None:
                 paused = state.SESSION_STATE == "paused"
+            target_state = "paused" if paused else "playing"
+            changed_reason = not paused and state.SESSION_PAUSE_REASON is not None
             if updated is not None:
-                session_update = {
-                    "now_playing": updated,
-                    "session_position": pos_f,
-                    "session_state": "paused" if paused else "playing",
-                }
-                if not paused:
-                    session_update["pause_reason"] = None
-                state.update_session(**session_update, persist=False)
-                persist_session = True
-            elif not paused:
-                state.update_session(pause_reason=None, persist=False)
+                previous = state.SESSION_POSITION
+                persist_session = (
+                    consumed or changed_reason or state.SESSION_STATE != target_state
+                    or previous is None or abs(pos_f - float(previous)) >= 0.05
+                    or updated.get("duration_sec") != now.get("duration_sec")
+                )
+                if persist_session:
+                    session_update = {
+                        "now_playing": updated,
+                        "session_position": pos_f,
+                        "session_state": target_state,
+                    }
+                    if not paused:
+                        session_update["pause_reason"] = None
+                    state.update_session(**session_update, persist=False)
+            elif path_matches_now and (
+                changed_reason or state.SESSION_STATE != target_state
+            ):
+                state.update_session(
+                    session_state=target_state,
+                    pause_reason=state.SESSION_PAUSE_REASON if paused else None,
+                    persist=False,
+                )
                 persist_session = True
     if persist_session:
         state.persist_session()

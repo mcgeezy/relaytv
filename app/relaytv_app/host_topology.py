@@ -365,26 +365,25 @@ def hardware_hotplug_fingerprint(
     """Cheap pure-filesystem fingerprint that changes on display/audio/GPU hotplug."""
     drm_entries: list[tuple[str, str]] = []
     try:
-        if drm_root.is_dir():
-            for name in sorted(os.listdir(drm_root)):
-                status_file = drm_root / name / "status"
-                if status_file.is_file():
-                    drm_entries.append((name, _read_text_first_line(status_file)))
-    except Exception:
+        for name in sorted(os.listdir(drm_root)):
+            # Connector names contain a dash. Skip card/render nodes and
+            # read status directly without a chain of stat calls.
+            if "-" not in name:
+                continue
+            try:
+                with (drm_root / name / "status").open(encoding="utf-8", errors="ignore") as f:
+                    drm_entries.append((name, f.readline().strip()))
+            except OSError:
+                continue
+    except OSError:
         pass
 
-    snd_entries: list[str] = []
-    try:
-        if snd_root.is_dir():
-            snd_entries = sorted(os.listdir(snd_root))
-    except Exception:
-        pass
+    def names(root):
+        try:
+            return sorted(os.listdir(root))
+        except OSError:
+            return []
 
-    dri_entries: list[str] = []
-    try:
-        if dri_root.is_dir():
-            dri_entries = sorted(os.listdir(dri_root))
-    except Exception:
-        pass
-
+    snd_entries = names(snd_root)
+    dri_entries = names(dri_root)
     return (tuple(drm_entries), tuple(snd_entries), tuple(dri_entries))

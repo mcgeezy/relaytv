@@ -458,9 +458,18 @@ def _snapshot_dedupe_json(
     )
 
 
+# Keep in sync with overlayPlaybackVisible and idleDashboardEnabled in x11_overlay.js.
+_OVERLAY_VISIBILITY_FIELDS = (
+    "state", "playing", "playback_runtime_state", "transition_in_progress",
+    "transitioning_between_items", "native_qt_telemetry_selected",
+    "native_qt_mpv_runtime_playback_active", "native_qt_mpv_runtime_stream_loaded",
+    "native_qt_mpv_runtime_playback_started", "idle_dashboard_enabled",
+)
+
+
 async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
     last_fast_json = ""
-    last_overlay_fast_json = ""
+    last_visibility = None
     last_status_json = ""
     last_has_now_playing = None
     last_queue_length = None
@@ -477,7 +486,7 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
         overlay_subscribers = realtime_hub.subscriber_count(OVERLAY_CHANNEL)
         if ui_subscribers <= 0 and overlay_subscribers <= 0:
             last_fast_json = ""
-            last_overlay_fast_json = ""
+            last_visibility = None
             last_status_json = ""
             last_has_now_playing = None
             last_queue_length = None
@@ -489,7 +498,6 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             now_ts = time.monotonic()
             fast_fn = _routes_seam("_playback_state_fast_snapshot", _playback_state_fast_snapshot)
             fast = await asyncio.to_thread(fast_fn)
-            fast_json = _snapshot_dedupe_json(fast)
             queue_length = int(fast.get("queue_length") or 0)
             has_now_playing = bool(fast.get("has_now_playing"))
             force_full = ui_subscribers > 0 and (
@@ -500,6 +508,7 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             )
 
             if ui_subscribers > 0:
+                fast_json = _snapshot_dedupe_json(fast)
                 if fast_json != last_fast_json:
                     last_fast_json = fast_json
                     realtime_hub.publish(UI_CHANNEL, "playback", fast)
@@ -507,26 +516,19 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
                 last_fast_json = ""
 
             if overlay_subscribers > 0:
-                if not last_overlay_fast_json:
+                if last_visibility is None:
                     await _wait(0.05)
-                    if not stop_event.is_set() and realtime_hub.subscriber_count(OVERLAY_CHANNEL) > 0:
-                        fast = await asyncio.to_thread(fast_fn)
-                        fast_json = _snapshot_dedupe_json(fast)
-                        last_overlay_fast_json = fast_json
-                        realtime_hub.publish(
-                            OVERLAY_CHANNEL,
-                            "playback_state",
-                            _overlay_playback_state_payload(fast),
-                        )
-                elif fast_json != last_overlay_fast_json:
-                    last_overlay_fast_json = fast_json
+                    if stop_event.is_set() or not realtime_hub.subscriber_count(OVERLAY_CHANNEL):
+                        continue
+                    fast = await asyncio.to_thread(fast_fn)
+                visibility = tuple(fast.get(key) for key in _OVERLAY_VISIBILITY_FIELDS)
+                if visibility != last_visibility:
+                    last_visibility = visibility
                     realtime_hub.publish(
-                        OVERLAY_CHANNEL,
-                        "playback_state",
-                        _overlay_playback_state_payload(fast),
+                        OVERLAY_CHANNEL, "playback_state", _overlay_playback_state_payload(fast),
                     )
             else:
-                last_overlay_fast_json = ""
+                last_visibility = None
 
             if force_full:
                 status_fn = _routes_seam("_status_payload", _status_payload)

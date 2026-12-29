@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import itertools
 import threading
 import time
@@ -56,7 +56,7 @@ class RealtimeEvent:
         number = int(sequence)
         if number < 0:
             raise ValueError("realtime sequence must be non-negative")
-        payload = copy.deepcopy(dict(data or {}))
+        payload = copy.deepcopy(data) if data else {}
         emitted_at = float(time.time() if timestamp is None else timestamp)
         return cls(
             event=name,
@@ -262,17 +262,27 @@ class RealtimeHub:
         name = str(channel or "").strip()
         if not name:
             raise ValueError("realtime channel is required")
+        if not str(event or "").strip():
+            raise ValueError("realtime event name is required")
         with self._lock:
-            sequence = self._sequences.get(name, 0) + 1
-            self._sequences[name] = sequence
-            message = RealtimeEvent.create(event, sequence, data)
-            if message.event in _COALESCED_EVENTS:
-                self._latest_snapshots.setdefault(name, {})[message.event] = message
+            if not any(s.channel == name for s in self._subscriptions.values()):
+                # Channel sequences count publications, including unobserved ones.
+                self._sequences[name] = self._sequences.get(name, 0) + 1
+                return 0
+        prepared = RealtimeEvent.create(event, 0, data)
+        with self._lock:
             targets = [
                 subscription
                 for subscription in self._subscriptions.values()
                 if subscription.channel == name
             ]
+            sequence = self._sequences.get(name, 0) + 1
+            self._sequences[name] = sequence
+            if not targets:
+                return 0
+            message = replace(prepared, sequence=sequence)
+            if message.event in _COALESCED_EVENTS:
+                self._latest_snapshots.setdefault(name, {})[message.event] = message
             # Keep the event-loop handoff in the same critical section as
             # sequence allocation. Otherwise concurrent publishers can
             # schedule sequence N+1 before sequence N after releasing the

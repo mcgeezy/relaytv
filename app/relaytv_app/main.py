@@ -7,8 +7,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.responses import JSONResponse, Response
 
 from .player import (
@@ -186,79 +188,76 @@ def create_app(*, testing: bool = False) -> FastAPI:
 
     # Registered before the slow-request logger so the logger middleware sits
     # outermost and rejected writes still show up in request logging.
-    @app.middleware("http")
-    async def _api_token_guard(request: Request, call_next):
-        auth_header = request.headers.get("authorization")
-        client_host = request.client.host if request.client else ""
-        has_valid_token = bool(
-            api_auth.configured_api_token()
-            and api_auth.bearer_token_from_header(auth_header)
-            and api_auth.write_request_allowed(
-                request.method,
-                auth_header,
-                path=request.url.path,
-            )
-        )
-        if not has_valid_token and api_auth.cross_site_write_request(
-            request.method,
-            request.url.path,
-            sec_fetch_site=request.headers.get("sec-fetch-site"),
-            origin=request.headers.get("origin"),
-            referer=request.headers.get("referer"),
-            host=request.headers.get("host"),
-            scheme=request.url.scheme,
-        ):
-            return JSONResponse(
-                {"detail": "cross-site write request rejected", "error_code": "not_authorized"},
-                status_code=403,
-            )
-        if api_auth.write_request_allowed(
-            request.method,
-            auth_header,
-            path=request.url.path,
-            overlay_token=request.headers.get(api_auth.OVERLAY_TOKEN_HEADER),
-            client_host=client_host,
-            testing=bool(getattr(app.state, "testing", False)),
-        ):
-            return await call_next(request)
-        return JSONResponse(
-            {"detail": "api token required"},
-            status_code=401,
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    def _api_token_guard(app: ASGIApp) -> ASGIApp:
+        async def guard(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            path = get_route_path(scope)
+            if not api_auth.is_write_request(scope["method"], path):
+                return await app(scope, receive, send)
+            request = Request(scope)
+            headers = request.headers
+            valid = api_auth.check_api_token(headers.get("authorization"))
+            if valid is not True and api_auth.cross_site_write_request(
+                request.method, path,
+                sec_fetch_site=headers.get("sec-fetch-site"),
+                origin=headers.get("origin"),
+                referer=headers.get("referer"),
+                host=headers.get("host"),
+                scheme=scope.get("scheme", "http"),
+            ):
+                response = JSONResponse(
+                    {"detail": "cross-site write request rejected", "error_code": "not_authorized"},
+                    status_code=403,
+                )
+            elif valid is False and not api_auth.overlay_client_state_allowed(
+                request.method, path,
+                overlay_token=headers.get(api_auth.OVERLAY_TOKEN_HEADER),
+                client_host=request.client.host if request.client else "",
+                testing=bool(getattr(request.app.state, "testing", False)),
+            ):
+                response = JSONResponse(
+                    {"detail": "api token required"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            else:
+                return await app(scope, receive, send)
+            await response(scope, receive, send)
 
-    @app.middleware("http")
-    async def _log_slow_requests(request: Request, call_next):
-        start_ts = time.monotonic()
-        path = request.url.path or "/"
-        try:
-            response = await call_next(request)
-        except Exception:
-            latency_ms = int((time.monotonic() - start_ts) * 1000)
-            if not skip_slow_request_logging(path):
+        return guard
+
+    def _log_slow_requests(app: ASGIApp) -> ASGIApp:
+        async def log(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] != "http" or skip_slow_request_logging(scope["path"]):
+                return await app(scope, receive, send)
+            start_ts = time.monotonic()
+
+            async def send_response(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    latency_ms = int((time.monotonic() - start_ts) * 1000)
+                    status = message["status"]
+                    if status >= 400 or latency_ms >= slow_request_threshold_ms():
+                        http_logger.log(
+                            logging.WARNING if status >= 500 else logging.INFO,
+                            "request method=%s path=%s status=%d latency_ms=%d",
+                            scope["method"], scope["path"], status, latency_ms,
+                        )
+                await send(message)
+
+            try:
+                await app(scope, receive, send_response)
+            except Exception:
                 http_logger.exception(
                     "request_error method=%s path=%s latency_ms=%d",
-                    request.method,
-                    path,
-                    latency_ms,
+                    scope["method"], scope["path"], int((time.monotonic() - start_ts) * 1000),
                 )
-            raise
+                raise
 
-        latency_ms = int((time.monotonic() - start_ts) * 1000)
-        threshold_ms = slow_request_threshold_ms()
-        if skip_slow_request_logging(path):
-            return response
-        if response.status_code >= 400 or latency_ms >= threshold_ms:
-            level = logging.WARNING if response.status_code >= 500 else logging.INFO
-            http_logger.log(
-                level,
-                "request method=%s path=%s status=%d latency_ms=%d",
-                request.method,
-                path,
-                int(response.status_code),
-                latency_ms,
-            )
-        return response
+        return log
+
+    app.add_middleware(_api_token_guard)
+    app.add_middleware(_log_slow_requests)
 
     app.include_router(router)
 

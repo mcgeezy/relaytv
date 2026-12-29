@@ -1219,3 +1219,31 @@ def test_overlapping_play_now_for_different_items_retains_preserved_original(
     assert state.QUEUE[0]["resume_pos"] == 55.0
     assert first_resp[0].json()["action"] == "superseded"
     assert second_resp[0].json()["action"] == "played"
+
+
+@pytest.mark.parametrize("qt", [True, False], ids=["retry", "cold"])
+def test_retired_failed_load_cannot_retry_or_start(harness, monkeypatch, qt):
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: qt)
+    monkeypatch.setenv("RELAYTV_SEAMLESS_REPLACE_RETRIES", "1")
+    monkeypatch.setenv("RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC", "0.01")
+
+    def fail(*args, **kwargs):
+        harness["loaded"].append("attempt")
+        entered.set()
+        assert release.wait(5)
+        return False
+
+    monkeypatch.setattr(player, "_load_stream_in_existing_mpv", fail)
+    harness["gate"].set()
+    errors = []
+    thread = _play_in_thread("https://youtu.be/retired", [], errors)
+    try:
+        assert entered.wait(2) and player.MPV_LOCK.locked()
+        player.retire_playback_intents("stop")
+    finally:
+        release.set()
+        thread.join(3)
+    assert not thread.is_alive() and not errors
+    assert harness["loaded"] == ["attempt"]
+    assert not harness["history"]

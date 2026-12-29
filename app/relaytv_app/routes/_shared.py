@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request
 from .. import config, i18n, playback_service, player, public_media, state, upload_store
 from ..config import env_choice
 from ..debug import get_logger
+from ..thumb_cache import sync_local_thumbnail
 from ..integrations import jellyfin_service
 from .assets import _resolve_static_asset
 
@@ -164,11 +165,7 @@ def _tv_i18n_bootstrap() -> tuple[str, str, dict[str, object]]:
 def _annotate_upload_item(item: object) -> object:
     annotated = upload_store.annotate_item(item)
     if isinstance(annotated, dict):
-        from ..thumb_cache import sync_local_thumbnail
-
         annotated = sync_local_thumbnail(dict(annotated))
-        if isinstance(item, dict) and annotated.get("thumbnail_local"):
-            item["thumbnail_local"] = annotated["thumbnail_local"]
     return public_media.public_media_item(annotated)
 
 

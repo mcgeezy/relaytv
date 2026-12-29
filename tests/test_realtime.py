@@ -883,3 +883,70 @@ def test_overlay_websocket_session_shields_teardown_under_anyio_cancel_scope(
         anyio.run(scenario)
     finally:
         release_snapshot.set()
+
+
+def test_zero_subscribers_skips_copy_and_retention():
+    class Unobserved:
+        def __deepcopy__(self, memo):
+            pytest.fail("unobserved event copied")
+
+    hub = RealtimeHub()
+    assert hub.publish(UI_CHANNEL, "playback", {"item": Unobserved()}) == 0
+    assert not hub._latest_snapshots
+    assert hub.current_sequence(UI_CHANNEL) == 1
+
+
+def test_unsubscribe_during_copy_drops_replay_without_waiting():
+    hub = RealtimeHub()
+    entered, release = threading.Event(), threading.Event()
+
+    class Blocked:
+        def __deepcopy__(self, memo):
+            entered.set()
+            release.wait(5)
+            return "copied"
+
+    async def scenario():
+        sub = hub.subscribe(UI_CHANNEL, transport="websocket", maxsize=2)
+        publish = asyncio.create_task(asyncio.to_thread(
+            hub.publish, UI_CHANNEL, "playback", {"item": Blocked()}
+        ))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            await asyncio.wait_for(asyncio.to_thread(sub.close), 1)
+        finally:
+            release.set()
+        assert await publish == 0
+        assert not hub._latest_snapshots
+
+    asyncio.run(scenario())
+
+
+def test_overlay_only_sampler_publishes_visibility_transitions(monkeypatch):
+    hub = RealtimeHub()
+    monkeypatch.setattr(realtime_routes, "realtime_hub", hub)
+    samples = iter(range(1, 5))
+
+    def sample():
+        n = next(samples)
+        return {"state": "playing", "position": n, "duration": n + 100, "volume": n,
+                "mute": bool(n % 2), "queue_length": n, "dvr": {"end": n},
+                "idle_dashboard_enabled": n < 4}
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", sample)
+
+    async def scenario():
+        sub = hub.subscribe(OVERLAY_CHANNEL, transport="websocket", maxsize=3)
+        stop = asyncio.Event()
+        task = asyncio.create_task(realtime_routes._ui_snapshot_sampler(stop))
+        try:
+            initial = await asyncio.wait_for(sub.get(), 2)
+            changed = await asyncio.wait_for(sub.get(), 3)
+            assert initial.data["state"]["idle_dashboard_enabled"] is True
+            assert changed.data["state"]["idle_dashboard_enabled"] is False
+        finally:
+            stop.set()
+            await task
+            sub.close()
+
+    asyncio.run(scenario())

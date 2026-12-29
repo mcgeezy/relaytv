@@ -1378,14 +1378,21 @@ def get_properties_many(
                 cache_update(fresh_host)
             return project_properties(out)
 
-    if not fresh and not prefer_host and (not live_ipc_required):
+    # A recent IPC answer may legitimately be None (live duration, idle EOF).
+    # Never reuse another item's telemetry or mask a stale subprocess heartbeat.
+    if not fresh and not cross_item_host and (prefer_host or not live_ipc_required):
         cache_ttl = cache_ttl_sec()
         if cache_ttl > 0:
             cached = cache_get_many(
                 normalized, max_age_sec=cache_ttl, project_playback=True
             )
-            if len(cached) == len(normalized):
-                return project_properties(cached)
+            missing = [p for p in normalized if p not in fresh_host]
+            # A positive cached value may come from an unverified host sample
+            # or an optimistic write. Live reads must still verify those.
+            if missing and all(
+                p in cached and (not prefer_host or cached[p] is None) for p in missing
+            ):
+                return project_properties({**cached, **fresh_host})
 
     unique_props = tuple(dict.fromkeys(normalized))
     timeout_sec = poll_ipc_timeout_sec()
@@ -1448,7 +1455,7 @@ def get_properties_many(
         if cache_ok[0]:
             cache_update(out)
         return project_properties(out)
-    host = host_properties(normalized)
+    host = host_properties(normalized) if any(v is None for v in out.values()) else {}
     if success_count <= 0:
         if any(v is not None for v in host.values()):
             if cache_ok[0]:
