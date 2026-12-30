@@ -1465,8 +1465,10 @@ def get_properties_many(
         if p not in out:
             out[p] = None
     if strict_playlist:
-        if cache_ok[0]:
-            cache_update(out)
+        # Retired bounds must never authorize edits on the next listener.
+        if not cache_ok[0]:
+            return {p: None for p in normalized}
+        cache_update(out)
         return project_properties(out)
     if prefer_host:
         for p in normalized:

@@ -805,6 +805,10 @@ def retire_playback_intents(reason: str = "") -> int:
     return intent
 
 
+class _PlaybackPreflightError(HTTPException):
+    """A prepared stream must be released after unwinding the load lock."""
+
+
 class _PlaybackSuperseded(Exception):
     """Raised inside play_item when a newer intent has taken over."""
 
@@ -8347,7 +8351,7 @@ def _play_item_owned(
         try:
             with MPV_LOCK:
                 yield
-        except _PlaybackSuperseded:
+        except (_PlaybackSuperseded, _PlaybackPreflightError):
             _cleanup_superseded_streams(
                 relay_stream=stream if relay_playback else "",
                 plex_stream=stream if plex_playback else "",
@@ -8390,11 +8394,7 @@ def _play_item_owned(
                     except Exception:
                         pass
                 if not plex_teardown_drained:
-                    _cleanup_superseded_streams(
-                        relay_stream=stream if relay_playback else "",
-                        plex_stream=stream if plex_playback else "",
-                    )
-                    raise HTTPException(
+                    raise _PlaybackPreflightError(
                         status_code=503,
                         detail="Previous Plex playback stop is still in flight; retry shortly",
                     )
@@ -10384,6 +10384,7 @@ def _session_tracker_tick() -> None:
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
         return
+    intent = current_playback_intent()
     pause_revision = state.SESSION_PAUSE_REVISION
     sampled_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     sampled_identity = (
@@ -10433,11 +10434,11 @@ def _session_tracker_tick() -> None:
             _prime_mpv_up_next_from_queue()
             return
         runtime_path = props.get("path")
-        path_matches_now = consumed or (
-            not isinstance(runtime_path, str)
-            or not runtime_path.strip()
-            or _telemetry_matches_active_playback_path(runtime_path, now)
-        )
+        if not isinstance(runtime_path, str) or not runtime_path.strip():
+            # A pathless idle heartbeat may include a synthetic zero position.
+            path_matches_now = props.get("core-idle") is not True
+        else:
+            path_matches_now = consumed or _telemetry_matches_active_playback_path(runtime_path, now)
         pos = props.get("time-pos") if path_matches_now else None
         updated = None
         if pos is not None:
@@ -10505,17 +10506,27 @@ def _session_tracker_tick() -> None:
                     persist=False,
                 )
                 persist_session = True
+            # Our own sample may have changed both the session and pause revision.
+            tracked_now = state.NOW_PLAYING
+            pause_revision = state.SESSION_PAUSE_REVISION
     if persist_session or state.session_needs_retry():
         # Retry the current session, never the failed (possibly retired) payload.
         state.persist_session()
     if updated is not None:
         update_history_progress(updated)
-        _emit_plex_timeline_from_now(
-            updated,
-            "paused" if paused else "playing",
-            position_sec=updated.get("resume_pos"),
-            duration_sec=updated.get("duration_sec"),
-        )
+        # Serialize only the async enqueue with Stop, Play and Pause.
+        with _INTENT_LOCK, state.SESSION_LOCK:
+            if (
+                intent == _PLAYBACK_INTENT
+                and state.NOW_PLAYING is tracked_now
+                and state.SESSION_PAUSE_REVISION == pause_revision
+            ):
+                _emit_plex_timeline_from_now(
+                    updated,
+                    target_state,
+                    position_sec=updated.get("resume_pos"),
+                    duration_sec=updated.get("duration_sec"),
+                )
     _prime_mpv_up_next_from_queue()
 
 

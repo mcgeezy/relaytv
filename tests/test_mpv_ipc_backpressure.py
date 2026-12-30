@@ -1176,3 +1176,82 @@ def test_listener_reappears_between_missing_slot_and_retry(tmp_path, monkeypatch
         assert result["error"] == "success" and live.accepted_count == 1
     finally:
         live.close()
+
+
+def test_playlist_bounds_retired_during_socket_rebind(playlist_ipc):
+    from concurrent.futures import ThreadPoolExecutor
+
+    player, old, _, commands = playlist_ipc
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_bounds(cmd):
+        if cmd[1] == "playlist-count":
+            entered.set()
+            assert release.wait(3)
+            return "success", 2
+        return "success", 0
+
+    old.on_command = hold_bounds
+    with ThreadPoolExecutor(1) as pool:
+        trim = pool.submit(player._clear_mpv_playlist_after_current)
+        try:
+            assert entered.wait(2)
+            new = _SwitchableUnixIpcServer(old.sock_path, mode="reply")
+        finally:
+            release.set()
+        try:
+            new.values.update({"playlist-pos": 1, "playlist-count": 2})
+            assert not trim.result(timeout=2)
+            assert commands == []
+            assert player._clear_mpv_playlist_after_current()
+            assert commands == []
+        finally:
+            new.close()
+
+
+@pytest.mark.parametrize("during_kill", [False, True])
+def test_watchdog_preserves_rebound_listener(tmp_path, during_kill):
+    from unittest.mock import Mock
+
+    from relaytv_app.qt_shell_engine import SubprocessMpvEngine
+
+    path = str(tmp_path / "watch.sock")
+    old = _SwitchableUnixIpcServer(path, mode="reply")
+    proc = Mock(pid=1)
+    proc.poll.return_value = None
+    now = 1000.0
+    engine = SubprocessMpvEngine(ipc_path=path, proc=proc, clock=lambda: now)
+    assert engine.get_props(["volume"])["volume"] == 85
+    old.close(unlink=False)
+    now += 2
+    with pytest.raises(RuntimeError):
+        engine.get_props(["volume"])
+    for delay in (0, 1, 2, 4, 5):
+        now += delay
+        assert not engine.check_ipc_health()
+    assert engine._hang_probe_fail_count >= 3
+
+    # Keep the original inode allocated while a second server takes the path.
+    new = _SwitchableUnixIpcServer(str(tmp_path / "new.sock"), mode="reply")
+    new.values["volume"] = 17
+    try:
+        if during_kill:
+            proc.terminate.side_effect = lambda: os.replace(new.sock_path, path)
+        else:
+            os.replace(new.sock_path, path)
+        now += 3
+        assert engine.check_ipc_health() is during_kill
+        assert os.path.exists(path)
+        if not during_kill:
+            assert engine._hang_probe_fail_count == 0
+            for _ in range(100):
+                if not engine.ipc_suspect():
+                    break
+                time.sleep(0.01)
+                assert not engine.check_ipc_health()
+            assert not engine.ipc_suspect()
+            assert engine.get_props(["volume"])["volume"] == 17
+    finally:
+        engine._close_props_socket()
+        engine._hang_close_probe()
+        new.close()

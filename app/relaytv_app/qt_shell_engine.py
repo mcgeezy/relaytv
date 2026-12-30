@@ -1520,6 +1520,7 @@ class SubprocessMpvEngine:
     def _hang_reset(self, proc: Any) -> None:
         self._close_props_socket()
         self._hang_close_probe()
+        self._hang_endpoint: tuple[int, int] | None = None
         self._hang_proc: Any = proc
         self._hang_spawned_at = self._clock()
         self._hang_ever_replied = False
@@ -1567,16 +1568,20 @@ class SubprocessMpvEngine:
                 self._clock() - self._hang_suspect_since,
             )
         self._hang_suspect_since = 0.0
+        self._reset_hang_probes()
+
+    def _reset_hang_probes(self) -> None:
         self._hang_probe_backoff = 0.0
         self._hang_next_probe_at = 0.0
         self._hang_probe_fail_count = 0
         self._hang_probe_first_fail_at = 0.0
         self._hang_close_probe()
 
-    def _note_ipc_silence(self) -> None:
+    def _note_ipc_silence(self, endpoint: tuple[int, int] | None) -> None:
         if self._hang_tracking() is None:
             return
         if self._hang_suspect_since <= 0.0:
+            self._hang_endpoint = endpoint
             self._hang_suspect_since = self._clock()
             logger.warning(
                 "qt_shell_mpv_ipc_unresponsive pid=%s", getattr(self.proc, "pid", "?")
@@ -1605,21 +1610,22 @@ class SubprocessMpvEngine:
         if not self.ipc_suspect():
             return
         now = self._clock()
+        # A listener can be replaced even during backoff or with a live
+        # accepted connection. Probe the new inode on its own evidence.
+        endpoint = self._ipc_endpoint()
+        if endpoint is not None and endpoint != self._hang_endpoint:
+            self._reset_hang_probes()
+            self._hang_suspect_since = now
+            self._hang_endpoint = endpoint
         sock = self._hang_probe_sock
         if sock is None:
             first_bind = not self._hang_ever_replied and self._hang_probe_connects == 0
             if not first_bind and now < self._hang_next_probe_at:
                 return
-            if not self.ipc_path or not os.path.exists(self.ipc_path):
+            if endpoint is None:
                 if now >= self._hang_next_probe_at:
                     self._hang_probe_backoff_next(now)
                 return
-            if first_bind and self._hang_probe_fail_count:
-                # Missing a socket at startup says nothing about response time
-                # once it exists. Let the first command through immediately.
-                self._hang_suspect_since = now
-                self._hang_probe_backoff = 0.0
-                self._hang_probe_fail_count = 0
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.setblocking(False)
             self._hang_probe_connects += 1
@@ -1737,7 +1743,7 @@ class SubprocessMpvEngine:
             self._hang_reap_pending.append(proc)
         # The stale socket still routes to the wedged listener if the kernel
         # has not let the process die yet; nothing should connect to it.
-        if self.ipc_path:
+        if self._hang_endpoint is not None and self._ipc_endpoint() == self._hang_endpoint:
             try:
                 os.remove(self.ipc_path)
             except Exception:
@@ -1863,6 +1869,7 @@ class SubprocessMpvEngine:
             # full timeout and leaks an mpv client thread.
             raise RuntimeError("mpv_ipc_unresponsive")
         results: dict[int, dict[str, object]] = {}
+        endpoint = self._ipc_endpoint()
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             eff_timeout = max(0.2, float(timeout_sec or 0.0))
@@ -1921,7 +1928,7 @@ class SubprocessMpvEngine:
             if results:
                 self._note_ipc_reply()
             else:
-                self._note_ipc_silence()
+                self._note_ipc_silence(endpoint)
 
     def ipc_request(
         self,
@@ -1939,12 +1946,15 @@ class SubprocessMpvEngine:
             raise RuntimeError("mpv_ipc_invalid_response")
         return responses[0]
 
-    def _check_props_endpoint(self) -> bool:
+    def _ipc_endpoint(self) -> tuple[int, int] | None:
         try:
             info = os.stat(self.ipc_path)
-            endpoint = (info.st_dev, info.st_ino)
+            return info.st_dev, info.st_ino
         except OSError:
-            endpoint = None
+            return None
+
+    def _check_props_endpoint(self) -> bool:
+        endpoint = self._ipc_endpoint()
         if self._props_endpoint is not None and endpoint != self._props_endpoint:
             self._close_props_socket()
             self.invalidate_snapshot_cache()
@@ -2006,7 +2016,7 @@ class SubprocessMpvEngine:
         self._hang_tracking()
         if not self.ipc_path or not self._check_props_endpoint():
             self._close_props_socket()
-            self._note_ipc_silence()
+            self._note_ipc_silence(self._props_endpoint)
             raise RuntimeError("mpv_ipc_unavailable")
         results: dict[int, object] = {}
         payload = _SNAPSHOT_BATCHES.get(tuple(names)) or _property_batch(names)
@@ -2027,7 +2037,7 @@ class SubprocessMpvEngine:
                 if results or isinstance(exc, TimeoutError):
                     break
         if not results:
-            self._note_ipc_silence()
+            self._note_ipc_silence(self._props_endpoint)
             raise RuntimeError("mpv_ipc_no_response")
         self._note_ipc_reply()
         self._last_get_props_replied = {names[idx] for idx in results}
