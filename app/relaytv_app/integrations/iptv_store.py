@@ -779,7 +779,7 @@ class IptvStore:
         """Existing identity rows for a source, for identity reconciliation."""
         with self._read() as conn:
             rows = conn.execute(
-                "SELECT identity_key, tvg_name, name, group_title "
+                "SELECT identity_key, tvg_name, name, group_title, active "
                 "FROM iptv_channels WHERE source_id = ?",
                 (source_id,),
             ).fetchall()

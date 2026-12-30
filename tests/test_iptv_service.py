@@ -1275,3 +1275,48 @@ def test_legacy_url_identity_survives_duplicate_collapse(iptv_tmp):
     row = store.get_channel(sid, cid)
     assert row["active"] and row["added"] and row["favorite"]
     assert store.get_source(sid)["channel_count"] == 1
+
+
+@pytest.mark.parametrize("tvg", ["news", ""], ids=["tvg", "name"])
+def test_inactive_url_cannot_displace_active_favorite(iptv_tmp, tvg):
+    import hashlib
+
+    content = (
+        f'#EXTM3U\n#EXTINF:-1 tvg-id="{tvg}" group-title="Local",Station\n'
+        "https://stream.example/live\n"
+    )
+    sid = str(iptv_service.create_source(name="Local", content=content)["id"])
+    entry, = iptv_service.parse_m3u(content)
+    store = iptv_service.store()
+
+    # Before the upgrade, duplicate lines produced a url: row. Removing the
+    # duplicate created a new tvg: or name: row that the user then favorited.
+    url_key = "url:station|local|https://stream.example/live"
+    url_id = hashlib.sha256(f"{sid}|{url_key}".encode()).hexdigest()[:24]
+    store.replace_catalog(sid, [dict(entry, channel_id=url_id, identity_key=url_key)])
+    current, = iptv_service._assign_channel_ids(sid, [entry])
+    assert current["identity_key"] == ("tvg:news" if tvg else "name:station|local")
+    store.replace_catalog(sid, [current])
+    cid = current["channel_id"]
+    store.update_channel(sid, cid, {"added": True, "favorite": True})
+
+    iptv_service.refresh_source(sid)
+    row = store.get_channel(sid, cid)
+    assert row["active"] and row["added"] and row["favorite"]
+    assert not store.get_channel(sid, url_id)["active"]
+
+
+def test_legacy_url_without_active_flag_is_treated_as_active():
+    entry = {"tvg_id": "news", "name": "Station", "stream_url": "https://stream.example/live"}
+    url_key = "url:station||https://stream.example/live"
+    existing = [{"identity_key": "tvg:news", "active": True}, {"identity_key": url_key}]
+    channel, = iptv_service._assign_channel_ids("s", [entry], existing)
+    assert channel["identity_key"] == url_key
+
+
+def test_inactive_url_is_reused_when_channel_returns_without_an_active_match():
+    entry = {"tvg_id": "news", "name": "Station", "stream_url": "https://stream.example/live"}
+    url_key = "url:station||https://stream.example/live"
+    existing = [{"identity_key": url_key, "active": False}]
+    channel, = iptv_service._assign_channel_ids("s", [entry], existing)
+    assert channel["identity_key"] == url_key

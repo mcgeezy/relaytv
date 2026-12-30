@@ -533,43 +533,45 @@ def _assign_channel_ids(
     name_counts = Counter(name for _, name, _ in unique)
     # Reconcile against stored identities so a tvg-id duplicate appearing or
     # disappearing across refreshes does not detach a channel's user state.
-    # incumbent_tvg: name_key that currently owns each tvg: identity.
-    # incumbent_name: name_keys that currently own a name: identity.
+    active: set[str] = set()
+    inactive: set[str] = set()
     incumbent_tvg: dict[str, str] = {}
-    incumbent_name: set[str] = set()
-    incumbent_url: set[str] = set()
     for row in existing or []:
-        ik = str(row.get("identity_key") or "")
-        if ik.startswith("tvg:"):
-            nk = (
+        key = str(row.get("identity_key") or "")
+        incumbents = active if row.get("active", True) else inactive
+        incumbents.add(key)
+        if key.startswith("tvg:"):
+            incumbent_tvg[key] = (
                 f"{_normalize_identity(row.get('tvg_name') or row.get('name'))}|"
                 f"{_normalize_identity(row.get('group_title'))}"
             )
-            incumbent_tvg.setdefault(ik[len("tvg:") :], nk)
-        elif ik.startswith("name:"):
-            incumbent_name.add(ik[len("name:") :])
-        elif ik.startswith("url:"):
-            incumbent_url.add(ik)
     out: list[dict[str, object]] = []
     for (tvg, name_key, url), entry in unique.items():
         url_key = f"url:{name_key}|{url}"
-        if url_key in incumbent_url:
-            # Older catalogs counted duplicate lines and fell back to this key.
-            identity_key = url_key
-        elif tvg and tvg_counts[tvg] == 1:
-            if name_key in incumbent_name and name_counts[name_key] == 1:
-                # Unique tvg-id now, but a stored channel with the same name
-                # already holds a name: identity (its tvg duplicate was removed);
-                # keep that identity so membership/favorite/rank are not detached.
-                identity_key = f"name:{name_key}"
+        tvg_key = f"tvg:{tvg}"
+        named_key = f"name:{name_key}"
+        unique_tvg = bool(tvg) and tvg_counts[tvg] == 1
+        owns_duplicate = (
+            bool(tvg) and tvg_counts[tvg] > 1 and incumbent_tvg.get(tvg_key) == name_key
+        )
+        unique_name = bool(name_key.strip("|")) and name_counts[name_key] == 1
+
+        # A past duplicate can leave a url: row behind. Reuse historical
+        # identities only if no active channel owns a matching key.
+        for incumbents in (active, inactive):
+            if url_key in incumbents:
+                identity_key = url_key
+            elif owns_duplicate and tvg_key in incumbents:
+                identity_key = tvg_key
+            elif unique_name and named_key in incumbents:
+                identity_key = named_key
+            elif unique_tvg and tvg_key in incumbents:
+                identity_key = tvg_key
             else:
-                identity_key = f"tvg:{tvg}"
-        elif tvg and tvg_counts[tvg] > 1 and incumbent_tvg.get(tvg) == name_key:
-            identity_key = f"tvg:{tvg}"
-        elif name_key.strip("|") and name_counts[name_key] == 1:
-            identity_key = f"name:{name_key}"
+                continue
+            break
         else:
-            identity_key = url_key
+            identity_key = tvg_key if unique_tvg else (named_key if unique_name else url_key)
         digest = hashlib.sha256(f"{source_id}|{identity_key}".encode("utf-8")).hexdigest()[:24]
         item = dict(entry)
         item["identity_key"] = identity_key
