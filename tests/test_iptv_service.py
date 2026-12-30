@@ -1243,3 +1243,35 @@ def test_parse_m3u_caches_only_within_playlist_and_keeps_url_checks(iptv_tmp, mo
     assert iptv_service.parse_m3u(text)[0]["logo_url"] == ""
     forbidden.add("media.test")
     assert [row["name"] for row in iptv_service.parse_m3u(text)] == ["Local"]
+
+
+@pytest.mark.parametrize("tvg,identity", [("News", "tvg:news"), ("", "name:station one|local")])
+def test_exact_duplicates_use_single_entry_identity(tvg, identity):
+    first = {"name": "Station One", "group_title": "Local", "tvg_id": tvg,
+             "stream_url": "https://stream.example/live", "upstream_index": 1}
+    duplicate = dict(first, name="STATION  one", group_title=" local ", tvg_id=tvg.upper(),
+                     stream_url=first["stream_url"] + " ", upstream_index=2)
+    single, = iptv_service._assign_channel_ids("s", [first])
+    combined, = iptv_service._assign_channel_ids("s", [first, duplicate])
+    assert combined == single
+    assert combined["identity_key"] == identity
+    other = dict(duplicate, stream_url="https://stream.example/other")
+    assert len(iptv_service._assign_channel_ids("s", [first, duplicate, other])) == 2
+
+
+def test_legacy_url_identity_survives_duplicate_collapse(iptv_tmp):
+    import hashlib
+
+    content = '#EXTM3U\n#EXTINF:-1 tvg-id="news",Station\nhttps://stream.example/live\n'
+    sid = str(iptv_service.create_source(name="News", content=content)["id"])
+    entry, = iptv_service.parse_m3u(content)
+    # Previous versions assigned url: keys when exact duplicates inflated both counts.
+    key = "url:station||https://stream.example/live"
+    cid = hashlib.sha256(f"{sid}|{key}".encode()).hexdigest()[:24]
+    store = iptv_service.store()
+    store.replace_catalog(sid, [dict(entry, channel_id=cid, identity_key=key)])
+    store.update_channel(sid, cid, {"added": True, "favorite": True})
+    iptv_service.refresh_source(sid)
+    row = store.get_channel(sid, cid)
+    assert row["active"] and row["added"] and row["favorite"]
+    assert store.get_source(sid)["channel_count"] == 1

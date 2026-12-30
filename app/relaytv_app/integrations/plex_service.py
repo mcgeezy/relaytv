@@ -1428,6 +1428,8 @@ class PlexCatalogService:
         if not path:
             return ""
         asset_id = self._reference(session, "asset", path, "image")
+        if len(asset_id) > MAX_REFERENCE_LENGTH:
+            return ""
         return f"/plex/artwork/{asset_id}"
 
     @staticmethod

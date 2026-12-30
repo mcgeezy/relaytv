@@ -356,3 +356,17 @@ def test_iptv_refresh_rebases_ranks_before_appending_past_sqlite_limit(catalog):
     assert [row["name"] for row in rows] == ["b", "a", "c"]
     assert [row["manual_rank"] for row in rows] == [RANK_STEP, 2 * RANK_STEP, 3 * RANK_STEP]
     assert not rows[0]["active"] and rows[1]["favorite"]
+
+
+def test_replace_catalog_counts_each_id_once_before_rank_reservation(catalog):
+    # Two inserts fit, but reserving a third rank would force a renumber.
+    high = 2**63 - 3 * RANK_STEP
+    with closing(sqlite3.connect(catalog.path)) as conn, conn:
+        conn.execute("UPDATE iptv_channels SET manual_rank=? WHERE channel_id='b'", (high,))
+    rows = _channels("c", "d", "c")
+    rows[-1]["name"] = "Corrected"
+    stats = catalog.replace_catalog("s", rows)
+    assert stats == {"inserted": 2, "active": 2, "inactive": 2}
+    assert catalog.get_source("s")["channel_count"] == 2
+    assert catalog.get_channel("s", "c")["name"] == "Corrected"
+    assert catalog.get_channel("s", "d")["manual_rank"] == high + 2 * RANK_STEP

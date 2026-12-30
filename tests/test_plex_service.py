@@ -1830,3 +1830,15 @@ def test_plex_reference_reuses_cipher_but_not_nonce_or_wrong_key(service, monkey
         with pytest.raises(PlexError) as error:
             catalog._resolve(other, second, expected_kind="item")
         assert error.value.code == "plex_invalid_reference"
+
+
+def test_artwork_reference_limit_matches_resolver(service, monkeypatch):
+    catalog, auth = service
+    path = "/library/metadata/10/thumb/1"
+    assert catalog._asset_url(auth.session, path + "a" * plex_service.MAX_REFERENCE_LENGTH) == ""
+    ref = catalog._reference(auth.session, "asset", path, "image")
+    monkeypatch.setattr(plex_service, "MAX_REFERENCE_LENGTH", len(ref))
+    minted = catalog._asset_url(auth.session, path).removeprefix("/plex/artwork/")
+    assert len(minted) == len(ref)
+    assert catalog._resolve(auth.session, minted, expected_kind="asset")["path"] == path
+    assert catalog._asset_url(auth.session, path + "a") == ""

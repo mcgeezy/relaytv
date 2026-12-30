@@ -489,6 +489,8 @@ class IptvStore:
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
 
+        # Keep first insertion order for ranks and the last upsert's metadata.
+        channels = list({entry["channel_id"]: entry for entry in channels}.values())
         now = time.time()
         with self._transaction(changes_sources=True) as conn:
             _require_publishable()
