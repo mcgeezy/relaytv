@@ -153,7 +153,7 @@ class _NativeToastLayer(QWidget):
         except Exception:
             pass
         try:
-            if reply.error():
+            if reply.error() != reply.NetworkError.NoError:
                 reply.deleteLater()
                 return
             self._apply_image_bytes(label, bytes(reply.readAll()))
