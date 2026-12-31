@@ -150,6 +150,42 @@ async function x11Overlay(browser) {
   }
 }
 
+async function overlayPlayback(browser) {
+  const context = await browser.newContext({ viewport: TV });
+  const page = await context.newPage();
+  const trap = trapErrors(page);
+  try {
+    await mockTvNetwork(page);
+    let socket;
+    let sequence = 0;
+    const send = (event, data) => socket.send(JSON.stringify({
+      version:1, event, sequence:sequence++, timestamp:Date.now() / 1000, data,
+    }));
+    await page.routeWebSocket('**/x11/overlay/ws', (route) => {
+      socket = route;
+      send('hello', {protocol_version:1, heartbeat_sec:5});
+      send('playback_state', {state:{state:'idle', idle_dashboard_enabled:true}});
+    });
+    await page.goto(`${BASE}/x11/overlay`, { waitUntil: 'domcontentloaded' });
+    const frame = page.frameLocator('.idleFrame');
+    await frame.locator('#clock').waitFor();
+    const initialUrl = await frame.locator('html').evaluate(() => location.href);
+    send('playback_state', {state:{state:'paused', idle_dashboard_enabled:true}});
+    await page.waitForFunction(() => document.querySelector('.idleFrame')?.contentDocument?.URL === 'about:blank');
+
+    await setTv({locale:'de', clock_format:'24h'});
+    send('playback_state', {state:{state:'closed', idle_dashboard_enabled:true}});
+    await frame.locator('html[lang="de"] #clock').waitFor();
+    check(await frame.locator('html').evaluate(() => location.href) !== initialUrl, 'overlay did not reload the dashboard after playback');
+    send('playback_state', {state:{state:'closed', idle_dashboard_enabled:false}});
+    await page.waitForFunction(() => document.querySelector('.idleFrame')?.contentDocument?.URL === 'about:blank');
+    trap.assertClean('overlay playback');
+    return { unloadedOnPause: true, freshSettingsOnReturn: true, unloadedWhenDisabled: true };
+  } finally {
+    await context.close();
+  }
+}
+
 main('tv-surfaces-smoke', async (browser) => {
   const original = (await api(BASE, '/settings')).json || {};
   try {
@@ -157,6 +193,7 @@ main('tv-surfaces-smoke', async (browser) => {
       idle: await idleScenarios(browser),
       qr: await idleQr(browser),
       overlay: await x11Overlay(browser),
+      playback: await overlayPlayback(browser),
     };
   } finally {
     await setTv({

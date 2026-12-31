@@ -156,6 +156,22 @@ test('scripts load in contract order and Close keeps its own handler', () => {
   assert.ok(all.every((el) => !('data-tv-command' in el.attrs) && !('data-tv-input' in el.attrs)), 'Settings must not bind these');
 });
 
+test('status updates skip closed dialog controls and opening renders the latest report', () => {
+  const h = setup();
+  const dialog = h.ids.tvRemoteDialog;
+  const querySelectorAll = dialog.querySelectorAll.bind(dialog);
+  let scans = 0;
+  dialog.querySelectorAll = selector => { scans += 1; return querySelectorAll(selector); };
+
+  h.publish(STANDBY);
+  assert.equal(scans, 0);
+  assert.equal(tile(h), 'TV on');
+  h.ids.tvRemoteBtn.click();
+  assert.equal(scans, 1);
+  assert.equal(h.key('standby').disabled, true);
+  assert.equal(h.key('wake').disabled, false);
+});
+
 test('the tile and the opener follow the model', () => {
   const cases = [
     [HIDDEN, 'Close', false, true], [CONNECTING, 'Close', true, true], [PLAYING, 'Close', true, false],
@@ -190,6 +206,7 @@ test('without CEC or the state module the page keeps its original controls', () 
 
 test('the report names only what the TV said', () => {
   const h = setup();
+  h.ids.tvRemoteBtn.click();
   for (const [model, text] of [
     [OWN, 'On · RelayTV'], [OTHER, 'On · HDMI 2'], [{...OTHER, source: '2100'}, 'On · 2.1.0.0'],
     [{...OTHER, source: '0000'}, 'On'], [STANDBY, 'Standby'], [UNKNOWN, 'Status unknown'], [CONNECTING, 'Reconnecting…'],

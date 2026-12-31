@@ -359,6 +359,122 @@ async function runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir) {
   }
 }
 
+async function runRealtimeSelectionScenario(browser, baseUrl) {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const item = id => ({queue_id:id, title:`Track ${id.toUpperCase()}`, url:`https://example.invalid/${id}`});
+  let status = {state:'closed', playing:false, paused:false, has_now_playing:false, queue:[item('a'), item('b')], queue_length:2};
+  let socket;
+  let sequence = 0;
+  let fullReads = 0;
+  let peerProbes = 0;
+  const postBodies = [];
+  const send = (event, data) => socket.send(JSON.stringify({
+    version:1, event, sequence:sequence++, timestamp:Date.now()/1000, data,
+  }));
+  try {
+    await page.route(`${baseUrl}/status`, route => {
+      fullReads += 1;
+      return route.fulfill({json:status});
+    });
+    await page.route(`${baseUrl}/playback/state`, route => {
+      const {queue, ...playback} = status;
+      return route.fulfill({json:playback});
+    });
+    await page.route(`${baseUrl}/peers`, route => route.fulfill({
+      json:{peers:[{id:'fixture', base_url:baseUrl}]},
+    }));
+    await page.route(`${baseUrl}/peers/fixture/probe`, route => route.fulfill({
+      json:{online:true, device_name:`Room probe ${++peerProbes}`},
+    }));
+    await page.route(`${baseUrl}/peers/fixture/send`, route => {
+      const body = route.request().postDataJSON();
+      postBodies.push(body);
+      if (body.queue_ids?.some(id => !status.queue.some(row => row.queue_id === id))) {
+        return route.fulfill({status:409, json:{detail:'queue changed; refresh and retry'}});
+      }
+      return route.fulfill({json:{accepted:2, sent:2, peer:{name:'Other room'}}});
+    });
+    await page.routeWebSocket('**/ui/ws', route => {
+      socket = route;
+      send('hello', {protocol_version:1, heartbeat_sec:5});
+      send('status', status);
+    });
+    await page.goto(`${baseUrl}/ui`, {waitUntil:'domcontentloaded'});
+    await page.locator('#queueSendBtn').click();
+    const picker = page.locator('#peersPick .pmName');
+    await picker.last().waitFor();
+    check((await picker.allTextContents()).join(',') === 'Track A,Track B', 'wrong initial peer picks');
+    const device = page.locator('#peersList .pmDevice');
+    await page.locator('#peersList .pmDot.isOnline').waitFor();
+    check(socket, 'the UI did not open its realtime WebSocket');
+    status = {...status, queue:[item('c'), item('d')]};
+    send('status', status);
+    await page.waitForFunction(() => __lastStatus?.queue?.[0]?.queue_id === 'c');
+    const shown = (await picker.allTextContents()).join(',');
+    if (shown === 'Track A,Track B') {
+      // The standalone remote can defer its status render while the sheet is open.
+      await device.click();
+      await page.locator('#peersStatus.err').filter({hasText:'selection changed'}).waitFor();
+      check(postBodies.length === 0, 'Send posted a transfer for stale picks');
+    } else {
+      check(shown === 'Track C,Track D', `unexpected peer picks after the status update (${shown})`);
+    }
+    check((await picker.allTextContents()).join(',') === 'Track C,Track D', 'the picker did not recover to the current queue');
+    await device.click();
+    await page.waitForFunction(() => document.querySelector('#peersStatus')?.textContent.includes('2 items'));
+    check(postBodies.length === 1 && postBodies[0].mode === 'move'
+      && postBodies[0].queue_ids?.join(',') === 'c,d', 'Send did not submit the displayed queue IDs');
+
+    // A same-length replacement with no push forces recovery through /status.
+    const beforeConflict = fullReads;
+    status = {...status, queue:[item('e'), item('f')]};
+    await device.click();
+    await page.locator('#peersStatus.err').filter({hasText:'queue changed'}).waitFor();
+    await page.waitForFunction(() => document.querySelector('#peersPick .pmName')?.textContent === 'Track E', null, {timeout:5000})
+      .catch(() => { throw new Error('peer conflict did not refresh the displayed queue'); });
+    check(fullReads > beforeConflict, 'peer conflict recovery skipped full status');
+    check(postBodies.length === 2 && postBodies[1].queue_ids?.join(',') === 'c,d', 'conflict recovery retried without a click');
+    await device.click();
+    await page.waitForFunction(() => document.querySelector('#peersStatus.ok')?.textContent.includes('2 items'));
+    check(postBodies.length === 3 && postBodies[2].queue_ids?.join(',') === 'e,f', 'retry reused the stale queue IDs');
+
+    await page.locator('#peersCloseBtn').click();
+    await page.locator('#peersBackdrop').waitFor({state:'hidden'});
+    status = {...status, state:'playing', playing:true, has_now_playing:true, now_playing:item('playing'), position:21};
+    send('status', status);
+    await page.waitForFunction(() => __lastStatus?.position === 21);
+    const probeName = `Room probe ${peerProbes + 1}`;
+    await page.locator('#queueSendBtn').click();
+    // Wait for this opening's peer load and probe to finish before taking a row handle.
+    await page.locator('#peersList .pmName').filter({hasText:probeName}).waitFor();
+    const nowRow = page.locator('#peersPick .pmPickRow').filter({hasText:'Track PLAYING'});
+    const focused = await nowRow.evaluateHandle(row => {
+      row.focus();
+      return row;
+    });
+    status = {...status, position:22};
+    send('status', status);
+    await page.waitForFunction(() => __lastStatus?.position === 22);
+    if (!(await nowRow.textContent()).includes('0:22')) {
+      // Standalone defers the main render here. Reapply the current mode as
+      // the user could do, keeping focus on the picker while it redraws.
+      await page.locator('[data-peer-mode="send"]').evaluate(button => button.click());
+    }
+    check(await focused.evaluate(row => row.isConnected && document.activeElement === row && row.textContent.includes('0:22')),
+      'position ticks must update the picker without replacing its focused row');
+    check(errors.length === 0, `realtime peer picker browser errors: ${errors.join('; ')}`);
+    return {
+      statusDelivered:true, refreshedBeforeClick:shown === 'Track C,Track D', sent:postBodies[0].queue_ids,
+      conflictRetry:postBodies[2].queue_ids, retainedPositionFocus:true,
+    };
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const wsEndpoint = option('ws', 'ws://10.55.55.98:3000/');
   const baseUrl = option('base', 'http://10.55.55.2:8787').replace(/\/$/, '');
@@ -373,7 +489,8 @@ async function main() {
     ];
     const results = [];
     for (const scenario of scenarios) results.push(await runScenario(browser, baseUrl, peerUrl, scenario, screenshotDir));
-    process.stdout.write(`${JSON.stringify({ ok: true, wsEndpoint, baseUrl, peerUrl, results }, null, 2)}\n`);
+    const realtimeSelection = await runRealtimeSelectionScenario(browser, baseUrl);
+    process.stdout.write(`${JSON.stringify({ ok: true, wsEndpoint, baseUrl, peerUrl, results, realtimeSelection }, null, 2)}\n`);
   } finally {
     await browser.close();
   }
