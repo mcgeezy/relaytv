@@ -2727,3 +2727,28 @@ def _extract_fn(script_path: Path, func_name: str) -> str:
             if depth == 0:
                 return text[start : idx + 1]
     raise AssertionError(f"Could not extract {func_name} from {script_path}")
+
+
+def test_installer_probes_cec_once_for_summary_and_override(tmp_path: Path) -> None:
+    client = tmp_path / "cec-client"
+    client.write_text(
+        "#!/bin/sh\n"
+        'echo "$@" >> "$PROBE_LOG"\n'
+        "printf 'com port: /dev/ttyACM7\\ncom port: /dev/ttyACM6\\ncom port: /dev/ttyACM7\\n'\n"
+    )
+    client.chmod(0o755)
+    log = tmp_path / "probe.log"
+    result = _run_host_installer(
+        tmp_path,
+        env_overrides={
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RELAYTV_CEC_ENABLED": "1",
+            "PROBE_LOG": str(log),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["-l"]
+    assert "/dev/ttyACM6,/dev/ttyACM7" in result.stdout
+    override = (tmp_path / "docker-compose.override.yml").read_text()
+    for node in ("/dev/ttyACM6", "/dev/ttyACM7"):
+        assert override.count(f"- {node}:{node}") == 1

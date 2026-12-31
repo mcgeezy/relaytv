@@ -901,3 +901,73 @@ def test_logs_default_window_only_without_explicit_tail(host_ops, flags, expecte
     assert res.returncode == 0, res.stderr
     calls = (host_ops.root / "docker.log").read_text().splitlines()
     assert [line for line in calls if line.startswith("logs ")] == [f"logs {expected} relaytv"]
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("", "soak iter=2 profile=native_qt ok playing=True engine=qt_shell"),
+        ("api", "API polling error (status=22 runtime=0)"),
+        ("empty", "semantic checks failed at iteration 2"),
+        ("duplicate", "expected one JSON object per response"),
+        ("invalid", "bad visual_runtime_mode"),
+        ("playing", "runtime engine not qt_shell while playing"),
+        ("idle", "unexpected runtime engine while idle"),
+    ],
+)
+def test_soak_reuses_files_and_checks_each_response(host_ops, failure, expected):
+    root = host_ops.root
+    tmp = root / "tmp"
+    tmp.mkdir()
+    result = host_ops.run(
+        r"""
+        do_native_ready(){ :; }
+        configured_runtime_profile(){ echo native_qt; }
+        build_soak_runtime_summary_json(){ echo '{}'; }
+        capture_soak_host_logs(){ :; }
+        unset SECONDS
+        SECONDS=0
+        sleep(){ SECONDS=$((SECONDS + $1)); }
+        jq(){ echo jq >> "$ROOT_DIR/checks"; command jq "$@"; }
+        curl(){
+          if [[ "${!#}" == */runtime/capabilities ]]; then
+            printf '%s\n' "$SOAK_TMP_DIR"/* >> "$ROOT_DIR/paths"
+            if [[ "$SECONDS" == 1 && "$FAILURE" == invalid ]]; then
+              echo '{"visual_runtime_mode":"bad"}'
+            else
+              echo '{"visual_runtime_mode":"wayland_display","overlay_delivery_state":"ready"}'
+            fi
+          elif [[ "$SECONDS" == 0 ]]; then
+            echo '{"configured_player_backend":" QT ","playing":true,"transitioning_between_items":true,"player_runtime_engine":"none","notifications_available":true}'
+          else
+            case "$FAILURE" in
+              api) return 22 ;;
+              empty) return 0 ;;
+              duplicate) echo '{"configured_player_backend":"qt","player_runtime_engine":"none","notifications_available":true} {}' ;;
+              invalid) echo '{"configured_player_backend":"mpv","qt_shell_module":"bad","notifications_available":false}' ;;
+              playing) echo '{"configured_player_backend":"qt","playing":true,"player_runtime_engine":"none","notifications_available":true}' ;;
+              idle) echo '{"configured_player_backend":"qt","playing":false,"player_runtime_engine":"mpv","notifications_available":true}' ;;
+              *) echo '{"configured_player_backend":"qt","playing":true,"player_runtime_engine":"qt_shell","notifications_available":true}' ;;
+            esac
+          fi
+        }
+        do_soak 2 1 '' '' 0 0 0 1 "$ROOT_DIR/art" "$ROOT_DIR/report.json"
+        """,
+        TMPDIR=str(tmp), FAILURE=failure,
+    )
+    assert result.returncode == int(bool(failure)), result.stdout + result.stderr
+    assert expected in result.stdout
+    assert "soak iter=1 profile=native_qt ok playing=True engine=none" in result.stdout
+    if failure == "invalid":
+        for error in ("configured_player_backend not qt", "qt_shell_module mismatch",
+                      "notifications_available is false"):
+            assert error in result.stdout
+    paths = (root / "paths").read_text().splitlines()
+    assert len(paths) == 4 and paths[:2] == paths[2:] and paths[0] != paths[1]
+    assert (root / "checks").read_text().splitlines() == ["jq"] * (1 if failure == "api" else 2)
+    assert list(tmp.iterdir()) == []
+    assert json.loads((root / "report.json").read_text())["pass"] == (not failure)
+    if not failure:
+        snapshot = next((root / "art").glob("*-soak-pass-status.json"))
+        assert json.loads(snapshot.read_text())["player_runtime_engine"] == "qt_shell"
+        assert "overlay_state=ready" in result.stdout

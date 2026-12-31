@@ -2026,6 +2026,61 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     assert log == ["start LC_NUMERIC=C", "release", "terminate"]
 
 
+@pytest.mark.parametrize("mode", ["hidden", "autohide"])
+def test_cursor_sweeps_reuse_blank_and_throttle_only_mouse_moves(monkeypatch, mode):
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", mode)
+    debug = MagicMock(return_value=False)
+    monkeypatch.setattr(qt_shell_app, "_env_bool", debug)
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(qt_shell_app, "time", clock)
+    now = 0.0
+    app, widget, window = MagicMock(), MagicMock(), MagicMock()
+    widget.windowHandle.return_value = window
+    app.allWidgets.return_value = [widget]
+    app.topLevelWindows.return_value = [window]
+    app.overrideCursor.return_value = None
+    cursor = MagicMock(side_effect=lambda shape: object())
+    state = qt_shell_app._setup_cursor_management(
+        app=app, win=widget, video_widget=MagicMock(), overlay_win=None, overlay=None,
+        native_idle_host=None, native_toast_host=None, headless_qpa=False, qpa_platform="xcb",
+        is_wayland=False, layout_overlay=lambda: None, qt_ns=SimpleNamespace(BlankCursor=1),
+        qapp_cls=app, qgui_cls=app, qcursor_cls=cursor, qwidget_cls=MagicMock,
+        qtimer_cls=MagicMock(), resize_filter_cls=MagicMock(), cursor_filter_cls=SimpleNamespace,
+    )
+    activity = state["cursor_filter"]
+    activity.on_hide("startup")
+    blank = app.setOverrideCursor.call_args.args[0]
+    assert app.allWidgets.call_count == 1
+    if mode == "hidden":
+        now = 0.249
+        activity.on_hide("event:5")
+        activity.on_hide("event:5")
+        assert app.allWidgets.call_count == 1
+        now = 0.250
+        activity.on_hide("event:5")
+        assert app.allWidgets.call_count == 2
+        activity.on_hide("event:2")  # button press
+        activity.on_hide("sweep")
+        assert app.allWidgets.call_count == 4
+        hides = 4
+    else:
+        activity.on_show("event:5")
+        activity.on_show("event:5")
+        assert app.allWidgets.call_count == 2
+        widget.unsetCursor.assert_called_once()
+        window.unsetCursor.assert_called_once()
+        assert state["timers"][0].start.call_count == 2
+        activity.on_hide("timer")
+        assert app.allWidgets.call_count == 3
+        hides = 2
+    cursor.assert_called_once_with(1)
+    debug.assert_called_once_with("RELAYTV_QT_CURSOR_DEBUG", False)
+    widget.objectName.assert_not_called()
+    for setter in (app.setOverrideCursor, widget.setCursor, window.setCursor):
+        assert setter.call_count == hides
+        assert all(call.args[0] is blank for call in setter.call_args_list)
+
+
 def test_cursor_management_does_not_retain_destroyed_widgets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

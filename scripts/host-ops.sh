@@ -1001,7 +1001,9 @@ do_soak() {
   fi
 
   do_soak_run() {
-    local soak_iter soak_deadline status_tmp runtime_tmp diag_snapshot_arg
+    local soak_iter soak_deadline status_rc runtime_rc
+    # Private to this run and removed by the EXIT trap, including on INT/TERM.
+    local status_tmp="$SOAK_TMP_DIR/status.json" runtime_tmp="$SOAK_TMP_DIR/runtime.json"
 
     echo "Running host-ops soak gate..."
     echo " - profile=${soak_profile}"
@@ -1014,94 +1016,71 @@ do_soak() {
     soak_iter=0
     while (( SECONDS < soak_deadline )); do
       soak_iter=$((soak_iter + 1))
-      status_tmp="$(mktemp "${SOAK_TMP_DIR}/status.XXXXXX")"
-      runtime_tmp="$(mktemp "${SOAK_TMP_DIR}/runtime.XXXXXX")"
-      diag_snapshot_arg=""
-
-      set +e
-      curl -fsS --max-time "$soak_http_timeout_sec" "${soak_base_url}/status" >"$status_tmp"
-      status_rc=$?
-      curl -fsS --max-time "$soak_http_timeout_sec" "${soak_base_url}/runtime/capabilities" >"$runtime_tmp"
-      runtime_rc=$?
-      set -e
+      status_rc=0
+      runtime_rc=0
+      curl -fsS --max-time "$soak_http_timeout_sec" "${soak_base_url}/status" >"$status_tmp" || status_rc=$?
+      curl -fsS --max-time "$soak_http_timeout_sec" "${soak_base_url}/runtime/capabilities" >"$runtime_tmp" || runtime_rc=$?
 
       if [[ "$status_rc" -ne 0 || "$runtime_rc" -ne 0 ]]; then
         echo "Soak gate failed: API polling error (status=$status_rc runtime=$runtime_rc)"
         capture_soak_host_logs "$artifact_dir" "soak-api-failed-${soak_iter}" "$relay_container" "$jellyfin_container"
-        rm -f "$status_tmp" "$runtime_tmp"
         return 1
       fi
 
-      if ! python3 - "$status_tmp" "$runtime_tmp" "$soak_iter" <<'PY'
-import json
-import sys
-
-status_path, runtime_path, it = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(status_path, "r", encoding="utf-8") as fh:
-    status = json.load(fh)
-with open(runtime_path, "r", encoding="utf-8") as fh:
-    runtime = json.load(fh)
-
-errors = []
-
-if str(runtime.get("visual_runtime_mode") or "") not in {"qt_shell", "x11_display", "wayland_display", "headless"}:
-    errors.append(f"bad visual_runtime_mode: {runtime.get('visual_runtime_mode')!r}")
-
-backend = str(status.get("configured_player_backend") or "").strip().lower()
-if backend != "qt":
-    errors.append(f"configured_player_backend not qt: {backend!r}")
-qt_module = str(status.get("qt_shell_module") or "").strip()
-native_qt_modules = {"relaytv_app.qt_shell_app"}
-if qt_module and qt_module not in native_qt_modules:
-    errors.append(f"qt_shell_module mismatch: {qt_module!r}")
-playing = bool(status.get("playing"))
-transitioning = bool(status.get("transitioning_between_items"))
-runtime_engine = str(status.get("player_runtime_engine") or "").strip().lower()
-if playing and not transitioning:
-    if runtime_engine != "qt_shell":
-        errors.append(f"runtime engine not qt_shell while playing: {runtime_engine!r}")
-if not playing:
-    if runtime_engine not in {"qt_shell", "none"}:
-        errors.append(f"unexpected runtime engine while idle: {runtime_engine!r}")
-if bool(status.get("notifications_available")) is not True:
-    errors.append("notifications_available is false")
-
-if errors:
-    raise SystemExit(" | ".join(errors))
-
-print(
-    f"soak iter={it} profile=native_qt ok "
-    f"playing={bool(status.get('playing'))} engine={str(status.get('player_runtime_engine') or 'unknown')} "
-    f"playback_state={str(status.get('playback_runtime_state') or '-')} "
-    f"playback_last_failure={str(status.get('playback_runtime_last_failure_class') or '-')} "
-    f"playback_last_recovery={str(status.get('playback_runtime_last_recovery_action') or '-')} "
-    f"overlay_state={str(runtime.get('overlay_delivery_state') or '-')} "
-    f"overlay_last_failure={str(runtime.get('overlay_delivery_last_failure_class') or '-')} "
-    f"overlay_last_recovery={str(runtime.get('overlay_delivery_last_recovery_action') or '-')}"
-)
-PY
-      then
+      if ! jq -ner --arg it "$soak_iter" --slurpfile statuses "$status_tmp" \
+          --slurpfile runtimes "$runtime_tmp" '
+        def response:
+          if length == 1 and (.[0] | type) == "object" then .[0]
+          else error("expected one JSON object per response") end;
+        def present: . != null and . != false and . != 0 and . != "" and . != [] and . != {};
+        def display(default): if present then tostring else default end;
+        def stripped: display("") | gsub("^\\s+|\\s+$"; "");
+        ($statuses | response) as $s |
+        ($runtimes | response) as $r |
+        ($s.configured_player_backend | stripped | ascii_downcase) as $backend |
+        ($s.qt_shell_module | stripped) as $qt_module |
+        ($s.player_runtime_engine | stripped | ascii_downcase) as $engine |
+        ($s.playing | present) as $playing |
+        [
+          if ($r.visual_runtime_mode | IN("qt_shell", "x11_display", "wayland_display", "headless") | not)
+            then "bad visual_runtime_mode: \($r.visual_runtime_mode)" else empty end,
+          if $backend != "qt" then "configured_player_backend not qt: \($backend)" else empty end,
+          if $qt_module != "" and $qt_module != "relaytv_app.qt_shell_app"
+            then "qt_shell_module mismatch: \($qt_module)" else empty end,
+          if $playing and ($s.transitioning_between_items | present | not) and $engine != "qt_shell"
+            then "runtime engine not qt_shell while playing: \($engine)" else empty end,
+          if ($playing | not) and $engine != "qt_shell" and $engine != "none"
+            then "unexpected runtime engine while idle: \($engine)" else empty end,
+          if ($s.notifications_available | present | not)
+            then "notifications_available is false" else empty end
+        ] |
+        if length > 0 then error(join(" | ")) else
+          "soak iter=\($it) profile=native_qt ok " +
+          "playing=\(if $playing then "True" else "False" end) engine=\($s.player_runtime_engine | display("unknown")) " +
+          "playback_state=\($s.playback_runtime_state | display("-")) " +
+          "playback_last_failure=\($s.playback_runtime_last_failure_class | display("-")) " +
+          "playback_last_recovery=\($s.playback_runtime_last_recovery_action | display("-")) " +
+          "overlay_state=\($r.overlay_delivery_state | display("-")) " +
+          "overlay_last_failure=\($r.overlay_delivery_last_failure_class | display("-")) " +
+          "overlay_last_recovery=\($r.overlay_delivery_last_recovery_action | display("-"))"
+        end
+      '; then
         echo "Soak gate failed: semantic checks failed at iteration ${soak_iter}"
         emit_soak_state_summary "$status_tmp" "$runtime_tmp" "soak failure state"
-        capture_soak_api_snapshots "$artifact_dir" "soak-semantic-failed-${soak_iter}" "$status_tmp" "$runtime_tmp" "$diag_snapshot_arg"
+        capture_soak_api_snapshots "$artifact_dir" "soak-semantic-failed-${soak_iter}" "$status_tmp" "$runtime_tmp"
         capture_soak_host_logs "$artifact_dir" "soak-semantic-failed-${soak_iter}" "$relay_container" "$jellyfin_container"
-        rm -f "$status_tmp" "$runtime_tmp"
         return 1
       fi
 
       if (( SECONDS + soak_poll >= soak_deadline )); then
         break
       fi
-      rm -f "$status_tmp" "$runtime_tmp"
-      status_tmp=""
-      runtime_tmp=""
-      diag_snapshot_arg=""
       sleep "$soak_poll"
     done
     echo "Soak gate passed."
-    if [[ -n "${status_tmp:-}" && -n "${runtime_tmp:-}" && -f "$status_tmp" && -f "$runtime_tmp" ]]; then
+    if [[ -f "$status_tmp" && -f "$runtime_tmp" ]]; then
       emit_soak_state_summary "$status_tmp" "$runtime_tmp" "soak pass state"
-      capture_soak_api_snapshots "$artifact_dir" "soak-pass" "$status_tmp" "$runtime_tmp" "$diag_snapshot_arg"
+      capture_soak_api_snapshots "$artifact_dir" "soak-pass" "$status_tmp" "$runtime_tmp"
     fi
     if [[ "$capture_logs_on_pass" == "1" ]]; then
       capture_soak_host_logs "$artifact_dir" "soak-pass" "$relay_container" "$jellyfin_container"

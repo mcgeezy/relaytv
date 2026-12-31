@@ -9,6 +9,7 @@ session-state persistence back to explicit hooks supplied by the caller.
 from __future__ import annotations
 
 from collections import deque
+import copy
 from dataclasses import dataclass
 import os
 import re
@@ -287,7 +288,7 @@ def cec_monitor_enabled(bindings: CecRuntimeBindings) -> bool:
 def cec_probe_status(bindings: CecRuntimeBindings, force: bool = False) -> dict[str, Any]:
     status = devices.cec_client_probe(force_refresh=force)
     with bindings.controller_lock:
-        bindings.availability_status.update(status)
+        bindings.availability_status.update(copy.deepcopy(status))
     return status
 
 
@@ -305,6 +306,9 @@ def _client_command(
             _skip_command(bindings, status.get("last_error") or "cec_adapter_not_found")
             return None
         cmd.append(status.get("client_port") or requested)
+    elif refresh:
+        # Automatic selection also needs fresh inventory after a disconnect.
+        bindings.probe_status(force=True)
     return cmd
 
 
@@ -317,12 +321,25 @@ def cec_controller_status(bindings: CecRuntimeBindings) -> dict[str, Any]:
     with bindings.controller_lock:
         status = dict(bindings.controller_status)
         status.pop("_traffic", None)
-        status.pop("_registration", None)
+        registration = status.pop("_registration", None)
         proc = bindings.get_proc()
+        # Registration is retired on unregister and EOF, before process teardown.
+        # Only reuse a successful probe for the adapter this monitor owns.
+        cached = bindings.availability_status
+        if (
+            proc is not None
+            and registration is not None
+            and not bindings.monitor_stop.is_set()
+            and cached.get("available")
+            and cached.get("selected_adapter") == devices.configured_cec_adapter()
+            and _adapter_matches(proc)
+        ):
+            status["availability"] = copy.deepcopy(cached)
     if proc is not None:
         status["running"] = proc.poll() is None
         status["pid"] = proc.pid
-    status["availability"] = bindings.probe_status()
+    if not status["running"] or "availability" not in status:
+        status["availability"] = bindings.probe_status()
     return status
 
 
