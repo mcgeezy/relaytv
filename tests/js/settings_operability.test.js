@@ -1212,6 +1212,20 @@ for (const action of ['close', 'suspend']) {
   });
 }
 
+test('closing Settings during Plex server discovery preserves readiness', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  assert.equal(vm.runInContext('__plexReady', h.context), true);
+  const list = h.hold('/plex/servers');
+  const load = h.context.loadSettingsUi();
+  await list.ready;
+  h.context.closeSettings({fromNav:true});
+  list.release();
+  await load;
+  assert.equal(vm.runInContext('__plexReady', h.context), true);
+  assert.equal(h.win.relaytvPlex.status.server.machine_id, 'old');
+});
+
 test('Plex revocation from the list verification read still applies after Settings closes', async () => {
   const h = providerHarness();
   await h.context.loadSettingsUi();
