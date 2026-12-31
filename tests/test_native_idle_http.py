@@ -3,6 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import socket
+import locale
 import threading
 import time
 from unittest.mock import Mock
@@ -27,6 +28,7 @@ def test_native_idle_offscreen_http_save_and_visibility_races(monkeypatch, tmp_p
     from relaytv_app.qt_shell_widgets import _NativeIdleLayer
 
     app = QApplication.instance() or QApplication([])
+    locale.setlocale(locale.LC_NUMERIC, "C")
     app.setQuitOnLastWindowClosed(False)
     control = str(tmp_path / "control")
     monkeypatch.setenv("RELAYTV_QT_RUNTIME_CONTROL_FILE", control)

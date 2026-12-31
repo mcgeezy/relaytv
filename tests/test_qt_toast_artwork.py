@@ -2,6 +2,7 @@
 """Exercise real Qt network replies and image decoding offscreen."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import locale
 import threading
 
 import pytest
@@ -23,6 +24,7 @@ def test_native_toast_http_artwork(monkeypatch):
             self.wfile.write(b"P6\n1 1\n255\n\xff\x00\x00")
 
     app = QApplication.instance() or QApplication([])
+    locale.setlocale(locale.LC_NUMERIC, "C")
     with HTTPServer(("127.0.0.1", 0), Artwork) as server:
         worker = threading.Thread(target=server.serve_forever, args=(0.02,))
         worker.start()
