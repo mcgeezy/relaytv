@@ -620,7 +620,12 @@
           current.provider !== now.provider || current.queueId !== now.queueId) return null;
       // A session is in play, so this is the handoff payload either way; the
       // mode only decides whether this device tears down afterwards.
-      return {path: `/peers/${id}/handoff`, body: {keep_local:keepLocal, queue_ids:queueIds}};
+      const body = {
+        keep_local:keepLocal, queue_ids:queueIds,
+        expected_url:now.url, expected_provider:now.provider,
+      };
+      if (now.queueId) body.expected_queue_id = now.queueId;
+      return {path: `/peers/${id}/handoff`, body};
     }
     if (!queueIds.length) return null;
     return {path: `/peers/${id}/send`, body: {mode:keepLocal ? 'append' : 'move', queue_ids:queueIds}};

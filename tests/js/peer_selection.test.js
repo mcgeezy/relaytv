@@ -127,13 +127,25 @@ test('rows without stable IDs stay visible and cannot become positional sends', 
 
 test('a handoff requires the displayed playing item and never falls through to a queue send', async () => {
   const f = fixture();
-  Object.assign(f.status, {playing:true, now_playing:item('now')});
+  Object.assign(f.status, {playing:true, now_playing:{...item('now'), provider:'YouTube'}});
   vm.runInContext('open({})', f.context);
-  assert.deepEqual(f.request(), {path:'/peers/bedroom/handoff', body:{keep_local:false, queue_ids:['a']}});
+  assert.deepEqual(f.request(), {path:'/peers/bedroom/handoff', body:{
+    keep_local:false, queue_ids:['a'], expected_url:item('now').url,
+    expected_provider:'youtube', expected_queue_id:'now',
+  }});
   f.push({...f.status, now_playing:item('next')});
   await f.send();
   assert.deepEqual(f.sent, []);
   assert.match(f.messages.at(-1).msg, /selection changed/i);
+});
+
+test('a handoff without a queue ID still checks the displayed URL and provider', () => {
+  const f = fixture();
+  Object.assign(f.status, {playing:true, now_playing:{url:item('now').url}});
+  vm.runInContext('open({})', f.context);
+  assert.deepEqual(f.request().body, {
+    keep_local:false, queue_ids:['a'], expected_url:item('now').url, expected_provider:'',
+  });
 });
 
 test('a stale queue conflict retires an older status read and waits for a full refresh', async () => {
