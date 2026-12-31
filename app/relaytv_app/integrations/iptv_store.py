@@ -13,9 +13,10 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 
 SCHEMA_VERSION = 1
@@ -30,10 +31,25 @@ class SourceRevisionMismatch(RuntimeError):
     """Raised to roll back a refresh write targeting an obsolete source revision."""
 
 
+class _SourceRevision:
+    """Shared by live stores for one database, including retiring workers."""
+
+    def __init__(self) -> None:
+        self.value = 0
+
+
+_STATUS_LOCK = threading.Lock()
+_SOURCE_REVISIONS: WeakValueDictionary[str, _SourceRevision] = WeakValueDictionary()
+
+
 class IptvStore:
     def __init__(self, path: str) -> None:
         self.path = str(path)
         self._lock = threading.RLock()
+        database = os.path.realpath(self.path)
+        with _STATUS_LOCK:
+            self._source_revision = _SOURCE_REVISIONS.setdefault(database, _SourceRevision())
+        self._status_sources: tuple[int, list[dict[str, object]]] | None = None
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -48,12 +64,24 @@ class IptvStore:
         return conn
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        # Pin one WAL snapshot across count, page and group queries. Closing
+        # releases the snapshot even if a query fails.
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            yield conn
+
+    @contextmanager
+    def _transaction(self, *, changes_sources: bool = False) -> Iterator[sqlite3.Connection]:
         with self._lock:
             conn = self._connect()
             try:
                 yield conn
                 conn.commit()
+                if changes_sources and conn.total_changes:
+                    with _STATUS_LOCK:
+                        self._source_revision.value += 1
+                        self._status_sources = None
             except BaseException:
                 try:
                     conn.rollback()
@@ -162,6 +190,23 @@ class IptvStore:
                     conn.execute("INSERT INTO iptv_schema(version) VALUES (?)", (SCHEMA_VERSION,))
                 elif int(row["version"]) != SCHEMA_VERSION:
                     raise RuntimeError(f"unsupported IPTV schema version {row['version']}")
+                # An older table may not have had "added" until the migration above.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_iptv_added "
+                    "ON iptv_channels(source_id, manual_rank, channel_id) WHERE added = 1"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_iptv_active_favorites "
+                    "ON iptv_channels("
+                    "CASE availability WHEN 'suspect' THEN 0 WHEN 'unavailable' THEN 1 ELSE 2 END, "
+                    "COALESCE(last_checked_at, 0), source_id, manual_rank) "
+                    "WHERE favorite = 1 AND active = 1"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_iptv_active_groups "
+                    "ON iptv_channels(source_id, group_title COLLATE NOCASE, active) "
+                    "WHERE active = 1 AND group_title != ''"
+                )
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
@@ -207,7 +252,7 @@ class IptvStore:
         refresh_interval_sec: int = 21600,
     ) -> dict[str, object]:
         now = time.time()
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             conn.execute(
                 """
                 INSERT INTO iptv_sources(
@@ -232,9 +277,8 @@ class IptvStore:
         return self._source_public(row)
 
     def list_sources(self) -> list[dict[str, object]]:
-        # Omit the potentially large pasted `content` column; status polling and
-        # every SSE client recompute this, and _source_public discards content.
-        with self._transaction() as conn:
+        # Omit potentially large pasted content that _source_public discards.
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT id, name, kind, location, preset_id, enabled, "
                 "refresh_interval_sec, created_at, updated_at, last_attempt_at, "
@@ -243,8 +287,23 @@ class IptvStore:
             ).fetchall()
         return [self._source_public(row) for row in rows]
 
+    def status_sources(self) -> list[dict[str, object]]:
+        """Cache only redacted, flat source rows for this store's status polls."""
+        with _STATUS_LOCK:
+            revision = self._source_revision.value
+            cached = self._status_sources
+        if cached is not None and cached[0] == revision:
+            sources = cached[1]
+        else:
+            sources = self.list_sources()
+            with _STATUS_LOCK:
+                # An overlapping store can commit while the snapshot is being read.
+                if revision == self._source_revision.value:
+                    self._status_sources = (revision, sources)
+        return [dict(source) for source in sources]
+
     def get_source(self, source_id: str, *, redacted: bool = False) -> dict[str, object] | None:
-        with self._transaction() as conn:
+        with self._read() as conn:
             row = conn.execute("SELECT * FROM iptv_sources WHERE id = ?", (source_id,)).fetchone()
         if row is None:
             return None
@@ -269,7 +328,7 @@ class IptvStore:
         if not fields:
             return self.get_source(source_id, redacted=True)
         now = time.time()
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT enabled FROM iptv_sources WHERE id = ?",
@@ -301,7 +360,7 @@ class IptvStore:
         return self._source_public(row)
 
     def delete_source(self, source_id: str) -> bool:
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             cur = conn.execute("DELETE FROM iptv_sources WHERE id = ?", (source_id,))
             return cur.rowcount > 0
 
@@ -312,7 +371,7 @@ class IptvStore:
         expected_revision: int | None = None,
         publish_guard: Callable[[], bool] | None = None,
     ) -> None:
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             # The caller's first ownership check happens before it can wait on
             # this store lock. Re-check at the actual publication boundary so
             # a worker retired during that wait cannot advance the schedule or
@@ -340,7 +399,6 @@ class IptvStore:
                 )
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
-            conn.commit()
 
     def mark_refresh_not_modified(
         self,
@@ -352,7 +410,7 @@ class IptvStore:
         publish_guard: Callable[[], bool] | None = None,
     ) -> None:
         now = time.time()
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
             conn.execute("BEGIN IMMEDIATE")
@@ -382,7 +440,6 @@ class IptvStore:
                 )
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
-            conn.commit()
 
     def mark_refresh_error(
         self,
@@ -393,7 +450,7 @@ class IptvStore:
         publish_guard: Callable[[], bool] | None = None,
     ) -> None:
         now = time.time()
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
             conn.execute("BEGIN IMMEDIATE")
@@ -417,7 +474,6 @@ class IptvStore:
                 )
             if publish_guard is not None and not publish_guard():
                 raise CatalogPublishRetired(source_id)
-            conn.commit()
 
     def replace_catalog(
         self,
@@ -434,7 +490,7 @@ class IptvStore:
                 raise CatalogPublishRetired(source_id)
 
         now = time.time()
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             _require_publishable()
             conn.execute("BEGIN IMMEDIATE")
             _require_publishable()
@@ -447,32 +503,30 @@ class IptvStore:
                     expected_revision
                 ):
                     raise SourceRevisionMismatch(source_id)
-            before = conn.execute(
-                "SELECT COUNT(*) AS n FROM iptv_channels WHERE source_id = ? AND active = 1",
+            existing_ranks = {}
+            missing = set()
+            for row in conn.execute(
+                "SELECT channel_id, manual_rank, active FROM iptv_channels WHERE source_id = ?",
                 (source_id,),
-            ).fetchone()
-            before_count = int(before["n"] if before else 0)
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(manual_rank), 0) AS n FROM iptv_channels WHERE source_id = ?",
-                (source_id,),
-            ).fetchone()
-            next_rank = int(max_row["n"] if max_row else 0)
-            conn.execute("UPDATE iptv_channels SET active = 0 WHERE source_id = ?", (source_id,))
+            ):
+                existing_ranks[row["channel_id"]] = row["manual_rank"]
+                if row["active"]:
+                    missing.add(row["channel_id"])
+            next_rank = max(existing_ranks.values(), default=0)
+            if next_rank + len(channels) * RANK_STEP >= 2**63:
+                # Reserve space for the entire batch before building its upserts.
+                # Match the manual sort, including ties and inactive channels.
+                ordered = sorted(existing_ranks, key=lambda key: (existing_ranks[key], key))
+                self._renumber(conn, source_id, ordered)
+                existing_ranks = {key: i * RANK_STEP for i, key in enumerate(ordered, 1)}
+                next_rank = len(ordered) * RANK_STEP
             inserted = 0
-
-            existing_ranks = {
-                row["channel_id"]: row["manual_rank"]
-                for row in conn.execute(
-                    "SELECT channel_id, manual_rank FROM iptv_channels WHERE source_id = ?",
-                    (source_id,),
-                ).fetchall()
-            }
-
             params = []
 
             for entry in channels:
                 _require_publishable()
                 channel_id = entry["channel_id"]
+                missing.discard(channel_id)
                 if channel_id not in existing_ranks:
                     next_rank += RANK_STEP
                     rank = next_rank
@@ -527,6 +581,12 @@ class IptvStore:
                     params,
                 )
 
+            if missing:
+                _require_publishable()
+                conn.executemany(
+                    "UPDATE iptv_channels SET active = 0 WHERE source_id = ? AND channel_id = ?",
+                    ((source_id, channel_id) for channel_id in missing),
+                )
             count = len(channels)
             _require_publishable()
             if expected_revision is not None:
@@ -552,11 +612,10 @@ class IptvStore:
                     (now, etag, last_modified, count, now, source_id),
                 )
             _require_publishable()
-            conn.commit()
         return {
             "active": count,
             "inserted": inserted,
-            "inactive": max(0, before_count - (count - inserted)),
+            "inactive": len(missing),
         }
 
     def query_channels(
@@ -613,7 +672,7 @@ class IptvStore:
             "playlist": "c.source_id, c.upstream_index, c.channel_id",
             "manual": "c.source_id, c.manual_rank, c.channel_id",
         }.get(sort, "c.source_id, c.manual_rank, c.channel_id")
-        with self._transaction() as conn:
+        with self._read() as conn:
             total_row = conn.execute(
                 f"SELECT COUNT(*) AS n FROM iptv_channels c{where}",  # noqa: S608
                 args,
@@ -652,7 +711,7 @@ class IptvStore:
     def get_channel(
         self, source_id: str, channel_id: str, *, redacted: bool = False
     ) -> dict[str, object] | None:
-        with self._transaction() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT * FROM iptv_channels WHERE source_id = ? AND channel_id = ?",
                 (source_id, channel_id),
@@ -698,7 +757,7 @@ class IptvStore:
 
     def channels_due_for_check(self, *, before: float, limit: int) -> list[dict[str, object]]:
         """Return internal favorite channels due for a bounded availability check."""
-        with self._transaction() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 """
                 SELECT c.* FROM iptv_channels c
@@ -716,7 +775,7 @@ class IptvStore:
 
     def channel_identities(self, source_id: str) -> list[dict[str, object]]:
         """Existing identity rows for a source, for identity reconciliation."""
-        with self._transaction() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT identity_key, tvg_name, name, group_title "
                 "FROM iptv_channels WHERE source_id = ?",
@@ -731,7 +790,7 @@ class IptvStore:
         if source_id:
             clauses.append("source_id = ?")
             args.append(source_id)
-        with self._transaction() as conn:
+        with self._transaction(changes_sources=True) as conn:
             cur = conn.execute(
                 f"DELETE FROM iptv_channels WHERE {' AND '.join(clauses)}",  # noqa: S608
                 args,
@@ -754,6 +813,13 @@ class IptvStore:
                     )
             return removed
 
+    @staticmethod
+    def _renumber(conn: sqlite3.Connection, source_id: str, ordered: list[str]) -> None:
+        conn.executemany(
+            "UPDATE iptv_channels SET manual_rank = ? WHERE source_id = ? AND channel_id = ?",
+            ((idx * RANK_STEP, source_id, item) for idx, item in enumerate(ordered, 1)),
+        )
+
     def reorder_channel(
         self,
         source_id: str,
@@ -763,40 +829,65 @@ class IptvStore:
         after_channel_id: str = "",
     ) -> bool:
         with self._transaction() as conn:
-            rows = conn.execute(
-                """
-                SELECT channel_id FROM iptv_channels
-                WHERE source_id = ? ORDER BY manual_rank, channel_id
-                """,
-                (source_id,),
-            ).fetchall()
-            ordered = [str(row["channel_id"]) for row in rows]
-            if channel_id not in ordered:
-                return False
-            ordered.remove(channel_id)
-            if before_channel_id:
-                if before_channel_id not in ordered:
-                    return False
-                index = ordered.index(before_channel_id)
-            elif after_channel_id:
-                if after_channel_id not in ordered:
-                    return False
-                index = ordered.index(after_channel_id) + 1
-            else:
-                index = len(ordered)
-            ordered.insert(index, channel_id)
             conn.execute("BEGIN IMMEDIATE")
-            update_data = [
-                (idx * RANK_STEP, source_id, item_id) for idx, item_id in enumerate(ordered, 1)
+            anchor = before_channel_id or after_channel_id
+            if (anchor and anchor == channel_id) or not conn.execute(
+                "SELECT 1 FROM iptv_channels WHERE source_id = ? AND channel_id = ?",
+                (source_id, channel_id),
+            ).fetchone():
+                return False
+
+            if anchor:
+                row = conn.execute(
+                    "SELECT manual_rank FROM iptv_channels WHERE source_id = ? AND channel_id = ?",
+                    (source_id, anchor),
+                ).fetchone()
+                if row is None:
+                    return False
+                rank = row["manual_rank"]
+                comparison, direction = ("<", "DESC") if before_channel_id else (">", "ASC")
+                neighbor = conn.execute(
+                    f"""
+                    SELECT manual_rank FROM iptv_channels
+                    WHERE source_id = ? AND (manual_rank, channel_id) {comparison} (?, ?)
+                      AND channel_id != ?
+                    ORDER BY manual_rank {direction}, channel_id {direction} LIMIT 1
+                    """,  # noqa: S608
+                    (source_id, rank, anchor, channel_id),
+                ).fetchone()
+                if neighbor is None:
+                    new_rank = rank - RANK_STEP if before_channel_id else rank + RANK_STEP
+                elif abs(neighbor["manual_rank"] - rank) > 1:
+                    new_rank = (rank + neighbor["manual_rank"]) // 2
+                else:
+                    new_rank = None
+            else:
+                last = conn.execute(
+                    "SELECT MAX(manual_rank) FROM iptv_channels WHERE source_id = ? AND channel_id != ?",
+                    (source_id, channel_id),
+                ).fetchone()
+                new_rank = (last[0] or 0) + RANK_STEP
+
+            if new_rank is not None and -(2**63) <= new_rank < 2**63:
+                conn.execute(
+                    "UPDATE iptv_channels SET manual_rank = ? WHERE source_id = ? AND channel_id = ?",
+                    (new_rank, source_id, channel_id),
+                )
+                return True
+
+            # Exhausted gap or SQLite integer range. Restore spacing in the
+            # requested order, including hidden and inactive channels.
+            ordered = [
+                row["channel_id"]
+                for row in conn.execute(
+                    "SELECT channel_id FROM iptv_channels WHERE source_id = ? AND channel_id != ? "
+                    "ORDER BY manual_rank, channel_id",
+                    (source_id, channel_id),
+                )
             ]
-            conn.executemany(
-                """
-                UPDATE iptv_channels SET manual_rank = ?
-                WHERE source_id = ? AND channel_id = ?
-                """,
-                update_data,
-            )
-            conn.commit()
+            index = ordered.index(anchor) + int(not before_channel_id) if anchor else len(ordered)
+            ordered.insert(index, channel_id)
+            self._renumber(conn, source_id, ordered)
         return True
 
     def mark_channel_check(
@@ -805,6 +896,7 @@ class IptvStore:
         channel_id: str,
         *,
         available: bool,
+        expected_stream: tuple[str, str, str] | None = None,
         publish_guard: Callable[[], bool] | None = None,
     ) -> dict[str, object] | None:
         def _require_publishable() -> None:
@@ -814,15 +906,23 @@ class IptvStore:
         now = time.time()
         with self._transaction() as conn:
             _require_publishable()
+            # Across store instances, acquire the SQLite writer slot before
+            # checking the probed stream and reading its failure counter.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
-                SELECT consecutive_failures FROM iptv_channels
+                SELECT * FROM iptv_channels
                 WHERE source_id = ? AND channel_id = ?
                 """,
                 (source_id, channel_id),
             ).fetchone()
             if row is None:
                 return None
+            if expected_stream is not None and expected_stream != (
+                row["stream_url"], row["user_agent"], row["referrer"]
+            ):
+                # A refresh replaced the stream while the probe was in flight.
+                return self._channel_public(row)
             if available:
                 failures = 0
                 state = "available"
@@ -846,5 +946,6 @@ class IptvStore:
                 "SELECT * FROM iptv_channels WHERE source_id = ? AND channel_id = ?",
                 (source_id, channel_id),
             ).fetchone()
+            _require_publishable()
         assert updated is not None
         return self._channel_public(updated)

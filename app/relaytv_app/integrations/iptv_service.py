@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import ipaddress
 import re
@@ -45,8 +46,11 @@ _WORKER_WAKE: threading.Event | None = None
 _WORKER_THREAD: threading.Thread | None = None
 _PENDING_REFRESH_SOURCES: set[str] = set()
 
+# Match nonempty lines using the same boundaries as str.splitlines(), without
+# materializing a second copy of the playlist.
+_M3U_LINE_RE = re.compile(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 _ATTR_RE = re.compile(r"([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|'([^']*)'|([^\s,]*))")
-_SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']|\"[^\"]*\"|'[^']*')*),(.*)$")
+_SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']++|\"[^\"]*\"|'[^']*')*),(.*)$")
 _MAX_CHANNEL_HEADER_CHARS = 512
 _HLS_SOURCE_TAGS = ("#EXT-X-TARGETDURATION", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA-SEQUENCE")
 # Cap synchronous parse-time DNS lookups so large playlists with thousands of
@@ -203,7 +207,7 @@ def _unschedule_source_refresh(source_id: str) -> None:
 
 
 def status() -> dict[str, object]:
-    sources = store().list_sources()
+    sources = store().status_sources()
     return {
         "enabled": enabled(),
         "source_count": len(sources),
@@ -374,12 +378,9 @@ def _split_extinf(text: str) -> tuple[str, str]:
 
 def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
     body = str(text or "").lstrip("\ufeff")
-    if not body.strip().startswith("#EXTM3U"):
+    if not re.match(r"\s*#EXTM3U", body):
         raise ValueError("playlist is not extended M3U")
-    lines = body.splitlines()
-    has_catalog_entries = any(line.strip().startswith("#EXTINF") for line in lines)
-    if not has_catalog_entries and any(tag in body for tag in _HLS_SOURCE_TAGS):
-        raise ValueError("HLS media/master manifest cannot be used as an IPTV source")
+    has_catalog_entries = False
 
     max_entries = env_int("RELAYTV_IPTV_MAX_CHANNELS", 100000, minimum=1, maximum=500000)
     entries: list[dict[str, object]] = []
@@ -393,8 +394,13 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
     dns_max_lookups = max(0, int(_PARSE_DNS_MAX_LOOKUPS))
     dns_time_budget = max(0.0, float(_PARSE_DNS_TIME_BUDGET_SEC))
 
-    def _has_forbidden_resolved(hostname: str) -> bool:
+    # Keep decisions local to this playlist. Playback and probes must still
+    # revalidate against fresh DNS, even for previously accepted channels.
+    @lru_cache(maxsize=512)
+    def _forbidden_host(hostname: str) -> bool:
         nonlocal dns_lookups, dns_elapsed_sec, dns_budget_exhausted
+        if url_boundary.is_forbidden_ip_literal(hostname):
+            return True
         key = hostname.strip().lower().rstrip(".")
         cached = resolved_forbidden_cache.get(key)
         if cached is not None:
@@ -404,7 +410,6 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         ip_candidate = key[1:-1] if key.startswith("[") and key.endswith("]") else key
         try:
             ipaddress.ip_address(ip_candidate.split("%", 1)[0])
-            resolved_forbidden_cache[key] = False
             return False
         except ValueError:
             pass
@@ -424,37 +429,44 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         resolved_forbidden_cache[key] = verdict
         return verdict
 
-    for raw_line in lines:
-        line = raw_line.strip()
+    @lru_cache(maxsize=256)
+    def _safe_logo(raw: str) -> str:
+        parsed = url_boundary.parse_url(raw)
+        if (
+            parsed is None
+            or parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or _forbidden_host(parsed.hostname)
+        ):
+            return ""
+        return _public_logo_url(raw)
+
+    # Share repeated strings without retaining unbounded, provider-supplied names.
+    @lru_cache(maxsize=512)
+    def _shared_group(group: str) -> str:
+        return group
+
+    for match in _M3U_LINE_RE.finditer(body):
+        line = match.group().strip()
         if not line:
             continue
         if line.startswith("#EXTINF"):
-            info = line.split(":", 1)[1] if ":" in line else ""
+            has_catalog_entries = True
+            info = line.partition(":")[2]
             attrs_text, title = _split_extinf(info)
             attrs = {
                 k.lower(): (v1 or v2 or v3).strip() for k, v1, v2, v3 in attr_re_findall(attrs_text)
             }
             raw_logo = attrs.get("tvg-logo", "")
-            logo_parsed = url_boundary.parse_url(raw_logo) if raw_logo else None
-            if (
-                logo_parsed is None
-                or logo_parsed.scheme not in {"http", "https"}
-                or not logo_parsed.hostname
-                or logo_parsed.username
-                or logo_parsed.password
-                or url_boundary.is_forbidden_ip_literal(logo_parsed.hostname)
-                or _has_forbidden_resolved(logo_parsed.hostname)
-            ):
-                safe_logo = ""
-            else:
-                # Logos are handed to every browser, so drop signing tokens too.
-                safe_logo = _public_logo_url(raw_logo)
+            group = attrs.get("group-title", "")
             pending = {
                 "name": title or attrs.get("tvg-name") or "Untitled channel",
                 "tvg_id": attrs.get("tvg-id", ""),
                 "tvg_name": attrs.get("tvg-name", ""),
-                "logo_url": safe_logo,
-                "group_title": attrs.get("group-title", ""),
+                "logo_url": _safe_logo(raw_logo) if raw_logo else "",
+                "group_title": _shared_group(group),
                 "user_agent": "",
                 "referrer": "",
             }
@@ -462,7 +474,7 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         if pending is None:
             continue
         if line.startswith("#EXTGRP:"):
-            pending["group_title"] = line.split(":", 1)[1].strip()
+            pending["group_title"] = _shared_group(line.split(":", 1)[1].strip())
             continue
         if line.startswith("#EXTVLCOPT:") or line.startswith("#KODIPROP:"):
             option = line.split(":", 1)[1]
@@ -481,8 +493,7 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
             parsed is None
             or parsed.scheme not in {"http", "https"}
             or not parsed.hostname
-            or url_boundary.is_forbidden_ip_literal(parsed.hostname)
-            or _has_forbidden_resolved(parsed.hostname)
+            or _forbidden_host(parsed.hostname)
         ):
             pending = None
             continue
@@ -492,6 +503,8 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         pending = None
         if len(entries) > max_entries:
             raise ValueError("playlist exceeds configured channel limit")
+    if not has_catalog_entries and any(tag in body for tag in _HLS_SOURCE_TAGS):
+        raise ValueError("HLS media/master manifest cannot be used as an IPTV source")
     if not entries:
         raise ValueError("playlist contains no playable HTTP channels")
     return entries
@@ -984,7 +997,8 @@ def check_channel(
     *,
     publish_guard: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
-    channel = store().get_channel(source_id, channel_id)
+    catalog = store()
+    channel = catalog.get_channel(source_id, channel_id)
     if channel is None:
         raise HTTPException(status_code=404, detail="IPTV channel not found")
     url = str(channel.get("stream_url") or "")
@@ -1003,10 +1017,11 @@ def check_channel(
     except Exception:
         available = False
     try:
-        updated = store().mark_channel_check(
+        updated = catalog.mark_channel_check(
             source_id,
             channel_id,
             available=available,
+            expected_stream=(url, channel.get("user_agent", ""), channel.get("referrer", "")),
             publish_guard=publish_guard,
         )
     except CatalogPublishRetired:

@@ -1214,3 +1214,32 @@ def test_refresh_reschedules_after_worker_lock_contention_during_url_edit(
     assert row["location"] == new_url
     assert row["etag"] == "new-etag"
     assert [c["name"] for c in iptv_service.list_channels(source_id=sid)["items"]] == ["New Busy"]
+
+
+def test_parse_m3u_caches_only_within_playlist_and_keeps_url_checks(iptv_tmp, monkeypatch):
+    forbidden = set()
+    monkeypatch.setattr(iptv_service.url_boundary, "has_forbidden_resolved_address", forbidden.__contains__)
+    literal = iptv_service.url_boundary.is_forbidden_ip_literal
+    checked = []
+
+    def check(host):
+        checked.append(host)
+        return literal(host)
+
+    monkeypatch.setattr(iptv_service.url_boundary, "is_forbidden_ip_literal", check)
+    text = (
+        '\ufeff#EXTM3U\r\n#EXTINF:-1 tvg-logo="https://img.test/a?token=private" group-title="A,B",One'
+        '\rhttps://media.test/one\u2028#EXTINF:-1 tvg-logo="https://img.test/a?token=private",Two'
+        '\nhttps://media.test/two\n#EXTINF:-1,Invalid port\nhttps://media.test:99999/three'
+        '\n#EXTINF:-1,Forbidden\nhttp://169.254.169.254/\n'
+        '#EXTINF:-1 tvg-logo="https://user:secret@img.test/a",Local\nhttp://127.0.0.1/live'
+    )
+    rows = iptv_service.parse_m3u(text)
+    assert [row["name"] for row in rows] == ["One", "Two", "Local"]
+    assert rows[0]["group_title"] == "A,B"
+    assert [row["logo_url"] for row in rows] == ["https://img.test/a", "https://img.test/a", ""]
+    assert checked.count("media.test") == checked.count("img.test") == 1
+    forbidden.add("img.test")
+    assert iptv_service.parse_m3u(text)[0]["logo_url"] == ""
+    forbidden.add("media.test")
+    assert [row["name"] for row in iptv_service.parse_m3u(text)] == ["Local"]
