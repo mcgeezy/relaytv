@@ -686,7 +686,7 @@ def test_video_profile_single_flight_stampede_and_hotplug_invalidation(
     build_count = 0
     count_lock = threading.Lock()
 
-    def _slow_build() -> dict:
+    def _slow_build(**kwargs) -> dict:
         nonlocal build_count
         with count_lock:
             build_count += 1
@@ -1090,7 +1090,7 @@ def test_single_flight_base_exception_does_not_wedge_caches(
 
     calls = {"vp": 0, "dev": 0}
 
-    def _boom_vp() -> dict[str, object]:
+    def _boom_vp(**kwargs) -> dict[str, object]:
         calls["vp"] += 1
         if calls["vp"] == 1:
             raise SystemExit("simulated fatal exit in leader")
@@ -1134,7 +1134,7 @@ def test_drm_mode_updates_display_cap_and_fib_trie_deprioritizes_docker0(
         "list_drm_connectors",
         lambda: [{"connector": "HDMI-A-1", "status": "connected", "modes": ["3840x2160", "1920x1080"]}],
     )
-    monkeypatch.setattr(video_profile, "_configured_drm_mode", lambda: "1920x1080@60")
+    monkeypatch.setattr(state, "get_settings", lambda: {"drm_mode": "1920x1080@60"})
     monkeypatch.setattr(video_profile, "_ffmpeg_hwaccels", lambda: [])
     monkeypatch.setattr(video_profile, "_ffmpeg_decoders", lambda: set())
     prof = video_profile.get_profile(force_refresh=True)

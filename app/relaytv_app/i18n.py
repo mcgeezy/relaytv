@@ -88,6 +88,9 @@ def pseudo_locale_enabled() -> bool:
     return env_bool("RELAYTV_I18N_PSEUDO", False)
 
 
+_BUILTIN_LOCALES_DIR = Path(__file__).resolve().parent / "static" / "locales"
+
+
 def default_locales_dir() -> Path:
     """Resolve the active static locales directory."""
     env_root = (os.getenv("RELAYTV_STATIC_DIR") or "").strip()
@@ -95,7 +98,7 @@ def default_locales_dir() -> Path:
         candidate = Path(env_root) / "locales"
         if candidate.is_dir():
             return candidate
-    return Path(__file__).resolve().parent / "static" / "locales"
+    return _BUILTIN_LOCALES_DIR
 
 
 def _resolve_locales_dir(locales_dir: Path | str | None = None) -> Path:
@@ -280,6 +283,8 @@ def _read_json_cached(path: Path) -> tuple[tuple[int, int], object | None]:
             data = json.loads(fh.read().decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return (0, 0), None
+    if path.name != "manifest.json" and isinstance(data, dict):
+        data = {k: v for k, v in data.items() if isinstance(v, str) and v}
     with _CACHE_LOCK:
         _JSON_FILE_CACHE[key] = (read_sig[0], read_sig[1], data)
     return read_sig, data
@@ -625,11 +630,7 @@ def _load_raw_locale_file(
     sig, data = _read_json_cached(path)
     if not isinstance(data, dict):
         return sig, {}
-    cleaned: dict[str, str] = {}
-    for k, v in data.items():
-        if isinstance(k, str) and isinstance(v, str) and v != "":
-            cleaned[k] = v
-    return sig, cleaned
+    return sig, data
 
 
 def _find_best_catalog_code(
@@ -639,7 +640,7 @@ def _find_best_catalog_code(
     allow_pseudo: bool | None = None,
 ) -> str:
     normalized = normalize_locale(locale, allow_auto=True, default=DEFAULT_LOCALE)
-    if not normalized or normalized == AUTO_LOCALE:
+    if not normalized or normalized in (AUTO_LOCALE, DEFAULT_LOCALE):
         return DEFAULT_LOCALE
     if normalized == PSEUDO_LOCALE:
         pseudo_ok = pseudo_locale_enabled() if allow_pseudo is None else bool(allow_pseudo)
@@ -668,37 +669,42 @@ def load_catalog(
     locales_dir: Path | str | None = None,
     allow_pseudo: bool | None = None,
 ) -> dict[str, str]:
-    """Load and return the mtime-cached catalog for ``locale`` merged over ``en.json``."""
+    """Return an independently mutable catalog merged over English."""
     base_dir = _resolve_locales_dir(locales_dir)
-    en_sig, en_messages = _load_raw_locale_file(DEFAULT_LOCALE, locales_dir=base_dir)
     resolved = _find_best_catalog_code(locale, locales_dir=base_dir, allow_pseudo=allow_pseudo)
+    return dict(_catalog(resolved, base_dir))
+
+
+def _catalog(resolved: str, base_dir: Path) -> dict[str, str]:
+    """Shared internal catalog. Callers must never mutate it."""
+    en_sig, en_messages = _load_raw_locale_file(DEFAULT_LOCALE, locales_dir=base_dir)
 
     if resolved == PSEUDO_LOCALE:
         cache_key = (str(base_dir), PSEUDO_LOCALE, en_sig, (0, 0))
         with _CACHE_LOCK:
             cached = _MERGED_CATALOG_CACHE.get(cache_key)
             if cached is not None:
-                return dict(cached)
+                return cached
         pseudo_catalog = {k: pseudo_localize(v) for k, v in en_messages.items()}
         with _CACHE_LOCK:
             _MERGED_CATALOG_CACHE[cache_key] = pseudo_catalog
-        return dict(pseudo_catalog)
+        return pseudo_catalog
 
     if resolved == DEFAULT_LOCALE:
-        return dict(en_messages)
+        return en_messages
 
     loc_sig, loc_messages = _load_raw_locale_file(resolved, locales_dir=base_dir)
     cache_key = (str(base_dir), resolved, en_sig, loc_sig)
     with _CACHE_LOCK:
         cached = _MERGED_CATALOG_CACHE.get(cache_key)
         if cached is not None:
-            return dict(cached)
+            return cached
 
     merged = dict(en_messages)
     merged.update(loc_messages)
     with _CACHE_LOCK:
         _MERGED_CATALOG_CACHE[cache_key] = merged
-    return dict(merged)
+    return merged
 
 
 def _decimal_plural_operands(count: int | float) -> tuple[Decimal, int, int]:
@@ -845,11 +851,11 @@ def t(
 
     if count is not None:
         if resolved == PSEUDO_LOCALE:
-            catalog = load_catalog(PSEUDO_LOCALE, locales_dir=base_dir, allow_pseudo=True)
+            catalog = _catalog(PSEUDO_LOCALE, base_dir)
             cat = select_plural_category(DEFAULT_LOCALE, count)
             template = catalog.get(f"{key}_{cat}") or catalog.get(f"{key}_other") or catalog.get(key)
         elif resolved == DEFAULT_LOCALE:
-            en_catalog = load_catalog(DEFAULT_LOCALE, locales_dir=base_dir)
+            en_catalog = _catalog(DEFAULT_LOCALE, base_dir)
             cat = select_plural_category(DEFAULT_LOCALE, count)
             template = (
                 en_catalog.get(f"{key}_{cat}")
@@ -867,7 +873,7 @@ def t(
                 or active_raw.get(key)
             )
             if template is None:
-                en_catalog = load_catalog(DEFAULT_LOCALE, locales_dir=base_dir)
+                en_catalog = _catalog(DEFAULT_LOCALE, base_dir)
                 cat_en = select_plural_category(DEFAULT_LOCALE, count)
                 template = (
                     en_catalog.get(f"{key}_{cat_en}")
@@ -875,7 +881,7 @@ def t(
                     or en_catalog.get(key)
                 )
     else:
-        catalog = load_catalog(resolved, locales_dir=base_dir, allow_pseudo=allow_pseudo)
+        catalog = _catalog(resolved, base_dir)
         template = catalog.get(key)
 
     if template is None:

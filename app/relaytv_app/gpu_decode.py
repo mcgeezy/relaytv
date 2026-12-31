@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Startup-only desktop GPU verification and automatic mpv options."""
 
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -53,15 +54,24 @@ def _manual_selection() -> bool:
     return False
 
 
-def _driver_identity(backend: str) -> list:
+def _driver_identity(backend: str) -> tuple:
+    return _container_identity(
+        backend, gpu_probe.PROBE_CLIPS_DIR, os.getenv("PATH", ""),
+        os.getenv("LD_LIBRARY_PATH", ""), os.getenv("LIBVA_DRIVERS_PATH", ""),
+    )
+
+
+@lru_cache(maxsize=8)
+def _container_identity(backend: str, clips: Path, path: str, ld_path: str, va_path: str) -> tuple:
+    """Libraries and probe clips are fixed for the container lifetime."""
     lib = Path("/usr/lib/x86_64-linux-gnu")
     files = [
-        Path(shutil.which("mpv") or "/usr/bin/mpv"),
+        Path(shutil.which("mpv", path=path) or "/usr/bin/mpv"),
         *lib.glob("libavcodec.so.*"),
         *lib.glob("libmpv.so.*"),
-        *gpu_probe.PROBE_CLIPS_DIR.glob("*.mkv"),
+        *clips.glob("*.mkv"),
     ]
-    search = [Path(d) for d in os.getenv("LD_LIBRARY_PATH", "").split(":") if d.startswith("/")]
+    search = [Path(d) for d in ld_path.split(":") if d.startswith("/")]
     identity = []
     if backend == "nvdec":
         for directory in [lib, Path("/usr/lib64"), Path("/usr/local/nvidia/lib64"), *search]:
@@ -73,7 +83,7 @@ def _driver_identity(backend: str) -> list:
             except OSError:
                 pass
     else:
-        drivers = os.getenv("LIBVA_DRIVERS_PATH", "").split(":")
+        drivers = va_path.split(":")
         for directory in [lib / "dri", *(Path(d) for d in drivers if d.startswith("/"))]:
             files.extend(directory.glob("*_drv_video.so"))
         for directory in [lib, *search]:
@@ -84,7 +94,7 @@ def _driver_identity(backend: str) -> list:
             identity.append((str(path), info.st_size, info.st_mtime_ns))
         except OSError:
             pass
-    return identity
+    return tuple(identity)
 
 
 def _device_access(backend: str, node: str) -> list[tuple[str, bool]]:

@@ -1005,7 +1005,11 @@ def test_custom_plex_action_survives_player_lifecycle_and_reports_to_source(monk
     monkeypatch.setattr(state, 'NOW_PLAYING', None)
     monkeypatch.setattr(state, 'QUEUE', [])
     monkeypatch.setattr(state, 'get_tv_state', lambda: {})
-    monkeypatch.setattr(state, 'update_session', lambda **kw: True)
+    # A start hint belongs to the session actually published by play_item.
+    # Exercise that publication and isolate its fields from the next test.
+    for key in ("SESSION_STATE", "SESSION_POSITION", "SESSION_PAUSE_REASON",
+                "SESSION_CONTROL_REVISION", "SESSION_PAUSE_REVISION"):
+        monkeypatch.setattr(state, key, getattr(state, key))
     monkeypatch.setattr(state, '_state_path', lambda name: str(tmp_path / name))
     with plex_service._TIMELINE_LOCK:
         plex_service._TIMELINE_LAST.clear()
@@ -1024,6 +1028,8 @@ def test_custom_plex_action_survives_player_lifecycle_and_reports_to_source(monk
     assert now['plex_item_id'] == iid
     assert now['year'] == 2026 and now['plex_video_height'] == 1080
     assert streams and '/browse/stream/srv_custom' in streams[0]
+    assert state.SESSION_STATE == "playing"
+    assert state.NOW_PLAYING["plex_item_id"] == iid
     assert reported.wait(2), 'Real player start did not emit a custom Plex timeline report'
     assert reports[-1]['ratingKey'] == 'movie'
     assert reports[-1]['state'] == 'playing'

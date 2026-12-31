@@ -291,11 +291,11 @@ def test_pi_hls_uses_published_cap_and_current_mode_without_discovery(monkeypatc
     monkeypatch.setattr(
         video_profile,
         "_build_profile",
-        lambda: {"display_cap_height": 576, "display_cap_source": "drm"},
+        lambda **kw: {"display_cap_height": 576, "display_cap_source": "drm"},
     )
     video_profile.get_profile(force_refresh=True)
     monkeypatch.setattr(
-        video_profile, "_build_profile", lambda: pytest.fail("probed while loading")
+        video_profile, "_build_profile", lambda **kw: pytest.fail("probed while loading")
     )
     assert player._pi_hls_height({"quality_cap": "1080"}) == 576
     assert player._pi_hls_height({"quality_cap": "360"}) == 360

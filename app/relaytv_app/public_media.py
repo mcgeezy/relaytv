@@ -78,6 +78,9 @@ _PUBLIC_URL_PREFIXES = (
 )
 
 
+_PREFIX_LENGTH = max(map(len, _PUBLIC_URL_PREFIXES))
+
+
 def _is_sensitive_query_key(key: str) -> bool:
     normalized = str(key or "").strip().lower()
     return (
@@ -130,7 +133,7 @@ def sanitize_public_url(value: object, *, _allow_embedded: bool = True) -> str:
     # and is passed through untouched — unless it carries an embedded media URL
     # (for example prose-prefixed or <...>-wrapped share text).
     if not parsed.scheme or not parsed.raw_netloc:
-        if _allow_embedded and _EMBEDDED_MEDIA_URL_RE.search(raw):
+        if _allow_embedded and "://" in raw and _EMBEDDED_MEDIA_URL_RE.search(raw):
             return sanitize_embedded_urls(raw)
         return raw
     # An authority that parsed but yielded no hostname is malformed. Omit it
@@ -139,6 +142,8 @@ def sanitize_public_url(value: object, *, _allow_embedded: bool = True) -> str:
     if not parsed.hostname:
         return ""
 
+    if not parsed.query:
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
     query = [
         (key, val)
         for key, val in parse_qsl(parsed.query, keep_blank_values=True)
@@ -153,9 +158,9 @@ def sanitize_embedded_urls(text: object) -> str:
     if not raw:
         return ""
     stripped = raw.strip()
-    if stripped.lower().startswith("data:"):
+    if "://" not in raw or stripped[:5].lower() == "data:":
         return raw
-    if stripped.lower().startswith(_PUBLIC_URL_PREFIXES) and " " not in stripped and "\t" not in stripped:
+    if stripped[:_PREFIX_LENGTH].lower().startswith(_PUBLIC_URL_PREFIXES) and " " not in stripped and "\t" not in stripped:
         if not any(ch in stripped for ch in "<>'\"`"):
             return sanitize_public_url(stripped, _allow_embedded=False)
 
@@ -203,6 +208,17 @@ def rtsp_item_has_credentials(item: object) -> bool:
 _MAX_PUBLIC_SANITIZE_DEPTH = 16
 
 
+def _public_text(value: str) -> str | None:
+    # Display fields may contain signed URLs. Only case-fold a short prefix,
+    # even for inline artwork and long descriptions.
+    prefix = value.lstrip()[:_PREFIX_LENGTH].lower()
+    if prefix.startswith(_PUBLIC_URL_PREFIXES):
+        return sanitize_public_url(value) or None
+    if "://" in value and not prefix.startswith("data:") and _EMBEDDED_MEDIA_URL_RE.search(value):
+        return sanitize_embedded_urls(value).strip() or None
+    return value
+
+
 def _sanitize_nested_value(value: object, *, _depth: int = 0) -> object:
     if _depth > _MAX_PUBLIC_SANITIZE_DEPTH:
         return None
@@ -210,8 +226,10 @@ def _sanitize_nested_value(value: object, *, _depth: int = 0) -> object:
         nested: dict[str, object] = {}
         for key, item_val in value.items():
             key_str = str(key)
+            if key_str.startswith("_"):
+                continue
             normalized = key_str.strip().lower()
-            if key_str.startswith("_") or normalized in _PRIVATE_ITEM_KEYS:
+            if normalized in _PRIVATE_ITEM_KEYS:
                 continue
             if normalized in _URL_FIELDS and isinstance(item_val, str):
                 safe_url = sanitize_public_url(item_val)
@@ -219,18 +237,8 @@ def _sanitize_nested_value(value: object, *, _depth: int = 0) -> object:
                     nested[key] = safe_url
                 continue
             if isinstance(item_val, str):
-                stripped_lower = item_val.strip().lower()
-                if stripped_lower.startswith(_PUBLIC_URL_PREFIXES):
-                    safe_value = sanitize_public_url(item_val)
-                    if safe_value:
-                        nested[key] = safe_value
-                    continue
-                if not stripped_lower.startswith("data:") and _EMBEDDED_MEDIA_URL_RE.search(item_val):
-                    safe_value = sanitize_embedded_urls(item_val).strip()
-                    if safe_value:
-                        nested[key] = safe_value
-                    continue
-                nested[key] = item_val
+                if (safe_value := _public_text(item_val)) is not None:
+                    nested[key] = safe_value
                 continue
             nested[key] = _sanitize_nested_value(item_val, _depth=_depth + 1)
         return nested
@@ -238,18 +246,8 @@ def _sanitize_nested_value(value: object, *, _depth: int = 0) -> object:
         cleaned: list[object] = []
         for elem in value:
             if isinstance(elem, str):
-                stripped_lower = elem.strip().lower()
-                if stripped_lower.startswith(_PUBLIC_URL_PREFIXES):
-                    safe_elem = sanitize_public_url(elem)
-                    if safe_elem:
-                        cleaned.append(safe_elem)
-                    continue
-                if not stripped_lower.startswith("data:") and _EMBEDDED_MEDIA_URL_RE.search(elem):
-                    safe_elem = sanitize_embedded_urls(elem).strip()
-                    if safe_elem:
-                        cleaned.append(safe_elem)
-                    continue
-                cleaned.append(elem)
+                if (safe_elem := _public_text(elem)) is not None:
+                    cleaned.append(safe_elem)
                 continue
             cleaned.append(_sanitize_nested_value(elem, _depth=_depth + 1))
         return cleaned
@@ -265,8 +263,11 @@ def public_media_item(item: object) -> object:
     provider = str(item.get("provider") or "").strip().lower()
     result: dict[str, object] = {}
     for key, value in item.items():
-        normalized = str(key or "").strip().lower()
-        if key.startswith("_") or normalized in _PRIVATE_ITEM_KEYS:
+        key_str = str(key or "")
+        if key_str.startswith("_"):
+            continue
+        normalized = key_str.strip().lower()
+        if normalized in _PRIVATE_ITEM_KEYS:
             continue
         if provider == "iptv" and normalized in {"input", "url"}:
             # IPTV stream and playlist URLs may carry credentials anywhere in
@@ -277,21 +278,8 @@ def public_media_item(item: object) -> object:
             if safe_url:
                 result[key] = safe_url
             continue
-        if isinstance(value, str) and value.strip().lower().startswith(_PUBLIC_URL_PREFIXES):
-            # A failed metadata lookup can leave the signed stream URL in a
-            # display field such as title. Public redaction is about the value,
-            # not only the expected schema key.
-            safe_value = sanitize_public_url(value)
-            if safe_value:
-                result[key] = safe_value
-            continue
-        if (
-            isinstance(value, str)
-            and not value.strip().lower().startswith("data:")
-            and _EMBEDDED_MEDIA_URL_RE.search(value)
-        ):
-            safe_value = sanitize_embedded_urls(value).strip()
-            if safe_value:
+        if isinstance(value, str):
+            if (safe_value := _public_text(value)) is not None:
                 result[key] = safe_value
             continue
         if isinstance(value, (dict, list)):

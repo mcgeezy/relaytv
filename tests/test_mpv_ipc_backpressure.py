@@ -40,6 +40,7 @@ class _SwitchableUnixIpcServer:
         self._stop = threading.Event()
         self.values: dict[str, Any] = {"pause": False, "time-pos": 42.5, "volume": 85.0}
         self.reply_delay_sec = 0.0
+        self.on_command = None
         if os.path.exists(sock_path):
             os.unlink(sock_path)
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -73,8 +74,12 @@ class _SwitchableUnixIpcServer:
                     if self.reply_delay_sec > 0:
                         time.sleep(self.reply_delay_sec)
                     cmd = req.get("command") or []
-                    data = self.values.get(str(cmd[1])) if cmd[:1] == ["get_property"] else "ok"
-                    msg = {"request_id": req.get("request_id"), "error": "success", "data": data}
+                    if self.on_command:
+                        error, data = self.on_command(cmd)
+                    else:
+                        error = "success"
+                        data = self.values.get(str(cmd[1])) if cmd[:1] == ["get_property"] else "ok"
+                    msg = {"request_id": req.get("request_id"), "error": error, "data": data}
                     conn.sendall((json.dumps(msg) + "\n").encode("utf-8"))
                 if not buf:
                     return
@@ -853,3 +858,321 @@ def test_coalesced_220ms_budget_distinct_errors_write_overlap_and_cross_socket_f
     cs_go.set()
     t_old_sock.join(timeout=1.5)
     assert shared_cache.get("time-pos", max_age_sec=10.0, now=hb.now) == 88.0
+
+
+@pytest.mark.parametrize("prop", ["duration", "eof-reached"])
+def test_unavailable_property_poll_cache_preserves_live_and_fresh_reads(tmp_path, prop):
+    h = _PropsHarness(str(tmp_path / "mpv.sock"))
+    h.host = {"path": "media", prop: None, "volume": 20}
+    h.live = {prop: None}
+    assert h.get_many([prop, "volume"]) == {prop: None, "volume": 20}
+    h.host["volume"] = 30
+    assert h.get_many([prop, "volume"]) == {prop: None, "volume": 30}
+    assert len(h.batch_calls) == 1
+    h.now += 1
+    assert h.get_many([prop])[prop] is None
+    h.live[prop] = 1
+    assert h.get_many([prop], fresh=True)[prop] == 1
+    assert len(h.batch_calls) == 3
+
+
+def test_complete_ipc_batch_skips_host_fallback(tmp_path):
+    h = _PropsHarness(str(tmp_path / "mpv.sock"))
+
+    class NoFallback(dict):
+        def get(self, name):
+            pytest.fail(f"unexpected host read for {name}")
+
+    h.host = NoFallback()
+    h.live = {"pause": False, "volume": 31}
+    assert h.get_many(list(h.live), prefer_host=False) == h.live
+
+
+@pytest.fixture
+def playlist_ipc(tmp_path, monkeypatch):
+    from relaytv_app import player
+
+    server = _SwitchableUnixIpcServer(str(tmp_path / "playlist.sock"), mode="reply")
+    snapshot = {"mpv_runtime_sample_detail": "subprocess_runtime_ipc",
+                "mpv_runtime_initialized": True, "mpv_runtime_core_idle": True}
+    commands = []
+    monkeypatch.setattr(player, "IPC_PATH", server.sock_path)
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (snapshot, 0, None))
+    monkeypatch.setattr(player, "_mpv_poll_cache_ttl_sec", lambda: 1)
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE", {})
+    monkeypatch.setattr(player, "_MPV_PROP_KEY_TS", {})
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE_TS", 0)
+    monkeypatch.setattr(player, "mpv_command", commands.append)
+    try:
+        yield player, server, snapshot, commands
+    finally:
+        server.close()
+
+
+def test_playlist_handoff_does_not_reuse_idle_negative(playlist_ipc):
+    player, server, snap, commands = playlist_ipc
+    keys = ["playlist-pos", "playlist-count"]
+    assert player.mpv_get_many(keys)["playlist-pos"] is None
+    server.values.update({"playlist-pos": 1, "playlist-count": 2})
+    snap.update(mpv_runtime_core_idle=False, mpv_runtime_playlist_count=2)
+    player._clear_mpv_playlist_after_current()
+    assert commands == []
+    assert server.accepted_count == 2
+
+
+def test_playlist_poll_bypasses_negative_cache(playlist_ipc):
+    player, server, snap, _ = playlist_ipc
+    assert player.mpv_get_many(["playlist-pos"])["playlist-pos"] is None
+    server.values["playlist-pos"] = 1
+    snap["mpv_runtime_core_idle"] = False
+    assert player.mpv_get_many(["playlist-pos"])["playlist-pos"] == 1
+
+
+@pytest.mark.parametrize("pos", [None, -1, False, "bad", 2])
+def test_playlist_removal_requires_valid_live_index(playlist_ipc, pos):
+    player, server, snap, commands = playlist_ipc
+    server.values.update({"playlist-pos": pos, "playlist-count": 2})
+    snap.update(mpv_runtime_playlist_pos=0, mpv_runtime_playlist_count=2)
+    player._clear_mpv_playlist_after_current()
+    player._clear_mpv_playlist_before_current()
+    assert commands == []
+    server.values["playlist-pos"] = 0
+    player._clear_mpv_playlist_after_current()
+    assert commands == [["playlist-remove", 1]]
+
+
+def test_playlist_refusal_never_falls_back_to_heartbeat(playlist_ipc):
+    player, server, snap, commands = playlist_ipc
+    snap.update(mpv_runtime_playlist_pos=0, mpv_runtime_playlist_count=2)
+    server.close()
+    player._clear_mpv_playlist_after_current()
+    assert commands == []
+
+
+class _NativePlaylist:
+    def __init__(self):
+        self.items = ["https://media.test/A.mp4"]
+        self.current = 0
+        self.edits = []
+        self.fail = ""
+        self.reads = 0
+
+    def reply(self, cmd):
+        if cmd[0] == "get_property":
+            if cmd[1] == "playlist-pos":
+                self.reads += 1
+                if self.fail == f"read-{self.reads}":
+                    return "property unavailable", None
+                return "success", self.current
+            if cmd[1] == "playlist-count":
+                return "success", len(self.items)
+            return "property unavailable", None
+        self.edits.append(cmd)
+        if cmd[0] == "playlist-remove":
+            if self.fail == f"remove-{len(self.edits)}" or cmd[1] == self.current:
+                return "command failed", None
+            self.items.pop(cmd[1])
+            if cmd[1] < self.current:
+                self.current -= 1
+        elif cmd[0] == "loadfile":
+            self.items.append(cmd[1])
+            if self.fail == "append":
+                return "command failed", None
+        return "success", None
+
+
+@pytest.fixture
+def native_playlist(tmp_path, monkeypatch):
+    from relaytv_app import player, state
+
+    server = _SwitchableUnixIpcServer(str(tmp_path / "mpv.sock"), mode="reply")
+    playlist = _NativePlaylist()
+    server.on_command = playlist.reply
+    monkeypatch.setattr(player, "IPC_PATH", server.sock_path)
+    monkeypatch.setattr(player, "_qt_shell_runtime_accepts_mpv_commands", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: False)
+    monkeypatch.setattr(player, "_mpv_poll_ipc_timeout_sec", lambda: 2)
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: ({
+        "mpv_runtime_sample_detail": "subprocess_runtime_ipc",
+        "mpv_runtime_initialized": True,
+        "mpv_runtime_playlist_pos": playlist.current,
+        "mpv_runtime_playlist_count": len(playlist.items),
+    }, 0, "ok"))
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "_MPV_PROCESS_START_OPTION_ACTIVE", False)
+    for key in ("_MPV_UPNEXT_ARMED_ID", "_MPV_UPNEXT_ARMED_URL", "_MPV_UPNEXT_ARMED_AT",
+                "_MPV_PROP_CACHE", "_MPV_PROP_KEY_TS", "_MPV_PROP_CACHE_TS"):
+        monkeypatch.setattr(player, key, getattr(player, key))
+    monkeypatch.setattr(player, "_MPV_UPNEXT_PENDING", False, raising=False)
+    player._reset_mpv_up_next_state()
+    monkeypatch.setattr(player, "prefetch_queue_item_stream", lambda item: None)
+    monkeypatch.setattr(state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue([]))
+    monkeypatch.setattr(state, "persist_queue", lambda: True)
+    try:
+        yield playlist
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("operation", ["transfer", "replace", "duplicate", "unplayable"])
+@pytest.mark.parametrize("failure", ["read-1", "read-2", "remove-1", "remove-2"])
+def test_failed_native_trim_reconciles_on_ordinary_prime(native_playlist, operation, failure):
+    from relaytv_app import playback_service, player, state
+
+    playlist = native_playlist
+    a = playlist.items[0]
+    b, c = "https://media.test/B.mp4", "https://media.test/C.mp4"
+    old, other = {"url": b}, {"url": c}
+    playback_service.queue_item(old)
+    assert playlist.items == [a, b]
+    playlist.reads = 0
+    playlist.edits.clear()
+    if failure == "remove-2":
+        playlist.items.append("https://media.test/stale.mp4")
+    playlist.fail = failure
+    if operation == "duplicate":
+        playback_service.queue_item(other)
+    else:
+        if operation == "replace":
+            state.QUEUE.append(other)
+        elif operation == "unplayable":
+            state.QUEUE.append({"url": "rtsp://camera.test/live", "provider": "rtsp"})
+        playback_service.remove_queue_items_by_id({state.queue_item_id(old)})
+    assert not any(cmd[0] == "loadfile" for cmd in playlist.edits)
+    assert playlist.items == [a, b]
+
+    playlist.fail = ""
+    for _ in range(3):
+        player.prime_mpv_up_next_from_queue()
+        assert playlist.items == {"transfer": [a], "replace": [a, c],
+                                  "duplicate": [a, b], "unplayable": [a]}[operation]
+    assert sum(cmd[0] == "loadfile" for cmd in playlist.edits) == int(
+        operation in ("replace", "duplicate")
+    )
+    reads = playlist.reads
+    player.prime_mpv_up_next_from_queue()
+    assert playlist.reads == reads  # once repaired, ordinary ticks need no more live reads
+
+
+def test_failed_native_append_may_have_landed_before_queue_removal(native_playlist):
+    from relaytv_app import playback_service, player, state
+
+    playlist = native_playlist
+    old = {"url": "https://media.test/B.mp4"}
+    playlist.fail = "append"
+    playback_service.queue_item(old)
+    assert len(playlist.items) == 2
+    assert not player._MPV_UPNEXT_ARMED_ID
+    playlist.fail = ""
+    playback_service.remove_queue_items_by_id({state.queue_item_id(old)})
+    player.prime_mpv_up_next_from_queue()
+    assert playlist.items == ["https://media.test/A.mp4"]
+
+
+def test_concurrent_native_primes_cannot_append_twice(native_playlist, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from relaytv_app import player, state
+
+    b = "https://media.test/B.mp4"
+    state.QUEUE.append({"url": b})
+    entered, release, competing = threading.Event(), threading.Event(), threading.Event()
+    command = player.mpv_command
+
+    def block_first(cmd):
+        if cmd[0] == "loadfile" and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return command(cmd)
+
+    def second():
+        competing.set()
+        return player.prime_mpv_up_next_from_queue()
+
+    monkeypatch.setattr(player, "mpv_command", block_first)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(player.prime_mpv_up_next_from_queue)
+        try:
+            assert entered.wait(2)
+            other = pool.submit(second)
+            assert competing.wait(2)
+            with pytest.raises(TimeoutError):
+                other.result(timeout=0.25)
+        finally:
+            release.set()
+        assert first.result(timeout=2) and other.result(timeout=2)
+    assert native_playlist.items == ["https://media.test/A.mp4", b]
+
+
+def test_rejected_trim_before_current_stops_edits_until_next_prime(native_playlist):
+    from relaytv_app import playback_service, player
+
+    playlist = native_playlist
+    a = playlist.items[0]
+    b = "https://media.test/B.mp4"
+    playlist.items.insert(0, "https://media.test/previous.mp4")
+    playlist.current = 1
+    playlist.fail = "remove-1"
+    playback_service.queue_item({"url": b})
+    assert playlist.edits == [["playlist-remove", 0]]
+    playlist.fail = ""
+    assert player.prime_mpv_up_next_from_queue()
+    assert playlist.items == [a, b] and playlist.current == 0
+
+
+@pytest.mark.parametrize("gap", ["idle", "disconnected"])
+def test_pending_native_cleanup_survives_transient_gap(native_playlist, monkeypatch, gap):
+    from relaytv_app import playback_service, player, state
+
+    playlist = native_playlist
+    a = playlist.items[0]
+    old = {"url": "https://media.test/B.mp4"}
+    playback_service.queue_item(old)
+    with monkeypatch.context() as m:
+        if gap == "idle":
+            m.setattr(player, "_is_playing", lambda: False)
+        else:
+            m.setattr(player, "IPC_PATH", player.IPC_PATH + ".missing")
+        playback_service.remove_queue_items_by_id({state.queue_item_id(old)})
+        assert len(playlist.items) == 2
+    player.prime_mpv_up_next_from_queue()
+    assert playlist.items == [a]
+
+
+def test_listener_reappears_between_missing_slot_and_retry(tmp_path, monkeypatch):
+    path = str(tmp_path / "startup.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as dead:
+        dead.bind(path)
+    live = _SwitchableUnixIpcServer(str(tmp_path / "ready.sock"), mode="healthy")
+    connect = socket.socket.connect
+    retire = mpv_ipc._retire_ipc_endpoint
+    refused = threading.Event()
+    rebound = threading.Event()
+
+    def observe_connect(client, address):
+        try:
+            return connect(client, address)
+        except ConnectionRefusedError:
+            if address == path:
+                refused.set()
+                os.unlink(path)
+            raise
+
+    def rebind_after_missing(address):
+        retire(address)
+        if address == path and refused.is_set():
+            # Slot acquisition already observed the gap. The listener is
+            # live again before the caller handles the missing socket.
+            os.replace(live.sock_path, path)
+            rebound.set()
+
+    monkeypatch.setattr(socket.socket, "connect", observe_connect)
+    monkeypatch.setattr(mpv_ipc, "_retire_ipc_endpoint", rebind_after_missing)
+    try:
+        result = mpv_ipc.mpv_ipc_request(
+            path, {"command": ["playlist-next", "force"]}, timeout=1, attempts=3, backoff=0
+        )
+        assert refused.is_set() and rebound.is_set()
+        assert result["error"] == "success" and live.accepted_count == 1
+    finally:
+        live.close()

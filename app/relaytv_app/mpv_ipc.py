@@ -672,6 +672,10 @@ def reset_ipc_backpressure_state() -> None:
         _retire_generation(g)
 
 
+class _IpcSocketMissing(HTTPException):
+    """Slot acquisition observed a missing endpoint before any bytes were sent."""
+
+
 def _acquire_ipc_slot(
     ipc_path: str, *, is_readonly: bool, timeout: float
 ) -> tuple[_EndpointGeneration, bool, int, float]:
@@ -687,7 +691,7 @@ def _acquire_ipc_slot(
         sig = _stat_ipc_signature(ipc_path)
         if sig is None:
             _retire_ipc_endpoint(ipc_path)
-            raise HTTPException(
+            raise _IpcSocketMissing(
                 status_code=409, detail="mpv IPC socket not available (is it playing?)"
             )
         gen, _ = _get_or_rotate_ipc_generation(ipc_path, sig)
@@ -804,8 +808,10 @@ def _send_ipc_frames(
             gen, is_probe, stall_epoch, eff_timeout = _acquire_ipc_slot(
                 ipc_path, is_readonly=is_readonly, timeout=attempt_timeout
             )
-        except HTTPException as exc:
-            if attempt > 0 and attempt + 1 < max_attempts and _stat_ipc_signature(ipc_path) is None:
+        except _IpcSocketMissing as exc:
+            # The listener may already have rebound. Retry based on the
+            # failed acquisition, without racing it against another stat.
+            if attempt > 0 and attempt + 1 < max_attempts:
                 last_exc = FileNotFoundError(errno.ENOENT, exc.detail)
                 if retry_backoff > 0:
                     sleep_for = min(retry_backoff, max(0.0, overall_deadline - time.monotonic()))
@@ -1318,14 +1324,18 @@ def get_properties_many(
     normalized = [str(p or "").strip() for p in list(props or []) if str(p or "").strip()]
     if not normalized:
         return {}
+    # Destructive playlist edits need one coherent answer. A subprocess
+    # heartbeat may predate the handoff even when both fields are present.
+    playlist_read = fresh and bool({"playlist-pos", "playlist-count"}.intersection(normalized))
     fresh_live_ipc = False
     if fresh and prefer_host and not live_ipc_required:
-        snap = runtime_snapshot()
-        if isinstance(snap, dict) and snap.get("mpv_runtime_initialized") is True:
-            detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+        snap = runtime_snapshot() or {}
+        detail = str(snap.get("mpv_runtime_sample_detail") or "").strip().lower()
+        if playlist_read or snap.get("mpv_runtime_initialized") is True:
             fresh_live_ipc = detail.startswith("subprocess_runtime") or (
                 bool(ipc_path) and os.path.exists(ipc_path)
             )
+    strict_playlist = playlist_read and (not prefer_host or fresh_live_ipc or live_ipc_required)
     host = host_properties(normalized) if prefer_host else {}
     if (
         prefer_host
@@ -1378,14 +1388,25 @@ def get_properties_many(
                 cache_update(fresh_host)
             return project_properties(out)
 
-    if not fresh and not prefer_host and (not live_ipc_required):
+    # A recent IPC answer may legitimately be None (live duration, idle EOF).
+    # Never reuse another item's telemetry or mask a stale subprocess heartbeat.
+    if not fresh and not cross_item_host and (prefer_host or not live_ipc_required):
         cache_ttl = cache_ttl_sec()
         if cache_ttl > 0:
             cached = cache_get_many(
                 normalized, max_age_sec=cache_ttl, project_playback=True
             )
-            if len(cached) == len(normalized):
-                return project_properties(cached)
+            missing = [p for p in normalized if p not in fresh_host]
+            # A positive cached value may come from an unverified host sample
+            # or an optimistic write. Live reads must still verify those.
+            if missing and all(
+                p in cached and (
+                    (cached[p] is None and p in {"duration", "eof-reached"})
+                    or (not prefer_host and cached[p] is not None)
+                )
+                for p in missing
+            ):
+                return project_properties({**cached, **fresh_host})
 
     unique_props = tuple(dict.fromkeys(normalized))
     timeout_sec = poll_ipc_timeout_sec()
@@ -1403,6 +1424,8 @@ def get_properties_many(
             ),
         )
     except Exception:
+        if strict_playlist:
+            return {}
         fallback_host = host_properties(normalized) if not prefer_host else host
         if any(v is not None for v in fallback_host.values()):
             if cache_ok[0]:
@@ -1441,6 +1464,10 @@ def get_properties_many(
     for p in normalized:
         if p not in out:
             out[p] = None
+    if strict_playlist:
+        if cache_ok[0]:
+            cache_update(out)
+        return project_properties(out)
     if prefer_host:
         for p in normalized:
             if host.get(p) is not None and (not fresh_live_ipc or out.get(p) is None):
@@ -1448,7 +1475,7 @@ def get_properties_many(
         if cache_ok[0]:
             cache_update(out)
         return project_properties(out)
-    host = host_properties(normalized)
+    host = host_properties(normalized) if any(v is None for v in out.values()) else {}
     if success_count <= 0:
         if any(v is not None for v in host.values()):
             if cache_ok[0]:

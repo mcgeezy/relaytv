@@ -532,5 +532,8 @@ def test_temporary_restore_prevents_native_mpv_queue_handoff(rt, monkeypatch, tm
     assert not any(cmd[0] == "loadfile" for cmd in commands)
     assert client.post("/play_temporary/cancel").json()["ok"]
     assert _queue_urls() == [B_URL]
+    monkeypatch.setattr(
+        player, "mpv_get_many", lambda props, **kw: {"playlist-pos": 0, "playlist-count": 1}
+    )
     assert player.prime_mpv_up_next_from_queue(force=True)
     assert ["loadfile", B_URL, "append-play"] in commands

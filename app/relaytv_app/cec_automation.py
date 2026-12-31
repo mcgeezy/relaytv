@@ -88,6 +88,8 @@ class TvAutomation:
 
     def __init__(self):
         self._cycle = _Cycle()
+        self._settings_cache: tuple[int, int, int] | None = None
+        self._raw_intervals = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -158,9 +160,18 @@ class TvAutomation:
         from . import player
 
         cycle = self._cycle
-        settings = state.get_settings()
-        poll = cec_policy.poll_seconds(settings.get("tv_poll_interval_sec"))
-        minutes = cec_policy.standby_minutes(settings.get("tv_idle_standby_min"))
+        version = state._SETTINGS_MUTATION_VERSION
+        cached = self._settings_cache
+        # Startup reloads can replace SETTINGS without a bus mutation.
+        raw = (state.SETTINGS.get("tv_poll_interval_sec"), state.SETTINGS.get("tv_idle_standby_min"))
+        if cached is None or cached[0] != version or self._raw_intervals != raw:
+            settings = state.get_settings()
+            self._raw_intervals = (settings.get("tv_poll_interval_sec"), settings.get("tv_idle_standby_min"))
+            poll = cec_policy.poll_seconds(settings.get("tv_poll_interval_sec"))
+            minutes = cec_policy.standby_minutes(settings.get("tv_idle_standby_min"))
+            self._settings_cache = version, poll, minutes
+        else:
+            _, poll, minutes = cached
         if self._stop.is_set() or not (poll or minutes) or not player.cec_monitor_enabled():
             if cycle.interval or cycle.target:
                 self.reset()

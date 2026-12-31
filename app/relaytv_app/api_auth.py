@@ -260,9 +260,14 @@ def overlay_client_state_allowed(
 
 def api_token_matches(authorization: str | None) -> bool:
     """Check credentials for a protected operation, including private diagnostics."""
+    return check_api_token(authorization) is not False
+
+
+def check_api_token(authorization: str | None) -> bool | None:
+    """Return None when disabled, distinguishing open writes from authenticated ones."""
     token = configured_api_token()
     if not token:
-        return True
+        return None
     presented = bearer_token_from_header(authorization)
     return bool(presented) and hmac.compare_digest(presented.encode("utf-8"), token.encode("utf-8"))
 

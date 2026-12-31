@@ -2525,7 +2525,7 @@ def reconcile_status_session(
             else:
                 native_active = False
                 try:
-                    native_active = bool(
+                    native_active = isinstance(state.NOW_PLAYING, dict) and bool(
                         getattr(player, "_qt_runtime_active", lambda **_: False)(
                             require_active_session=False
                         )

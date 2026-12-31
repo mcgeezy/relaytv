@@ -349,6 +349,7 @@ def test_play_item_attempts_cec_takeover_without_probe_gate(
     assert result["url"] == "https://example.test/video"
     assert session_updates == [
         {
+            "persist": False,
             "now_playing": result,
             "session_state": "playing",
             "new_control": True,

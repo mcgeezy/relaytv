@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import json  # noqa: F401
 import locale
 import os
@@ -1408,13 +1409,57 @@ def _attach_overlay_lifecycle(
     return _load_overlay, overlay_watchdog
 
 
+# Visibility and status are separate consumers of the same heartbeat.
+_heartbeat_samples: ContextVar[dict | None] = ContextVar("heartbeat_samples", default=None)
+
+
+def _runtime_sample(engine):
+    samples = _heartbeat_samples.get()
+    if samples is None:
+        return engine.runtime_snapshot()
+    if id(engine) not in samples:
+        samples[id(engine)] = engine.runtime_snapshot()
+    return samples[id(engine)]
+
+
+def _publish_heartbeat(sync_visibility, write_status) -> None:
+    token = _heartbeat_samples.set({})
+    try:
+        sync_visibility()
+        write_status()
+    finally:
+        _heartbeat_samples.reset(token)
+
+
+class _RuntimeStatusWriter:
+    def __init__(self, path):
+        self.path = path
+        self.last_idle = None
+        self.written_at = 0.0
+
+    def write(self, payload):
+        now = time.monotonic()
+        idle = None
+        if not any(payload.get(key) for key in (
+            "mpv_runtime_playback_active", "mpv_runtime_stream_loaded", "mpv_runtime_path",
+        )):
+            idle = payload.copy()
+            idle.pop("ts", None)
+            # Three 300ms ticks keep even the 1s freshness window covered.
+            if idle == self.last_idle and now - self.written_at < 0.85:
+                return
+        _atomic_write_json(self.path, payload)
+        self.last_idle = idle
+        self.written_at = now
+
+
 def _playback_surface_active(
     libmpv_player: _QtLibMpvPlayer | None,
     subprocess_engine: SubprocessMpvEngine | None,
 ) -> bool:
     if libmpv_player is not None:
         try:
-            snap = libmpv_player.runtime_snapshot()
+            snap = _runtime_sample(libmpv_player)
             if not isinstance(snap, dict):
                 return False
             if snap.get("mpv_runtime_playback_active") is True:
@@ -1438,7 +1483,7 @@ def _playback_surface_active(
         return False
     # mpv runs --idle=yes, so process liveness alone does not imply
     # active playback; consult the IPC snapshot when available.
-    snap = subprocess_engine.runtime_snapshot()
+    snap = _runtime_sample(subprocess_engine)
     if snap is None:
         return True
     if snap.get("mpv_runtime_playback_active") is True:
@@ -1899,10 +1944,10 @@ def _build_runtime_status_payload(
         ),
     }
     if libmpv_player is not None:
-        payload.update(libmpv_player.runtime_snapshot())
+        payload.update(_runtime_sample(libmpv_player))
     elif subprocess_engine is not None:
         if subprocess_engine.is_running():
-            snap = subprocess_engine.runtime_snapshot()
+            snap = _runtime_sample(subprocess_engine)
             if snap is not None:
                 payload.update(snap)
             else:
@@ -2078,6 +2123,7 @@ def main(argv: list[str] | None = None) -> int:
     stream = (args.stream or "").strip()
     ipc_path = (args.ipc_path or "").strip()
     runtime_status_file = _qt_runtime_status_file()
+    status_writer = _RuntimeStatusWriter(runtime_status_file)
     runtime_control_file = _qt_runtime_control_file()
     _cleanup_stale_runtime_files(
         ipc_path,
@@ -2573,11 +2619,7 @@ def main(argv: list[str] | None = None) -> int:
         if inhibitor is not None:
             inhibitor.update(payload)
         if runtime_status_file:
-            _atomic_write_json(runtime_status_file, payload)
-
-    def _tick() -> None:
-        if _subprocess_engine_tick(subprocess_engine):
-            app.quit()
+            status_writer.write(payload)
 
     if runtime_control_file:
         try:
@@ -2667,10 +2709,10 @@ def main(argv: list[str] | None = None) -> int:
     timer = QTimer()
 
     def _heartbeat() -> None:
-        _tick()
+        if _subprocess_engine_tick(subprocess_engine):
+            app.quit()
         _handle_runtime_control()
-        _sync_idle_visibility()
-        _write_runtime_status()
+        _publish_heartbeat(_sync_idle_visibility, _write_runtime_status)
 
     timer.timeout.connect(_heartbeat)
     timer.start(300)
