@@ -4,6 +4,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import ctypes
+import json
 from pathlib import Path
 from queue import Queue
 import runpy
@@ -27,6 +28,14 @@ pytestmark = pytest.mark.native
 
 @pytest.fixture
 def qt(monkeypatch, tmp_path):
+    # The shell reads the environment, while the in-process API has already
+    # captured its paths and may carry a previous player's saved volume.
+    monkeypatch.setenv("RELAYTV_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json")
+    monkeypatch.setattr(state, "SETTINGS", {**state._default_settings(), "volume": 100.0})
+    monkeypatch.setattr(player, "_ACTIVE_VOLUME", None)
+    monkeypatch.setattr(player, "_LAST_SYNCED_SETTINGS_VOLUME", None)
     # Deliberately conflicting options left by an older desktop installation.
     for k, value in {
         "RELAYTV_MODE": "drm-qt",
@@ -68,15 +77,15 @@ def qt(monkeypatch, tmp_path):
     video.isValid.return_value = True
     app = ui.QApplication.return_value
     app.exec.return_value = 0
-    player = Mock(rendered_frames=0)
-    player.render_context_ready.return_value = True
-    player.runtime_snapshot.return_value = {}
+    fake_player = Mock(rendered_frames=0)
+    fake_player.render_context_ready.return_value = True
+    fake_player.runtime_snapshot.return_value = {}
     signals = Mock(return_value=nullcontext())
     status = Mock()
     subprocess = Mock(side_effect=AssertionError("attempted --wid"))
     lifecycle = Mock(return_value=(Mock(), None))
     monkeypatch.setattr(shell, "locale", Mock())
-    monkeypatch.setattr(shell, "_QtLibMpvPlayer", Mock(return_value=player))
+    monkeypatch.setattr(shell, "_QtLibMpvPlayer", Mock(return_value=fake_player))
     monkeypatch.setattr(shell, "SubprocessMpvEngine", subprocess)
     monkeypatch.setattr(shell, "_install_shutdown_signals", signals)
     monkeypatch.setattr(shell, "_attach_overlay_lifecycle", lifecycle)
@@ -85,7 +94,7 @@ def qt(monkeypatch, tmp_path):
     monkeypatch.setattr(shell, "_atomic_write_json", status)
     return SimpleNamespace(
         app=app,
-        player=player,
+        player=fake_player,
         video=video,
         widgets=widgets,
         ui=ui,
@@ -408,11 +417,8 @@ def test_post_settings_refreshes_visible_native_idle_via_qt_socket(
     monkeypatch.setattr(player, "QT_SHELL_PROC", Mock(poll=lambda: None))
     monkeypatch.setattr(player, "is_playing", lambda: False)
     monkeypatch.setattr(player, "can_apply_live_runtime_settings", lambda: False)
-    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", str(tmp_path / "settings.json"))
-    monkeypatch.setattr(state, "SETTINGS", {
-        **state._default_settings(), "device_name": "Den", "locale": "en",
-        "clock_format": "12h", "idle_qr_enabled": True, "idle_qr_size": 168,
-    })
+    state.SETTINGS.update(device_name="Den", locale="en", clock_format="12h",
+                          idle_qr_enabled=True, idle_qr_size=168)
     monkeypatch.setattr(settings_routes.discovery_mdns, "refresh_advertise_async", Mock())
     monkeypatch.setattr(settings_routes.jellyfin_receiver, "set_device_identity", Mock())
     client = TestClient(create_app(testing=True))
@@ -491,7 +497,9 @@ def test_post_settings_refreshes_visible_native_idle_via_qt_socket(
             assert idle._device_label.text == "Patio" and idle._qr_enabled
             assert requests.count(("/idle/weather", shell_thread)) == 1
             save(multi, notify=False)
+            assert state.get_settings()["volume"] == 100.0
             save({"volume": 42}, notify=False)
+            assert json.loads((tmp_path / "settings.json").read_text())["volume"] == 42
 
             qt.player.runtime_snapshot.return_value = {"mpv_runtime_playback_active": True}
             heartbeat()
