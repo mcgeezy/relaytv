@@ -1722,3 +1722,54 @@ def test_custom_home_optional_resume_and_backfill(monkeypatch, status):
         assert {row["id"]: row["items"][0]["title"] for row in home["rows"]} == {
             "recently_added_movies": "Movie", "recently_added_tv": "Series",
         }
+
+
+@pytest.mark.parametrize("kind", ["movie", "series"])
+def test_primary_forbidden_page_evicts_prefix_and_receiver_cache(monkeypatch, kind):
+    receiver = browse_service.jellyfin_receiver
+    monkeypatch.setattr(receiver, "_STATUS", {})
+    monkeypatch.setattr(receiver, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(receiver, "_CATALOG_EPOCH", 0)
+    monkeypatch.setattr(receiver, "_catalog_request_inputs",
+                        lambda: ("http://jf.test", "t", "u", receiver.config_generation()))
+    monkeypatch.setattr(receiver, "_attach_thumb", lambda item: item)
+    offsets = []
+
+    def get(url, **kw):
+        offsets.append(int(parse_qs(urlsplit(url).query)["StartIndex"][0]))
+        if len(offsets) > 1:
+            raise HTTPError(url, 403, "Forbidden", {}, None)
+        return {"TotalRecordCount": 200, "Items": [
+            {"Id": str(i), "Name": f"Part {i}", "Type": kind.title()} for i in range(120)
+        ]}
+
+    def page(start):
+        return browse_service._fetch_server_catalog_items(
+            {"id": "jf_primary"}, kind=kind, sort="added", start=start, limit=60,
+            starts_with="", refresh=False,
+        )
+
+    monkeypatch.setattr(receiver, "_get_json", get)
+    assert page(0)[0]
+    assert receiver._CATALOG_CACHE and browse_service._PREFIXES
+    assert page(60) == ([], 0)
+    assert not browse_service._PREFIXES
+    # No fallback to /Items or replay of page zero from the receiver cache.
+    assert page(1) == ([], 0)
+    assert offsets == [0, 120, 0]
+
+
+def test_retired_primary_denial_leaves_new_catalog_cached(monkeypatch):
+    receiver = browse_service.jellyfin_receiver
+    monkeypatch.setattr(receiver, "_STATUS", {})
+    monkeypatch.setattr(receiver, "_CATALOG_CACHE", {"current": (float("inf"), {"items": []})})
+    monkeypatch.setattr(receiver, "config_generation", lambda: 2)
+
+    def denied(url, **kw):
+        raise HTTPError(url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(receiver, "_get_json", denied)
+    with pytest.raises(HTTPError) as error:
+        receiver._catalog_page(["http://jf.test/Items"], token="old", generation=1)
+    assert error.value.code == 403
+    assert receiver._catalog_cache_get("current") == {"items": []}

@@ -3463,6 +3463,12 @@ def _catalog_page(
             received_page = True
         except Exception as exc:
             _mark_catalog_error(str(exc))
+            if isinstance(exc, _urlerror.HTTPError) and exc.code == 403:
+                # Do not retry a denied user listing via the unscoped endpoint.
+                # Retire cached pages too, or they can repopulate the evicted prefix.
+                if generation == config_generation():
+                    _catalog_cache_clear()
+                raise
     if not received_page:
         raise RuntimeError("Jellyfin catalog page unavailable")
     return [], 0
