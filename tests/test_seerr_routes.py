@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import threading
+
 from fastapi.testclient import TestClient
 
 from relaytv_app.config import runtime_config
@@ -18,6 +22,84 @@ def test_seerr_status_reports_disabled_without_network() -> None:
     assert response.json()["enabled"] is False
     assert response.json()["configured"] is False
     assert response.json()["reachable"] is False
+
+
+def test_seerr_test_recovers_after_forbidden_dns_without_settings_change(monkeypatch) -> None:
+    requests = []
+    lookups = []
+    address = "169.254.169.254"
+    connect = socket.socket.connect
+
+    def resolve(host, port, *args, **kwargs):
+        assert host == "seerr.internal"
+        lookups.append((address, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port or 0))]
+
+    def local_connect(sock, destination):
+        assert destination == ("127.0.0.1", port)
+        return connect(sock, destination)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path.split("?")[0], self.headers.get("X-Api-Key")))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"version":"3.4.1","id":7}')
+
+        def log_message(self, *args):
+            pass
+
+    client = TestClient(create_app(testing=True))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        port = server.server_port
+        snapshot = runtime_config.update_values(
+            {
+                "RELAYTV_SEERR_ENABLED": "1",
+                "RELAYTV_SEERR_SERVER_URL": f"http://seerr.internal:{port}",
+                "RELAYTV_SEERR_API_KEY": "test-secret",
+                "RELAYTV_SEERR_REQUEST_MODE": "disabled",
+            }
+        )
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
+        monkeypatch.setattr(socket.socket, "connect", local_connect)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            blocked = client.post("/integrations/seerr/test")
+            assert blocked.status_code == 400
+            assert blocked.json()["detail"] == {
+                "code": "seerr_invalid_configuration",
+                "message": "Seerr server URL targets a forbidden address",
+            }
+            assert lookups == [(address, None)]
+            assert requests == []
+
+            address = "127.0.0.1"
+            recovered = client.post("/integrations/seerr/test")
+            assert recovered.status_code == 200
+            assert recovered.json()["identity"]["id"] == 7
+            assert "test-secret" not in recovered.text
+            assert lookups[1] == (address, None)
+            assert (address, port) in lookups
+            assert requests == [
+                ("/api/v1/status", None),
+                ("/api/v1/settings/main", "test-secret"),
+                ("/api/v1/auth/me", "test-secret"),
+            ]
+
+            # A cache hit skips normalization, but a new socket must still
+            # reject a forbidden DNS answer before attempting to connect.
+            lookups.clear()
+            address = "169.254.169.254"
+            rebound = client.post("/integrations/seerr/test")
+            assert rebound.status_code == 502
+            assert rebound.json()["detail"]["code"] == "seerr_unreachable"
+            assert lookups == [(address, port)]
+            assert runtime_config.snapshot() is snapshot
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
 
 
 def test_seerr_test_route_returns_only_sanitized_identity(monkeypatch) -> None:
