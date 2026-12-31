@@ -12,8 +12,7 @@ from relaytv_app.main import create_app
 
 @pytest.fixture
 def client():
-    with TestClient(create_app(testing=True)) as test_client:
-        yield test_client
+    return TestClient(create_app(testing=True))
 
 
 @pytest.mark.parametrize("changed", ["url", "provider", "queue_id", None])
