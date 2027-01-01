@@ -328,11 +328,20 @@ UI — stay open. The private CEC traffic viewer requires the same bearer
 token when configured. See `app/relaytv_app/api_auth.py` and
 `tests/test_api_auth.py` for the contract.
 
+The Qt controls are an exception to open reads and optional write authentication.
+Both `GET /x11/overlay/playback_controls` and `POST /x11/overlay/playback_control`
+require a loopback request with the shell's scoped `X-RelayTV-Control-Token`
+or a valid operator Bearer token. The latter also works remotely when
+`RELAYTV_API_TOKEN` is configured. With it unset, only the loopback shell
+capability works. Neither the dismiss nor the overlay heartbeat token grants
+access. Cross-site POST checks still apply.
+
 All write requests (`POST`/`PUT`/`PATCH`/`DELETE`) and compatibility mutating
 `GET` aliases (`GET /snapshot`) reject cross-site browser requests when
 `Sec-Fetch-Site`, `Origin`, or `Referer` indicates a foreign origin (including
 cross-port mismatches), and require bearer authentication whenever
-`RELAYTV_API_TOKEN` is configured. With the token unset, a request carrying no
+`RELAYTV_API_TOKEN` is configured, except for explicitly scoped local display
+capabilities. With the token unset, a request carrying no
 browser provenance headers is indistinguishable from a legacy local API client;
 that is an accepted consequence of the tokenless local-first contract. A
 fail-closed default would be a breaking API migration requiring a documented

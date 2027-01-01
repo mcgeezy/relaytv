@@ -2094,6 +2094,7 @@ def _build_runtime_status_payload(
         "qt_shell_pid": os.getpid(),
         "ts": time.time(),
         "control_file": runtime_control_file,
+        "playback_instance": control_state.get("playback_instance"),
         "last_control_action": str(control_state.get("last_action") or ""),
         "last_control_request_id": str(control_state.get("last_request_id") or ""),
         "last_control_handled": control_state.get("last_handled"),

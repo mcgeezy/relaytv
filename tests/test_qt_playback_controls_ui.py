@@ -411,8 +411,9 @@ def test_http_to_qt_control_socket_round_trip(ui, serve, route_app, monkeypatch,
 
     controller = QtRuntimeController(
         control_file=control,
-        engine=SimpleNamespace(set_property=set_property),
+        engine=SimpleNamespace(set_property=set_property, _get_property_string=lambda key: "0"),
     )
+    telemetry["playback_instance"] = controller.control_state["playback_instance"]
     dispatch = shell._make_socket_control_dispatcher(
         controller,
         sync_idle_visibility=lambda: None,
@@ -490,14 +491,12 @@ def test_single_flight_discovery_hidden_and_late_get(ui, serve):
         assert not bar._poll.isActive() and bar.client.reply is None
         bar._poll.timeout.emit()
         bar.reveal()
-        wait(ui.app, lambda: bar.generation and not bar.client.reply)
+        wait(ui.app, lambda: len(calls) == 4 and bar.client.discovering)
     finally:
         release.set()
     wait(ui.app, finished.is_set)
     ui.QTest.qWait(100)
-    assert calls == [(False, "test-only"), (True, "test-only"), (False, "test-only")]
-    assert bar.audio.isVisible()
-    bar.audio.click()
+    assert calls == [(False, "test-only"), (True, "test-only")] * 2
     wait(ui.app, lambda: bar.audio.isHidden())
     assert len(calls) == 4 and calls[-1][0] and bar.drawer_kind is None
 
@@ -744,3 +743,69 @@ def test_dock_centered_transport_hover_slider_and_monochrome_icons(ui):
     ui.app.sendEvent(bar.slider, QEvent(QEvent.Leave))
     wait(ui.app, lambda: bar.slider._expand <= 0.01)
     assert bar.slider._expand == 0.0
+
+
+def test_pending_next_stays_disabled_until_replacement(ui):
+    ui.reveal()
+    bar = ui.bar
+    sent = []
+
+    def request(callback, *, body=None, discover=False):
+        if body:
+            sent.append(body)
+            callback(200, dict(ok=True, playback_generation="first", action="next", ack_observed=False))
+        else:
+            callback(200, SNAPSHOT)
+        return True
+
+    bar.client.request = request
+    bar.next.click()
+    bar.refresh()
+    assert not bar.next.isEnabled()
+    bar.send("next")
+    assert len(sent) == 1
+    bar.hide()
+    bar.reveal()
+    assert not bar.next.isEnabled()
+    bar.hide()
+    bar.client.request = Mock(return_value=False)
+    ui.reveal(playback_generation="second")
+    assert bar.next.isEnabled()
+
+
+@pytest.mark.parametrize("status", [0, 502, 504])
+def test_discovery_retries_bounded_per_reveal(ui, status):
+    bar = ui.bar
+    callbacks = []
+
+    def request(callback, *, body=None, discover=False):
+        if discover:
+            callbacks.append(callback)
+        return True
+
+    bar.client.request = request
+    missing = dict(needs_discovery=True, audio_count=0, subtitle_count=0)
+    ui.reveal(**missing)
+    callbacks[0](status, {})
+    bar._received(200, SNAPSHOT | missing)
+    assert len(callbacks) == 2
+    callbacks[1](status, {})
+    bar._received(200, SNAPSHOT | missing)
+    assert len(callbacks) == 2
+    bar.hide()
+    ui.reveal(**missing)
+    assert len(callbacks) == 3
+    callbacks[2](200, SNAPSHOT | {"needs_discovery": False})
+    assert bar.audio.isVisible() and bar.subtitles.isVisible()
+
+
+def test_seek_accessibility_tracks_locale_clock_and_drag(ui):
+    ui.reveal()
+    bar = ui.bar
+    bar.set_locale("de")
+    assert bar.slider.accessibleName() == bar._t("remote.drag_to_seek_or_tap")
+    assert bar.slider.accessibleName() != "remote.drag_to_seek_or_tap"
+    assert bar.slider.accessibleDescription() == "00:12 / 02:00"
+    bar._begin_drag()
+    bar._preview(5000)
+    assert bar.slider.accessibleDescription() == "01:00 / 02:00"

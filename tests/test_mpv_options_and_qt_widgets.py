@@ -1091,6 +1091,7 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     qt_core.Signal = lambda *_a, **_k: _SignalDesc()
 
     qt_gui = ModuleType("PySide6.QtGui")
+    qt_gui.QGuiApplication = SimpleNamespace(platformName=lambda: "xcb")
     qt_gui.QOpenGLContext = type("QOpenGLContext", (), {"currentContext": staticmethod(lambda: None)})
     qt_gui.QColor = qt_gui.QPainterPath = object
     qt_gui.QPainter = object

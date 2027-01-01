@@ -23,12 +23,12 @@ async def _require_controls(request: Request) -> None:
         testing=bool(getattr(request.app.state, "testing", False)),
     ):
         raise HTTPException(
-            401, "api token required", headers={"WWW-Authenticate": "Bearer", **_NO_CACHE}
+            401, "api token required", headers={"WWW-Authenticate": "Bearer", **CONTROL_CACHE_HEADERS}
         )
 
 
 router = APIRouter(dependencies=[Depends(_require_controls)])
-_NO_CACHE = {
+CONTROL_CACHE_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
     "Pragma": "no-cache",
     "Expires": "0",
@@ -74,35 +74,37 @@ def _safe_errors():
     try:
         yield
     except playback_service.QueueAdvanceEmptyError:
-        raise HTTPException(409, "No next item") from None
+        raise HTTPException(409, "No next item", headers=CONTROL_CACHE_HEADERS) from None
     except player.PlaybackSupersededError:
-        raise HTTPException(409, "superseded") from None
+        raise HTTPException(409, "superseded", headers=CONTROL_CACHE_HEADERS) from None
     except HTTPException as exc:
         detail = (
             "superseded"
             if exc.status_code == 409 and exc.detail == "superseded"
             else "Playback control failed"
         )
-        raise HTTPException(exc.status_code, detail, headers=_NO_CACHE) from None
+        raise HTTPException(exc.status_code, detail, headers=CONTROL_CACHE_HEADERS) from None
     except Exception:
-        raise HTTPException(500, "Playback control failed", headers=_NO_CACHE) from None
+        raise HTTPException(500, "Playback control failed", headers=CONTROL_CACHE_HEADERS) from None
 
 
 def _snapshot(discover_tracks: bool) -> dict:
     intent = player.current_playback_intent()
-    runtime = player.qt_shell_runtime_telemetry()
-    if runtime.get("available") is False or runtime.get("alive") is False:
-        runtime = {}
-    generation = playback_service.playback_generation()
     with state.SESSION_LOCK:
         now = dict(state.NOW_PLAYING or {})
         session = state.SESSION_STATE
-    # Never stamp pre-replacement telemetry with the new item's generation.
-    if not player.playback_intent_current(intent):
-        raise HTTPException(409, "superseded")
+    runtime = player.qt_shell_runtime_telemetry()
+    available = runtime.get("available") is not False and runtime.get("alive") is not False
+    generation = playback_service.sample_generation(
+        intent, now, session, runtime if available else player._qt_shell_runtime_snapshot() or {},
+    )
+    # Check for a replacement or automatic playlist advance during acquisition.
+    playback_service.require_generation(generation)
+    if not available:
+        runtime = {}
     tracks = playback_tracks.cached_track_snapshot(now, runtime)
     if discover_tracks and tracks["needs_discovery"]:
-        playback_tracks.discover_tracks_coalesced(now)
+        playback_tracks.discover_tracks_coalesced(now, expected_generation=generation)
         # Discovery can take several seconds. Refresh both the item and the clock.
         return _snapshot(False)
 
@@ -150,7 +152,7 @@ def _snapshot(discover_tracks: bool) -> dict:
 
 @router.get("/x11/overlay/playback_controls")
 def x11_overlay_playback_controls(response: Response, discover_tracks: bool = False):
-    response.headers.update(_NO_CACHE)
+    response.headers.update(CONTROL_CACHE_HEADERS)
     with _safe_errors():
         return _snapshot(discover_tracks)
 
@@ -190,7 +192,8 @@ def _execute(req: PlaybackControlReq) -> dict:
 
 
 @router.post("/x11/overlay/playback_control")
-def x11_overlay_playback_control(req: PlaybackControlReq):
+def x11_overlay_playback_control(req: PlaybackControlReq, response: Response):
+    response.headers.update(CONTROL_CACHE_HEADERS)
     with _safe_errors():
         result = _execute(req)
         if result.get("superseded"):

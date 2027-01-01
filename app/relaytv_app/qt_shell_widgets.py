@@ -19,7 +19,7 @@ from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QOpenGLContext, QPainter, QPainterPath, QPixmap, QRegion
+from PySide6.QtGui import QColor, QGuiApplication, QOpenGLContext, QPainter, QPainterPath, QPixmap, QRegion
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRequest
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
@@ -88,15 +88,25 @@ class _DismissGLSurface(QOpenGLWidget):
         self.setGeometry(button.rect())
 
     def paintGL(self) -> None:  # noqa: N802
+        try:
+            ctx = QOpenGLContext.currentContext()
+            if ctx is None or not ctx.isValid() or not self.isValid():
+                raise RuntimeError("Invalid dismiss context")
+            self._paint_disc(ctx)
+        except Exception:
+            # Retire the broken layer outside the current GL paint callback.
+            QTimer.singleShot(0, self._button._fallback_surface)
+
+    def _paint_disc(self, ctx):
         from PySide6.QtCore import QPointF, QRectF
         from PySide6.QtGui import QPen
 
-        ctx = QOpenGLContext.currentContext()
-        if ctx is not None:
-            funcs = ctx.functions()
-            funcs.glClearColor(0.0, 0.0, 0.0, 0.0)
-            funcs.glClear(0x00004000)
+        funcs = ctx.functions()
+        funcs.glClearColor(0.0, 0.0, 0.0, 0.0)
+        funcs.glClear(0x00004000)
         painter = QPainter(self)
+        if not painter.isActive():
+            raise RuntimeError("Dismiss painter unavailable")
         painter.setRenderHint(QPainter.Antialiasing)
         fill = QColor("#ef4444" if self._button.underMouse() else "#dc2626")
         painter.setPen(QPen(QColor(0, 0, 0, 150), 2.0))
@@ -133,17 +143,15 @@ class _DismissButton(QPushButton):
         self.setFixedSize(50, 50)
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.PointingHandCursor)
+        # Always paint the native button underneath. A failed context may
+        # prevent initializeGL and paintGL from being called at all.
+        self.setStyleSheet(
+            "QPushButton { color:white; background:#dc2626; border:2px solid rgba(0,0,0,150);"
+            "border-radius:25px; font-size:36px; font-weight:bold; padding:0; }"
+            "QPushButton:hover { background:#ef4444; }"
+        )
         if gl_overlay and not tool_window:
-            self.setStyleSheet(
-                "QPushButton { background: transparent; border: none; color: transparent; padding: 0; }"
-            )
             self._surface = _DismissGLSurface(self)
-        else:
-            self.setStyleSheet(
-                "QPushButton { color:white; background:#dc2626; border:2px solid rgba(0,0,0,150);"
-                "border-radius:25px; font-size:36px; font-weight:bold; padding:0; }"
-                "QPushButton:hover { background:#ef4444; }"
-            )
         self.set_locale(_resolve_native_tv_locale())
         self.clicked.connect(self._dismiss)
         self.hide()
@@ -177,6 +185,25 @@ class _DismissButton(QPushButton):
             # Bare X11 has no compositor to blend the transparent corners.
             self.setMask(QRegion(self.rect(), QRegion.Ellipse))
 
+    def _check_surface(self):
+        # Qt can skip paintGL altogether when context creation fails.
+        if self.isVisible() and self._surface is not None and not self._surface.isValid():
+            self._fallback_surface()
+
+    def _fallback_surface(self):
+        if self._surface is None:
+            return
+        surface, self._surface = self._surface, None
+        surface.hide()
+        # WebEngine's opaque RHI layer can obscure even a raised backing
+        # store button. On X11 use the same non-activating tool as native mpv.
+        if QGuiApplication.platformName() == "xcb":
+            visible = self.isVisible()
+            _configure_control_window(self, False)
+            if visible:
+                self.reveal()
+        self.update()
+
     def _sync_gl_surface(self) -> None:
         if self._surface is not None:
             try:
@@ -197,6 +224,8 @@ class _DismissButton(QPushButton):
         super().showEvent(event)
         self._mask_tool_window()
         self._sync_gl_surface()
+        if self._surface is not None:
+            QTimer.singleShot(100, self._check_surface)
 
     def hideEvent(self, event):  # noqa: N802
         super().hideEvent(event)
@@ -538,7 +567,8 @@ class _PlaybackControlsBar(QFrame):
         self.local = {}
         self.snapshot = {}
         self.generation = None
-        self._discovered = None
+        self._discovery_attempts = 0
+        self._pending_next = None
         self._pending_pause = None
         self._pause_deadline = 0
         self._paused = False
@@ -712,6 +742,7 @@ class _PlaybackControlsBar(QFrame):
         self.forward.setToolTip(self._t("remote.forward_10_seconds"))
         self.back.setAccessibleName(self._t("remote.back_10_seconds"))
         self.forward.setAccessibleName(self._t("remote.forward_10_seconds"))
+        self.slider.setAccessibleName(self._t("remote.drag_to_seek_or_tap"))
         self.next.setToolTip(self._t("remote.next"))
         self.next.setAccessibleName(self._t("remote.next"))
         self.play.symbol = ""
@@ -774,6 +805,7 @@ class _PlaybackControlsBar(QFrame):
         self._poll.stop()
         was_dragging = self._drag is not None
         self.client.cancel()
+        self._discovery_attempts = 0
         self._drag = None
         self.slider.setSliderDown(False)
         self.drawer_kind = None
@@ -847,11 +879,15 @@ class _PlaybackControlsBar(QFrame):
     def refresh(self, discover=False):
         if not self.isVisible():
             return
-        if self.client.request(self._received, discover=discover) and discover:
-            self._discovered = self.generation
+
+        def received(status, data):
+            self._received(status, data, discovery=discover)
+
+        if self.client.request(received, discover=discover) and discover:
+            self._discovery_attempts += 1
             self._populate()
 
-    def _received(self, status, data):
+    def _received(self, status, data, *, discovery=False):
         if not self.isVisible():
             return
         if status == 409:
@@ -871,7 +907,9 @@ class _PlaybackControlsBar(QFrame):
         self.generation = data["playback_generation"]
         self.snapshot = data
         self._render()
-        if data.get("needs_discovery") and self._discovered != self.generation:
+        # Retry on a later ordinary poll, at most twice per reveal. A
+        # completed discovery that is still incomplete must not recurse.
+        if not discovery and data.get("needs_discovery") and self._discovery_attempts < 2:
             self.refresh(discover=True)
 
     def _resync(self, *, immediate=True):
@@ -888,6 +926,8 @@ class _PlaybackControlsBar(QFrame):
     def send(self, action, **params):
         if not self.isVisible() or not self.generation or self.client.action:
             return
+        if action == "next" and self._pending_next == self.generation:
+            return
         generation = self.generation
         body = dict(action=action, playback_generation=generation, **params)
 
@@ -898,6 +938,8 @@ class _PlaybackControlsBar(QFrame):
                     or not data.get("playback_generation")):
                 self._resync()
                 return
+            if action == "next" and data.get("ack_observed") is False:
+                self._pending_next = generation
             if data.get("playback_generation") != generation:
                 self.hide()
                 return
@@ -914,7 +956,9 @@ class _PlaybackControlsBar(QFrame):
 
     def _render(self):
         ready = bool(self.generation and not self.client.action)
-        self.next.setEnabled(ready and bool(self.snapshot.get("has_next")))
+        self.next.setEnabled(
+            ready and self._pending_next != self.generation and bool(self.snapshot.get("has_next"))
+        )
         self.audio.setVisible(self.snapshot.get("audio_count", 0) >= 2)
         self.subtitles.setVisible(self.snapshot.get("subtitle_count", 0) >= 1)
         for button, kind in ((self.audio, "audio"), (self.subtitles, "subtitle")):
@@ -985,6 +1029,9 @@ class _PlaybackControlsBar(QFrame):
     def _elapsed(self, pos):
         self.elapsed.setText(_timestamp(pos))
         _, end, live = self._bounds
+        self.slider.setAccessibleDescription(
+            f"{_timestamp(pos)} / {_timestamp(end) if end > 0 else '--:--'}"
+        )
         if live:
             delay = end - pos
             self.live.setText(self._t("remote.live_behind", time=_timestamp(delay))

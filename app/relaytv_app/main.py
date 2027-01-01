@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from starlette._utils import get_route_path
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -31,6 +32,7 @@ from . import api_auth
 from .config import runtime_config, warn_subtitle_no_means_norwegian
 from .routes import router, start_realtime_runtime, stop_realtime_runtime
 from .routes.playback import cancel_scheduled_play_at_timers
+from .routes.playback_controls import CONTROL_CACHE_HEADERS
 from .settings_registry import sync_runtime_config_from_settings
 from .state import get_settings, load_state_from_disk
 from .thumb_cache import THUMB_DIR, start_worker as start_thumb_worker
@@ -197,6 +199,17 @@ def create_app(*, testing: bool = False) -> FastAPI:
                 return await app(scope, receive, send)
             path = get_route_path(scope)
             controls = api_auth.is_control_request(scope["method"], path)
+            # Cover auth failures, validation errors and method mismatches
+            # as well as successful route responses.
+            if api_auth.is_control_request("GET", path) or api_auth.is_control_request("POST", path):
+                downstream = send
+
+                async def send_uncached(message: Message) -> None:
+                    if message["type"] == "http.response.start":
+                        MutableHeaders(scope=message).update(CONTROL_CACHE_HEADERS)
+                    await downstream(message)
+
+                send = send_uncached
             if not controls and not api_auth.is_write_request(scope["method"], path):
                 return await app(scope, receive, send)
             request = Request(scope)
@@ -229,8 +242,6 @@ def create_app(*, testing: bool = False) -> FastAPI:
                 )
             else:
                 return await app(scope, receive, send)
-            if controls:
-                response.headers["Cache-Control"] = "no-store"
             await response(scope, receive, send)
 
         return guard

@@ -31,6 +31,7 @@ PRIVATE = "http://private/video?api_key=secret"
 
 @pytest.fixture(autouse=True)
 def sample(monkeypatch):
+    monkeypatch.setattr(service, "_pending_next", None)
     monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
     runtime_config.refresh_from_env()
     monkeypatch.setattr(api_auth, "_CONTROL_TOKENS", {})
@@ -343,7 +344,7 @@ def test_cached_snapshot_and_explicit_discovery(client, sample, monkeypatch):
     ):
         monkeypatch.setattr(module, name, blocked)
 
-    def discover(now):
+    def discover(now, **kwargs):
         assert now["jellyfin_item_id"] == "secret"
         state.NOW_PLAYING.update(subtitle_streams=[{"index": 1, "title": "/private/file.srt"}])
         return {"private": PRIVATE}
@@ -430,20 +431,25 @@ def test_pause_pending_preserves_generation_without_retry(client, monkeypatch):
     write.assert_called_once_with("pause", True)
 
 
-def test_replacement_during_snapshot_cannot_relabel_old_tracks(client, sample, monkeypatch):
+@pytest.mark.parametrize("change", ["intent", "playlist"])
+def test_replacement_during_snapshot_cannot_relabel_old_tracks(client, sample, monkeypatch, change):
     entered, release = threading.Event(), threading.Event()
 
     def read_sample():
+        outgoing = dict(sample)
         entered.set()
         assert release.wait(5)
-        return sample
+        return outgoing
 
     monkeypatch.setattr(player, "qt_shell_runtime_telemetry", read_sample)
     with ThreadPoolExecutor() as pool:
         pending = pool.submit(client.get, GET)
         try:
             assert entered.wait(5)
-            player.claim_playback_intent()
+            if change == "intent":
+                player.claim_playback_intent()
+            else:
+                sample.update(mpv_runtime_playlist_pos=1, mpv_runtime_time_pos=0, mpv_runtime_track_list=[])
         finally:
             release.set()
         response = pending.result(5)
@@ -517,3 +523,150 @@ def test_accepted_unconfirmed_next_reports_pending(client, monkeypatch):
         "ack_observed": False,
     }
     command.assert_called_once_with(["playlist-next", "weak"])
+
+
+@pytest.mark.parametrize("provider", ["generic", "iptv"])
+def test_independent_paths_stay_private_across_advances(client, sample, monkeypatch, tmp_path, provider):
+    paths = ["start", "https://host/live/alice/password/42.ts", "/home/alice/password.ts",
+             "file:///mnt/alice/password.mkv"]
+    monkeypatch.setattr(state, "HISTORY", [])
+    monkeypatch.setattr(state, "NOW_PLAYING", {"provider": provider, "url": "start"})
+    monkeypatch.setattr(state, "SESSION_POSITION", 0)
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0)
+    for name in ("history", "session"):
+        publisher = state._Publisher(name, lambda name=name: str(tmp_path / name))
+        monkeypatch.setattr(state, f"_{name.upper()}_PUBLISHER", publisher)
+    sample.update(mpv_runtime_playlist_count=len(paths), mpv_runtime_path=paths[0])
+
+    def read(*args, **kwargs):
+        pos = sample["mpv_runtime_playlist_pos"]
+        return {"playlist-pos": pos, "playlist-count": len(paths), "path": paths[pos]}
+
+    def advance(cmd):
+        assert cmd == ["playlist-next", "weak"]
+        sample["mpv_runtime_playlist_pos"] += 1
+        sample["mpv_runtime_path"] = paths[sample["mpv_runtime_playlist_pos"]]
+        return {"error": "success"}
+
+    monkeypatch.setattr(player, "mpv_get_many", read)
+    monkeypatch.setattr(player, "mpv_command", advance)
+    monkeypatch.setattr(player, "_LAST_MPV_SUB_FORCED_OFF", False)
+    monkeypatch.setattr(player, "_LAST_MPV_SUB_HIDDEN", False)
+    references = set()
+    for pos, path in enumerate(paths[1:], 1):
+        token = client.get(GET).json()["playback_generation"]
+        result = client.post(POST, json={"action": "next", "playback_generation": token})
+        assert result.status_code == 200
+        queue, history = client.get("/queue"), client.get("/history")
+        assert queue.status_code == history.status_code == 200
+        disk = (tmp_path / "history").read_text()
+        for output in (queue.text, history.text, disk, (tmp_path / "session").read_text()):
+            assert "alice" not in output and "password" not in output
+        now = state.NOW_PLAYING
+        assert player._telemetry_matches_active_playback_path(path, now, require_match=True)
+        ref = now["url"]
+        assert ref.startswith("playlist://item/") and ref == now["stream"] == now["input"]
+        assert json.loads(disk)["history"][0]["url"] == ref
+        for row in (queue.json()["now_playing"], history.json()["history"][0]):
+            if provider == "iptv":
+                assert "url" not in row and "input" not in row
+            else:
+                assert row["url"] == ref
+        references.add(ref)
+        assert len(references) == pos
+        if provider == "iptv":
+            assert now["provider"] == history.json()["history"][0]["provider"] == "iptv"
+            assert client.get(GET).json()["live"]
+
+
+@pytest.mark.parametrize("action", [
+    {"action": "toggle_pause", "paused": True}, {"action": "seek_abs", "sec": 9},
+    {"action": "select_audio", "track_id": 1}, {"action": "select_subtitle", "off": True},
+    {"action": "next"}, {"action": "next", "preload": True},
+])
+@pytest.mark.parametrize("replacement", ["load", "auto"])
+def test_engine_dispatch_rejects_delayed_command(client, sample, monkeypatch, action, replacement):
+    from relaytv_app.qt_shell_engine import QtRuntimeController
+
+    engine = Mock()
+    engine._get_property_string.return_value = "0"
+    controller = QtRuntimeController(control_file="", engine=engine)
+    sample["playback_instance"] = controller.control_state["playback_instance"]
+    action = dict(action)
+    fallback = Mock()
+    if action.pop("preload", False):
+        sample["control_file"] = "test"
+        state.QUEUE.append({"url": "queued"})
+        monkeypatch.setattr(player, "_is_playing", lambda: True)
+        monkeypatch.setattr(player, "_qt_shell_runtime_snapshot", lambda **kw: dict(sample))
+        monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", "")
+        monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_URL", "")
+        monkeypatch.setattr(player, "_MPV_UPNEXT_PENDING", False)
+        monkeypatch.setattr(player, "_mpv_up_next_load_target",
+                            lambda item: (["loadfile", "queued", "append"], "queued"))
+        monkeypatch.setattr(player, "play_item", fallback)
+        monkeypatch.setattr(state, "persist_queue_payload", Mock())
+    entered, release = threading.Event(), threading.Event()
+
+    def send(path, payload, **kwargs):
+        if payload["action"] != "load_stream":
+            entered.set()
+            assert release.wait(5)
+        return controller.handle_control_request(payload)
+
+    monkeypatch.setattr(player.qt_control_ipc, "send_control_command_socket", send)
+    monkeypatch.setattr(player, "_qt_shell_runtime_resolve_control_file", lambda: "test")
+    monkeypatch.setattr(player, "_qt_shell_runtime_accepts_mpv_commands", lambda: True)
+    monkeypatch.setattr(player, "_mark_playback_transition", Mock())
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0)
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {
+        "time-pos": 1, "duration": 30, "playlist-count": 2, "playlist-pos": 0,
+        "track-list": [{"id": 1, "type": "audio"}],
+    })
+    token = client.get(GET).json()["playback_generation"]
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(client.post, POST, json=dict(action, playback_generation=token))
+        try:
+            assert entered.wait(3)
+            # Leave the heartbeat stale. Only the live engine can detect this change.
+            if replacement == "load":
+                player.claim_playback_intent()
+                result = pool.submit(player._qt_shell_runtime_load_stream, "B").result(2)
+                assert result["error"] == "success"
+                engine.load_stream.assert_called_once()
+            else:
+                engine._get_property_string.return_value = "1"
+        finally:
+            release.set()
+        response = future.result(3)
+    engine.set_property.assert_not_called()
+    engine.command_list.assert_not_called()
+    fallback.assert_not_called()
+    assert response.status_code == 409
+
+
+def test_controls_cache_headers_on_all_paths(client, route_app, monkeypatch):
+    generation = service.playback_generation()
+    body = {"action": "next", "playback_generation": generation}
+    monkeypatch.setattr(service, "advance_queue", Mock(return_value={"ok": True}))
+    for response, status in (
+        (client.get(GET), 200), (client.post(POST, json=body), 200),
+        (client.get(POST), 405), (client.post(GET), 405),
+        (client.post(POST, json={}), 422),
+        (client.post(POST, json={**body, "playback_generation": "stale"}), 409),
+        (client.post(POST, headers={"Sec-Fetch-Site": "cross-site"}), 403),
+        (TestClient(route_app).get(GET), 401), (TestClient(route_app).post(POST), 401),
+    ):
+        assert response.status_code == status
+        assert response.headers["Cache-Control"] == "no-store, no-cache, must-revalidate, max-age=0"
+        assert response.headers["Pragma"] == "no-cache"
+
+
+def test_legacy_next_preserves_empty_queue_error(client, monkeypatch):
+    monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0)
+    command = Mock()
+    monkeypatch.setattr(player, "mpv_command", command)
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {"playlist-pos": 0, "playlist-count": 2})
+    response = client.post("/next")
+    assert response.status_code == 400 and response.json()["detail"] == "Queue is empty"
+    command.assert_not_called()

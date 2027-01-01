@@ -19,6 +19,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from typing import Any, Callable, Mapping
 
 from .debug import get_logger
@@ -2478,6 +2479,7 @@ class QtRuntimeController:
         self._last_file_stat: tuple[int, int, int] | None = None
         self._recent_acks: OrderedDict[str, dict[str, object]] = OrderedDict()
         self.control_state: dict[str, object] = {
+            "playback_instance": uuid.uuid4().hex,
             "last_ts": 0.0,
             "last_action": "",
             "last_request_id": "",
@@ -2573,6 +2575,17 @@ class QtRuntimeController:
             err = ""
             ok = True
             try:
+                if "expected_instance" in payload:
+                    if payload["expected_instance"] != self.control_state["playback_instance"]:
+                        raise RuntimeError("superseded")
+                    pos = payload.get("expected_playlist_pos")
+                    if pos is not None:
+                        if isinstance(self.engine, SubprocessMpvEngine):
+                            current = self.engine.get_props(["playlist-pos"]).get("playlist-pos")
+                        else:
+                            current = self.engine._get_property_string("playlist-pos")
+                        if optional_int(current) != pos:
+                            raise RuntimeError("superseded")
                 if action == "overlay_toast":
                     if not callable(self._on_overlay_toast):
                         raise RuntimeError("native_toast_unavailable")
@@ -2594,6 +2607,7 @@ class QtRuntimeController:
                             pause = False if parsed_pause is None else parsed_pause
                     else:
                         pause = False
+                    self.control_state["playback_instance"] = uuid.uuid4().hex
                     self.engine.load_stream(
                         stream_url,
                         audio_url,
@@ -2607,6 +2621,10 @@ class QtRuntimeController:
                     command = payload.get("command")
                     if not isinstance(command, list) or not command:
                         raise RuntimeError("command_empty")
+                    if command[0] in {"stop", "playlist-next", "playlist-prev"} or (
+                        command[0] == "loadfile" and (len(command) < 3 or command[2] == "replace")
+                    ):
+                        self.control_state["playback_instance"] = uuid.uuid4().hex
                     self.engine.command_list(command)
                 else:
                     raise RuntimeError("invalid_action")

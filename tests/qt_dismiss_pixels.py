@@ -29,21 +29,28 @@ from relaytv_app.qt_shell_widgets import (
 )
 
 
-class _BlueGL(QOpenGLWidget):
+class _VideoGL(QOpenGLWidget):
     def paintGL(self):  # noqa: N802
         from PySide6.QtGui import QOpenGLContext
 
         ctx = QOpenGLContext.currentContext()
         if ctx is not None:
             f = ctx.functions()
-            f.glClearColor(0x10 / 255.0, 0x20 / 255.0, 0x60 / 255.0, 1.0)
+            f.glClearColor(0, 0x60 / 255.0, 0x20 / 255.0, 1.0)
             f.glClear(0x00004000)
 
 
 blue = "#102060"
+green = "#006020"
+dismissals = []
 
 
 class _OverlayHandler(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+        dismissals.append(self.path)
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):  # noqa: N802
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -52,7 +59,7 @@ class _OverlayHandler(BaseHTTPRequestHandler):
         # alpha RHI layer (WA_AlwaysStackOnTop), with an opaque child layer
         # representing the idle dashboard iframe.
         inner = (
-            ""
+            '<div style="width:2px;height:2px;background:white"></div>'
             if self.path.startswith("/playing")
             else f'<div style="position:fixed;inset:0;background:{blue}"></div>'
         )
@@ -69,7 +76,7 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 tool = "--tool" in sys.argv
 app = QApplication(["dismiss-pixels"])
 win = QMainWindow()
-video = _BlueGL(win)
+video = _VideoGL(win)
 win.setCentralWidget(video)
 overlay = QWebEngineView(video)
 _configure_web_overlay(overlay, qt_ns=Qt, child=True, use_libmpv=True, is_wayland=False)
@@ -79,7 +86,7 @@ button = display.button = _DismissButton(
     win,
     tool_window=tool,
     use_wayland_window_flags=False,
-    url="",
+    url=f"http://127.0.0.1:{port}/dismiss",
     token_file="",
     eligible=lambda: True,
     gl_overlay=not tool,
@@ -175,7 +182,12 @@ load_overlay("/idle")
 x, y = win.width() - 45, 45
 
 
-def check(visible):
+def pixel(image, x, y):
+    scale = image.devicePixelRatio()
+    return image.pixelColor(round(x * scale), round(y * scale))
+
+
+def check(visible, hovered=False):
     deadline = time.monotonic() + 8
     while True:
         QTest.qWait(50)
@@ -188,10 +200,10 @@ def check(visible):
                 continue
             image = pixmap.toImage()
             # The center is the white glyph. Sample the red disc just beside it.
-            samples[name] = [image.pixelColor(x + dx, y).name() for dx in (-50, 0, 15)]
+            samples[name] = [pixel(image, x + dx, y).name() for dx in (-50, 0, 15)]
         if all(
             bg == blue
-            and fill == ("#dc2626" if visible else blue)
+            and fill == ("#ef4444" if hovered else "#dc2626" if visible else blue)
             and (center == "#ffffff" if visible else center == blue)
             for bg, center, fill in samples.values()
         ):
@@ -214,8 +226,7 @@ button.reveal()
 check(True)
 button.hide()
 check(False)
-# During active video playback the WebEngine overlay is transparent over video.
-load_overlay("/playing")
+
 
 state = _setup_cursor_management(
     app=app,
@@ -257,7 +268,8 @@ def flush():
 def move(widget, fraction=0.5):
     point = widget.mapToGlobal(widget.rect().center())
     xtest.XTestFakeMotionEvent(
-        connection, 0, point.x() + int(widget.width() * (fraction - 0.5)), point.y(), 0
+        connection, 0, round((point.x() + widget.width() * (fraction - 0.5)) * win.devicePixelRatioF()),
+        round(point.y() * win.devicePixelRatioF()), 0
     )
     flush()
 
@@ -282,28 +294,28 @@ def paint():
     image = capture()
     for x in (bar.x(), bar.geometry().right()):
         for y in (bar.y(), bar.geometry().bottom()):
-            assert image.pixelColor(x, y).name() == blue
-    corner = image.pixelColor(bar.x(), bar.y()).name()
+            assert pixel(image, x, y).name() == green, (x, y, pixel(image, x, y).name())
+    corner = pixel(image, bar.x(), bar.y()).name()
     point = bar.slider.mapToGlobal(bar.slider.rect().center())
-    fill = image.pixelColor(point.x() - bar.slider.width() // 3, point.y()).name()
+    fill = pixel(image, point.x() - bar.slider.width() // 3, point.y()).name()
     primary = bar.play.mapToGlobal(bar.play.rect().center())
-    icon = image.pixelColor(primary.x() + 5, primary.y()).name()
+    icon = pixel(image, primary.x() + 5, primary.y()).name()
     # Pause button has no separate blue pill behind it: its center gap matches the charcoal dock.
-    pause_gap = image.pixelColor(primary.x(), primary.y())
+    pause_gap = pixel(image, primary.x(), primary.y())
     assert pause_gap.blue() < 60 and pause_gap.red() < 60, pause_gap.name()
-    assert corner == blue and fill == "#38bdf8" and icon == "#ffffff", (corner, fill, icon)
+    assert corner == green and fill == "#38bdf8" and icon == "#ffffff", (corner, fill, icon)
     if bar.drawer_kind:
         row = bar.scroll.widget().findChildren(_TrackRow)[0]
         origin = row.mapToGlobal(row.rect().topLeft())
         assert row.fontMetrics().inFont("✓")
         # RelayTV cyan is reserved for playback progress; active track rows stay monochromatic white.
         assert any(
-            image.pixelColor(origin.x() + dx, origin.y() + dy).lightness() > 210
+            pixel(image, origin.x() + dx, origin.y() + dy).lightness() > 210
             for dx in range(8, 100)
             for dy in range(5, 30)
         )
         assert not any(
-            image.pixelColor(origin.x() + dx, origin.y() + dy).name() == "#38bdf8"
+            pixel(image, origin.x() + dx, origin.y() + dy).name() == "#38bdf8"
             for dx in range(8, 100)
             for dy in range(5, 30)
         )
@@ -320,6 +332,24 @@ def paint():
 
 
 move(win, 0.2)
+move(button)
+assert button.underMouse()
+check(True, hovered=True)
+press(True)
+press(False)
+deadline = time.monotonic() + 3
+while button._pending:
+    QTest.qWait(20)
+    assert time.monotonic() < deadline
+assert button.isHidden() and button._dismissed and dismissals == ["/dismiss"]
+check(False)
+button.rearm()
+load_overlay("/playing")
+deadline = time.monotonic() + 6
+while pixel(capture(), 10, 10).name() != green:
+    QTest.qWait(60)
+    assert time.monotonic() < deadline, "transparent page did not reveal GL video"
+move(win, 0.25)
 assert bar.isVisible() and bar.isWindow() == tool and button.isVisible()
 assert tool or (not bar.testAttribute(Qt.WA_NativeWindow) and bar.windowHandle() is None)
 paint()
@@ -372,7 +402,31 @@ assert bar.isVisible()
 QTest.qWait(timeout)
 assert not bar.drawer_kind and bar.isHidden() and button.isHidden()
 print("stationary expiry", timeout, flush=True)
+assert dismissals == ["/dismiss"]
 state["shutdown"]()
+if not tool:
+    # A failed GL paint must leave the styled parent visible and clickable.
+    load_overlay("/idle")
+    check(False)
+    button.reveal()
+    surface = button._surface
+    assert surface.isValid()
+
+    def failed_paint(ctx):
+        raise RuntimeError("paint failed")
+
+    if "--drawer-timeout" in sys.argv:
+        surface.isValid = lambda: False
+    else:
+        surface._paint_disc = failed_paint
+    surface.update()
+    QTest.qWait(150)
+    assert surface.isHidden() and button.isVisible() and button.isWindow()
+    fallback = win.screen().grabWindow(0).toImage()
+    assert pixel(fallback, x - 50, y).name() == blue
+    assert pixel(fallback, x + 15, y).name() == "#dc2626"
+    assert pixel(fallback, x, y).lightness() > 210
+    print("GL fallback visible", flush=True)
 x11.XCloseDisplay(connection)
 win.close()
 server.shutdown()

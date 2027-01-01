@@ -35,6 +35,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from fastapi import HTTPException
@@ -137,24 +138,33 @@ def play_now(
     return player.play_item(item_or_text, **kwargs)
 
 
-def playback_generation() -> str:
-    """Use the same playlist clock for GET and POST, independent of display freshness."""
-    runtime = player._qt_shell_runtime_snapshot() or {}
-    intent = player.current_playback_intent()
-    with state.SESSION_LOCK:
-        now = state.NOW_PLAYING or {}
-        pos = runtime.get("mpv_runtime_playlist_pos")
-        if type(pos) is not int or pos < 0:
-            pos = now.get("playlist_pos")
-        identity = (
-            intent, state.SESSION_STATE in ("closed", "idle"), now.get("started"),
-            pos if type(pos) is int and pos >= 0 else 0,
-            now.get("provider"), now.get("history_id"), now.get("id"), now.get("url"),
-            now.get("jellyfin_item_id"), now.get("browse_server_id"), now.get("plex_item_id"),
-            now.get("jellyfin_media_source_id"), now.get("jellyfin_play_session_id"),
-            now.get("jellyfin_controlling_user_id"), now.get("_jellyfin_metadata_user_id"),
-        )
+def session_identity(now: dict | None) -> tuple:
+    """Track and clock enrichment can replace the dictionary without changing media."""
+    now = now or {}
+    return tuple(now.get(key) for key in (
+        "started", "provider", "history_id", "id", "url", "playlist_pos",
+        "jellyfin_item_id", "browse_server_id", "plex_item_id",
+        "jellyfin_media_source_id", "jellyfin_play_session_id",
+        "jellyfin_controlling_user_id", "_jellyfin_metadata_user_id",
+    ))
+
+
+def sample_generation(intent: int, now: dict | None, session: str, runtime: dict) -> str:
+    pos = runtime.get("mpv_runtime_playlist_pos")
+    if type(pos) is not int or pos < 0:
+        pos = (now or {}).get("playlist_pos")
+    identity = (
+        intent, session in ("closed", "idle"), session_identity(now),
+        runtime.get("playback_instance"), pos if type(pos) is int and pos >= 0 else 0,
+    )
     return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+
+def playback_generation() -> str:
+    intent = player.current_playback_intent()
+    runtime = player._qt_shell_runtime_snapshot() or {}
+    with state.SESSION_LOCK:
+        return sample_generation(intent, state.NOW_PLAYING, state.SESSION_STATE, runtime)
 
 
 def playback_generation_matches(expected: str) -> bool:
@@ -330,7 +340,7 @@ def _seek(value: float | None, *, relative: bool, expected_generation: str | Non
     target = (current + value if current is not None else None) if relative else value
     qt = not caps["live"] and target is not None and player._qt_shell_runtime_accepts_mpv_commands()
     # Serialize seeks with CEC, but let Stop and Play retire a blocked acknowledgement.
-    with player.seek_command():
+    with player.seek_command(), player.control_dispatch(expected_generation):
         require_generation(expected_generation)
         _begin_seek()
         if caps["live"]:
@@ -744,7 +754,30 @@ def _independent_next(pos: object, count: object) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _PendingNext:
+    intent: int
+    previous: tuple
+    pos: int
+    old_path: str
+
+
+# Written under ADVANCE_LOCK. Never place mpv's private paths in media records.
+_pending_next: _PendingNext | None = None
+
+
+def pending_playlist_next() -> bool:
+    pending = _pending_next
+    return bool(
+        pending and player.playback_intent_current(pending.intent)
+        and state.SESSION_STATE not in ("closed", "idle")
+        and pending.previous == session_identity(state.NOW_PLAYING)
+    )
+
+
 def has_next_item(runtime_snapshot: dict | None = None) -> bool:
+    if pending_playlist_next():
+        return False
     with state.QUEUE_LOCK:
         if state.QUEUE:
             return True
@@ -792,6 +825,7 @@ def _confirm_playlist_advance(
 
 def advance_independent_playlist(*, expected_generation: str | None, poll_sleep=None) -> dict:
     """Advance an mpv-owned list under ADVANCE_LOCK, without locking out Stop."""
+    global _pending_next
     runtime = player._qt_shell_runtime_snapshot() or {}
     count = runtime.get("mpv_runtime_playlist_count")
     pos = runtime.get("mpv_runtime_playlist_pos")
@@ -802,14 +836,14 @@ def advance_independent_playlist(*, expected_generation: str | None, poll_sleep=
         raise QueueAdvanceEmptyError("Queue is empty")
 
     intent = player.current_playback_intent()
-    previous = state.NOW_PLAYING
+    previous = session_identity(state.NOW_PLAYING)
     generation = playback_generation() if expected_generation is None else expected_generation
     require_generation(generation)
     initial = player.mpv_get_many(["playlist-pos", "playlist-count", "path"], fresh=True)
     pos, count = initial.get("playlist-pos"), initial.get("playlist-count")
     old_path = str(
         initial.get("path") or runtime.get("mpv_runtime_path")
-        or (previous or {}).get("stream") or (previous or {}).get("url") or ""
+        or (state.NOW_PLAYING or {}).get("stream") or ""
     ).strip()
     require_generation(generation)
     with state.QUEUE_LOCK:
@@ -818,28 +852,57 @@ def advance_independent_playlist(*, expected_generation: str | None, poll_sleep=
         raise QueueAdvanceEmptyError("Queue is empty")
     suppress_auto_next(player.queue_handoff_suppress_sec(), extend_only=True)
     # Weak mode cannot stop playback if the playlist shrank since the read.
-    result = player.mpv_command(["playlist-next", "weak"])
+    with player.control_dispatch(generation):
+        result = player.mpv_command(["playlist-next", "weak"])
     if not player.playback_intent_current(intent):
         raise HTTPException(409, "superseded")
     if result.get("error") != "success":
         raise HTTPException(409, "Playlist advance refused")
     player._mpv_cache_clear_media_state()
 
+    pending = _PendingNext(intent, previous, pos, old_path)
     props = _confirm_playlist_advance(intent, pos, old_path, poll_sleep or time.sleep)
     if props is None:
-        return {
-            "status": "pending", "method": "mpv_playlist_next",
-            "ack_observed": False, "ack_reason": "control_pending",
-        }
+        _pending_next = pending
+        return pending_next_result()
+    return _publish_playlist_advance(pending, props)
 
-    # IPTV credentials can also live in arbitrary path segments. Use an opaque
-    # reference there, and never fall back to the raw mpv path on parse failure.
+
+def pending_next_result() -> dict:
+    return {
+        "status": "pending", "method": "mpv_playlist_next",
+        "ack_observed": False, "ack_reason": "control_pending",
+    }
+
+
+def reconcile_playlist_next(props: dict) -> bool:
+    """Called by the session tracker under ADVANCE_LOCK after a slow open."""
+    global _pending_next
+    pending = _pending_next
+    if not pending_playlist_next():
+        _pending_next = None
+        return False
+    path = str(props.get("path") or "").strip()
+    pos = props.get("playlist-pos")
+    moved = type(pos) is int and pos >= 0 and pos != pending.pos
+    if not moved and not (path and pending.old_path and path != pending.old_path):
+        return False
+    if not path or path == pending.old_path:
+        props = {"pause": props.get("pause")}
+    _publish_playlist_advance(pending, {**props, "playlist-pos": pos if moved else pending.pos + 1})
+    _pending_next = None
+    return True
+
+
+def _publish_playlist_advance(pending: _PendingNext, props: dict) -> dict:
+    intent = pending.intent
+    previous = state.NOW_PLAYING
     path = str(props.get("path") or "").strip()
     new_pos = props["playlist-pos"]
     provider = player.provider_from_url(path)
-    safe_url = public_media.sanitize_public_url(path)
-    if provider == "iptv" or (previous or {}).get("provider") == "iptv" or not safe_url:
-        safe_url = f"playlist://item/{new_pos}"
+    if (previous or {}).get("provider") == "iptv":
+        provider = "iptv"
+    safe_url = f"playlist://item/{uuid.uuid4().hex}"
     position = _seconds(props.get("time-pos")) or 0.0
     paused = bool(props.get("pause"))
     item = {
@@ -849,10 +912,11 @@ def advance_independent_playlist(*, expected_generation: str | None, poll_sleep=
     }
 
     def publish() -> None:
-        if state.SESSION_STATE == "closed" or state.NOW_PLAYING is not previous:
+        if state.SESSION_STATE == "closed" or session_identity(state.NOW_PLAYING) != pending.previous:
             raise HTTPException(409, "superseded")
         player.note_playback_started(0.0)
         player._add_history_entry(item, persist=False)
+        player.remember_playlist_path(safe_url, path)
         state.update_session(
             now_playing=item, session_state="paused" if paused else "playing",
             pause_reason=state.get_pause_reason() if paused else None, session_position=position,
@@ -2223,7 +2287,8 @@ def set_paused(
         require_generation(expected_generation)
         if not player.playback_intent_current(intent):
             raise HTTPException(409, "superseded")
-        result = player.mpv_set_result("pause", target)
+        with player.control_dispatch(expected_generation):
+            result = player.mpv_set_result("pause", target)
         success = isinstance(result, dict) and result.get("error") == "success"
         now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
         if success:
@@ -2280,13 +2345,21 @@ def update_now_playing(now: dict, *, persist: bool = True) -> None:
     state.set_now_playing(now, **kwargs)
 
 
+@contextmanager
+def track_restart_controls():
+    """Wait for in-flight controls without holding the playback ownership locks."""
+    with _PAUSE_COMMAND_LOCK, player._SEEK_COMMAND_LOCK:
+        yield
+
+
 def commit_track_switch(
     intent: int, now: dict, *, was_paused: bool = False, pause_reason: str | None = None,
+    pause_revision: int | None = None,
 ) -> None:
     """Publish the verified selection atomically, then persist outside player locks."""
     def publish():
         update_now_playing(now, persist=False)
-        if was_paused:
+        if was_paused and state.SESSION_PAUSE_REVISION == pause_revision:
             _record_paused(True, reason=pause_reason, persist=False)
 
     if not player.apply_playback_intent(intent, publish):
@@ -2294,7 +2367,7 @@ def commit_track_switch(
     state.persist_session()
     if not player.playback_intent_current(intent):
         raise HTTPException(409, "superseded")
-    if was_paused:
+    if was_paused and state.SESSION_STATE == "paused":
         player._emit_plex_timeline_from_now(now, "paused")
         if not player.playback_intent_current(intent):
             raise HTTPException(409, "superseded")

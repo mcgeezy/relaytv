@@ -18,6 +18,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict, deque
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from fastapi import HTTPException
@@ -788,6 +789,7 @@ def _send_ipc_frames(
     backoff: float | None,
     make_parser: Callable[[], tuple[Callable[[bytes], bool], Callable[[], tuple[Any, bool]]]],
     expected_pid: int | None = None,
+    dispatch_guard: Callable | None = None,
 ) -> Any:
     if not ipc_path or _stat_ipc_signature(ipc_path) is None:
         _retire_ipc_endpoint(ipc_path)
@@ -846,8 +848,9 @@ def _send_ipc_frames(
                     creds = s.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
                     if struct.unpack("3i", creds)[0] != expected_pid:
                         raise HTTPException(status_code=409, detail="mpv IPC peer changed")
-                sent_bytes = True
-                s.sendall(encoded_data)
+                with dispatch_guard() if dispatch_guard else nullcontext():
+                    sent_bytes = True
+                    s.sendall(encoded_data)
                 buf = b""
                 done = False
                 eof = False
@@ -919,6 +922,7 @@ def mpv_ipc_request(
     attempts: int | None = None,
     backoff: float | None = None,
     expected_pid: int | None = None,
+    dispatch_guard: Callable | None = None,
 ) -> dict:
     """Send one JSON IPC command to mpv and return parsed JSON response."""
     outgoing, req_id = _prepare_ipc_payload(payload)
@@ -961,6 +965,7 @@ def mpv_ipc_request(
         backoff=backoff,
         make_parser=_make_parser,
         expected_pid=expected_pid,
+        dispatch_guard=dispatch_guard,
     )
 
 

@@ -2,6 +2,7 @@
 """Playback controls exercise the service boundary without an HTTP or Qt UI dependency."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import threading
 
 from fastapi import HTTPException
@@ -51,6 +52,7 @@ RAW = [
 
 @pytest.fixture(autouse=True)
 def active(monkeypatch):
+    monkeypatch.setattr(service, "_pending_next", None)
     snapshot = {"mpv_runtime_playlist_pos": 0, "mpv_runtime_playlist_count": 2}
     monkeypatch.setattr(state, "NOW_PLAYING", {"url": "file:///private", "history_id": "first"})
     monkeypatch.setattr(state, "SESSION_STATE", "playing")
@@ -403,7 +405,7 @@ def test_playlist_next_requires_confirmation(monkeypatch):
         },
     )
     sleeps = []
-    result = service.advance_queue(mode="next", poll_sleep=sleeps.append)
+    result = service.advance_queue(mode="next", expected_generation=service.playback_generation(), poll_sleep=sleeps.append)
     assert result["status"] == "pending" and result["ack_reason"] == "control_pending"
     assert result["ack_observed"] is False and sum(sleeps) == pytest.approx(3)
     assert state.NOW_PLAYING is old and not state.HISTORY
@@ -746,13 +748,12 @@ def test_slow_playlist_next_without_clock_is_credential_safe(monkeypatch, proof)
     )
     monkeypatch.setattr(state, "_persist_session_payload", lambda data, *a: persisted.append(data))
     monkeypatch.setattr(state, "_persist_history_payload", lambda data, *a: persisted.append(data))
-    result = service.advance_queue(mode="next", poll_sleep=sleeps.append)
+    result = service.advance_queue(mode="next", expected_generation=service.playback_generation(), poll_sleep=sleeps.append)
     assert commands == [["playlist-next", "weak"]]
     assert result["status"] == "playing_next" and 30 <= len(sleeps) <= 60
     assert state.NOW_PLAYING["playlist_pos"] == 1 and state.SESSION_POSITION == 0
     assert state.HISTORY[0]["url"] == state.NOW_PLAYING["url"]
-    if proof == "path":
-        assert state.NOW_PLAYING["url"] == "https://media.test/stream"
+    assert state.NOW_PLAYING["url"].startswith("playlist://item/")
     assert len(persisted) >= 2
     for credential in ("alice", "password", "private", "secret"):
         assert credential not in repr([persisted, result, state.HISTORY, state.NOW_PLAYING])
@@ -849,7 +850,7 @@ def test_restart_renegotiates_mode_and_burn_flag(operation, monkeypatch):
         "off",
     ],
 )
-def test_slow_control_does_not_block_replacement(operation, monkeypatch):
+def test_slow_control_does_not_block_replacement(operation, monkeypatch, tmp_path):
     entered, release = threading.Event(), threading.Event()
     changes, baselines = [], []
 
@@ -890,7 +891,17 @@ def test_slow_control_does_not_block_replacement(operation, monkeypatch):
         monkeypatch.setattr(player, "prime_mpv_up_next_from_queue", lambda **kw: True)
         monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {"playlist-pos": 1})
         if operation == "queue_disk":
-            monkeypatch.setattr(state, "persist_queue_payload", block)
+            queue_path, history_path = tmp_path / "queue.json", tmp_path / "history.json"
+            queue = state._Publisher("queue", lambda: str(queue_path))
+            history = state._Publisher("history", lambda: str(history_path))
+
+            def save_queue(payload, version):
+                block()
+                return queue.publish(version, payload)
+
+            monkeypatch.setattr(state, "persist_queue", state._persist_queue)
+            monkeypatch.setattr(state, "_persist_queue_payload", save_queue)
+            monkeypatch.setattr(state, "_persist_history_payload", lambda p, v: history.publish(v, p))
         else:
             monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", block)
     elif operation == "independent_next":
@@ -946,6 +957,9 @@ def test_slow_control_does_not_block_replacement(operation, monkeypatch):
         pending = pool.submit(execute)
         try:
             assert entered.wait(2)
+            if operation == "queue_disk":
+                assert state.NOW_PLAYING["url"] == item["url"] and not state.QUEUE
+                assert state.HISTORY[0]["history_id"] == state.NOW_PLAYING["history_id"]
             pool.submit(replace).result(timeout=1)
         finally:
             release.set()
@@ -953,6 +967,10 @@ def test_slow_control_does_not_block_replacement(operation, monkeypatch):
             pending.result(timeout=2)
         assert error.value.status_code == 409 and error.value.detail == "superseded"
     assert state.NOW_PLAYING is winner and not changes and not baselines
+    if operation == "queue_disk":
+        assert state.QUEUE == [] and json.loads(queue_path.read_text())["queue"] == []
+        assert [row["url"] for row in state.HISTORY] == [item["url"]]
+        assert json.loads(history_path.read_text())["history"][0]["url"] == item["url"]
 
 
 def test_independent_next_position_leads_path_and_clock(monkeypatch):
@@ -960,8 +978,9 @@ def test_independent_next_position_leads_path_and_clock(monkeypatch):
     samples = iter([old, {**old, "playlist-pos": 1}, {"playlist-pos": 1, "path": "new"}])
     monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: next(samples))
     monkeypatch.setattr(player, "mpv_command", lambda cmd: {"error": "success"})
-    service.advance_queue(mode="next", poll_sleep=lambda _: None)
-    assert state.NOW_PLAYING["url"] == state.HISTORY[0]["url"] == "new"
+    service.advance_queue(mode="next", expected_generation=service.playback_generation(), poll_sleep=lambda _: None)
+    assert state.NOW_PLAYING["url"] == state.HISTORY[0]["url"]
+    assert state.NOW_PLAYING["url"].startswith("playlist://item/")
     assert state.SESSION_POSITION == 0
 
 
@@ -992,3 +1011,167 @@ def test_legacy_switch_superseded_during_negotiation_cannot_retarget(monkeypatch
         with pytest.raises(HTTPException) as error:
             pending.result(timeout=2)
     assert error.value.status_code == 409 and not changes
+
+
+@pytest.mark.parametrize("operation", ["enrich", "clear", "fail"])
+def test_seamless_publication_owns_queue_and_session(monkeypatch, operation):
+    state.NOW_PLAYING = dict(ITEM, history_id="A")
+    state.QUEUE = state._RevisionedQueue([{"url": "B"}, {"url": "C"}])
+    item = state.QUEUE[0]
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_ID", player._queue_item_identity(item))
+    monkeypatch.setattr(player, "_MPV_UPNEXT_ARMED_URL", "B")
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **kw: True)
+    monkeypatch.setattr(player, "_emit_jellyfin_stopped_from_now", lambda *a: None)
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a: None)
+    monkeypatch.setattr(player, "mpv_command", lambda cmd: {"error": "success"})
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {"playlist-pos": 1, "time-pos": 0})
+    monkeypatch.setattr(jf, "track_detail", lambda now: CATALOG)
+    monkeypatch.setattr(state, "persist_queue", state._persist_queue)
+    queued, history = [], []
+    monkeypatch.setattr(state, "_persist_queue_payload", lambda p, v: queued.append(p["queue"]))
+    monkeypatch.setattr(state, "_persist_history_payload", lambda p, v: history.append(p["history"]))
+    entered, release = threading.Event(), threading.Event()
+
+    def preparing(now):
+        entered.set()
+        assert release.wait(5)
+        return False
+
+    monkeypatch.setattr(player, "_history_item_completed", preparing)
+    if operation == "fail":
+        def fail(*args, **kwargs):
+            raise HTTPException(500, "publication failed")
+        monkeypatch.setattr(player, "_add_history_entry", fail)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(
+            service.advance_queue, mode="next", prefer_playlist_next=True,
+            expected_generation=service.playback_generation(), poll_sleep=lambda _: None,
+        )
+        try:
+            assert entered.wait(3)
+            if operation == "enrich":
+                original = state.NOW_PLAYING
+                tracks.discover_tracks_coalesced(original)
+                assert state.NOW_PLAYING is not original and state.NOW_PLAYING["audio_streams"]
+            elif operation == "clear":
+                service.clear_queue()
+                state.persist_queue()
+        finally:
+            release.set()
+        if operation == "enrich":
+            assert future.result(3)["method"] == "mpv_playlist_next"
+            assert state.NOW_PLAYING["url"] == "B"
+            assert [q["url"] for q in queued[-1]] == [q["url"] for q in state.QUEUE] == ["C"]
+            assert [h["url"] for h in history[-1]] == [h["url"] for h in state.HISTORY] == ["B"]
+        else:
+            with pytest.raises(HTTPException):
+                future.result(3)
+            assert state.NOW_PLAYING["history_id"] == "A" and not state.HISTORY
+            if operation == "clear":
+                assert queued[-1] == state.QUEUE == []
+            else:
+                assert not queued and [q["url"] for q in state.QUEUE] == ["B", "C"]
+
+
+def test_discovery_revalidates_playlist_at_publication(monkeypatch, active):
+    state.NOW_PLAYING = dict(ITEM)
+    monkeypatch.setattr(jf, "track_detail", lambda now: CATALOG)
+    entered, release = threading.Event(), threading.Event()
+    apply = player.apply_playback_intent
+
+    def before_publish(*args):
+        entered.set()
+        assert release.wait(5)
+        return apply(*args)
+
+    monkeypatch.setattr(player, "apply_playback_intent", before_publish)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(tracks.discover_tracks_coalesced, state.NOW_PLAYING)
+        try:
+            assert entered.wait(3)
+            active["mpv_runtime_playlist_pos"] = 1
+        finally:
+            release.set()
+        with pytest.raises(HTTPException) as exc:
+            future.result(3)
+    assert exc.value.status_code == 409
+    assert "audio_streams" not in state.NOW_PLAYING
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_track_restart_refreshes_controls_after_negotiation(monkeypatch, resume):
+    state.NOW_PLAYING = dict(ITEM)
+    state.SESSION_STATE = "paused" if resume else "playing"
+    entered, release = threading.Event(), threading.Event()
+    starts = []
+
+    def negotiate(**kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {"mode": "transcode", "url": "http://primary/master.m3u8"}
+
+    def restart(item, **kwargs):
+        starts.append(kwargs)
+        return item
+
+    monkeypatch.setattr(jf, "track_detail", lambda *a, **kw: CATALOG)
+    monkeypatch.setattr(jf, "select_playback_url", negotiate)
+    monkeypatch.setattr(service, "play_now", restart)
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {"time-pos": 10, "pause": resume})
+    monkeypatch.setattr(player, "mpv_command", lambda cmd: {"error": "success"})
+    monkeypatch.setattr(player, "_emit_plex_timeline_from_now", lambda *a: None)
+    monkeypatch.setattr(player, "_PLAYBACK_SEEK_STATE", {})
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(tracks.select_audio_track, 1)
+        try:
+            assert entered.wait(3)
+            service.seek_absolute(123)
+            service.mark_paused(not resume, reason="tv_standby")
+        finally:
+            release.set()
+        assert future.result(3)["ok"]
+    assert starts[0]["start_pos"] == 123 and starts[0]["pause"] is not resume
+    assert state.get_pause_reason() == (None if resume else "tv_standby")
+
+
+@pytest.mark.parametrize("kind", ["audio", "subtitle"])
+def test_direct_retry_requires_confirmation(monkeypatch, kind):
+    state.NOW_PLAYING = dict(ITEM)
+    changes, attempts = [], []
+    monkeypatch.setattr(jf, "track_detail", lambda *a, **kw: CATALOG)
+    monkeypatch.setattr(jf, "select_playback_url", lambda **kw: {"mode": "direct", "url": ITEM["url"]})
+    monkeypatch.setattr(service, "play_now", lambda item, **kw: item)
+    monkeypatch.setattr(jf, f"try_set_mpv_{kind}_track", lambda **kw: attempts.append(kw) or False)
+    monkeypatch.setattr(state, "update_settings", changes.append)
+    monkeypatch.setattr(jf.runtime_config, "set_value", lambda *a: changes.append(a))
+    monkeypatch.setattr(jf, "retarget_queue_stream_preferences", lambda: changes.append("queue"))
+    with pytest.raises(HTTPException) as exc:
+        if kind == "audio":
+            tracks.select_audio_track(1, persist_preference=True)
+        else:
+            tracks.select_subtitle_track(None, off=True, persist_preference=True)
+    assert exc.value.status_code == 502 and len(attempts) == 1
+    assert not changes and state.NOW_PLAYING == ITEM
+
+
+def test_tracker_reconciles_late_independent_next_once(monkeypatch, active):
+    props = {"playlist-count": 3, "playlist-pos": 0, "path": "old"}
+    active["mpv_runtime_playlist_count"] = 3
+    writes = []
+    monkeypatch.setattr(player, "_is_playing", lambda: True)
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: dict(props))
+    monkeypatch.setattr(player, "mpv_command", lambda cmd: writes.append(cmd) or {"error": "success"})
+    generation = service.playback_generation()
+    for _ in range(2):
+        response = service.advance_queue(
+            mode="next", expected_generation=generation, poll_sleep=lambda _: None,
+        )
+        assert response["ack_reason"] == "control_pending"
+    assert not service.has_next_item(active) and writes == [["playlist-next", "weak"]]
+    props.update({"playlist-pos": 1, "path": "/private/file", "time-pos": 3})
+    active["mpv_runtime_playlist_pos"] = 1
+    player._session_tracker_tick()
+    assert state.NOW_PLAYING["playlist_pos"] == 1 and state.SESSION_POSITION == 3
+    assert len(state.HISTORY) == 1 and service.has_next_item(active)
+    assert not service.reconcile_playlist_next(props)

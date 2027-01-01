@@ -135,7 +135,15 @@ def _discover(now: dict, generation: str, future: Future) -> None:
         playback_service.require_generation(generation)
 
         def publish():
-            playback_service.update_now_playing({**state.NOW_PLAYING, **metadata}, persist=False)
+            # apply_playback_intent owns the non-reentrant intent lock here.
+            runtime = player._qt_shell_runtime_snapshot() or {}
+            with state.SESSION_LOCK:
+                current = state.NOW_PLAYING
+                if not current or generation != playback_service.sample_generation(
+                    intent, current, state.SESSION_STATE, runtime,
+                ):
+                    raise HTTPException(409, "superseded")
+                playback_service.update_now_playing({**current, **metadata}, persist=False)
 
         if not player.apply_playback_intent(intent, publish):
             raise HTTPException(409, "superseded")
@@ -149,25 +157,15 @@ def _discover(now: dict, generation: str, future: Future) -> None:
             _discoveries.pop(generation, None)
 
 
-def discover_tracks_coalesced(now: dict) -> dict:
+def discover_tracks_coalesced(now: dict, *, expected_generation: str | None = None) -> dict:
     """Return the display snapshot. Bound both caller wait and outstanding lookups."""
-    generation = playback_service.playback_generation()
+    generation = expected_generation or playback_service.playback_generation()
+    playback_service.require_generation(generation)
     if not _needs_discovery(now):
         return cached_track_snapshot(now, player._qt_shell_runtime_snapshot() or {})
     with _discovery_lock:
         current = state.NOW_PLAYING or {}
-        if any(
-            current.get(k) != now.get(k)
-            for k in (
-                "url",
-                "history_id",
-                "browse_server_id",
-                "jellyfin_item_id",
-                "jellyfin_media_source_id",
-                "jellyfin_controlling_user_id",
-                "_jellyfin_metadata_user_id",
-            )
-        ):
+        if playback_service.session_identity(current) != playback_service.session_identity(now):
             raise HTTPException(409, "superseded")
         future = _discoveries.get(generation)
         if future is None and _needs_discovery(current):
@@ -231,12 +229,13 @@ def _select(
             raise HTTPException(409, "Track unavailable")
 
     playback_service.require_generation(generation)
-    if off:
-        player.disable_live_subtitle_track()
-    elif kind == "subtitle":
-        player.enable_live_subtitle_track(tid)
-    else:
-        player.mpv_set("aid", tid)
+    with player.control_dispatch(generation):
+        if off:
+            player.disable_live_subtitle_track()
+        elif kind == "subtitle":
+            player.enable_live_subtitle_track(tid)
+        else:
+            player.mpv_set("aid", tid)
     playback_service.require_generation(generation)
     return {"ok": True, "method": "mpv_runtime_sid" if kind == "subtitle" else "mpv_runtime_aid"}
 

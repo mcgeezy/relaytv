@@ -472,7 +472,7 @@ Transport/control endpoints:
 - `POST /pause`
 - `POST /resume`
 - `POST /toggle_pause`
-- `POST /next`
+- `POST /next` advances the RelayTV queue and returns HTTP 400 when it is empty.
 - `POST /previous`
 - `POST /seek`
   - body: `{"sec": number}`
@@ -913,11 +913,13 @@ native Qt control surface.
 
 ### Qt playback controls
 
-Both endpoints require the shell's `X-RelayTV-Control-Token` header over
-loopback or a valid operator Bearer token. This applies even when general LAN
-access is open. The dismiss and heartbeat tokens cannot authorize playback
-controls. The shell reads its capability from a private mode-0600 file.
-Requests bypass proxies and redirects, and responses are marked `no-store`.
+Both the snapshot GET and the command POST require authorization, even when
+other LAN reads and writes are open. The shell can send its
+`X-RelayTV-Control-Token` only from loopback. When `RELAYTV_API_TOKEN` is
+configured, `Authorization: Bearer <operator-token>` also works remotely.
+Dismiss and heartbeat tokens grant no playback access. The shell reads its
+capability from a private mode-0600 file and bypasses proxies and redirects.
+Success and error responses disable storage and caching.
 
 `GET /x11/overlay/playback_controls` reads cached session and engine data.
 The snapshot includes `ok`, an opaque `playback_generation`, `state`, `playing`,
@@ -928,8 +930,9 @@ The snapshot includes `ok`, an opaque `playback_generation`, `state`, `playing`,
 already include the Plex offset. Seekable live windows span `buffer_start`
 through `live_edge`. Track rows include `id`, `label`, `selected` and `is_off`.
 The synthetic Off row is excluded from the subtitle count. On first reveal,
-the Qt dock sends one `?discover_tracks=1` request per playback generation
-when `needs_discovery` is true. Concurrent requests share a single Jellyfin
+the Qt dock requests `?discover_tracks=1` when `needs_discovery` is true.
+It retries once on a later poll and can try again on the next reveal.
+Concurrent requests share a single Jellyfin
 or Emby catalog lookup. The ordinary GET never contacts a provider.
 
 `POST /x11/overlay/playback_control` accepts JSON with the snapshot's
@@ -949,6 +952,9 @@ Success returns `ok`, `action` and the resulting `playback_generation`, plus
 apply to this item only. On HTTP 409 with `detail` equal to `superseded`, discard
 the old command and refresh. If `ack_reason` is `control_pending`, wait for
 telemetry to confirm the pause state or playlist advance. Never replay a timed-out command.
+With an empty RelayTV queue, the TV `next` action can advance an independent
+mpv playlist. While confirmation is pending, `has_next` is false. These items
+have opaque references in history. Their private paths cannot be restored from disk.
 
 ## Runtime status and diagnostics
 

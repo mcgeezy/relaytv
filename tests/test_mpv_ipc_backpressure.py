@@ -1255,3 +1255,47 @@ def test_watchdog_preserves_rebound_listener(tmp_path, during_kill):
         engine._close_props_socket()
         engine._hang_close_probe()
         new.close()
+
+
+def test_playback_dispatch_after_ipc_slot_wait_rejects_replacement(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from relaytv_app import playback_service, player, state
+
+    path = str(tmp_path / "control.sock")
+    server = _SwitchableUnixIpcServer(path, mode="reply")
+    received = []
+    server.on_command = lambda cmd: (received.append(cmd) or "success", None)
+    entered, release = threading.Event(), threading.Event()
+    acquire = mpv_ipc._acquire_ipc_slot
+
+    def wait_for_slot(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(mpv_ipc, "_acquire_ipc_slot", wait_for_slot)
+    monkeypatch.setattr(player, "_qt_shell_runtime_accepts_mpv_commands", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_runtime_preferred", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_runtime_snapshot", lambda: None)
+    monkeypatch.setattr(player, "IPC_PATH", path)
+    monkeypatch.setattr(player, "MPV_PROC", SimpleNamespace(pid=os.getpid()))
+    monkeypatch.setattr(player, "_PLAYBACK_INTENT", 100)
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": "A"})
+    token = playback_service.playback_generation()
+    try:
+        with ThreadPoolExecutor() as pool:
+            future = pool.submit(playback_service.set_paused, True, expected_generation=token)
+            try:
+                assert entered.wait(3)
+                player.claim_playback_intent()
+                with player.MPV_LOCK:
+                    state.update_session(now_playing={"url": "B"}, persist=False)
+            finally:
+                release.set()
+            with pytest.raises(HTTPException) as exc:
+                future.result(3)
+        assert exc.value.status_code == 409 and server.first_accepted.wait(2)
+        assert not received
+    finally:
+        server.close()

@@ -2,6 +2,7 @@
 from copy import deepcopy
 import os
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import inspect
 import math
 import importlib.util
@@ -2776,6 +2777,7 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "runtime": str((data or {}).get("runtime") or "qt_shell_native"),
         "alive": bool((data or {}).get("alive")) if data is not None else False,
         "qt_shell_pid": (data or {}).get("qt_shell_pid"),
+        "playback_instance": (data or {}).get("playback_instance"),
         "qt_screen_mode": (data or {}).get("qt_screen_mode"),
         "control_file": str((data or {}).get("control_file") or ""),
         "last_control_action": str((data or {}).get("last_control_action") or ""),
@@ -3030,12 +3032,47 @@ def notify_native_idle_settings_changed() -> None:
         logger.debug("qt_idle_settings_notify_failed error=%s", type(exc).__name__)
 
 
+# Scope the fence to the actual writes (including multi-property subtitle
+# changes), never to a subsequent Play or its initialization commands.
+_control_generation = ContextVar("control_generation", default=None)
+
+
+@contextmanager
+def control_dispatch(generation: str | None):
+    token = _control_generation.set(generation)
+    try:
+        yield
+    finally:
+        _control_generation.reset(token)
+
+
+def _check_control_dispatch() -> dict:
+    from . import playback_service
+
+    expected = _control_generation.get()
+    intent = current_playback_intent()
+    runtime = _qt_shell_runtime_snapshot() or {}
+    with state.SESSION_LOCK:
+        generation = playback_service.sample_generation(
+            intent, state.NOW_PLAYING, state.SESSION_STATE, runtime,
+        )
+    if generation != expected or not playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    return runtime
+
+
 def _qt_shell_send_control_command(
     payload: dict[str, Any], *, timeout_sec: float | None = None
 ) -> dict[str, Any]:
     """Send a Qt shell control payload over the UNIX socket, falling back to JSON file."""
     path = _qt_shell_runtime_resolve_control_file()
     control_payload = dict(payload or {})
+    if _control_generation.get() is not None:
+        sample = _check_control_dispatch()
+        if not sample.get("playback_instance"):
+            raise HTTPException(409, "superseded")
+        control_payload["expected_instance"] = sample["playback_instance"]
+        control_payload["expected_playlist_pos"] = sample.get("mpv_runtime_playlist_pos")
     request_id = str(control_payload.get("request_id") or "").strip()
     if not request_id:
         request_id = f"qtctl-{time.time_ns()}"
@@ -3074,6 +3111,15 @@ def _qt_shell_send_control_command(
             "detail": str(sock_ack.get("error") or "qt runtime control failed"),
         }
 
+    if _control_generation.get() is not None:
+        with _QT_SHELL_RUNTIME_CONTROL_LOCK:
+            _check_control_dispatch()
+            result = _write_qt_control_file(path, control_payload, request_id)
+            return _qt_shell_runtime_finalize_control_result(result, timeout_sec=wait_sec)
+    return _write_qt_control_file(path, control_payload, request_id)
+
+
+def _write_qt_control_file(path: str, control_payload: dict, request_id: str) -> dict:
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=parent)
@@ -3418,16 +3464,19 @@ def _qt_shell_runtime_submit_command(
     cmd_list: list, *, timeout_sec: float | None = None
 ) -> dict[str, Any]:
     """Serialize an mpv-shaped command through the Qt control channel."""
-    with _QT_SHELL_RUNTIME_CONTROL_LOCK:
+    # Fenced socket commands are serialized by the Qt main thread. Keep
+    # the single-slot control file serialized through acknowledgement.
+    fenced = _control_generation.get() is not None
+    with nullcontext() if fenced else _QT_SHELL_RUNTIME_CONTROL_LOCK:
         result = _call_with_optional_timeout(
             _qt_shell_runtime_command,
             cmd_list,
             timeout_sec=timeout_sec,
         )
-        return _qt_shell_runtime_finalize_control_result(
-            result,
-            timeout_sec=timeout_sec,
-        )
+        result = _qt_shell_runtime_finalize_control_result(result, timeout_sec=timeout_sec)
+        if fenced and "superseded" in str(result.get("detail", "")):
+            raise HTTPException(409, "superseded")
+        return result
 
 
 def _qt_runtime_active(*, require_active_session: bool = True) -> bool:
@@ -5229,11 +5278,32 @@ def get_mpv_log_tail(lines: int = 80) -> list[str]:
     return mpv_ipc.get_mpv_log_tail(lines=lines)
 
 
+@contextmanager
+def _ipc_dispatch_guard():
+    # Serialize just the send with standalone player replacement. Neither
+    # slot acquisition nor acknowledgement waits own the playback lock.
+    with nullcontext() if MPV_LOCK.owned_by_current_thread() else MPV_LOCK:
+        _check_control_dispatch()
+        yield
+
+
 def _mpv_ipc_request(payload: dict, timeout: float = 1.0) -> dict:
     """Send one JSON IPC command to mpv and return parsed JSON response."""
+    options = {}
+    if _control_generation.get() is not None:
+        # Never downgrade an instance-bound Qt write to an unfenced raw IPC
+        # command. Standalone mpv binds to the connected process and checks
+        # ownership again after waiting for the IPC slot.
+        if _check_control_dispatch().get("playback_instance"):
+            raise HTTPException(409, "superseded")
+        options = {
+            "expected_pid": getattr(MPV_PROC, "pid", None),
+            "dispatch_guard": _ipc_dispatch_guard,
+        }
     return mpv_ipc.mpv_ipc_request(
         IPC_PATH,
         payload,
+        **options,
         timeout=timeout,
         attempts=_mpv_ipc_retry_count(),
         backoff=_mpv_ipc_retry_backoff_sec(),
@@ -6082,7 +6152,8 @@ def _playlist_edit(command: list, expected_generation: str | None) -> dict:
     from . import playback_service
 
     playback_service.require_generation(expected_generation)
-    result = mpv_command(command)
+    with control_dispatch(expected_generation):
+        result = mpv_command(command)
     playback_service.require_generation(expected_generation)
     return result
 
@@ -6170,6 +6241,10 @@ def _reconcile_mpv_up_next(*, force: bool, expected_generation: str | None = Non
         result = _playlist_edit(load_cmd, expected_generation)
         if not isinstance(result, dict) or result.get("error") != "success":
             return False
+    except HTTPException as exc:
+        if expected_generation is not None and exc.status_code == 409:
+            raise
+        return False
     except Exception:
         return False
 
@@ -6212,7 +6287,7 @@ def _attempt_playlist_next_handoff(
     from . import playback_service
 
     intent = current_playback_intent()
-    previous = state.NOW_PLAYING
+    previous = playback_service.session_identity(state.NOW_PLAYING)
     with state.QUEUE_LOCK:
         if not state.QUEUE:
             raise QueueAdvanceEmptyError("Queue is empty")
@@ -6242,6 +6317,10 @@ def _attempt_playlist_next_handoff(
         try:
             fence = {"expected_generation": expected_generation} if expected_generation is not None else {}
             seamless_ready = bool(prime_mpv_up_next_from_queue(force=False, **fence))
+        except HTTPException as exc:
+            if expected_generation is not None and exc.status_code == 409:
+                raise
+            seamless_ready = False
         except Exception:
             seamless_ready = False
     if not seamless_ready:
@@ -6249,7 +6328,12 @@ def _attempt_playlist_next_handoff(
 
     playback_service.require_generation(expected_generation)
     try:
-        result = mpv_command(["playlist-next", "force"])
+        with control_dispatch(expected_generation):
+            result = mpv_command(["playlist-next", "force"])
+    except HTTPException as exc:
+        if exc.status_code == 409 and expected_generation is not None:
+            raise
+        return None
     except Exception:
         result = {"error": "exception"}
     if not isinstance(result, dict) or result.get("error") != "success":
@@ -6279,7 +6363,8 @@ def _attempt_playlist_next_handoff(
         except Exception:
             last_props = {}
         if expected_generation is not None and (
-            not playback_intent_current(intent) or state.NOW_PLAYING is not previous
+            not playback_intent_current(intent)
+            or playback_service.session_identity(state.NOW_PLAYING) != previous
         ):
             raise HTTPException(409, "superseded")
         try:
@@ -6764,12 +6849,23 @@ def cec_sample_matches_playback(props: dict[str, Any], now: dict | None) -> bool
     )
 
 
+_playlist_path: tuple[str, str] = ("", "")
+
+
+def remember_playlist_path(reference: str, path: str) -> None:
+    global _playlist_path
+    _playlist_path = reference, path
+
+
 def _telemetry_matches_active_playback_path(
     runtime_path: str | None, now_item: dict | None, *, require_match: bool = False
 ) -> bool:
     path = str(runtime_path or "").strip()
     if not path or not isinstance(now_item, dict):
         return not require_match
+    reference, private_path = _playlist_path
+    if reference and now_item.get("url") == reference:
+        return bool(private_path and _same_media_ref(path, private_path))
     candidates: set[str] = set()
     for key in ("stream", "_resolved_stream", "_postlive_spool_path", "_local_stream_path", "url"):
         raw_val = str(now_item.get(key) or "").strip()
@@ -7006,10 +7102,15 @@ def advance_queue_playback(
         playback_service.require_generation(expected_generation)
         with state.QUEUE_LOCK:
             empty = not state.QUEUE
-        if empty and mode == "next":
-            return playback_service.advance_independent_playlist(
-                expected_generation=expected_generation, poll_sleep=poll_sleep,
-            )
+        # Legacy /next still prefers a seamless *queued* handoff. Only
+        # generation-bound TV controls may step an independent mpv playlist.
+        if mode == "next" and expected_generation is not None:
+            if playback_service.pending_playlist_next():
+                return playback_service.pending_next_result()
+            if empty:
+                return playback_service.advance_independent_playlist(
+                    expected_generation=expected_generation, poll_sleep=poll_sleep,
+                )
         if expected_generation is not None:
             playback_service.suppress_auto_next(handoff_guard)
         if mode == "auto_next" and _auto_next_suppressed():
@@ -7187,6 +7288,8 @@ def _consume_mpv_queued_next_if_started(
     expected_intent: int | None = None,
 ) -> bool:
     """When mpv auto-advances to queued item, consume queue head into app state."""
+    from . import playback_service
+
     intent = current_playback_intent() if expected_intent is None else expected_intent
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
@@ -7260,8 +7363,8 @@ def _consume_mpv_queued_next_if_started(
 
     if not playback_intent_current(intent):
         return False
+    previous = playback_service.session_identity(prev_now)
     consumed = None
-    snapshot = None
     with state.QUEUE_LOCK:
         if state.QUEUE:
             idx = next(
@@ -7283,14 +7386,8 @@ def _consume_mpv_queued_next_if_started(
                 ) and not _runtime_gap_completion_plausible(prev_now):
                     _reset_mpv_up_next_state()
                     return False
-                consumed = state.QUEUE.pop(idx)
-                snapshot = {"queue": list(state.QUEUE), "saved_at": int(time.time())}
-
-    if snapshot is not None:
-        try:
-            state.persist_queue_payload(snapshot)
-        except Exception as e:
-            logger.warning("queue_persist_failed source=consume_up_next error=%s", e)
+                consumed = candidate_item
+                revision = state.queue_revision()
 
     if not playback_intent_current(intent):
         return False
@@ -7430,24 +7527,36 @@ def _consume_mpv_queued_next_if_started(
     if time_pos is not None:
         now_item["resume_pos"] = time_pos
 
-    # A replacement may have won while persisting the queue. Only publish
-    # in-memory state here, leaving disk, timelines and reconciliation outside.
+    # Prepare outside the locks. Commit only against the same queue decision
+    # and media. Pop last so a failed publication never requires reinsertion
+    # over a newer Clear or queue edit.
     def publish():
-        if state.NOW_PLAYING is not prev_now or state.SESSION_STATE == "closed":
-            raise HTTPException(409, "superseded")
-        note_playback_started(0.0)
-        if _accepts_kwarg(_add_history_entry, "persist"):
-            _add_history_entry(now_item, persist=False)
-        else:
-            _add_history_entry(now_item)
-        state.update_session(
-            now_playing=now_item, session_state="playing", pause_reason=None, new_control=True,
-            session_position=time_pos or 0.0, persist=False,
-        )
-        _reset_mpv_up_next_state()
+        with state.QUEUE_LOCK, state.SESSION_LOCK:
+            if (
+                state.SESSION_STATE == "closed"
+                or playback_service.session_identity(state.NOW_PLAYING) != previous
+                or state.queue_revision() != revision
+                or idx >= len(state.QUEUE) or state.QUEUE[idx] is not consumed
+            ):
+                raise HTTPException(409, "superseded")
+            note_playback_started(0.0)
+            if _accepts_kwarg(_add_history_entry, "persist"):
+                _add_history_entry(now_item, persist=False)
+            else:
+                _add_history_entry(now_item)
+            state.update_session(
+                now_playing=now_item, session_state="playing", pause_reason=None, new_control=True,
+                session_position=time_pos or 0.0, persist=False,
+            )
+            state.QUEUE.pop(idx)
+            _reset_mpv_up_next_state()
 
     if not apply_playback_intent(intent, publish):
         return False
+    try:
+        state.persist_queue()
+    except Exception as e:
+        logger.warning("queue_persist_failed source=consume_up_next error=%s", e)
     update_history_progress(prev_now, completed=completed, force=True)
     state.persist_history()
     state.persist_session()
@@ -10638,8 +10747,16 @@ def _session_tracker_tick() -> None:
     # handoff and retiring it for dequeue/play_item fallback. Do not let this
     # telemetry path consume the queue between the advance path's final sample
     # and its stale-playlist cleanup.
+    from . import playback_service
+
     persist_session = False
     with state.ADVANCE_LOCK:
+        if playback_service.pending_playlist_next():
+            if playback_intent_current(intent) and playback_service.session_identity(
+                sampled_now
+            ) == playback_service.session_identity(state.NOW_PLAYING):
+                playback_service.reconcile_playlist_next(props)
+            return
         consumed = _consume_mpv_queued_next_if_started(props)
         now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
         current_identity = (
@@ -10664,6 +10781,11 @@ def _session_tracker_tick() -> None:
             # A pathless idle heartbeat may include a synthetic zero position.
             path_matches_now = props.get("core-idle") is not True
         else:
+            if (
+                _playlist_path == (now.get("url"), "")
+                and props.get("playlist-pos") == now.get("playlist_pos")
+            ):
+                remember_playlist_path(now["url"], runtime_path)
             path_matches_now = consumed or _telemetry_matches_active_playback_path(runtime_path, now)
         pos = props.get("time-pos") if path_matches_now else None
         updated = None

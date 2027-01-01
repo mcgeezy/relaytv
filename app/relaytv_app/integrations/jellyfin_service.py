@@ -2963,6 +2963,10 @@ def _try_set_mpv_track(
         try:
             player.disable_live_subtitle_track()
             return True
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise
+            return False
         except Exception:
             return False
 
@@ -3019,6 +3023,10 @@ def _try_set_mpv_track(
             player.enable_live_subtitle_track(selected_tid)
         else:
             player.mpv_set(prop_name, selected_tid)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise
+        return False
     except Exception:
         return False
 
@@ -3711,7 +3719,11 @@ def _capture_switch_position(now: dict) -> tuple[float | None, bool, str | None]
     """Return (start_pos, was_paused, pause_reason) for an in-place restart."""
     was_playing = bool(player.is_playing())
     try:
-        props = player.mpv_get_many(["time-pos", "pause"]) if was_playing else {}
+        props = {}
+        if was_playing:
+            getter = player.mpv_get_many
+            options = {"fresh": True} if player._accepts_kwarg(getter, "fresh") else {}
+            props = getter(["time-pos", "pause"], **options)
     except Exception:
         props = {}
     start_pos: float | None = None
@@ -3750,8 +3762,7 @@ def _restart_with_stream_params(
     mode: str,
     expected_generation: str | None = None,
     retry_direct: Callable[[], bool] | None = None,
-    was_paused: bool = False,
-    pause_reason: str | None = None,
+    control_revisions: tuple[int, int] | None = None,
 ) -> dict:
     """Restart current playback with rewritten stream params; returns now_playing."""
     try:
@@ -3888,7 +3899,25 @@ def _restart_with_stream_params(
     }
 
     # Claim only after negotiation. A Stop or another Play during lookup wins.
-    intent = playback_service.claim_control_intent(expected_generation)
+    was_paused, pause_reason = False, None
+    if control_revisions is None:
+        intent = playback_service.claim_control_intent(expected_generation)
+    else:
+        # A fresh property read may still lag a just-acknowledged seek or
+        # resume. Serialize the final sample and claim with those commands.
+        with playback_service.track_restart_controls():
+            playback_service.require_generation(expected_generation)
+            current = state.NOW_PLAYING or now
+            start_pos, was_paused, pause_reason = _capture_switch_position(current)
+            pause_rev, seek_rev = control_revisions
+            if pause_rev != state.SESSION_PAUSE_REVISION:
+                was_paused = state.SESSION_STATE == "paused"
+                pause_reason = state.get_pause_reason()
+            if seek_rev != player._SEEK_COMMAND_REVISION:
+                seek = player.active_playback_seek_baseline(current)
+                if seek is not None:
+                    start_pos = seek[0]
+            intent = playback_service.claim_control_intent(expected_generation)
     playback_service.suppress_auto_next(2.0)
     try:
         switched = playback_service.play_now(
@@ -3903,8 +3932,13 @@ def _restart_with_stream_params(
     if not player.playback_intent_current(intent):
         raise HTTPException(409, "superseded")
     generation = playback_service.playback_generation()
+    pause_revision = state.SESSION_PAUSE_REVISION
     if retry_direct and not server_selects_tracks(now_out):
-        retry_direct()
+        with player.control_dispatch(generation):
+            confirmed = retry_direct()
+        playback_service.require_generation(generation)
+        if not confirmed:
+            raise HTTPException(502, "Track selection was not confirmed")
     now_out = enrich_now_stream_metadata(
         now_out, detail=detail, audio_stream_index=audio_stream_index,
         subtitle_stream_index=subtitle_stream_index,
@@ -3913,6 +3947,7 @@ def _restart_with_stream_params(
     if retry_direct:
         playback_service.commit_track_switch(
             intent, now_out, was_paused=was_paused, pause_reason=pause_reason,
+            pause_revision=pause_revision,
         )
     return now_out
 
@@ -4109,6 +4144,7 @@ def _switch_stream_track(
     intent = player.current_playback_intent()
     is_subtitle = kind == "subtitle"
     now, item_id = _require_current_jellyfin_item(server_status=server_status)
+    control_revisions = state.SESSION_PAUSE_REVISION, player._SEEK_COMMAND_REVISION
     try:
         detail = track_detail(now, server_url=server_status.get("server_url"))
     except HTTPException:
@@ -4195,8 +4231,6 @@ def _switch_stream_track(
         except Exception:
             return 0
 
-    start_pos, was_paused, pause_reason = _capture_switch_position(now)
-
     media_source_id = _first_nonempty_str(
         [
             str(now.get("jellyfin_media_source_id") or "").strip(),
@@ -4274,7 +4308,8 @@ def _switch_stream_track(
                 sampled_tracks = None
 
         playback_service.require_generation(expected_generation)
-        switched = _try_mpv(sampled_tracks)
+        with player.control_dispatch(expected_generation):
+            switched = _try_mpv(sampled_tracks)
         playback_service.require_generation(expected_generation)
         if switched:
             updated = enrich_now_stream_metadata(
@@ -4293,10 +4328,10 @@ def _switch_stream_track(
         media_source_id=media_source_id,
         audio_stream_index=audio_stream_index,
         subtitle_stream_index=subtitle_stream_index,
-        start_pos=start_pos,
+        start_pos=None,
         mode=("jellyfin_subtitle_switch" if is_subtitle else "jellyfin_audio_switch"),
         expected_generation=expected_generation, retry_direct=_try_mpv,
-        was_paused=was_paused, pause_reason=pause_reason,
+        control_revisions=control_revisions,
     )
     return _result(now_out)
 
