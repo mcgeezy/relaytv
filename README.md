@@ -86,6 +86,14 @@ Scan the QR code on the TV's idle screen or open the Web UI from a browser.
 Control playback, volume, and the shared queue from your phone. For live streams
 with a seekable buffer, rewind within the cached window and jump back to live.
 
+With a mouse connected to the TV host, moving the pointer reveals the cursor
+and a top-right red **×** to turn off the idle dashboard (and close active
+playback while keeping your queue and resume position). Over a playing or
+paused video in the Qt shell, moving the mouse also reveals a bottom playback
+bar with seek, 10-second skip, play/pause, next, live jump, and audio/subtitle
+track pickers when available. The cursor and controls auto-hide after
+inactivity.
+
 With [HDMI-CEC](docs/CEC.md#control-the-tv-from-the-main-remote) enabled and
 a compatible adapter, open **TV remote** below the player volume slider to
 change TV volume, switch HDMI inputs or control TV power.

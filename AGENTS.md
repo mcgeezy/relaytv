@@ -194,28 +194,10 @@ the runtime config settings bus, never persisted to `settings.json`, never
 returned by `/settings`, never logged. With the token unset, API behavior must
 not change (local-first default).
 
-## Architecture Roadmap (complete)
+## Architecture Boundaries
 
-The 2026-06/07 architecture review and its six-phase refactor roadmap are
-done — all phases squash-merged to `main` as `refactor:` PRs
-[#21](https://github.com/mcgeezy/relaytv/pull/21) through
-[#26](https://github.com/mcgeezy/relaytv/pull/26) (2026-07-03/04):
-
-1. routes/static-UI split (#21)
-2. runtime config service (#22)
-3. playback transition service (#23)
-4. Jellyfin product service (#24)
-5. optional API token (#25)
-6. operations test matrix (#26)
-
-`docs/ARCHITECTURE.md` holds the current-state boundaries and the remaining
-open follow-ups; the full review and per-phase milestone logs live in git
-history (removed from the docs tree 2026-07-17). The former no-release hold
-is lifted; normal release flow applies. The `codex/architecture-phase-*`
-branch discipline no longer applies — work from `main` with normal
-feature/fix branches.
-
-Boundaries the roadmap established, to preserve in new work:
+`docs/ARCHITECTURE.md` holds the current-state module ownership, guardrails,
+and open follow-ups. Preserve these boundaries in new work:
 
 - `playback_service.py` is the writer of playback transition state
   (`NOW_PLAYING`, session state, queue advancement, auto-next suppression,
