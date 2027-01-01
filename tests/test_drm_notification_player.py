@@ -131,6 +131,8 @@ def test_mode_requires_drm_and_excludes_qt_and_headless(runtime, monkeypatch):
 @pytest.mark.parametrize("mode", ["auto", "drm"])
 def test_actual_desktop_fallback_wins_over_requested_mode(runtime, mode, monkeypatch):
     runtime["video_mode"] = mode
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "autohide")
+    monkeypatch.setattr(player, "_issue_dismiss_file", lambda owner: "/private/test-token")
     monkeypatch.setattr(player, "_has_x11_display", lambda: True)
     monkeypatch.setattr(player, "stop_mpv", lambda **kw: None)
     monkeypatch.setattr(player, "_mark_playback_transition", lambda: None)
@@ -148,6 +150,8 @@ def test_actual_desktop_fallback_wins_over_requested_mode(runtime, mode, monkeyp
 
     def no_video(**kwargs):
         assert player.MPV_PROC.idle_qr is None
+        assert f"--script={player._DRM_NOTIFY_SCRIPT}" in player.MPV_PROC.args
+        assert f"--script={player._DISMISS_SCRIPT}" not in player.MPV_PROC.args
         seen.append(player.drm_notification_mode())
         return False
 
@@ -156,7 +160,8 @@ def test_actual_desktop_fallback_wins_over_requested_mode(runtime, mode, monkeyp
     assert seen == [True]
     assert not player.drm_notification_mode()
     assert player.MPV_PROC.idle_qr is None
-    assert not any(a.startswith("--script=") for a in player.MPV_PROC.args)
+    assert f"--script={player._DRM_NOTIFY_SCRIPT}" not in player.MPV_PROC.args
+    assert f"--script={player._DISMISS_SCRIPT}" in player.MPV_PROC.args
 
 
 def test_active_and_paused_readiness_uses_no_ipc(runtime):

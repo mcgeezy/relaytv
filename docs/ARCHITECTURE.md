@@ -83,7 +83,7 @@ checks, and open product work.
   `app/relaytv_app/x11_overlay.py`, `app/relaytv_app/overlay_app.py`, and
   `app/relaytv_app/display_credentials.py`: native Qt TV shell (`qt_shell_app.py`
   windowing/WebEngine composition, `QFileSystemWatcher` control wakeup,
-  event-driven `libmpv` OpenGL frame callback, persistent cursor hiding, and
+  event-driven `libmpv` OpenGL frame callback, cursor auto-hide, and
   WebEngine overlay watchdog paired with `qt_shell_engine.py`'s pure-Python
   `LibMpvEngine`, `SubprocessMpvEngine` with idle option staging, safe default
   `hwdec` (`auto-safe` unless verified or explicitly configured), and canonical runtime telemetry snapshots
@@ -92,6 +92,21 @@ checks, and open product work.
   notification/idle overlay fallback coordinated through
   `player.reconcile_idle_surfaces()`, and X11 / Wayland display authority
   discovery and refresh.
+- `app/relaytv_app/cursor_policy.py` sets the shared cursor mode and timeout.
+  By default, mouse movement reveals the cursor and red × for three seconds
+  (`RELAYTV_QT_CURSOR_AUTOHIDE_MS`, 250–15000 ms). `RELAYTV_QT_CURSOR_MODE=hidden`
+  suppresses both; `visible` keeps the cursor visible while the × still expires.
+  Qt owns embedded surfaces. The managed `/idle?kiosk=1` browser and standalone
+  or external mpv (`static/overlay/relaytv_dismiss.lua`) handle their own input.
+  The Lua script uses curl 8.3+ to expand a private token file into a loopback
+  request header. `routes/dismiss.py` disables the dashboard and closes active
+  playback resumably. Desktop idle windows exit; DRM-Qt keeps a black display.
+  On DRM-Qt the installer maps only udev-identified pointer event devices
+  without keyboard capability and adds the host input group when available.
+  It uses stable `/dev/input/by-id` links, falling back to `/dev/input/by-path`,
+  and assigns consecutive event numbers inside the container. Rerun the
+  installer after attaching, unplugging or swapping a mouse or touchpad.
+  A missing mapped device can prevent Docker from starting the container.
 - `app/relaytv_app/host_topology.py`, `app/relaytv_app/video_profile.py`,
   `app/relaytv_app/ytdlp_format_policy.py`, and `app/relaytv_app/ytdlp_update.py`:
   pure-stdlib sysfs host/Pi/GPU/V4L2 topology and hotplug fingerprinting shared

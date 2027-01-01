@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from . import config, devices, host_topology
+from . import config, cursor_policy, devices, host_topology
 
 
 def enabled() -> bool:
@@ -114,7 +114,7 @@ def _config_dir() -> tempfile.TemporaryDirectory:
 
 def configure_kms(env: dict[str, str], settings: dict) -> None:
     """Configure only this Qt child, under the shell launch lock."""
-    env.setdefault("QT_QPA_EGLFS_HIDECURSOR", "1")
+    env.setdefault("QT_QPA_EGLFS_HIDECURSOR", "1" if cursor_policy.cursor_mode(env) == "hidden" else "0")
     if env.get("QT_QPA_EGLFS_KMS_CONFIG"):
         return
     selected, outputs, error = _select_output(settings)

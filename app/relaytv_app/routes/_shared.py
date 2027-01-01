@@ -77,6 +77,20 @@ def _first_nonempty_str(values: list[object]) -> str:
     return ""
 
 
+_LOOPBACK_OVERLAY_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+
+
+def _overlay_request_is_loopback(request: Request | None) -> bool:
+    if request is None:
+        return False
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "").strip().lower()
+    if host in _LOOPBACK_OVERLAY_HOSTS:
+        return True
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    return host == "testclient" and bool(getattr(app_state, "testing", False))
+
+
 def _tv_locale_settings() -> dict[str, object] | None:
     """Return active TV settings payload when an explicit device locale is configured."""
     try:

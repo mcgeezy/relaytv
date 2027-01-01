@@ -61,11 +61,22 @@ def connectors(tmp_path, monkeypatch):
 def config_for(**settings):
     child = {}
     drm_qt.configure_kms(child, settings)
-    assert child["QT_QPA_EGLFS_HIDECURSOR"] == "1"
+    assert child["QT_QPA_EGLFS_HIDECURSOR"] == "0"
     assert "QT_QPA_EGLFS_KMS_CONFIG" not in os.environ
     path = Path(child["QT_QPA_EGLFS_KMS_CONFIG"])
     assert path.parent.stat().st_mode & 0o077 == 0
     return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("mode,override,expected", [
+    ("hidden", None, "1"), ("visible", None, "0"), ("hidden", "0", "0"), ("autohide", "1", "1"),
+])
+def test_cursor_mode_honors_child_environment(mode, override, expected):
+    env = {"RELAYTV_QT_CURSOR_MODE": mode, "QT_QPA_EGLFS_KMS_CONFIG": "/custom/kms.json"}
+    if override is not None:
+        env["QT_QPA_EGLFS_HIDECURSOR"] = override
+    drm_qt.configure_kms(env, {})
+    assert env["QT_QPA_EGLFS_HIDECURSOR"] == expected
 
 
 @pytest.mark.parametrize(

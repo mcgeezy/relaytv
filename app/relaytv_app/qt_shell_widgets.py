@@ -12,17 +12,21 @@ import base64
 import ctypes
 import json
 import os
+from pathlib import Path
 import time
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QOpenGLContext, QPainter, QPixmap
-from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
+from PySide6.QtGui import QOpenGLContext, QPainter, QPixmap, QRegion
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRequest
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+)
 
 from . import i18n
+from .qt_cursor_filter import _CursorActivityFilter
 from .qt_shell_app import (
     _QtLibMpvPlayer,
     _derive_native_idle_public_ui_url,
@@ -51,9 +55,137 @@ from .qt_shell_app import (
 )
 
 
+class _DismissButton(QPushButton):
+    """A composited child, or a small non-activating window above native X11 surfaces."""
+
+    def __init__(
+        self, win, *, tool_window: bool, use_wayland_window_flags: bool,
+        url: str, token_file: str, eligible: Callable[[], bool],
+    ):
+        super().__init__("×", win)
+        self._win = win
+        self._eligible = eligible
+        self._url = url
+        self._token_file = token_file
+        self._pending = False
+        self._dismissed = False
+        self._generation = 0
+        self._net = QNetworkAccessManager(self)
+        self._net.setProxy(QNetworkProxy(QNetworkProxy.NoProxy))
+        if tool_window:
+            flags = (
+                Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                | Qt.WindowDoesNotAcceptFocus
+            )
+            if not use_wayland_window_flags:
+                flags |= Qt.X11BypassWindowManagerHint
+            self.setWindowFlags(flags)
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedSize(50, 50)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet(
+            "QPushButton { color:white; background:#dc2626; border:2px solid rgba(0,0,0,150);"
+            "border-radius:25px; font-size:36px; font-weight:bold; padding:0; }"
+            "QPushButton:hover { background:#ef4444; }"
+        )
+        self.set_locale(_resolve_native_tv_locale())
+        self.clicked.connect(self._dismiss)
+        self.hide()
+
+    def set_locale(self, locale_code: str) -> None:
+        key = "tv.idle.dismiss_screen"
+        text = i18n.t(key, locale=locale_code)
+        if not text or text == key:
+            text = "Close and disable idle screen"
+        self.setToolTip(text)
+        self.setAccessibleName(text)
+
+    def rearm(self) -> None:
+        # A new stream/dashboard can arrive before the old POST completes.
+        self._generation += 1
+        self._dismissed = False
+
+    def _can_show(self) -> bool:
+        return (
+            not self._pending and not self._dismissed and self._eligible()
+            and self._win.isVisible() and not self._win.isMinimized()
+            # Some XWayland WMs transfer focus to the tool on mouse press.
+            and (not self.isWindow() or self._win.isActiveWindow() or self.isActiveWindow())
+        )
+
+    def _mask_tool_window(self) -> None:
+        if self.isWindow():
+            # Bare X11 has no compositor to blend the transparent corners.
+            self.setMask(QRegion(self.rect(), QRegion.Ellipse))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._mask_tool_window()
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._mask_tool_window()
+
+    def reveal(self) -> None:
+        if not self.isVisible() and self._can_show():
+            self._position()
+            self.show()
+            self.raise_()
+
+    def _position(self) -> None:
+        rect = self._win.frameGeometry() if self.isWindow() else self._win.rect()
+        self.move(rect.x() + rect.width() - self.width() - 20, rect.y() + 20)
+
+    def sync_stack(self) -> None:
+        if self.isHidden():
+            return
+        if not self._can_show():
+            self.hide()
+            return
+        self._position()
+        self.raise_()
+
+    def _dismiss(self) -> None:
+        if not self.isVisible() or not self._can_show():
+            return
+        self.hide()
+        request = QNetworkRequest(QUrl(self._url))
+        request.setAttribute(
+            QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.ManualRedirectPolicy,
+        )
+        request.setTransferTimeout(4000)
+        request.setRawHeader(b"Content-Type", b"application/json")
+        if self._token_file:
+            try:
+                token = Path(self._token_file).read_bytes().strip()
+            except OSError:
+                return
+            if not token or b"\r" in token or b"\n" in token:
+                return
+            request.setRawHeader(b"X-RelayTV-Dismiss-Token", token)
+        generation = self._generation
+        self._pending = True
+        reply = self._net.post(request, b"{}")
+
+        def finished():
+            self._pending = False
+            status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+            self._dismissed = (
+                self._generation == generation
+                and reply.error() == reply.NetworkError.NoError
+                and 200 <= (status or 0) < 300
+            )
+            reply.deleteLater()
+
+        reply.finished.connect(finished)
+
+
 class _NativeToastLayer(QWidget):
-    def __init__(self, parent: QWidget | None, *, overlay_url: str):
+    def __init__(self, parent: QWidget | None, *, overlay_url: str, on_raised=None):
         super().__init__(parent)
+        self._on_raised = on_raised
         self._overlay_url = str(overlay_url or "")
         self._locale = _resolve_native_tv_locale()
         self._net = QNetworkAccessManager(self)
@@ -331,6 +463,8 @@ class _NativeToastLayer(QWidget):
             self._remove_toast(self._toasts[-1])
         self.show()
         self.raise_()
+        if self._on_raised:
+            self._on_raised()
         ttl_sec = max(0.8, float(payload.get("duration") or 4.0))
         ttl_ms = min(30000, max(800, int(ttl_sec * 1000.0)))
         QTimer.singleShot(ttl_ms, lambda w=frame: self._remove_toast(w))
@@ -346,8 +480,10 @@ class _NativeIdleLayer(QWidget):
         *,
         overlay_url: str,
         on_locale_changed=None,
+        on_raised=None,
     ):
         super().__init__(parent)
+        self._on_raised = on_raised
         self._overlay_url = str(overlay_url or "")
         self._idle_active: bool | None = None
         self._on_locale_changed = on_locale_changed
@@ -1025,10 +1161,8 @@ class _NativeIdleLayer(QWidget):
             self.show()
             self._refresh_qr(idle_entry=True)
             self.raise_()
-            try:
-                self.activateWindow()
-            except Exception:
-                pass
+            if self._on_raised:
+                self._on_raised()
         else:
             self.hide()
 
@@ -1192,42 +1326,11 @@ class _ResizeFilter(QObject):
         self._on_resize = on_resize
 
     def eventFilter(self, _obj, event):  # noqa: N802 (Qt naming)
-        if event.type() == QEvent.Resize:
-            self._on_resize()
-        return False
-
-
-class _CursorActivityFilter(QObject):
-    def __init__(
-        self,
-        *,
-        persistent_hidden: bool,
-        on_hide: Callable[[str], None],
-        on_show: Callable[[str], None],
-        parent: QObject | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._persistent_hidden = bool(persistent_hidden)
-        self._on_hide = on_hide
-        self._on_show = on_show
-
-    def eventFilter(self, _obj, event):  # noqa: N802 (Qt naming)
-        etype = event.type()
-        if etype in (
-            QEvent.MouseMove,
-            QEvent.MouseButtonPress,
-            QEvent.MouseButtonRelease,
-            QEvent.Wheel,
+        if event.type() in (
+            QEvent.Resize, QEvent.Move, QEvent.Show, QEvent.Hide, QEvent.WindowStateChange,
+            QEvent.WindowActivate, QEvent.WindowDeactivate, QEvent.ScreenChangeInternal,
         ):
-            try:
-                if hasattr(event, "spontaneous") and (not bool(event.spontaneous())):
-                    return False
-            except Exception:
-                pass
-            if self._persistent_hidden:
-                self._on_hide(f"event:{int(etype)}")
-            else:
-                self._on_show(f"event:{int(etype)}")
+            self._on_resize()
         return False
 
 

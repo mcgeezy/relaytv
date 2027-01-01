@@ -296,6 +296,11 @@ def build_mpv_args(
     eff_log_file = str(log_file or "/tmp/mpv.log").strip() or "/tmp/mpv.log"
     truncate_mpv_log(eff_log_file)
     ensure_private_log_file(eff_log_file)
+    # Qt owns pointer activity and the inactivity timer over the --wid child.
+    if not has_opt(extra_tokens, "--input-cursor-passthrough"):
+        args.append("--input-cursor-passthrough=yes")
+    if not has_opt(extra_tokens, "--cursor-autohide"):
+        args.append("--cursor-autohide=no")
     if not has_opt(args + extra_tokens, "--load-scripts"):
         args.append("--load-scripts=no")
     if not has_opt(args + extra_tokens, "--log-file"):

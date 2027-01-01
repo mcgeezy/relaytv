@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from relaytv_app.main import create_app
 from relaytv_app.config import runtime_config
-from relaytv_app import routes
+from relaytv_app import api_auth, routes
 from smoke_support import ROOT_DIR
 
 pytestmark = pytest.mark.native
@@ -179,6 +179,55 @@ def test_idle_page_uses_banner_brand_asset() -> None:
     assert "root.style.setProperty('--idleQrSizePx', `${size / 16}rem`);" in response.text
 
 
+@pytest.mark.parametrize("mode", ["autohide", "hidden", "visible"])
+def test_idle_kiosk_capability_and_initial_cursor(monkeypatch, mode):
+    secret = "operator-test-secret"
+    monkeypatch.setenv("RELAYTV_PORT", "8787")
+    monkeypatch.setenv("RELAYTV_API_TOKEN", secret)
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", mode)
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_AUTOHIDE_MS", "765")
+    monkeypatch.setattr(api_auth, "_DISMISS_TOKENS", {})
+    runtime_config.refresh_from_env()
+    app = create_app(testing=True)
+    headers = {"Sec-Fetch-Dest": "document", "Host": "127.0.0.1:8787"}
+    local = TestClient(app, client=("127.0.0.1", 1234), headers=headers)
+    remote = TestClient(app, client=("192.168.1.5", 1234), headers=headers)
+    kiosk = "/idle?kiosk=1"
+    other = api_auth.issue_dismiss_token("qt_shell")
+    token = api_auth.issue_dismiss_token("idle_browser")
+    response = local.get(kiosk)
+    assert response.status_code == 200
+    html = response.text
+    assert secret not in html and other not in html
+    assert 'const managedKiosk = true;' in html
+    assert f'const cursorMode = "{mode}";' in html
+    assert "const cursorAutohideMs = 765;" in html
+    assert ('<body class="cursor-hidden">' in html) == (mode != "visible")
+    assert (token in html) == (mode != "hidden")
+    assert ("const dismissEnabled = true;" in html) == (mode != "hidden")
+    assert 'hidden aria-hidden="true" tabindex="-1"' in html
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+    for host in ("localhost:8787", "[::1]:8787"):
+        assert "const managedKiosk = true;" in local.get(kiosk, headers={"Host": host}).text
+    previews = [
+        local.get("/idle"), remote.get(kiosk), local.get("/idle?kiosk=0"),
+        local.get(kiosk, headers={"Sec-Fetch-Dest": "iframe"}),
+        local.get(kiosk, headers={"Host": "evil.example:8787"}),
+        local.get(kiosk, headers={"Host": "localhost:9999"}),
+        local.get(kiosk, headers={"Host": "127.0.0.1"}),
+        TestClient(app, client=("127.0.0.1", 1234)).get(kiosk, headers={"Host": "localhost:8787"}),
+    ]
+    api_auth.revoke_dismiss_token("idle_browser")
+    previews.append(local.get(kiosk))
+    for preview in previews:
+        assert preview.status_code == 200
+        assert "content-security-policy" not in preview.headers
+        assert "const managedKiosk = false;" in preview.text
+        assert "const dismissEnabled = false;" in preview.text
+        assert '<body class="">' in preview.text
+        assert all(value not in preview.text for value in (secret, token, other))
+
+
 def test_overlay_playback_visibility_prefers_session_and_transition_signals() -> None:
     app = create_app(testing=True)
     client = TestClient(app)
@@ -297,12 +346,14 @@ def test_x11_overlay_launch_forces_xcb_with_clickthrough(
     monkeypatch.setenv("QT_QPA_PLATFORM", "wayland")
     monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
     monkeypatch.setenv("RELAYTV_X11_OVERLAY", "1")
+    monkeypatch.setenv("RELAYTV_API_TOKEN", "private")
     monkeypatch.setenv("RELAYTV_OVERLAY_LOG", str(tmp_path / "overlay.log"))
 
     x11_overlay.start_overlay()
 
     assert len(calls) == 1
     env = calls[0]["kwargs"]["env"]
+    assert "RELAYTV_API_TOKEN" not in env and os.environ["RELAYTV_API_TOKEN"] == "private"
     assert env["QT_QPA_PLATFORM"] == "xcb"
     assert env["XDG_SESSION_TYPE"] == "x11"
     assert env["RELAYTV_OVERLAY_CLICKTHROUGH"] == "1"

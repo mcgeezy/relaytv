@@ -18,6 +18,77 @@ ROOT = Path(__file__).resolve().parents[1]
 OLD_IMAGE = "ghcr.io/mcgeezy/relaytv:v0.15.0"
 
 
+@pytest.mark.parametrize("mode", ["drm-qt", "drm", "x11", "wayland", "headless"])
+@pytest.mark.parametrize("stable", [True, False])
+def test_only_drm_qt_maps_pointer_events(tmp_path, drm_installer, mode, stable):
+    installer, hdmi, env, _ = drm_installer
+    hdmi.write_text("connected\n")
+    inputs = tmp_path / "dev/input"
+    inputs.mkdir()
+    for name in ("event0", "event1", "event2", "event3", "event4", "event5", "event6", "mice"):
+        (inputs / name).touch()
+    (inputs / "by-id").mkdir()
+    (inputs / "by-path").mkdir()
+    links = {
+        "by-id/usb-keyboard": "event0",
+        "by-id/usb-combined": "event4",
+        "by-id/usb-query-failed": "event5",
+        "by-id/usb-unknown": "event6",
+        "by-id/missing": "event7",
+        "by-id/not-evdev": "mice",
+    }
+    expected = ["by-id/usb-mouse", "by-id/usb-touchpad", "by-path/pci-0000:00:14.0-pointer"]
+    if stable:
+        links.update(zip(expected, ("event3", "event2", "event1")))
+        links["by-path/also-mouse"] = "event3"
+        links["by-id/usb-touchpad-alias"] = "event2"
+    for link, target in links.items():
+        (inputs / link).symlink_to(f"../{target}")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    udev = tools / "udevadm"
+    udev.write_text("""#!/bin/bash
+[[ "$1 $2" == "info --query=property" ]] || exit 1
+case "$3" in
+  --name=*/event0) echo ID_INPUT_KEYBOARD=1 ;;
+  --name=*/event1) echo ID_INPUT_MOUSE=1 ;;
+  --name=*/event2) echo ID_INPUT_TOUCHPAD=1 ;;
+  --name=*/event3) echo ID_INPUT_POINTER=1 ;;
+  --name=*/event4) echo ID_INPUT_MOUSE=1; echo ID_INPUT_KEYBOARD=1 ;;
+  --name=*/event5) echo ID_INPUT_MOUSE=1; exit 1 ;;
+  --name=*/event6) echo ID_INPUT_JOYSTICK=1 ;;
+  *) echo ID_INPUT_MOUSE=1 ;;
+esac
+""")
+    udev.chmod(0o755)
+    getent = tools / "getent"
+    getent.write_text("""#!/bin/sh
+if [ "$*" = "group input" ]; then echo input:x:54321:; else exec /usr/bin/getent "$@"; fi
+""")
+    getent.chmod(0o755)
+    result = subprocess.run(
+        [str(installer), "--mode", mode, "--use-shell-env"], cwd=tmp_path,
+        env={**env, "DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0",
+             "XDG_RUNTIME_DIR": str(tmp_path), "PATH": f"{tools}:{env['PATH']}"},
+        capture_output=True, text=True, check=True,
+    )
+    assert f"RELAYTV_MODE={mode}" in (tmp_path / ".env").read_text().splitlines()
+    override = (tmp_path / "docker-compose.override.yml").read_text()
+    assert "/dev/dri" in override
+    mapped = mode == "drm-qt" and stable
+    # drm_installer redirects every /dev/ literal, including container targets.
+    mappings = [line for line in override.splitlines() if "/dev/input" in line]
+    assert mappings == [
+        line for i, link in enumerate(expected if mapped else [])
+        for line in (f'      - source: "{inputs}/{link}"', f"        target: {inputs}/event{i}")
+    ]
+    assert ('      - "54321"' in override) == mapped
+    assert ("mapped 3 pointing device" in result.stdout) == mapped
+    assert ("unplugging or swapping" in result.stdout) == mapped
+    assert ("no pointing device mapped" in result.stdout) == (mode == "drm-qt" and not stable)
+    assert ("rerun the installer" in result.stdout.lower()) == (mode == "drm-qt")
+
+
 def add_output(status: Path, name: str, state: str = "connected") -> Path:
     path = status.parents[1] / name / "status"
     path.parent.mkdir()

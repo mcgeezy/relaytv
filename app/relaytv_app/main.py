@@ -210,9 +210,10 @@ def create_app(*, testing: bool = False) -> FastAPI:
                     {"detail": "cross-site write request rejected", "error_code": "not_authorized"},
                     status_code=403,
                 )
-            elif valid is False and not api_auth.overlay_client_state_allowed(
+            elif valid is False and not api_auth.display_request_allowed(
                 request.method, path,
                 overlay_token=headers.get(api_auth.OVERLAY_TOKEN_HEADER),
+                dismiss_token=headers.get(api_auth.DISMISS_TOKEN_HEADER),
                 client_host=request.client.host if request.client else "",
                 testing=bool(getattr(request.app.state, "testing", False)),
             ):

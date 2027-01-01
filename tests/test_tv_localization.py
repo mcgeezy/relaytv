@@ -191,6 +191,7 @@ const nodes = {{
   idleDeviceName: new FakeNode('idleDeviceName'),
   now: new FakeNode('now'),
   idleFooterMeta: new FakeNode('idleFooterMeta'),
+  idleDismissBtn: new FakeNode('idleDismissBtn'),
   idleQrWrap: new FakeNode('idleQrWrap'),
   idleQrImg: new FakeNode('idleQrImg'),
   idleQrLabel: new FakeNode('idleQrLabel'),
@@ -224,6 +225,7 @@ let currentStatus = {{
 }};
 const deCatalog = {{
   'tv.idle.dashboard_subtitle': 'RelayTV Ruhebildschirm',
+  'tv.idle.dismiss_screen': 'Ruhebildschirm schließen und deaktivieren',
   'tv.idle.scan_qr_alt': 'QR-Code für Fernbedienung scannen',
   'tv.idle.status_idle': 'Bereit',
   'tv.idle.status_now_playing': 'Läuft gerade: {{title}}',
@@ -304,6 +306,8 @@ globalThis.fetch = async (url) => {{
     now: nodes.now.textContent,
     subtitle: nodes.idleFooterMeta.textContent,
     qrAlt: nodes.idleQrImg.getAttribute('alt'),
+    dismissLabel: nodes.idleDismissBtn.getAttribute('aria-label'),
+    dismissTitle: nodes.idleDismissBtn.getAttribute('title'),
     heroHtml: nodes.weatherHeroPanel.innerHTML,
     forecastHtml: nodes.forecastStrip.innerHTML,
   };
@@ -352,6 +356,8 @@ globalThis.fetch = async (url) => {{
     assert result["deSnap"]["now"] == "Pausiert: Alpen Dokumentation"
     assert result["deSnap"]["subtitle"] == "RelayTV Ruhebildschirm"
     assert result["deSnap"]["qrAlt"] == "QR-Code für Fernbedienung scannen"
+    assert result["deSnap"]["dismissLabel"] == "Ruhebildschirm schließen und deaktivieren"
+    assert result["deSnap"]["dismissTitle"] == result["deSnap"]["dismissLabel"]
     assert "Klar" in result["deSnap"]["heroHtml"]
     assert "Gefühlt 17°C" in result["deSnap"]["heroHtml"]
     assert "Lokale Vorhersage" in result["deSnap"]["heroHtml"]
@@ -1304,7 +1310,7 @@ for (const id of ['clock','date','urls','now','idleDeviceName','idleFooterMeta',
 const docEl = { lang: 'en', dir: 'ltr', style: { setProperty() {} } };
 const document = {
   documentElement: docEl,
-  body: { classList: { toggle() {} } },
+  body: { classList: { toggle() {}, remove() {} } },
   getElementById: (id) => byId[id] || null,
   querySelector: () => new FakeEl('timePanel'),
   createElement: (tag) => new FakeEl(tag),

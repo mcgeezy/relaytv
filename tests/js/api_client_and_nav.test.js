@@ -102,6 +102,7 @@ function createFakeDom(){
         attrs.set(name, String(val));
         if (name === 'id') this.id = String(val);
       },
+      removeAttribute(name){ attrs.delete(name); },
       getAttribute(name){ return attrs.has(name) ? attrs.get(name) : null; },
       appendChild(child){
         if (!child) return child;
@@ -798,6 +799,119 @@ test('boot deduplication avoids duplicate GET /status and GET /settings requests
   assert.equal(checkbox.checked, true);
 });
 
+function idlePointer({ managed = true, embedded = false, mode = 'autohide' } = {}){
+  const { doc, body, makeNode } = createFakeDom();
+  const button = makeNode('button', 'idleDismissBtn');
+  button.hidden = true;
+  button.tabIndex = -1;
+  button.setAttribute('aria-hidden', 'true');
+  if (mode !== 'visible') body.classList.add('cursor-hidden');
+  const window = makeNode('window');
+  window.self = window;
+  window.top = embedded ? {} : window;
+  const timers = new Map();
+  const posts = [];
+  vm.runInNewContext(IDLE_JS, {
+    window, document: doc, AbortController,
+    __I18N_BOOTSTRAP__: {}, __IDLE_CATALOG__: {}, __CLOCK_OFFSET_MINUTES__: 0, __SERVER_NOW_MS__: 0,
+    __IDLE_MANAGED_KIOSK__: managed, __CURSOR_MODE__: mode, __CURSOR_AUTOHIDE_MS__: 725,
+    __IDLE_DISMISS_ENABLED__: true, __IDLE_DISMISS_TOKEN__: 'kiosk-token',
+    setInterval(){},
+    setTimeout(fn, ms){ timers.set(fn, ms); return fn; },
+    clearTimeout(fn){ timers.delete(fn); },
+    fetch(url, options){
+      return new Promise((resolve, reject) => {
+        if (options?.method !== 'POST') return;
+        posts.push({ url, options, resolve });
+        options.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    },
+  });
+  function expire(ms){
+    const entries = [...timers].filter(([, delay]) => delay === ms);
+    assert.equal(entries.length, 1);
+    timers.delete(entries[0][0]);
+    entries[0][0]();
+  }
+  return {
+    button, posts, expire, timers,
+    hidden: () => body.classList.contains('cursor-hidden'),
+    move: (x, type = 'mousemove') => window.dispatchEvent(type, { clientX: x, clientY: 40 }),
+  };
+}
+
+test('managed idle hides the cursor and removes the dismiss button from focus after inactivity', () => {
+  const { button, hidden, move, expire, timers } = idlePointer();
+  assert.ok(hidden() && button.hidden);
+  move(0, 'pointermove');
+  move(0);
+  assert.ok(hidden() && button.hidden);
+  assert.equal(timers.size, 0);
+  move(80);
+  assert.ok(!hidden() && !button.hidden);
+  assert.equal(button.getAttribute('aria-hidden'), null);
+  assert.equal(button.tabIndex, 0);
+  const first = [...timers.keys()];
+  move(80, 'pointermove');
+  assert.deepEqual([...timers.keys()], first);
+  move(81, 'pointermove');
+  assert.ok(!timers.has(first[0]));
+  expire(725);
+  assert.ok(hidden() && button.hidden);
+  assert.equal(button.getAttribute('aria-hidden'), 'true');
+  assert.equal(button.tabIndex, -1);
+  move(81);
+  assert.ok(hidden() && button.hidden);
+});
+
+test('idle iframe and preview leave cursor ownership to the host, and kiosk respects overrides', () => {
+  for (const options of [{ embedded: true }, { managed: false }, { mode: 'hidden' }]) {
+    const surface = idlePointer(options);
+    surface.move(0);
+    surface.move(100);
+    assert.equal(surface.hidden(), options.mode === 'hidden');
+    assert.ok(surface.button.hidden);
+    surface.button.dispatchEvent('click');
+    assert.equal(surface.posts.length, 0);
+  }
+  const visible = idlePointer({ mode: 'visible' });
+  visible.move(0);
+  assert.ok(!visible.hidden() && visible.button.hidden);
+  visible.move(40);
+  assert.ok(!visible.button.hidden);
+  visible.expire(725);
+  assert.ok(!visible.hidden() && visible.button.hidden);
+});
+
+test('kiosk dismiss debounces, retries after HTTP failure and timeout, and stays hidden on success', async () => {
+  const { button, posts, move, expire } = idlePointer();
+  move(0);
+  move(80);
+  button.dispatchEvent('click');
+  assert.ok(button.hidden);
+  move(81);
+  assert.ok(button.hidden);
+  button.dispatchEvent('click');
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, '/x11/overlay/dismiss');
+  assert.equal(posts[0].options.headers['X-RelayTV-Dismiss-Token'], 'kiosk-token');
+  assert.equal(posts[0].options.redirect, 'error');
+  posts[0].resolve({ ok: false });
+  await new Promise(setImmediate);
+  move(82);
+  button.dispatchEvent('click');
+  assert.equal(posts.length, 2);
+  expire(4000);
+  await new Promise(setImmediate);
+  move(83);
+  button.dispatchEvent('click');
+  assert.equal(posts.length, 3);
+  posts[2].resolve({ ok: true });
+  await new Promise(setImmediate);
+  move(84);
+  assert.ok(button.hidden);
+});
+
 test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes weather via /idle/weather', async () => {
   const i18nIdx = IDLE_HTML.indexOf('/static/ui/i18n.js');
   const inlineIdx = IDLE_HTML.indexOf('__IDLE_JS__');
@@ -820,6 +934,7 @@ test('idle.html loads i18n.js and idle.js guards concurrent refresh() and routes
   let clockFormats = 0;
 
   const idleSource = IDLE_JS
+    .replace('__IDLE_MANAGED_KIOSK__', 'false')
     .replace('__I18N_BOOTSTRAP__', JSON.stringify({
       locale: 'en',
       clock_format: '24h',

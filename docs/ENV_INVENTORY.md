@@ -67,7 +67,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_ACCESS_LOG` | `debug.py` | - | static env |
 | `RELAYTV_ACCESS_LOG_HOT_PATHS` | `debug.py` | - | static env |
 | `RELAYTV_ACCESS_LOG_LEVEL` | `debug.py` | - | static env |
-| `RELAYTV_API_TOKEN` | `api_auth.py`<br>`config.py` | - | static env |
+| `RELAYTV_API_TOKEN` | `api_auth.py`<br>`config.py`<br>`display_credentials.py` | - | static env |
 | `RELAYTV_ARM_DEFAULT_QUALITY` | `state.py`<br>`ytdlp_format_policy.py` | - | static env |
 | `RELAYTV_ARM_ENFORCE_SAFE_YTDL_FORMAT` | `ytdlp_format_policy.py` | - | static env |
 | `RELAYTV_ARM_FAST_PROFILE` | `player.py`<br>`qt_shell_app.py` | - | child process input |
@@ -82,7 +82,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_CEC_MONITOR` | `cec_controller.py` | - | static env |
 | `RELAYTV_CEC_PHYS_ADDR` | `cec_controller.py` | - | static env |
 | `RELAYTV_CLOCK_FORMAT` | `config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
-| `RELAYTV_CURSOR_MODE` | `qt_shell_app.py` | - | child process input |
+| `RELAYTV_CURSOR_MODE` | `cursor_policy.py` | - | static env |
 | `RELAYTV_DEBUG` | `debug.py`<br>`player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_DEFAULT_VOLUME` | `state.py` | - | static env |
 | `RELAYTV_DEMUXER_MAX_BACK_BYTES` | `player.py`<br>`qt_shell_app.py` | - | child process input |
@@ -109,7 +109,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_HOST_SESSION_TYPE` | `container_entrypoint.py`<br>`player.py`<br>`qt_shell_app.py`<br>`routes/capabilities.py` | `container_entrypoint.py` | child process input, entrypoint input |
 | `RELAYTV_I18N_PSEUDO` | `i18n.py` | - | static env |
 | `RELAYTV_IDLE_BROWSER` | `player.py` | - | static env |
-| `RELAYTV_IDLE_DASHBOARD_ENABLED` | `config.py`<br>`player.py`<br>`settings_registry.py`<br>`state.py`<br>`x11_overlay.py` | - | static env |
+| `RELAYTV_IDLE_DASHBOARD_ENABLED` | `config.py`<br>`player.py`<br>`qt_shell_app.py`<br>`settings_registry.py`<br>`state.py`<br>`x11_overlay.py` | - | child process input |
 | `RELAYTV_IDLE_NOTIFICATIONS_ENABLED` | `config.py`<br>`player.py`<br>`settings_registry.py`<br>`state.py`<br>`x11_overlay.py` | - | static env |
 | `RELAYTV_IDLE_QR_ENABLED` | `config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
 | `RELAYTV_IDLE_QR_SIZE` | `config.py`<br>`settings_registry.py`<br>`state.py` | - | static env |
@@ -224,13 +224,13 @@ from the environment and which settings child processes consume.
 | `RELAYTV_POSTLIVE_RELAY` | `postlive_relay.py` | - | static env |
 | `RELAYTV_QT_AUDIO_RECOVERY_COOLDOWN` | `player.py` | - | static env |
 | `RELAYTV_QT_AUDIO_WATCHDOG_INTERVAL` | `player.py` | - | static env |
-| `RELAYTV_QT_CURSOR_AUTOHIDE` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_CURSOR_AUTOHIDE_MS` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_CURSOR_AUTOHIDE_SEC` | `qt_shell_app.py` | - | child process input |
+| `RELAYTV_QT_CURSOR_AUTOHIDE` | `cursor_policy.py` | - | static env |
+| `RELAYTV_QT_CURSOR_AUTOHIDE_MS` | `cursor_policy.py` | - | static env |
+| `RELAYTV_QT_CURSOR_AUTOHIDE_SEC` | `cursor_policy.py` | - | static env |
 | `RELAYTV_QT_CURSOR_DEBUG` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_CURSOR_HIDE_MS` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_CURSOR_MODE` | `qt_shell_app.py` | - | child process input |
-| `RELAYTV_QT_CURSOR_REFRESH_MS` | `qt_shell_app.py` | - | child process input |
+| `RELAYTV_QT_CURSOR_HIDE_MS` | `cursor_policy.py` | - | static env |
+| `RELAYTV_QT_CURSOR_MODE` | `cursor_policy.py` | - | static env |
+| `RELAYTV_QT_CURSOR_REFRESH_MS` | `cursor_policy.py` | - | static env |
 | `RELAYTV_QT_EXTERNAL_HEALTH_GRACE_SEC` | `player.py` | - | static env |
 | `RELAYTV_QT_EXTERNAL_HEALTH_TIMEOUT_SEC` | `player.py` | - | static env |
 | `RELAYTV_QT_EXTERNAL_MPV_ARGS` | `container_entrypoint.py`<br>`gpu_decode.py`<br>`player.py` | - | entrypoint input |

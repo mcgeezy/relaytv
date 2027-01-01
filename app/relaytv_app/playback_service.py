@@ -567,7 +567,7 @@ def natural_end(*, drm_owner: tuple[object, int] | None = None) -> str:
         player._set_auto_next_transition(False)
 
 
-def stop_all(*, restart_splash: bool | None = None) -> None:
+def stop_all(*, restart_splash: bool | None = None, retire_intents: bool = True) -> None:
     """Stop the playback process (optionally restoring the splash/idle surface).
 
     ``restart_splash`` is forwarded only when the caller specifies it, both to
@@ -577,16 +577,18 @@ def stop_all(*, restart_splash: bool | None = None) -> None:
     # Terminal: a play still resolving must not load into the runtime this is
     # tearing down. Retiring here rather than inside player.stop_mpv keeps
     # start_mpv's internal teardown from superseding the play it is starting.
-    player.retire_playback_intents("stop_all")
+    if retire_intents:
+        player.retire_playback_intents("stop_all")
     if restart_splash is None:
         player.stop_mpv()
     else:
         player.stop_mpv(restart_splash=restart_splash)
 
 
-def stop_keep_shell() -> bool:
+def stop_keep_shell(*, retire_intents: bool = True) -> bool:
     """Stop playback while keeping the Qt shell alive for the idle surface."""
-    player.retire_playback_intents("stop_keep_shell")
+    if retire_intents:
+        player.retire_playback_intents("stop_keep_shell")
     return player.stop_playback_keep_qt_shell()
 
 
@@ -1149,7 +1151,9 @@ def resume_paused_in_place() -> dict[str, Any] | None:
     return result
 
 
-def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> dict[str, Any]:
+def close_current(
+    *, idle_surface_enabled: bool, keep_shell_allowed: bool, expected_intent: int | None = None,
+) -> dict[str, Any]:
     """Close the player, retaining a resumable session when possible.
 
     ``idle_surface_enabled`` and ``keep_shell_allowed`` are the caller's
@@ -1158,72 +1162,86 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
     the transition outcome; response shaping and notification/Jellyfin side
     effects stay with the caller.
     """
-    stopped_intent = player.retire_playback_intents("close_current")
-    # Prevent the autoplay worker from immediately advancing.
-    suppress_auto_next(3600 * 24)
-    discard_interrupted_playback_state("close")
-
-    timeline_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
-    pos = None
-    dur = None
-    preserve_resume = can_preserve_closed_session() or isinstance(state.NOW_PLAYING, dict)
-    try:
-        if bool(getattr(player, "native_qt_playback_explicitly_ended", lambda: False)()):
-            preserve_resume = False
-    except Exception:
-        pass
-    session_update: dict[str, object] = {
-        "session_state": "closed" if preserve_resume else "idle",
+    result = {
+        "preserve_resume": False, "position": None, "duration": None,
+        "stopped_in_place": False, "stopped_now": None, "stopped_intent": None,
+        "closed_playback": False, "superseded": False,
     }
-    if preserve_resume:
-        is_rtsp = (
-            isinstance(state.NOW_PLAYING, dict)
-            and str(state.NOW_PLAYING.get("provider") or "").strip().lower() == "rtsp"
-        )
-        with player.MPV_LOCK:
+    target = player.retire_playback_intents_for_close(expected_intent)
+    if target is None:
+        return {**result, "superseded": True}
+    stopped_intent, timeline_now, already_closed = target
+    if already_closed:
+        result.update(preserve_resume=True, position=timeline_now.get("resume_pos"))
+        if stopped_intent is None:
+            return result
+
+    with player.MPV_LOCK:
+        if not player.playback_intent_current(stopped_intent):
+            return {**result, "superseded": True}
+        preserve_resume = timeline_now is not None
+        if preserve_resume and not already_closed:
+            try:
+                preserve_resume = not player.native_qt_playback_explicitly_ended()
+            except Exception:
+                pass
+        pos = dur = None
+        retained = None
+        if preserve_resume and not already_closed:
+            is_rtsp = str(timeline_now.get("provider") or "").strip().lower() == "rtsp"
             pos, dur = _sample_active_pos_and_duration(
-                state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None,
-                is_rtsp=is_rtsp,
-                swallow_errors=True,
+                timeline_now, is_rtsp=is_rtsp, swallow_errors=True,
             )
-        if not is_rtsp and pos is None and isinstance(state.NOW_PLAYING, dict):
-            pos = state.NOW_PLAYING.get("resume_pos")
-        try:
-            session_update["session_position"] = float(pos) if pos is not None else None
-        except Exception:
-            session_update["session_position"] = None
+            if not is_rtsp and pos is None:
+                pos = timeline_now.get("resume_pos")
+            try:
+                pos = float(pos) if pos is not None and math.isfinite(float(pos)) else None
+            except (ValueError, TypeError, OverflowError):
+                pos = None
+            retained = dict(timeline_now, closed=True, closed_at=int(time.time()))
+            if is_rtsp:
+                retained.pop("resume_pos", None)
+            elif pos is not None:
+                retained["resume_pos"] = pos
 
-        try:
-            # A retained live stream can be resumed even without a seek position.
-            if isinstance(state.NOW_PLAYING, dict):
-                np = dict(state.NOW_PLAYING)
-                if is_rtsp:
-                    np.pop("resume_pos", None)
-                elif session_update["session_position"] is not None:
-                    np["resume_pos"] = session_update["session_position"]
-                np["closed"] = True
-                np["closed_at"] = int(time.time())
-                session_update["now_playing"] = np
-        except Exception:
-            pass
-    elif getattr(state, "SESSION_STATE", "idle") != "closed":
-        session_update["now_playing"] = None
-        session_update["session_position"] = None
+        def finish() -> None:
+            suppress_auto_next(3600 * 24)
+            discard_interrupted_playback_state("close")
+            if not already_closed:
+                state.update_session(
+                    session_state="closed" if preserve_resume else "idle",
+                    session_position=pos, now_playing=retained, persist=False,
+                )
+            if idle_surface_enabled and keep_shell_allowed:
+                result["stopped_in_place"] = bool(stop_keep_shell(retire_intents=False))
+            if not result["stopped_in_place"]:
+                stop_all(restart_splash=False, retire_intents=False)
+                if not idle_surface_enabled:
+                    # A resolving play may not have displaced the idle kiosk yet.
+                    player.stop_splash_screen()
 
-    state.update_session(**session_update)
-    keep_qt_shell = bool(idle_surface_enabled and keep_shell_allowed)
-    stopped_in_place = False
-    if keep_qt_shell:
-        with player.MPV_LOCK:
-            stopped_in_place = bool(stop_keep_shell())
-    if not stopped_in_place:
-        with player.MPV_LOCK:
-            stop_all(restart_splash=idle_surface_enabled)
+        # Play claims an intent before taking MPV_LOCK. Fence the commit and
+        # local teardown together, but never hold the intent lock for sampling.
+        if not player.run_if_playback_intent_current(stopped_intent, finish):
+            return {**result, "superseded": True}
+        player.clear_uncommitted_playback_load(stopped_intent)
+        # Keep the display serialized while the idle process starts, but let
+        # another Play claim its generation without waiting for that startup.
+        if (
+            idle_surface_enabled and not result["stopped_in_place"]
+            and player.playback_intent_current(stopped_intent)
+        ):
+            player.restart_idle_surface()
+
+    result.update(closed_playback=True, stopped_intent=stopped_intent)
+    if already_closed:
+        return result
+    state.persist_session()
     player.close_postlive_relay_for_item(timeline_now, reason="session closed")
 
     if preserve_resume:
         player.update_history_progress(
-            state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None,
+            timeline_now,
             position_sec=pos,
             duration_sec=dur,
             force=True,
@@ -1234,14 +1252,8 @@ def close_current(*, idle_surface_enabled: bool, keep_shell_allowed: bool) -> di
         position_sec=pos,
         duration_sec=dur,
     )
-    return {
-        "preserve_resume": preserve_resume,
-        "position": pos,
-        "duration": dur,
-        "stopped_in_place": stopped_in_place,
-        "stopped_now": (dict(timeline_now) if isinstance(timeline_now, dict) else None),
-        "stopped_intent": stopped_intent,
-    }
+    result.update(preserve_resume=preserve_resume, position=pos, duration=dur, stopped_now=timeline_now)
+    return result
 
 
 def mark_jellyfin_stopped_emitted_if_current(now: dict[str, Any] | None) -> bool:

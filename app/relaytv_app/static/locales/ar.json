@@ -1339,6 +1339,7 @@
   "tracks.unknown_language": "لغة غير معروفة",
   "tv.idle.connect_hint": "امسح الرمز لفتح جهاز التحكم",
   "tv.idle.dashboard_subtitle": "شاشة الخمول في RelayTV",
+  "tv.idle.dismiss_screen": "إغلاق شاشة الخمول وتعطيلها",
   "tv.idle.no_media": "لا يوجد شيء قيد التشغيل",
   "tv.idle.scan_qr_alt": "رمز QR لفتح جهاز تحكم RelayTV",
   "tv.idle.status_ended": "انتهى: {title}",

@@ -1227,6 +1227,7 @@
   "tracks.unknown_language": "不明な言語",
   "tv.idle.connect_hint": "スキャンしてリモコンを開く",
   "tv.idle.dashboard_subtitle": "RelayTV 待機ダッシュボード",
+  "tv.idle.dismiss_screen": "待機画面を閉じて無効にする",
   "tv.idle.no_media": "再生停止中",
   "tv.idle.scan_qr_alt": "RelayTV リモコンを開く QR コード",
   "tv.idle.status_ended": "終了: {title}",

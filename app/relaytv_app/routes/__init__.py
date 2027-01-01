@@ -64,6 +64,7 @@ from .capabilities import (
     runtime_capabilities as runtime_capabilities,
 )
 from .devices import router as devices_router
+from .dismiss import router as dismiss_router, x11_overlay_dismiss as x11_overlay_dismiss
 from .health import router as health_router
 from .idle import (
     _idle_html as _idle_html, _idle_panel_catalog as _idle_panel_catalog,
@@ -177,7 +178,7 @@ from .youtube_stream import router as youtube_stream_router
 
 router = APIRouter()
 for _subrouter in (
-    app_info_router, assets_router, browse_router, capabilities_router, devices_router,
+    app_info_router, assets_router, browse_router, capabilities_router, devices_router, dismiss_router,
     health_router, idle_router, iptv_router, jellyfin_router, overlay_router, peers_router,
     playback_router, plex_router, postlive_router, queue_router, realtime_router, seerr_router,
     settings_router, snapshots_router, status_router, ui_router, uploads_router,

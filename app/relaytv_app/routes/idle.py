@@ -15,11 +15,12 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from .. import state
+from .. import api_auth, config, cursor_policy, state
 from ._shared import (
     _best_connect_url,
     _escape_html_attr,
     _inline_script_json,
+    _overlay_request_is_loopback,
     _read_static_text,
     _routes_seam,
     _tv_i18n_bootstrap,
@@ -203,8 +204,34 @@ def _idle_html() -> str:
     return tmpl.replace("__IDLE_CSS__", css).replace("__IDLE_JS__", js)
 
 
+def _kiosk_host_allowed(request: Request) -> bool:
+    # Compare literal authorities. A DNS name resolving to loopback could
+    # belong to a remote origin, and duplicate Host fields are ambiguous.
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1:
+        return False
+    port = config.server_port()
+    host = hosts[0].lower()
+    return any(
+        host == f"{name}:{port}" or (port == 80 and host == name)
+        for name in ("127.0.0.1", "localhost", "[::1]")
+    )
+
+
 @router.get("/idle")
-def idle_page():
+def idle_page(request: Request = None):  # type: ignore[assignment]
+    token = ""
+    if (
+        request is not None
+        and request.query_params.get("kiosk") == "1"
+        and request.headers.get("sec-fetch-dest") == "document"
+        and _overlay_request_is_loopback(request)
+        and _kiosk_host_allowed(request)
+    ):
+        token = api_auth.current_dismiss_token("idle_browser")
+    managed = bool(token)
+    mode = cursor_policy.cursor_mode()
+    dismiss_enabled = managed and cursor_policy.dismiss_button_enabled()
     html_lang, html_dir, i18n_payload = _routes_seam("_tv_i18n_bootstrap", _tv_i18n_bootstrap)()
     messages = (
         i18n_payload.get("messages") if isinstance(i18n_payload.get("messages"), dict) else {}
@@ -212,7 +239,15 @@ def idle_page():
     status_text = str(messages.get("tv.idle.status_idle") or "Idle")
     subtitle_text = str(messages.get("tv.idle.dashboard_subtitle") or "RelayTV Idle Dashboard")
     qr_alt_text = str(messages.get("tv.idle.scan_qr_alt") or "QR code to open RelayTV remote")
+    dismiss_label = messages.get("tv.idle.dismiss_screen") or "Close and disable idle screen"
     html = _routes_seam("_idle_html", _idle_html)()
+    html = html.replace("__IDLE_BODY_CLASS__", "cursor-hidden" if managed and mode != "visible" else "")
+    html = html.replace("__IDLE_MANAGED_KIOSK__", _inline_script_json(managed))
+    html = html.replace("__CURSOR_MODE__", _inline_script_json(mode))
+    html = html.replace("__CURSOR_AUTOHIDE_MS__", str(cursor_policy.cursor_autohide_timeout_ms()))
+    html = html.replace("__IDLE_DISMISS_ENABLED__", _inline_script_json(dismiss_enabled))
+    html = html.replace("__IDLE_DISMISS_TOKEN__", _inline_script_json(token if dismiss_enabled else ""))
+    html = html.replace("__IDLE_DISMISS_LABEL__", _escape_html_attr(dismiss_label))
     html = html.replace("__HTML_LANG__", _escape_html_attr(html_lang))
     html = html.replace("__HTML_DIR__", _escape_html_attr(html_dir))
     html = html.replace("__I18N_BOOTSTRAP__", _inline_script_json(i18n_payload))
@@ -236,6 +271,7 @@ def idle_page():
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "Pragma": "no-cache",
             "Expires": "0",
+            **({"Content-Security-Policy": "frame-ancestors 'none'"} if managed else {}),
         },
     )
 

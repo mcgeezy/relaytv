@@ -1477,7 +1477,10 @@ def test_native_idle_activation_fetches_weather_once_and_repairs_visibility(nati
     ns, _ = native_layers
     scheduled = []
     ns["QTimer"].singleShot = lambda ms, cb: scheduled.append(cb)
-    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    order = []
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay",
+                                  on_raised=lambda: order.append("dismiss"))
+    idle.raise_ = lambda: order.append("idle")
     idle.show = lambda: idle.setVisible(True)
     idle.hide = MagicMock(side_effect=lambda: idle.setVisible(False))
     idle.activateWindow = MagicMock()
@@ -1496,7 +1499,8 @@ def test_native_idle_activation_fetches_weather_once_and_repairs_visibility(nati
     for _ in range(10):
         idle.set_idle_active(True)
     assert requests() == ["/settings", "/x11/host_urls", "/idle/weather"]
-    idle.activateWindow.assert_called_once()
+    idle.activateWindow.assert_not_called()
+    assert order == ["idle", "dismiss"]
     idle._refresh_qr_image.assert_called_once()
 
     idle.set_idle_active(False)
@@ -2026,6 +2030,14 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     assert log == ["start LC_NUMERIC=C", "release", "terminate"]
 
 
+@pytest.mark.parametrize("extra", [[], ["--input-cursor-passthrough=no", "--cursor-autohide=700"],
+                                   ["--no-input-cursor-passthrough", "--cursor-autohide=always"]])
+def test_embedded_mpv_pointer_ownership(tmp_path, extra):
+    args = qt_shell_engine.build_mpv_args("clip", 41, extra=extra, log_file=str(tmp_path / "log"))
+    cursor_args = [arg for arg in args if "cursor" in arg]
+    assert cursor_args == (extra or ["--input-cursor-passthrough=yes", "--cursor-autohide=no"])
+
+
 @pytest.mark.parametrize("mode", ["hidden", "autohide"])
 def test_cursor_sweeps_reuse_blank_and_throttle_only_mouse_moves(monkeypatch, mode):
     monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", mode)
@@ -2038,8 +2050,11 @@ def test_cursor_sweeps_reuse_blank_and_throttle_only_mouse_moves(monkeypatch, mo
     widget.windowHandle.return_value = window
     app.allWidgets.return_value = [widget]
     app.topLevelWindows.return_value = [window]
-    app.overrideCursor.return_value = None
-    cursor = MagicMock(side_effect=lambda shape: object())
+    stack = [SimpleNamespace(shape=lambda: 7)]
+    app.overrideCursor.side_effect = lambda: stack[-1]
+    app.setOverrideCursor.side_effect = stack.append
+    app.restoreOverrideCursor.side_effect = stack.pop
+    cursor = MagicMock(side_effect=lambda shape: SimpleNamespace(shape=lambda: shape))
     state = qt_shell_app._setup_cursor_management(
         app=app, win=widget, video_widget=MagicMock(), overlay_win=None, overlay=None,
         native_idle_host=None, native_toast_host=None, headless_qpa=False, qpa_platform="xcb",
@@ -2050,7 +2065,9 @@ def test_cursor_sweeps_reuse_blank_and_throttle_only_mouse_moves(monkeypatch, mo
     activity = state["cursor_filter"]
     activity.on_hide("startup")
     blank = app.setOverrideCursor.call_args.args[0]
-    assert app.allWidgets.call_count == 1
+    app.installEventFilter.assert_called_once_with(activity)
+    widget.installEventFilter.assert_called_once_with(state["resize_filter"])
+    assert len(stack) == 2
     if mode == "hidden":
         now = 0.249
         activity.on_hide("event:5")
@@ -2063,22 +2080,80 @@ def test_cursor_sweeps_reuse_blank_and_throttle_only_mouse_moves(monkeypatch, mo
         activity.on_hide("sweep")
         assert app.allWidgets.call_count == 4
         hides = 4
+        assert app.changeOverrideCursor.call_count == 3
+        app.setOverrideCursor.assert_called_once()
+        state["timers"][2].start.assert_called_once()
     else:
         activity.on_show("event:5")
         activity.on_show("event:5")
-        assert app.allWidgets.call_count == 2
-        widget.unsetCursor.assert_called_once()
-        window.unsetCursor.assert_called_once()
+        app.allWidgets.assert_not_called()
+        widget.unsetCursor.assert_not_called()
+        window.unsetCursor.assert_not_called()
+        assert len(stack) == 1 and stack[0].shape() == 7
         assert state["timers"][0].start.call_count == 2
         activity.on_hide("timer")
-        assert app.allWidgets.call_count == 3
-        hides = 2
+        assert len(stack) == 2
+        hides = 0
+    state["shutdown"]()
+    assert len(stack) == 1 and stack[0].shape() == 7
     cursor.assert_called_once_with(1)
     debug.assert_called_once_with("RELAYTV_QT_CURSOR_DEBUG", False)
     widget.objectName.assert_not_called()
-    for setter in (app.setOverrideCursor, widget.setCursor, window.setCursor):
+    for setter in (widget.setCursor, window.setCursor):
         assert setter.call_count == hides
         assert all(call.args[0] is blank for call in setter.call_args_list)
+
+
+@pytest.mark.parametrize("libmpv,wayland,headless", [
+    (True, False, False), (False, True, False), (False, False, True), (False, False, False),
+])
+def test_x11_wid_pointer_fallback_is_bounded(monkeypatch, libmpv, wayland, headless):
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "visible")
+    app, win, cursor, button = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    button.isVisible.return_value = False
+    win.isMinimized.return_value = False
+    cursor.pos.return_value = 5
+    win.frameGeometry.return_value.contains.side_effect = lambda pos: 0 <= pos < 100
+    state = qt_shell_app._setup_cursor_management(
+        app=app, win=win, video_widget=MagicMock(), overlay_win=None, overlay=None,
+        native_idle_host=None, native_toast_host=None, headless_qpa=headless, qpa_platform="xcb",
+        is_wayland=wayland, layout_overlay=lambda: None, qt_ns=MagicMock(),
+        qapp_cls=app, qgui_cls=app, qcursor_cls=cursor, qwidget_cls=MagicMock,
+        qtimer_cls=lambda *_: MagicMock(), resize_filter_cls=lambda fn, **_: fn,
+        cursor_filter_cls=SimpleNamespace, use_libmpv=libmpv, dismiss_button=button,
+    )
+    timer = state["pointer_timer"]
+    if libmpv or wayland or headless:
+        assert timer is None
+        return
+    layout = state["resize_filter"]
+    layout()
+    tick = timer.timeout.connect.call_args.args[0]
+    tick()
+    cursor.pos.return_value = 101
+    tick()
+    cursor.pos.return_value = 10
+    state["cursor_filter"].on_synthetic_move()
+    tick()
+    button.reveal.assert_not_called()
+    cursor.pos.return_value = 11
+    tick()
+    button.reveal.assert_called_once()
+    for flag, disabled in ((win.isVisible, False), (win.isMinimized, True), (win.isActiveWindow, False)):
+        flag.return_value = disabled
+        timer.stop.reset_mock()
+        layout()
+        timer.stop.assert_called_once()
+        cursor.pos.return_value += 1
+        tick()
+        flag.return_value = not disabled
+        layout()
+        tick()
+    state["shutdown"]()
+    cursor.pos.return_value += 1
+    tick()
+    button.reveal.assert_called_once()
+    app.setOverrideCursor.assert_not_called()
 
 
 def test_cursor_management_does_not_retain_destroyed_widgets(
@@ -2165,6 +2240,8 @@ def test_toplevel_overlay_is_input_transparent_on_x11(wayland: bool) -> None:
         Tool=8,
         X11BypassWindowManagerHint=16,
         WindowTransparentForInput=32,
+        WindowDoesNotAcceptFocus=64,
+        WA_ShowWithoutActivating="no-activate",
         WA_TranslucentBackground="translucent",
         WA_TransparentForMouseEvents="mouse",
     )
@@ -2214,15 +2291,40 @@ def test_gtk_overlay_click_through_uses_an_empty_cairo_region(
     )
 
 
+def test_gtk_overlay_reapplies_hidden_cursor_on_motion(monkeypatch):
+    repository = MagicMock()
+    monkeypatch.setitem(sys.modules, "gi", MagicMock(repository=repository))
+    monkeypatch.setitem(sys.modules, "gi.repository", repository)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "hidden")
+    assert overlay_app._run_gtk_overlay("http://x", click_through=False) == 0
+    view = repository.WebKit2.WebView.return_value
+    view.add_events.assert_called_once_with(repository.Gdk.EventMask.POINTER_MOTION_MASK)
+    callbacks = dict(call.args for call in view.connect.call_args_list)
+    window = view.get_window.return_value
+    display = repository.Gtk.Window.return_value.get_display.return_value
+    pointer = display.get_default_seat.return_value.get_pointer.return_value
+    blank = repository.Gdk.Cursor.new_for_display.return_value
+    for name in ("realize", "motion-notify-event"):
+        window.reset_mock()
+        callbacks[name](view, None)
+        window.set_cursor.assert_called_once_with(blank)
+        window.set_device_cursor.assert_called_once_with(pointer, blank)
+    repository.GLib.timeout_add.assert_not_called()
+
+
 @pytest.mark.parametrize("click_through", [True, False])
+@pytest.mark.parametrize("mode", ["hidden", "autohide", "visible"])
 def test_qt_overlay_window_flags_follow_click_through(
-    monkeypatch: pytest.MonkeyPatch, click_through: bool
+    monkeypatch: pytest.MonkeyPatch, click_through: bool, mode
 ) -> None:
     qt_core = MagicMock()
     qt = qt_core.Qt
     qt.FramelessWindowHint, qt.WindowStaysOnTopHint, qt.Tool = 1, 2, 4
     qt.X11BypassWindowManagerHint, qt.WindowTransparentForInput = 8, 16
     qt.WindowDoesNotAcceptFocus = 32
+    activity = MagicMock()
     qt_widgets = MagicMock()
     qt_widgets.QApplication.return_value.exec.return_value = 0
     for name, module in {
@@ -2232,20 +2334,37 @@ def test_qt_overlay_window_flags_follow_click_through(
         "PySide6.QtWidgets": qt_widgets,
         "PySide6.QtWebEngineCore": MagicMock(),
         "PySide6.QtWebEngineWidgets": MagicMock(),
+        "relaytv_app.qt_shell_widgets": None,
+        "relaytv_app.qt_cursor_filter": SimpleNamespace(_CursorActivityFilter=activity),
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setenv("RELAYTV_QT_OVERLAY_SOFTWARE", "0")
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", mode)
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_AUTOHIDE_MS", "567")
 
     assert overlay_app._run_qt_overlay("http://x", click_through=click_through) == 0
 
     flags = qt_widgets.QMainWindow.return_value.setWindowFlags.call_args.args[0]
     assert bool(flags & 16) is click_through
     assert bool(flags & 32) is click_through
-    if click_through:
+    if click_through or mode == "visible":
         qt_widgets.QApplication.return_value.setOverrideCursor.assert_not_called()
         qt_widgets.QMainWindow.return_value.setCursor.assert_not_called()
     else:
-        qt_widgets.QApplication.return_value.setOverrideCursor.assert_called_once()
+        app = qt_widgets.QApplication.return_value
+        app.setOverrideCursor.assert_called_once()
+        if mode == "autohide":
+            timer = qt_core.QTimer.return_value
+            timer.setSingleShot.assert_called_once_with(True)
+            timer.setInterval.assert_called_with(567)
+            qt_core.QTimer.singleShot.call_args.args[1]()
+            activity.return_value.watch_windows.assert_called_once()
+            activity.call_args.kwargs["on_show"]("event:5")
+            app.restoreOverrideCursor.assert_called_once()
+            timer.timeout.connect.call_args.args[0]()
+            assert app.setOverrideCursor.call_count == 2
+        else:
+            app.installEventFilter.assert_not_called()
 
 
 def test_snapshot_batches_reuse_socket_ignore_events_and_reconnect(tmp_path, monkeypatch):

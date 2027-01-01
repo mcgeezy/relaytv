@@ -1283,6 +1283,7 @@
   "tracks.unknown_language": "Nieznany język",
   "tv.idle.connect_hint": "Zeskanuj, aby otworzyć pilota",
   "tv.idle.dashboard_subtitle": "Ekran bezczynności RelayTV",
+  "tv.idle.dismiss_screen": "Zamknij i wyłącz ekran bezczynności",
   "tv.idle.no_media": "Nic nie jest odtwarzane",
   "tv.idle.scan_qr_alt": "Kod QR otwierający pilota RelayTV",
   "tv.idle.status_ended": "Zakończono: {title}",

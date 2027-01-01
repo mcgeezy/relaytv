@@ -1227,6 +1227,7 @@
   "tracks.unknown_language": "Idioma desconhecido",
   "tv.idle.connect_hint": "Escaneie para abrir o controle",
   "tv.idle.dashboard_subtitle": "Painel ocioso do RelayTV",
+  "tv.idle.dismiss_screen": "Fechar e desativar a tela de inatividade",
   "tv.idle.no_media": "Nada em reprodução",
   "tv.idle.scan_qr_alt": "Código QR para abrir o controle do RelayTV",
   "tv.idle.status_ended": "Encerrado: {title}",

@@ -1330,7 +1330,10 @@ detect_cec_device_group_ids() {
 }
 
 detect_host_device_group_ids() {
-  local pi_enabled="$1" cec_enabled="$2" node sub
+  local pi_enabled="$1" cec_enabled="$2" pointer_enabled="$3" node sub
+  if [ "$pointer_enabled" = "1" ]; then
+    getent group input 2>/dev/null | awk -F: '$3 ~ /^[1-9][0-9]*$/ {print $3}' || true
+  fi
   for node in /dev/dri/card* /dev/dri/renderD* /dev/snd/controlC* /dev/snd/pcm* /dev/snd/timer; do
     stat_nonroot_gid "$node"
   done
@@ -1509,6 +1512,7 @@ ensure_host_device_override() {
   local environment_block=""
   local volumes_block=""
   local security_block=""
+  local pointer_enabled=0
   local node
   local gid
 
@@ -1565,6 +1569,33 @@ EOF
     [ -e "$node" ] || continue
     devices_block+="      - ${node}:${node}"$'\n'
   done
+  if [ "$MODE" = "drm-qt" ]; then
+    # Never persist host event numbers: the same number may be a keyboard
+    # next boot. Prefer device identity and use a port alias only as fallback.
+    local -A seen_events=()
+    local resolved properties pointer_count=0
+    for node in /dev/input/by-id/* /dev/input/by-path/*; do
+      [ -L "$node" ] || continue
+      resolved="$(realpath -e -- "$node" 2>/dev/null)" || continue
+      [[ "${resolved%/*}" == /dev/input && "${resolved##*/}" =~ ^event[0-9]+$ ]] || continue
+      [[ -z "${seen_events[$resolved]:-}" ]] || continue
+      seen_events[$resolved]=1
+      properties="$(udevadm info --query=property --name="$resolved" 2>/dev/null)" || continue
+      grep -qx 'ID_INPUT_KEYBOARD=1' <<< "$properties" && continue
+      grep -Eqx 'ID_INPUT_(MOUSE|TOUCHPAD|POINTER)=1' <<< "$properties" || continue
+      # PCI paths contain colons, which Compose treats as separators in short syntax.
+      devices_block+="      - source: $(yaml_double_quote "$node")"$'\n'
+      devices_block+="        target: /dev/input/event${pointer_count}"$'\n'
+      pointer_count=$((pointer_count + 1))
+    done
+    if (( pointer_count )); then
+      pointer_enabled=1
+      say "DRM-Qt: mapped $pointer_count pointing device(s)."
+      say "WARNING: After unplugging or swapping a mapped mouse or touchpad, rerun the installer to update the override before restarting RelayTV."
+    else
+      say "DRM-Qt: no pointing device mapped. Rerun the installer after attaching a mouse or touchpad."
+    fi
+  fi
   if [ "$pi_enabled" = "1" ]; then
     # Map only nodes the host actually exposes: docker compose refuses to
     # create a container whose device mapping points at a missing path, so an
@@ -1586,7 +1617,7 @@ EOF
       continue
     fi
     group_block+="      - \"${gid}\""$'\n'
-  done < <(detect_host_device_group_ids "$pi_enabled" "$cec_enabled" | sort -n -u)
+  done < <(detect_host_device_group_ids "$pi_enabled" "$cec_enabled" "$pointer_enabled" | sort -n -u)
   if [ "$MODE" = "headless" ] || is_drm_mode; then
     environment_block+="      DISPLAY: \"\""$'\n'
     environment_block+="      WAYLAND_DISPLAY: \"\""$'\n'

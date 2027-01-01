@@ -360,6 +360,78 @@ def test_newer_play_supersedes_a_slower_older_one(harness) -> None:
     assert results and not results[0]
 
 
+def test_newer_play_survives_dismiss_while_sampling(harness, monkeypatch, route_app, tmp_path):
+    """Play can claim during mpv IPC; the close must then lose its commit."""
+    sampling, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "SETTINGS", {"idle_dashboard_enabled": True})
+    monkeypatch.setattr(state, "SESSION_STATE", "paused")
+    monkeypatch.setattr(state, "NOW_PLAYING", {"url": "https://example.org/previous"})
+    monkeypatch.setattr(player, "native_qt_playback_explicitly_ended", lambda: False)
+    stops, hints, responses, errors, plays = [], [], [], [], []
+
+    def sample(prop):
+        if prop == "time-pos":
+            sampling.set()
+            release.wait(10)
+            return 73
+
+    monkeypatch.setattr(player, "mpv_get", sample)
+    monkeypatch.setattr(player, "stop_mpv", lambda **kw: stops.append(kw))
+    monkeypatch.setattr(routes, "_jellyfin_emit_stopped_hint", lambda *a, **kw: hints.append(kw))
+    monkeypatch.setattr(routes, "_ensure_notification_surface", lambda **kw: None)
+    client = TestClient(route_app)
+    dismiss = threading.Thread(
+        target=lambda: responses.append(client.post("/x11/overlay/dismiss").json()), daemon=True,
+    )
+    dismiss.start()
+    play = None
+    try:
+        assert sampling.wait(5)
+        assert player.MPV_LOCK.locked()
+        play = _play_in_thread("https://youtu.be/replacement", plays, errors)
+        assert harness["resolving"].wait(5)
+        newer = player.current_playback_intent()
+        release.set()
+        dismiss.join(5)
+        assert not dismiss.is_alive()
+        assert responses[0]["status"] == "superseded"
+        assert not responses[0]["closed_playback"]
+        assert state.SESSION_STATE == "paused"
+        assert player.playback_intent_current(newer)
+        assert stops == hints == []
+    finally:
+        release.set()
+        harness["gate"].set()
+        if play:
+            play.join(5)
+        dismiss.join(5)
+    assert not errors and not play.is_alive()
+    assert harness["loaded"] == ["https://cdn.test/stream.m3u8"]
+    assert state.SESSION_STATE == "playing"
+    assert state.NOW_PLAYING["url"].endswith("replacement")
+
+
+def test_dismiss_retires_slow_play_before_load(harness, monkeypatch, route_app, tmp_path):
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "SETTINGS", {"idle_dashboard_enabled": True})
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "stop_mpv", lambda **kw: None)
+    monkeypatch.setattr(routes, "_ensure_notification_surface", lambda **kw: None)
+    errors = []
+    play = _play_in_thread("https://youtu.be/slow", [], errors)
+    try:
+        assert harness["resolving"].wait(5)
+        result = TestClient(route_app).post("/x11/overlay/dismiss").json()
+        assert result["closed_playback"] and not result["resume_available"]
+    finally:
+        harness["gate"].set()
+        play.join(5)
+    assert not errors and not play.is_alive()
+    assert harness["loaded"] == []
+    assert state.NOW_PLAYING is None and state.SESSION_STATE == "idle"
+
+
 def test_retired_item_preparation_cannot_clear_the_replacement_queue(harness, monkeypatch) -> None:
     """IPTV preparation used to return into CEC and queue clearing before its first guard."""
     from relaytv_app.integrations import iptv_service

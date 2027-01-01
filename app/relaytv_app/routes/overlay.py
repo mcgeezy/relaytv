@@ -36,6 +36,7 @@ from ._shared import (
     _escape_html_attr,
     _host_urls,
     _inline_script_json,
+    _overlay_request_is_loopback,
     _public_host_urls,
     _read_static_text,
     _routes_seam,
@@ -631,16 +632,13 @@ def _playback_busy_for_idle_sync() -> bool:
 
 
 def _stop_idle_surfaces_locked() -> None:
-    lock = getattr(player, "MPV_LOCK", None)
-    if lock is not None:
-        with lock:
-            if _playback_busy_for_idle_sync():
-                return
-            playback_service.stop_all(restart_splash=False)
-        return
-    if _playback_busy_for_idle_sync():
-        return
-    playback_service.stop_all(restart_splash=False)
+    with player.MPV_LOCK:
+        if _playback_busy_for_idle_sync():
+            return
+        # stop_mpv does not own the separate kiosk and splash processes.
+        player.stop_splash_screen()
+        if player._qt_shell_running() or player.QT_SHELL_PROC is not None:
+            playback_service.stop_all(restart_splash=False, retire_intents=False)
 
 
 def _sync_idle_visual_surfaces_after_settings() -> None:
@@ -669,10 +667,7 @@ def _sync_idle_visual_surfaces_after_settings() -> None:
         )
         try:
             if not dashboard_enabled_fn():
-                if player._qt_shell_running():
-                    _stop_idle_surfaces_locked()
-                else:
-                    player.stop_splash_screen()
+                _stop_idle_surfaces_locked()
         except Exception:
             pass
         _routes_seam("_ensure_idle_dashboard_surface", _ensure_idle_dashboard_surface)()
@@ -874,20 +869,6 @@ def toast(req: OverlayReq):
 def notify(req: OverlayReq):
     """Alias for /overlay to map cleanly to Home Assistant relaytv.notify services."""
     return _routes_seam("overlay", overlay)(req)
-
-
-_LOOPBACK_OVERLAY_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
-
-
-def _overlay_request_is_loopback(request: Request | None) -> bool:
-    if request is None:
-        return False
-    client = getattr(request, "client", None)
-    host = str(getattr(client, "host", "") or "").strip().lower()
-    if host in _LOOPBACK_OVERLAY_HOSTS:
-        return True
-    app_state = getattr(getattr(request, "app", None), "state", None)
-    return host == "testclient" and bool(getattr(app_state, "testing", False))
 
 
 @router.get("/x11/overlay")

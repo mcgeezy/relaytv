@@ -28,6 +28,7 @@ persisted with settings, never returned by ``/settings``, never logged.
 
 import hmac
 import secrets
+import threading
 from urllib.parse import urlsplit
 
 from .config import runtime_config
@@ -45,6 +46,9 @@ WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 MUTATING_GET_PATHS = frozenset({"/snapshot"})
 
 OVERLAY_TOKEN_HEADER = "x-relaytv-overlay-token"
+DISMISS_TOKEN_HEADER = "x-relaytv-dismiss-token"
+_DISMISS_LOCK = threading.Lock()
+_DISMISS_TOKENS: dict[str, str] = {}
 _OVERLAY_CLIENT_TOKEN = secrets.token_urlsafe(24)
 _LOOPBACK_CLIENT_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
 
@@ -52,6 +56,43 @@ _LOOPBACK_CLIENT_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "loc
 def overlay_client_token() -> str:
     """Return the per-process token embedded in ``/x11/overlay`` for local heartbeats."""
     return _OVERLAY_CLIENT_TOKEN
+
+
+def issue_dismiss_token(owner: str) -> str:
+    """Rotate the capability for one managed display, leaving others intact."""
+    with _DISMISS_LOCK:
+        token = secrets.token_urlsafe(32)
+        _DISMISS_TOKENS[owner] = token
+        return token
+
+
+def revoke_dismiss_token(owner: str) -> None:
+    with _DISMISS_LOCK:
+        _DISMISS_TOKENS.pop(owner, None)
+
+
+def current_dismiss_token(owner: str) -> str:
+    with _DISMISS_LOCK:
+        return _DISMISS_TOKENS.get(owner, "")
+
+
+def dismiss_request_allowed(
+    method: str,
+    path: str,
+    *,
+    dismiss_token: str | None = None,
+    client_host: str | None = None,
+    testing: bool = False,
+) -> bool:
+    if method != "POST" or _normalized_path(path) != "/x11/overlay/dismiss":
+        return False
+    host = (client_host or "").strip().lower()
+    if host not in _LOOPBACK_CLIENT_HOSTS and not (testing and host == "testclient"):
+        return False
+    if not dismiss_token or not dismiss_token.isascii():
+        return False
+    with _DISMISS_LOCK:
+        return any(hmac.compare_digest(dismiss_token, token) for token in _DISMISS_TOKENS.values())
 
 
 def configured_api_token() -> str:
@@ -278,6 +319,7 @@ def write_request_allowed(
     *,
     path: str = "",
     overlay_token: str | None = None,
+    dismiss_token: str | None = None,
     client_host: str | None = None,
     testing: bool = False,
 ) -> bool:
@@ -286,10 +328,28 @@ def write_request_allowed(
         return True
     if api_token_matches(authorization):
         return True
+    return display_request_allowed(
+        method, path, overlay_token=overlay_token, dismiss_token=dismiss_token,
+        client_host=client_host, testing=testing,
+    )
+
+
+def display_request_allowed(
+    method: str,
+    path: str,
+    *,
+    overlay_token: str | None,
+    dismiss_token: str | None,
+    client_host: str | None,
+    testing: bool,
+) -> bool:
+    """Check display exceptions after the middleware's cross-site check."""
     return overlay_client_state_allowed(
         method,
         path,
         overlay_token=overlay_token,
         client_host=client_host,
         testing=testing,
+    ) or dismiss_request_allowed(
+        method, path, dismiss_token=dismiss_token, client_host=client_host, testing=testing,
     )

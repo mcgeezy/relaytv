@@ -544,8 +544,14 @@ def test_close_uses_overlay_not_qt_shell_for_idle_notifications_on_x11(
 ) -> None:
     stop_shell_calls: list[bool] = []
     stop_mpv_calls: list[bool] = []
+    overlay_starts: list[bool] = []
     ensure_surface_calls: list[bool] = []
 
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "playing")
+    monkeypatch.setattr(routes.state, "persist_session", lambda: None)
+    monkeypatch.setattr(routes.player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(routes.player, "_x11_idle_notifications_available", lambda: True)
+    monkeypatch.setattr(routes.x11_overlay, "start_overlay", lambda: overlay_starts.append(True))
     monkeypatch.setattr(routes.player, "is_playing", lambda: True)
     monkeypatch.setattr(routes.player, "native_qt_playback_explicitly_ended", lambda: False)
     monkeypatch.setattr(routes.player, "_idle_dashboard_enabled", lambda: False)
@@ -582,7 +588,8 @@ def test_close_uses_overlay_not_qt_shell_for_idle_notifications_on_x11(
     assert out["status"] == "closed"
     assert out["kept_player_shell"] is False
     assert stop_shell_calls == [True]
-    assert stop_mpv_calls == [True]
+    assert stop_mpv_calls == [False]
+    assert overlay_starts == [True]
     assert ensure_surface_calls == [False]
 
 

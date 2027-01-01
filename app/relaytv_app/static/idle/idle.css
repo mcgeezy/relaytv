@@ -10,16 +10,27 @@
       --accent:#57a3ff;
     }
     html{font-size:clamp(12px,1.4815vmin,32px)}
-    *{box-sizing:border-box;cursor:none!important}
-    html,body{margin:0;height:100%;font-family:Inter,system-ui,Segoe UI,Roboto,Arial,sans-serif;color:var(--txt);cursor:none!important}
+    *{box-sizing:border-box}
+    html,body{margin:0;height:100%;font-family:Inter,system-ui,Segoe UI,Roboto,Arial,sans-serif;color:var(--txt)}
     body{
       background:
         radial-gradient(56.25rem 32.5rem at 18% 82%, rgba(25,75,138,.20), transparent 68%),
         radial-gradient(68.75rem 40rem at 50% -12%, rgba(145,190,255,.12), transparent 60%),
         linear-gradient(180deg,var(--bg),var(--bg2));
       overflow:hidden;
-      cursor:none!important
     }
+    body.cursor-hidden, body.cursor-hidden * { cursor: none !important; }
+    #idleDismissBtn{
+      position:fixed;top:20px;right:20px;z-index:60;
+      width:50px;height:50px;padding:0;border-radius:50%;
+      background:#dc2626;color:white;border:1px solid rgba(255,255,255,.55);
+      box-shadow:0 3px 12px rgba(0,0,0,.35);cursor:pointer;
+      font:600 36px/1 Arial,sans-serif;
+      transition:opacity .15s,transform .15s,background-color .15s
+    }
+    #idleDismissBtn:hover{background:#ef4444;transform:scale(1.06)}
+    #idleDismissBtn[hidden]{display:none;pointer-events:none;opacity:0;transform:scale(.9)}
+    @starting-style{#idleDismissBtn{opacity:0;transform:scale(.9)}}
     .wrap{height:100%;display:grid;grid-template-rows:auto 1fr auto;gap:1.125rem;padding:1.625rem 1.875rem 1.625rem}
     .top{display:flex;justify-content:center;align-items:flex-start;pointer-events:none;width:100%;overflow:visible}
     .heroLogo{

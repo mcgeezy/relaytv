@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import inspect
 import json
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -324,6 +326,255 @@ def test_mpv_options_lang_list_and_load_stream_property_updates_delegation(
 # --- 2. qt_shell_app headless importability & qt_shell_widgets extraction ----
 
 
+@pytest.fixture
+def dismiss_window(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() or widgets.QApplication([])
+    win = widgets.QMainWindow()
+    win.setGeometry(100, 100, 640, 360)
+    win.show()
+    app.processEvents()
+    try:
+        yield app, win
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def _until(app, done):
+    deadline = time.monotonic() + 5
+    while not done():
+        assert time.monotonic() < deadline
+        app.processEvents()
+        time.sleep(0.002)
+
+
+@pytest.mark.parametrize("tool,xwayland", [(False, False), (True, False), (True, True)])
+def test_dismiss_widget_placement_and_focus(dismiss_window, tool, xwayland):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QRegion
+    from relaytv_app.qt_shell_widgets import _DismissButton
+
+    app, win = dismiss_window
+    button = _DismissButton(win, tool_window=tool, use_wayland_window_flags=xwayland,
+                            url="", token_file="", eligible=lambda: True)
+    assert button.isHidden()
+    assert button.focusPolicy() == Qt.NoFocus
+    assert button.cursor().shape() == Qt.PointingHandCursor
+    assert button.isWindow() is tool
+    if tool:
+        flags = button.windowFlags()
+        assert flags & Qt.WindowDoesNotAcceptFocus and flags & Qt.WindowStaysOnTopHint
+        assert flags & Qt.FramelessWindowHint and button.windowType() == Qt.Tool
+        assert bool(flags & Qt.X11BypassWindowManagerHint) is not xwayland
+        assert button.testAttribute(Qt.WA_ShowWithoutActivating)
+        assert button.testAttribute(Qt.WA_TranslucentBackground)
+    else:
+        assert button.parentWidget() is win
+        assert not button.testAttribute(Qt.WA_NativeWindow)
+    button.reveal()
+    assert button.isVisible() and not button.hasFocus()
+    if tool:
+        assert button.mask() == QRegion(button.rect(), QRegion.Ellipse)
+        button.setFixedSize(60, 60)
+        assert button.mask() == QRegion(button.rect(), QRegion.Ellipse)
+        button.hide()
+        button.clearMask()
+        button.reveal()
+        assert button.mask() == QRegion(button.rect(), QRegion.Ellipse)
+    else:
+        assert button.mask().isEmpty()
+    win.move(150, 160)
+    win.resize(700, 400)
+    button.sync_stack()
+    rect = win.frameGeometry() if tool else win.rect()
+    assert button.x() + button.width() == rect.right() + 1 - 20
+    assert button.y() == rect.y() + 20
+    win.showMinimized()
+    button.sync_stack()
+    assert button.isHidden()
+
+
+def test_dismiss_tool_accepts_focus_transfer_on_press(dismiss_window, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from unittest.mock import Mock
+    from relaytv_app.qt_shell_widgets import _DismissButton
+
+    app, win = dismiss_window
+    button = _DismissButton(win, tool_window=True, use_wayland_window_flags=True,
+                            url="http://127.0.0.1:8787/", token_file="", eligible=lambda: True)
+    post = Mock()
+    monkeypatch.setattr(button._net, "post", post)
+    button.reveal()
+    QTest.mousePress(button, Qt.LeftButton)
+    monkeypatch.setattr(win, "isActiveWindow", lambda: False)
+    monkeypatch.setattr(button, "isActiveWindow", lambda: True)
+    button.sync_stack()
+    QTest.mouseRelease(button, Qt.LeftButton)
+    post.assert_called_once()
+    assert button.isHidden()
+
+
+@pytest.mark.parametrize("mode", ["visible", "autohide"])
+def test_dismiss_motion_timeout_and_wayland_refresh(dismiss_window, monkeypatch, mode):
+    from PySide6.QtCore import Qt, QTimer, QPoint
+    from PySide6.QtGui import QCursor
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QWidget
+    from relaytv_app.qt_shell_widgets import _CursorActivityFilter, _DismissButton, _ResizeFilter
+
+    app, win = dismiss_window
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", mode)
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_AUTOHIDE_MS", "250")
+    video, overlay, idle, toast = (QWidget(win) for _ in range(4))
+    child = QWidget(overlay)
+    child.setMouseTracking(True)
+    child.show()
+    overlay.show()
+    button = _DismissButton(win, tool_window=False, use_wayland_window_flags=True,
+                            url="", token_file="", eligible=lambda: True)
+    app.setOverrideCursor(Qt.WaitCursor)
+    state = qt_shell_app._setup_cursor_management(
+        app=app, win=win, video_widget=video, overlay_win=None, overlay=None,
+        native_idle_host=idle, native_toast_host=toast, headless_qpa=False,
+        qpa_platform="wayland", is_wayland=True, layout_overlay=button.sync_stack,
+        qt_ns=Qt, qapp_cls=app, qgui_cls=app, qcursor_cls=QCursor, qwidget_cls=QWidget,
+        qtimer_cls=QTimer, resize_filter_cls=_ResizeFilter, cursor_filter_cls=_CursorActivityFilter,
+        dismiss_button=button,
+    )
+    try:
+        assert all(w.hasMouseTracking() for w in (win, video, idle, toast, button))
+        state["hide_cursor"]("startup")
+        expected = Qt.BlankCursor if mode == "autohide" else Qt.WaitCursor
+        assert app.overrideCursor().shape() == expected and not button.isVisible()
+        refresh = state["timers"][1]
+        if refresh:
+            assert refresh.isActive()
+            refresh.timeout.emit()
+        QTest.mouseMove(child, QPoint(11, 12))
+        QTest.mouseMove(child, QPoint(13, 14))
+        assert button.isVisible()
+        if refresh:
+            assert not refresh.isActive()
+            refresh.timeout.emit()  # an already queued callback
+        assert app.overrideCursor().shape() == Qt.WaitCursor
+        assert button.cursor().shape() == Qt.PointingHandCursor
+        assert button.isVisible()
+        _until(app, button.isHidden)
+        assert app.overrideCursor().shape() == expected
+    finally:
+        state["shutdown"]()
+        assert app.overrideCursor().shape() == Qt.WaitCursor
+        app.restoreOverrideCursor()
+
+
+def test_dismiss_loopback_post_debounce_redirect_and_retry(dismiss_window, tmp_path):
+    from PySide6.QtNetwork import QNetworkReply
+    from relaytv_app.qt_shell_widgets import _DismissButton
+
+    app, win = dismiss_window
+    release = threading.Event()
+    replacement = threading.Event()
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            received.append((self.path, self.headers.get("X-RelayTV-Dismiss-Token")))
+            if len(received) == 1:
+                release.wait(5)
+                self.send_response(307)
+                self.send_header("Location", "/unexpected")
+            else:
+                if len(received) == 4:
+                    replacement.wait(5)
+                self.send_response(500 if len(received) == 2 else 200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        token = tmp_path / "token"
+        path = "/x11/overlay/dismiss"
+        button = _DismissButton(
+            win, tool_window=False, use_wayland_window_flags=False, eligible=lambda: True,
+            url=f"http://127.0.0.1:{server.server_port}{path}", token_file=str(token),
+        )
+        try:
+            button.reveal()
+            button.click()  # missing file must not fall back to an unauthenticated POST
+            assert not button.isVisible() and not button._pending
+            token.write_text("first")
+            button.reveal()
+            button.click()
+            assert not button.isVisible()
+            _until(app, lambda: bool(received))
+            assert button._net.findChild(QNetworkReply).request().transferTimeout() == 4000
+            button.reveal()
+            assert not button.isVisible()
+            button.click()
+            release.set()
+            _until(app, lambda: not button._pending)
+            assert received == [(path, "first")]
+            for value in ("second", "third"):
+                token.write_text(value)
+                button.reveal()
+                assert button.isVisible()
+                button.click()
+                _until(app, lambda: not button._pending)
+            assert received == [(path, "first"), (path, "second"), (path, "third")]
+            button.reveal()
+            assert not button.isVisible()
+            button.rearm()
+            button.reveal()
+            assert button.isVisible()
+            button.click()
+            _until(app, lambda: len(received) == 4)
+            button.rearm()
+            button.reveal()
+            assert not button.isVisible()
+            replacement.set()
+            _until(app, lambda: not button._pending)
+            button.reveal()
+            assert button.isVisible()
+        finally:
+            release.set()
+            replacement.set()
+            server.shutdown()
+            thread.join(2)
+
+
+def test_dismiss_watcher_follows_atomic_replacement(dismiss_window, tmp_path, monkeypatch):
+    from PySide6.QtCore import QFileSystemWatcher
+    from relaytv_app import state
+    from relaytv_app.qt_shell_widgets import _DismissButton
+
+    app, win = dismiss_window
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", str(path))
+    display = qt_shell_app._DismissDisplay(drm_qt=True, stream="")
+    button = display.button = _DismissButton(
+        win, tool_window=False, use_wayland_window_flags=False, eligible=display.eligible,
+        url="", token_file="",
+    )
+    watcher = QFileSystemWatcher(win)
+    qt_shell_app._watch_display_settings(watcher, display.apply_settings)
+    for enabled in (False, True, False, True):
+        temp = tmp_path / "settings.tmp"
+        temp.write_text(json.dumps({"schema_version": 1, "idle_dashboard_enabled": enabled}))
+        temp.replace(path)
+        _until(app, lambda: display.eligible() is enabled)
+        if not enabled:
+            assert button.isHidden()
+        button.reveal()
+        assert button.isVisible() is enabled
+
+
 def test_qt_shell_app_imports_and_exits_cleanly_without_pyside6_and_main_is_compact() -> None:
     main_lines = inspect.getsourcelines(qt_shell_app.main)[0]
     assert len(main_lines) < 700, f"expected qt_shell_app.main < 700 lines, got {len(main_lines)}"
@@ -343,13 +594,15 @@ def test_qt_shell_app_imports_and_exits_cleanly_without_pyside6_and_main_is_comp
     assert all("QtWebEngine" not in mod for mod in imported_modules), imported_modules
     top_classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     assert {
+        "_DismissButton",
         "_NativeToastLayer",
         "_NativeIdleLayer",
         "_LibMpvFrameBridge",
         "_LibMpvVideoWidget",
         "_ResizeFilter",
-        "_CursorActivityFilter",
     } <= set(top_classes)
+    filter_tree = ast.parse(widgets_path.with_name("qt_cursor_filter.py").read_text())
+    top_classes.update({node.name: node for node in filter_tree.body if isinstance(node, ast.ClassDef)})
 
     # Exercise extracted event filters via AST + lightweight Qt stubs.
     resize_calls: list[str] = []
@@ -360,6 +613,8 @@ def test_qt_shell_app_imports_and_exits_cleanly_without_pyside6_and_main_is_comp
         "QObject": type("_FakeQObject", (), {"__init__": lambda self, parent=None: None}),
         "QEvent": SimpleNamespace(
             Resize=14,
+            Move=13, Show=17, Hide=18, WindowStateChange=105,
+            WindowActivate=24, WindowDeactivate=25, ScreenChangeInternal=216,
             MouseMove=5,
             MouseButtonPress=2,
             MouseButtonRelease=3,
@@ -376,7 +631,9 @@ def test_qt_shell_app_imports_and_exits_cleanly_without_pyside6_and_main_is_comp
     resize_filter = ns["_ResizeFilter"](lambda: resize_calls.append("resized"))
     assert resize_filter.eventFilter(None, SimpleNamespace(type=lambda: 14)) is False
     assert resize_filter.eventFilter(None, SimpleNamespace(type=lambda: 8)) is False
-    assert resize_calls == ["resized"]
+    for code in (13, 17, 18, 105, 24, 25, 216):
+        resize_filter.eventFilter(None, SimpleNamespace(type=lambda: code))
+    assert resize_calls == ["resized"] * 8
 
     autohide_filter = ns["_CursorActivityFilter"](
         persistent_hidden=False,
@@ -689,9 +946,11 @@ qt_gui.QGuiApplication = _DummyObj
 qt_gui.QOpenGLContext = _DummyObj
 qt_gui.QPainter = _DummyObj
 qt_gui.QPixmap = _DummyObj
+qt_gui.QRegion = _DummyObj
 
 qt_net = _make_stub_mod("PySide6.QtNetwork")
 qt_net.QNetworkAccessManager = _DummyObj
+qt_net.QNetworkProxy = _DummyObj
 qt_net.QNetworkRequest = _DummyObj
 
 qt_gl = _make_stub_mod("PySide6.QtOpenGLWidgets")
@@ -701,6 +960,7 @@ qt_widgets = _make_stub_mod("PySide6.QtWidgets")
 qt_widgets.QApplication = _StubQApp
 qt_widgets.QMainWindow = _DummyObj
 qt_widgets.QWidget = _DummyObj
+qt_widgets.QPushButton = _DummyObj
 qt_widgets.QFrame = _DummyObj
 qt_widgets.QLabel = _DummyObj
 qt_widgets.QHBoxLayout = _DummyObj
@@ -814,6 +1074,8 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     qt_core = ModuleType("PySide6.QtCore")
     qt_core.QEvent = SimpleNamespace(
         Resize=14,
+        Move=13, Show=17, Hide=18, WindowStateChange=105,
+        WindowActivate=24, WindowDeactivate=25, ScreenChangeInternal=216,
         MouseMove=5,
         MouseButtonPress=2,
         MouseButtonRelease=3,
@@ -829,9 +1091,11 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     qt_gui.QOpenGLContext = type("QOpenGLContext", (), {"currentContext": staticmethod(lambda: None)})
     qt_gui.QPainter = object
     qt_gui.QPixmap = object
+    qt_gui.QRegion = object
 
     qt_net = ModuleType("PySide6.QtNetwork")
     qt_net.QNetworkAccessManager = _StubQObject
+    qt_net.QNetworkProxy = _StubQObject
     qt_net.QNetworkRequest = object
 
     qt_gl = ModuleType("PySide6.QtOpenGLWidgets")
@@ -844,6 +1108,7 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     qt_widgets.QSizePolicy = SimpleNamespace()
     qt_widgets.QVBoxLayout = _StubQObject
     qt_widgets.QWidget = _StubQWidget
+    qt_widgets.QPushButton = _StubQWidget
 
     monkeypatch.setitem(sys.modules, "PySide6", qt_root)
     monkeypatch.setitem(sys.modules, "PySide6.QtCore", qt_core)
@@ -851,6 +1116,7 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     monkeypatch.setitem(sys.modules, "PySide6.QtNetwork", qt_net)
     monkeypatch.setitem(sys.modules, "PySide6.QtOpenGLWidgets", qt_gl)
     monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", qt_widgets)
+    monkeypatch.delitem(sys.modules, "relaytv_app.qt_cursor_filter", raising=False)
 
     try:
         sys.modules.pop("relaytv_app.qt_shell_widgets", None)
@@ -901,5 +1167,6 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
         assert video._frame_scheduled is False
     finally:
         sys.modules.pop("relaytv_app.qt_shell_widgets", None)
+        sys.modules.pop("relaytv_app.qt_cursor_filter", None)
         if hasattr(relaytv_app, "qt_shell_widgets"):
             delattr(relaytv_app, "qt_shell_widgets")
