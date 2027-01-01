@@ -30,6 +30,10 @@ MPV_MEDIA_PROP_KEYS: tuple[str, ...] = (
     "playlist-pos",
     "playlist-count",
     "track-list",
+    "aid",
+    "sid",
+    "sub-visibility",
+    "seekable",
     "paused-for-cache",
     "demuxer-cache-state",
 )
@@ -163,7 +167,10 @@ def cache_merge_update(
     merged_ts = dict(key_ts)
     cached_path = merged.get("path")
     cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
-    if incoming_path_text and cached_path_text and incoming_path_text != cached_path_text:
+    if (incoming_path_text and cached_path_text and incoming_path_text != cached_path_text) or (
+        "playlist-pos" in values and "playlist-pos" in merged
+        and values["playlist-pos"] != merged["playlist-pos"]
+    ):
         for media_key in MPV_MEDIA_PROP_KEYS:
             merged.pop(media_key, None)
             merged_ts.pop(media_key, None)

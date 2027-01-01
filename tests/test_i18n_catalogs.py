@@ -809,3 +809,12 @@ def test_hebrew_catalog_rtl_legacy_alias_and_plural_selection(monkeypatch) -> No
     ui_iw = client.get("/ui", headers={"Accept-Language": "iw-IL, en;q=0.5"})
     assert ui_iw.status_code == 200
     assert '<html lang="he" dir="rtl">' in ui_iw.text
+
+
+def test_playback_skip_buttons_have_matching_localized_intervals():
+    for code in ("en", "ar", "de", "es", "fr", "he", "ja", "pl", "pt-BR"):
+        catalog = json.loads((LOCALES_DIR / f"{code}.json").read_text())
+        key = "remote.forward_10_seconds"
+        assert "10" in catalog[key] and "30" not in catalog[key]
+        assert catalog[key] != catalog["remote.back_10_seconds"]
+        assert list(catalog).index(key) + 1 == list(catalog).index("remote.forward_30_seconds")

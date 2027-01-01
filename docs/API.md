@@ -911,6 +911,45 @@ visibility polling remains separate, and client delivery telemetry continues
 through `/x11/overlay/client_state`. These X11 endpoints are not the primary
 native Qt control surface.
 
+### Qt playback controls
+
+Both endpoints require the shell's `X-RelayTV-Control-Token` header over
+loopback or a valid operator Bearer token. This applies even when general LAN
+access is open. The dismiss and heartbeat tokens cannot authorize playback
+controls. The shell reads its capability from a private mode-0600 file.
+Requests bypass proxies and redirects, and responses are marked `no-store`.
+
+`GET /x11/overlay/playback_controls` reads cached session and engine data.
+The snapshot includes `ok`, an opaque `playback_generation`, `state`, `playing`,
+`paused`, `has_video`, `position`, `duration`, `clock_offset`, `clock_projected`,
+`seekable`, `live`, `can_skip_relative`, `dvr`, `queue_length`, `has_next`,
+`audio_tracks`, `subtitle_tracks`, `audio_count`, `subtitle_count`,
+`subtitle_state` and `needs_discovery`. Times are in seconds. Projected clocks
+already include the Plex offset. Seekable live windows span `buffer_start`
+through `live_edge`. Track rows include `id`, `label`, `selected` and `is_off`.
+The synthetic Off row is excluded from the subtitle count. On first reveal,
+the Qt dock sends one `?discover_tracks=1` request per playback generation
+when `needs_discovery` is true. Concurrent requests share a single Jellyfin
+or Emby catalog lookup. The ordinary GET never contacts a provider.
+
+`POST /x11/overlay/playback_control` accepts JSON with the snapshot's
+`playback_generation`, an `action` and the corresponding fields below.
+
+| Action | Additional fields |
+| --- | --- |
+| `toggle_pause` | Send the desired `paused` boolean. Omitting it toggles. |
+| `seek` | Relative `sec` from −3600 through 3600 |
+| `seek_abs` | Absolute `sec` of zero or more |
+| `live`, `next` | None |
+| `select_audio` | Nonnegative integer `track_id` from the snapshot |
+| `select_subtitle` | Either a nonnegative integer `track_id` or `off: true` |
+
+Success returns `ok`, `action` and the resulting `playback_generation`, plus
+`paused`, `position`, `ack_observed` or `ack_reason` when available. Track choices
+apply to this item only. On HTTP 409 with `detail` equal to `superseded`, discard
+the old command and refresh. If `ack_reason` is `control_pending`, wait for
+telemetry to confirm the pause state or playlist advance. Never replay a timed-out command.
+
 ## Runtime status and diagnostics
 
 - `GET /status`

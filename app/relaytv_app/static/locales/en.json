@@ -721,6 +721,7 @@
   "remote.drag_to_seek_or_tap": "Drag to seek (or tap)",
   "remote.dvr_behind": "DVR -{time}",
   "remote.ended": "Ended",
+  "remote.forward_10_seconds": "Forward 10 seconds",
   "remote.forward_30_seconds": "Forward 30 seconds",
   "remote.live": "Live",
   "remote.live_badge": "LIVE",

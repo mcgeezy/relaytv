@@ -47,7 +47,10 @@ def test_desktop_overlay_passes_pointer_and_keyboard_input():
 
 
 @pytest.mark.parametrize("software_mode", [False, True])
-def test_webengine_dismiss_pixels(software_mode):
+@pytest.mark.parametrize("tool", [False, True])
+def test_webengine_dismiss_pixels(software_mode, tool):
+    if not ctypes.util.find_library("Xtst"):
+        pytest.skip("requires XTest")
     if not all(shutil.which(name) for name in ("xvfb-run", "Xvfb", "xauth")):
         pytest.skip("requires Xvfb")
     if not importlib.util.find_spec("PySide6") or not importlib.util.find_spec("PySide6.QtWebEngineWidgets"):
@@ -55,9 +58,11 @@ def test_webengine_dismiss_pixels(software_mode):
     flags = "--disable-gpu --disable-gpu-compositing --disable-gpu-rasterization --disable-zero-copy"
     subprocess.run(
         ["xvfb-run", "-a", "-s", "-screen 0 800x600x24", sys.executable,
-         str(Path(__file__).with_name("qt_dismiss_pixels.py"))],
+         str(Path(__file__).with_name("qt_dismiss_pixels.py")), *(["--tool"] if tool else []),
+         *(["--drawer-timeout"] if software_mode else [])],
         env={
             **os.environ, "QT_QPA_PLATFORM": "xcb", "QT_SCALE_FACTOR": "1",
+            "RELAYTV_QT_CURSOR_MODE": "autohide", "RELAYTV_QT_CURSOR_AUTOHIDE_MS": "500",
             "LIBGL_ALWAYS_SOFTWARE": "1", "QTWEBENGINE_CHROMIUM_FLAGS": flags if software_mode else "",
         },
         check=True, timeout=40,

@@ -25,6 +25,7 @@ from relaytv_app import (
     x11_overlay,
 )
 from relaytv_app.config import runtime_config
+from relaytv_app.qt_shell_engine import TrackListCache
 from relaytv_app.resolver import ResolvedStreams
 
 
@@ -51,17 +52,18 @@ def _install_memory_playback_state(
     monkeypatch.setattr(state, "persist_queue", lambda: True)
     monkeypatch.setattr(state, "persist_queue_payload", lambda _p: True)
     monkeypatch.setattr(state, "persist_session", lambda: True)
+    monkeypatch.setattr(state, "persist_history", lambda snapshot=None: True)
     monkeypatch.setattr(
         state,
         "history_update",
-        lambda hid, updates: history_records.setdefault(str(hid), {}).update(updates) is None
+        lambda hid, updates, *, persist=True: history_records.setdefault(str(hid), {}).update(updates) is None
         or True,
     )
     monkeypatch.setattr(state, "history_contains", lambda hid: str(hid) in history_records)
     monkeypatch.setattr(
         state,
         "history_add",
-        lambda entry: history_records.__setitem__(str(entry["history_id"]), dict(entry)),
+        lambda entry, *, persist=True: history_records.__setitem__(str(entry["history_id"]), dict(entry)),
     )
     return history_records
 
@@ -458,10 +460,7 @@ def test_qt_playback_started_requires_decoded_time_pos_and_rejects_previous_trac
     #    duration > 0.0 while time_pos is None.
     fake_mpv = qt_shell_app._QtLibMpvPlayer.__new__(qt_shell_app._QtLibMpvPlayer)
     fake_mpv._handle = 1
-    fake_mpv._track_list_cache_ts = 0.0
-    fake_mpv._track_list_cache_aid = None
-    fake_mpv._track_list_cache_path = ""
-    fake_mpv._track_list_cache = []
+    fake_mpv._track_list_cache = TrackListCache()
     props: dict[str, object] = {
         "pause": "no",
         "time-pos": None,

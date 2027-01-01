@@ -1374,7 +1374,8 @@ def test_apply_startup_stream_tracks_selects_language(monkeypatch) -> None:
     monkeypatch.setattr(
         state, "NOW_PLAYING", {"jellyfin_item_id": "item1", "url": "http://jf/stream"}
     )
-    monkeypatch.setattr(playback_service, "update_now_playing", lambda n: None)
+    monkeypatch.setattr(playback_service, "update_now_playing", lambda n, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
 
     jellyfin_service.apply_startup_stream_tracks(
         audio_language="eng",
@@ -1630,8 +1631,9 @@ def test_apply_startup_stream_tracks_enriches_queue_item_metadata_and_url_indice
     monkeypatch.setattr(
         playback_service,
         "update_now_playing",
-        lambda updated: published.append(dict(updated)),
+        lambda updated, **kw: published.append(dict(updated)),
     )
+    monkeypatch.setattr(state, "persist_session", lambda: True)
     intent = player.claim_playback_intent()
 
     jellyfin_service.apply_startup_stream_tracks(
@@ -1702,8 +1704,9 @@ def test_startup_metadata_fetch_preserves_in_place_track_switch(monkeypatch, tra
         },
     )
     monkeypatch.setattr(
-        playback_service, "update_now_playing", lambda now: setattr(state, "NOW_PLAYING", now)
+        playback_service, "update_now_playing", lambda now, **kw: setattr(state, "NOW_PLAYING", now)
     )
+    monkeypatch.setattr(state, "persist_session", lambda: True)
     intent = player.claim_playback_intent()
 
     def run():

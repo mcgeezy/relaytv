@@ -4,16 +4,14 @@
 from __future__ import annotations
 
 import json as _json
-import math
 import os
 import socket
 import sys
-import time
 from typing import TypeVar
 
 from fastapi import HTTPException, Request
 
-from .. import config, i18n, playback_service, player, public_media, state, upload_store
+from .. import config, i18n, playback_service, public_media, state, upload_store
 from ..config import env_choice
 from ..debug import get_logger
 from ..thumb_cache import sync_local_thumbnail
@@ -297,172 +295,13 @@ def _resume_paused_current_session_in_place(*, action: str = "resume") -> dict[s
     }
 
 
-def _seek_transition_hold_sec() -> float:
-    raw = (os.getenv("RELAYTV_SEEK_TRANSITION_HOLD_SEC") or "").strip()
-    if raw:
-        try:
-            return max(2.0, min(float(raw), 20.0))
-        except Exception:
-            pass
-    return 6.0
-
-
-def _qt_runtime_seek_via_time_pos(target_sec: float) -> dict[str, object] | None:
-    try:
-        target = float(target_sec)
-    except Exception:
-        return None
-    if not math.isfinite(target):
-        return None
-    try:
-        if not player._qt_shell_runtime_accepts_mpv_commands():
-            return None
-    except Exception:
-        return None
-    try:
-        props = player.mpv_get_many(["time-pos", "duration"])
-    except Exception:
-        props = {}
-    duration = None
-    try:
-        raw_duration = props.get("duration") if isinstance(props, dict) else None
-        if raw_duration is not None:
-            duration = float(raw_duration)
-    except Exception:
-        duration = None
-    if duration is not None and math.isfinite(duration) and duration > 0.0:
-        target = min(max(0.0, target), duration)
-    else:
-        target = max(0.0, target)
-    with player.seek_command():
-        result = _control_result_or_raise(player.mpv_set_result("time-pos", target), action="seek")
-        player.note_playback_seek(target)
-    return result
-
-
-def _seek_live_cache_result(target_sec: float | None = None) -> dict[str, object]:
-    props = player.mpv_get_many(["demuxer-cache-state"])
-    dvr = player.extract_dvr_status(props.get("demuxer-cache-state"), is_live=True)
-    if not dvr or not dvr["seekable"]:
-        raise HTTPException(status_code=409, detail="Live DVR cache is not seekable yet")
-    start, end = float(dvr["buffer_start"]), float(dvr["buffer_end"])
-    # Stay inside the last decodable range, rather than seeking to EOF or asking
-    # the demuxer for a byte/percentage seek on an unbounded stream.
-    target = end - 0.5 if target_sec is None else float(target_sec)
-    if not math.isfinite(target):
-        raise HTTPException(status_code=422, detail="Seek position must be finite")
-    target = min(max(start, target), end - 0.5)
-    with player.seek_command():
-        return _control_result_or_raise(
-            player.mpv_command(["seek", target, "absolute+exact"]), action="seek"
-        )
-
-
-def _seek_to_live_result() -> dict[str, object]:
-    seek_live_fn = _routes_seam("_seek_live_cache_result", _seek_live_cache_result)
-    res = seek_live_fn()
-    res["action"] = "live"
-    return res
-
-
-def _seek_relative_result(delta_sec: float) -> dict[str, object]:
-    plex_result = playback_service.seek_plex_conversion(delta_sec=delta_sec)
-    if isinstance(plex_result, dict):
-        return plex_result
-    now = getattr(state, "NOW_PLAYING", None)
-    is_live = player._item_looks_like_live_stream(now) or (
-        isinstance(now, dict) and bool(now.get("is_live"))
-    )
-    try:
-        delta = float(delta_sec)
-    except Exception:
-        delta = 0.0
-    if is_live and not math.isfinite(delta):
-        raise HTTPException(status_code=422, detail="Seek offset must be finite")
-    if math.isfinite(delta):
-        try:
-            try:
-                props = player.mpv_get_many(
-                    ["time-pos", "duration", "demuxer-cache-state"], fresh=True
-                )
-            except TypeError:
-                props = player.mpv_get_many(["time-pos", "duration", "demuxer-cache-state"])
-        except Exception:
-            props = {}
-        try:
-            current = float((props or {}).get("time-pos"))
-        except Exception:
-            current = None
-        if not is_live:
-            recent_seek = getattr(player, "active_playback_seek_baseline", lambda _n=None: None)(
-                now if isinstance(now, dict) else None
-            )
-            if recent_seek is not None:
-                seek_pos, seek_at = recent_seek
-                seek_age = max(0.0, time.time() - seek_at)
-                if seek_age < 1.5 and (current is None or abs(current - seek_pos) > 2.0):
-                    current = seek_pos + seek_age
-        if is_live and (current is None or not math.isfinite(current)):
-            raise HTTPException(
-                status_code=409, detail="Live DVR playback position is unavailable"
-            )
-        if current is not None and math.isfinite(current):
-            if is_live and delta > 0:
-                dvr = player.extract_dvr_status(
-                    props.get("demuxer-cache-state"),
-                    pos=current,
-                    dur=props.get("duration"),
-                    is_live=True,
-                )
-                if dvr and dvr["seekable"] and float(dvr["delay_sec"]) <= (delta + 2.0):
-                    return _routes_seam("_seek_to_live_result", _seek_to_live_result)()
-            if is_live:
-                return _routes_seam("_seek_live_cache_result", _seek_live_cache_result)(
-                    current + delta
-                )
-            qt_seek_fn = _routes_seam("_qt_runtime_seek_via_time_pos", _qt_runtime_seek_via_time_pos)
-            result = qt_seek_fn(current + delta)
-            if isinstance(result, dict):
-                return result
-    base_pos = None
-    if not is_live and math.isfinite(delta):
-        for candidate in (
-            locals().get("current"),
-            getattr(state, "SESSION_POSITION", None),
-            now.get("resume_pos") if isinstance(now, dict) else None,
-        ):
-            try:
-                val = float(candidate) if candidate is not None else None
-            except Exception:
-                val = None
-            if val is not None and math.isfinite(val) and val >= 0.0:
-                base_pos = val
-                break
-    with player.seek_command():
-        result = _control_result_or_raise(
-            player.mpv_command(["seek", float(delta_sec), "relative"]), action="seek"
-        )
-        if base_pos is not None:
-            player.note_playback_seek(max(0.0, base_pos + delta))
-    return result
-
-
-def _seek_absolute_result(target_sec: float) -> dict[str, object]:
-    if player._item_looks_like_live_stream(getattr(state, "NOW_PLAYING", None)):
-        return _routes_seam("_seek_live_cache_result", _seek_live_cache_result)(target_sec)
-    plex_result = playback_service.seek_plex_conversion(target_sec=target_sec)
-    if isinstance(plex_result, dict):
-        return plex_result
-    qt_seek_fn = _routes_seam("_qt_runtime_seek_via_time_pos", _qt_runtime_seek_via_time_pos)
-    result = qt_seek_fn(target_sec)
-    if isinstance(result, dict):
-        return result
-    with player.seek_command():
-        result = _control_result_or_raise(
-            player.mpv_command(["seek", float(target_sec), "absolute"]), action="seek_abs"
-        )
-        player.note_playback_seek(max(0.0, float(target_sec)))
-    return result
+# Compatibility names for existing route imports and receiver commands.
+_seek_transition_hold_sec = playback_service._seek_transition_hold_sec
+_seek_relative_result = playback_service.seek_relative
+_seek_absolute_result = playback_service.seek_absolute
+_seek_to_live_result = playback_service.seek_to_live
+_seek_live_cache_result = playback_service._seek_live_cache_result
+_qt_runtime_seek_via_time_pos = playback_service._qt_runtime_seek_via_time_pos
 
 
 # Shared service aliases consumed by sibling routers without importing routes/__init__.py.

@@ -135,7 +135,8 @@ def test_jellyfin_subtitle_select_can_turn_subtitles_off_in_place(
     monkeypatch.setattr(routes.player, "mpv_get_many", lambda props: {})
     monkeypatch.setattr(jellyfin_service, "try_set_mpv_subtitle_track", lambda **kwargs: True)
     captured_now: dict[str, object] = {}
-    monkeypatch.setattr(routes.state, "set_now_playing", lambda now: captured_now.update(now))
+    monkeypatch.setattr(routes.state, "set_now_playing", lambda now, **kw: captured_now.update(now))
+    monkeypatch.setattr(routes.state, "persist_session", lambda: True)
     monkeypatch.setattr(jellyfin_service, "emit_progress_hint", lambda: None)
 
     app = create_app(testing=True)
@@ -2008,6 +2009,11 @@ def test_resume_clear_sets_explicit_stop_hold(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
     monkeypatch.setattr(routes, "_idle_visual_surface_enabled_for_player", lambda: False)
+    # Model a completed stop. No real display or in-flight load should cause
+    # clear_session to perform a second teardown.
+    monkeypatch.setattr(routes.player, "has_uncommitted_playback_load", lambda: False)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes, "_ensure_notification_surface", lambda **kw: None)
     monkeypatch.setattr(routes.player, "stop_mpv", lambda *, restart_splash: stop_calls.append(restart_splash))
     monkeypatch.setattr(routes.state, "set_now_playing", lambda value: None)
     monkeypatch.setattr(routes.state, "set_session_position", lambda value: None)
@@ -2623,3 +2629,114 @@ def test_restart_current_applies_video_mode_preserves_paused_state_and_protects_
     assert mpv_set_calls[-1] == ("pause", True)
     assert state.SESSION_STATE == "paused"
     assert state.get_pause_reason() == "tv_standby"
+
+
+@pytest.mark.parametrize("end", ["stop", "replace", "launch_error", "early_exit", "death", "file_error"])
+def test_qt_shell_token_pair_lifetime(monkeypatch, tmp_path, route_app, end):
+    from pathlib import Path
+    import shlex
+    import stat
+    import subprocess
+    import sys
+    from unittest.mock import Mock
+
+    from relaytv_app import api_auth, qt_shell_app
+    from relaytv_app.qt_shell_engine import SubprocessMpvEngine
+
+    owner = "qt_shell"
+    monkeypatch.setattr(api_auth, "_CONTROL_TOKENS", {})
+    monkeypatch.setattr(api_auth, "_DISMISS_TOKENS", {})
+    monkeypatch.setattr(player, "_DISMISS_DIRS", {})
+    monkeypatch.setattr(player, "QT_SHELL_PROC", None)
+    monkeypatch.setattr(player, "MPV_PROC", None)
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_supervisor_enabled", lambda: False)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_STATE", {})
+    monkeypatch.setattr(player, "_effective_audio_device", lambda *args: "")
+    monkeypatch.setattr(player, "_pi_hls_options", lambda settings: [])
+    monkeypatch.setattr(player.video_profile, "verified_mpv_options", lambda: [])
+    monkeypatch.setattr(player, "refresh_display_credentials", dict)
+    monkeypatch.setattr(player.tempfile, "tempdir", str(tmp_path))
+    # Prevent the orphan scan from targeting a real display on this host.
+    monkeypatch.setattr(player.os, "readlink", Mock(side_effect=PermissionError))
+    monkeypatch.setenv("RELAYTV_API_TOKEN", "operator-secret")
+    client = TestClient(route_app, client=("127.0.0.1", 1234))
+    real_popen = subprocess.Popen
+    launches = []
+
+    def launch(argv, *, env):
+        args = qt_shell_app._parse_cli_args(argv[3:])
+        dismiss, control = Path(args.dismiss_token_file), Path(args.control_token_file)
+        assert dismiss != control and dismiss.parent == control.parent
+        assert stat.S_IMODE(dismiss.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(dismiss.stat().st_mode) == stat.S_IMODE(control.stat().st_mode) == 0o600
+        pair = (dismiss.read_text(), control.read_text())
+        assert all(pair) and pair[0] != pair[1]
+        assert pair == (api_auth.current_dismiss_token(owner), api_auth.current_control_token(owner))
+        assert "RELAYTV_API_TOKEN" not in env
+        assert all(value not in str((argv, env)) for value in pair)
+        launches.append((control.parent, *pair))
+        if end == "launch_error":
+            raise OSError("failed to start")
+        # Exercise the subprocess engine's real argv/env builder with the launch environment.
+        child = Mock(return_value=Mock(**{"poll.return_value": None}))
+        engine = SubprocessMpvEngine(
+            wid=1, mpv_env=env, popen_factory=child, spawn_settle_sec=0,
+            extra_args=shlex.split(env.get("RELAYTV_QT_SHELL_MPV_ARGS") or env.get("MPV_ARGS", "")),
+            log_file=str(tmp_path / "mpv.log"),
+        )
+        engine.spawn("https://example.org/video")
+        child.assert_called_once()
+        for value in (*pair, str(control), str(dismiss)):
+            assert value not in str(child.call_args)
+        if end == "early_exit":
+            return Mock(**{"poll.return_value": 1})
+        return real_popen([sys.executable, "-c", "import time; time.sleep(30)"])
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    if end == "file_error":
+        create = player.tempfile.NamedTemporaryFile
+
+        def fail_second_file(**kwargs):
+            if list(Path(kwargs["dir"]).iterdir()):
+                launches.append((Path(kwargs["dir"]), api_auth.current_dismiss_token(owner),
+                                 api_auth.current_control_token(owner)))
+                raise OSError("failed to write control file")
+            return create(**kwargs)
+
+        monkeypatch.setattr(player.tempfile, "NamedTemporaryFile", fail_second_file)
+    try:
+        if end == "early_exit":
+            assert player._start_qt_shell() is False
+        elif end in ("launch_error", "file_error"):
+            with pytest.raises(OSError):
+                player._start_qt_shell()
+        else:
+            player._start_qt_shell()
+            headers = {api_auth.CONTROL_TOKEN_HEADER: launches[0][2]}
+            assert client.get("/x11/overlay/playback_controls", headers=headers).status_code == 200
+            if end == "replace":
+                player._start_qt_shell()
+                assert launches[1][0].is_dir()
+                assert api_auth.current_control_token(owner) == launches[1][2]
+                assert api_auth.current_dismiss_token(owner) == launches[1][1]
+            elif end == "death":
+                player.QT_SHELL_PROC.kill()
+                player.QT_SHELL_PROC.wait(timeout=5)
+                player._qt_shell_supervisor_tick()
+            else:
+                player._stop_qt_shell()
+
+        directory, dismiss_token, control_token = launches[0]
+        assert dismiss_token and control_token and not directory.exists()
+        assert not api_auth.dismiss_request_allowed(
+            "POST", "/x11/overlay/dismiss", dismiss_token=dismiss_token, client_host="127.0.0.1",
+        )
+        headers = {api_auth.CONTROL_TOKEN_HEADER: control_token}
+        assert client.get("/x11/overlay/playback_controls", headers=headers).status_code == 401
+        assert client.post("/x11/overlay/playback_control", headers=headers).status_code == 401
+        if end != "replace":
+            assert not api_auth.current_control_token(owner)
+            assert not api_auth.current_dismiss_token(owner)
+    finally:
+        player._stop_qt_shell()

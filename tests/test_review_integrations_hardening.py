@@ -1189,7 +1189,8 @@ def test_jellyfin_duration_sec_audio_switch_redaction_transcode_nocache_and_ws_b
         )
         or True,
     )
-    monkeypatch.setattr(playback_service, "update_now_playing", lambda updated: None)
+    monkeypatch.setattr(playback_service, "update_now_playing", lambda updated, **kw: None)
+    monkeypatch.setattr(state, "persist_session", lambda: True)
     monkeypatch.setattr(jellyfin_receiver, "send_progress_once", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr(state, "update_settings", lambda patch: dict(patch))
 

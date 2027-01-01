@@ -29,6 +29,7 @@ attributes and must keep intercepting the calls.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import threading
 import time
@@ -41,6 +42,7 @@ from fastapi import HTTPException
 from . import media_identity, player, public_media, resolver, state
 from .cec_events import CecEvent
 from .cec_remote import Press as RemotePress
+from .config import env_float
 from .debug import get_logger
 
 logger = get_logger("playback")
@@ -102,6 +104,7 @@ def play_now(
     start_pos: float | None = None,
     raise_on_superseded: bool = False,
     playback_intent: int | None = None,
+    pause: bool = False,
 ):
     """Start playing an item or raw URL immediately.
 
@@ -122,6 +125,8 @@ def play_now(
         "clear_queue": clear_queue,
         "mode": mode,
     }
+    if pause:
+        kwargs["pause"] = True
     if start_pos is not None:
         kwargs["start_pos"] = start_pos
     if raise_on_superseded:
@@ -132,10 +137,258 @@ def play_now(
     return player.play_item(item_or_text, **kwargs)
 
 
+def playback_generation() -> str:
+    """Use the same playlist clock for GET and POST, independent of display freshness."""
+    runtime = player._qt_shell_runtime_snapshot() or {}
+    intent = player.current_playback_intent()
+    with state.SESSION_LOCK:
+        now = state.NOW_PLAYING or {}
+        pos = runtime.get("mpv_runtime_playlist_pos")
+        if type(pos) is not int or pos < 0:
+            pos = now.get("playlist_pos")
+        identity = (
+            intent, state.SESSION_STATE in ("closed", "idle"), now.get("started"),
+            pos if type(pos) is int and pos >= 0 else 0,
+            now.get("provider"), now.get("history_id"), now.get("id"), now.get("url"),
+            now.get("jellyfin_item_id"), now.get("browse_server_id"), now.get("plex_item_id"),
+            now.get("jellyfin_media_source_id"), now.get("jellyfin_play_session_id"),
+            now.get("jellyfin_controlling_user_id"), now.get("_jellyfin_metadata_user_id"),
+        )
+    return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+
+def playback_generation_matches(expected: str) -> bool:
+    return expected == playback_generation()
+
+
+def require_generation(expected: str | None) -> None:
+    if expected is not None and not playback_generation_matches(expected):
+        raise HTTPException(409, "superseded")
+
+
+def claim_control_intent(expected_generation: str | None) -> int:
+    """Compare and claim after resolution, never superseding an intervening Play."""
+    if expected_generation is None:
+        return player.claim_playback_intent()
+    observed = player.current_playback_intent()
+    require_generation(expected_generation)
+    intent = player._claim_playback_intent_if_current(observed)
+    if intent is None:
+        raise HTTPException(409, "superseded")
+    return intent
+
+
+def _seconds(value: object) -> float | None:
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def playback_seek_capabilities(now: dict | None, runtime_snapshot: dict) -> dict:
+    """Compute bounds from a single raw Qt sample, without querying the player."""
+    now = now or {}
+    prop = player._project_plex_conversion_property
+    position = prop("time-pos", _seconds(runtime_snapshot.get("mpv_runtime_time_pos")), now=now)
+    duration = prop("duration", _seconds(runtime_snapshot.get("mpv_runtime_duration")), now=now)
+    offset = prop("time-pos", 0.0, now=now)
+    rtsp = now.get("provider") == "rtsp" or any(
+        media_identity.is_rtsp_url(now.get(key)) for key in ("stream", "url")
+    )
+    relay = player._relay_token_from_url(str(now.get("stream") or ""))
+    progressive = relay and not now.get("_postlive_spool_path")
+    live = rtsp or (not relay and player._item_looks_like_live_stream(now))
+    dvr = player.extract_dvr_status(
+        runtime_snapshot.get("mpv_runtime_demuxer_cache_state"),
+        pos=position, dur=duration, is_live=live and not rtsp,
+    )
+    conversion = now.get("provider") == "plex" and now.get("plex_stream_mode") in ("remux", "transcode")
+    if rtsp or progressive:
+        seekable = False
+    elif live:
+        seekable = bool(dvr and dvr["seekable"])
+    elif conversion:
+        seekable = bool(now.get("plex_item_id"))
+    else:
+        seekable = runtime_snapshot.get("mpv_runtime_seekable") is not False
+    return {
+        "seekable": seekable, "live": live, "dvr": dvr,
+        "can_skip_relative": seekable and (not live or position is not None),
+        "position": position, "duration": duration, "clock_offset": offset,
+        "clock_projected": conversion,
+    }
+
+
+def _seek_transition_hold_sec() -> float:
+    return env_float("RELAYTV_SEEK_TRANSITION_HOLD_SEC", 6.0, minimum=2.0, maximum=20.0)
+
+
+def _begin_seek() -> None:
+    hold = _seek_transition_hold_sec()
+    suppress_auto_next(hold, extend_only=True)
+    try:
+        player._mark_playback_transition(hold)
+    except Exception:
+        pass
+
+
+def _seek_result(result: dict, action: str = "seek") -> dict:
+    if not isinstance(result, dict) or result.get("error") != "success":
+        raise HTTPException(500, f"{action} failed: {result}")
+    return dict(result)
+
+
+def _seek_live_cache_result(target_sec=None, *, dvr: dict) -> dict:
+    start, end = dvr["buffer_start"], dvr["live_edge"]
+    target = end - 0.5 if target_sec is None else max(start, min(target_sec, end - 0.5))
+    return _seek_result(player.mpv_command(["seek", target, "absolute+exact"]))
+
+
+def _qt_runtime_seek_via_time_pos(
+    target_sec: float, *, duration: float | None, expected_generation: str | None = None,
+) -> dict:
+    intent = player.current_playback_intent()
+    require_generation(expected_generation)
+    target = max(0.0, target_sec)
+    if duration and duration > 0:
+        target = min(target, duration)
+    result = player.mpv_set_result("time-pos", target)
+    require_generation(expected_generation)
+    result = _seek_result(result)
+    if not player.run_if_playback_intent_current(
+        intent, lambda: player.note_playback_seek(target)
+    ) and expected_generation is not None:
+        raise HTTPException(409, "superseded")
+    return result
+
+
+def _legacy_seek_capabilities(now: dict, props: dict, *, explicit_live: bool) -> dict:
+    # The web remote and HA historically let mpv attempt any VOD seek and
+    # allowed live cache seeks on every live provider, including RTSP.
+    live = explicit_live or player._item_looks_like_live_stream(now)
+    position = _seconds(props.get("time-pos"))
+    duration = _seconds(props.get("duration"))
+    dvr = player.extract_dvr_status(
+        props.get("demuxer-cache-state"), pos=position, dur=duration, is_live=True,
+    ) if live else None
+    return {
+        "live": live, "position": position, "duration": duration, "dvr": dvr,
+        "seekable": not live or bool(dvr and dvr["seekable"]),
+    }
+
+
+def _seek(value: float | None, *, relative: bool, expected_generation: str | None) -> dict:
+    require_generation(expected_generation)
+    if value is not None and not math.isfinite(value):
+        raise HTTPException(422, "Seek position must be finite")
+    now = state.NOW_PLAYING or {}
+    fenced = expected_generation is not None
+    intent = player.current_playback_intent()
+    if (
+        value is not None and str(now.get("provider") or "").strip().lower() == "plex"
+        and (fenced or relative or not player._item_looks_like_live_stream(now))
+    ):
+        result = seek_plex_conversion(
+            delta_sec=value if relative else None, target_sec=None if relative else value,
+            expected_generation=expected_generation,
+        )
+        if result:
+            if fenced and result.get("superseded"):
+                raise HTTPException(409, "superseded")
+            return result
+        if fenced and now.get("plex_stream_mode") in ("remux", "transcode"):
+            raise HTTPException(409, "Plex playback position is unavailable")
+
+    keys = ["time-pos", "duration", "seekable", "demuxer-cache-state"]
+    try:
+        try:
+            props = player.mpv_get_many(keys, fresh=True)
+        except TypeError:
+            props = player.mpv_get_many(keys)
+    except Exception:
+        props = {}
+    require_generation(expected_generation)
+    if fenced:
+        caps = playback_seek_capabilities(now, {
+            player._QT_MPV_FIELDS[k]: v for k, v in props.items() if k in player._QT_MPV_FIELDS
+        })
+    else:
+        caps = _legacy_seek_capabilities(now, props, explicit_live=value is None)
+    current = caps["position"]
+    if caps["live"] and relative and current is None:
+        raise HTTPException(409, "Live DVR playback position is unavailable")
+    if not caps["seekable"] or (value is None and not caps["live"]):
+        raise HTTPException(409, "Live DVR cache is not seekable yet" if caps["live"] else "Not seekable")
+    if relative and not caps["live"]:
+        recent = player.active_playback_seek_baseline(now)
+        if recent is not None:
+            pos, at = recent
+            age = max(0.0, time.time() - at)
+            if age < 1.5 and (current is None or abs(current - pos) > 2.0):
+                current = pos + age
+    target = (current + value if current is not None else None) if relative else value
+    qt = not caps["live"] and target is not None and player._qt_shell_runtime_accepts_mpv_commands()
+    # Serialize seeks with CEC, but let Stop and Play retire a blocked acknowledgement.
+    with player.seek_command():
+        require_generation(expected_generation)
+        _begin_seek()
+        if caps["live"]:
+            dvr = caps["dvr"]
+            to_live = target is None or (
+                relative and value > 0 and dvr["delay_sec"] <= value + 2.0
+            ) or (
+                fenced and not relative and target >= dvr["buffer_start"] + 0.98 * (
+                    dvr["live_edge"] - dvr["buffer_start"]
+                )
+            )
+            result = _seek_live_cache_result(None if to_live else target, dvr=dvr)
+            require_generation(expected_generation)
+            if to_live:
+                result["action"] = "live"
+            return result
+        if qt:
+            return _qt_runtime_seek_via_time_pos(
+                target, duration=caps["duration"], expected_generation=expected_generation,
+            )
+        result = player.mpv_command(["seek", value, "relative" if relative else "absolute"])
+        require_generation(expected_generation)
+        result = _seek_result(result, "seek" if relative else "seek_abs")
+        if relative and target is None:
+            for fallback in (state.SESSION_POSITION, now.get("resume_pos")):
+                pos = _seconds(fallback)
+                if pos is not None and pos >= 0:
+                    target = pos + value
+                    break
+        if target is not None:
+            if not player.run_if_playback_intent_current(
+                intent, lambda: player.note_playback_seek(max(0.0, target))
+            ) and fenced:
+                raise HTTPException(409, "superseded")
+        return result
+
+
+def seek_relative(delta_sec: float, *, expected_generation: str | None = None) -> dict:
+    return _seek(float(delta_sec), relative=True, expected_generation=expected_generation)
+
+
+def seek_absolute(target_sec: float, *, expected_generation: str | None = None) -> dict:
+    return _seek(float(target_sec), relative=False, expected_generation=expected_generation)
+
+
+def seek_to_live(*, expected_generation: str | None = None, require_playing: bool = True) -> dict:
+    require_generation(expected_generation)
+    if require_playing and not player.is_playing():
+        require_generation(expected_generation)
+        raise HTTPException(409, "Not playing")
+    return _seek(None, relative=False, expected_generation=expected_generation)
+
+
 def seek_plex_conversion(
     *,
     target_sec: float | None = None,
     delta_sec: float | None = None,
+    expected_generation: str | None = None,
 ) -> dict[str, object] | None:
     """Restart a Plex conversion at a time offset so network seeks are reliable.
 
@@ -143,6 +396,7 @@ def seek_plex_conversion(
     files and every other provider return ``None`` so their existing in-player
     seek path remains unchanged.
     """
+    require_generation(expected_generation)
     now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if (
         not now
@@ -156,6 +410,7 @@ def seek_plex_conversion(
         props = player.mpv_get_many(["time-pos", "duration", "pause"])
     except Exception:
         props = {}
+    require_generation(expected_generation)
     try:
         if target_sec is not None:
             target = float(target_sec)
@@ -183,7 +438,8 @@ def seek_plex_conversion(
 
     was_paused = bool(props.get("pause")) or str(state.SESSION_STATE) == "paused"
     pause_reason = state.get_pause_reason() if was_paused else None
-    intent = player.claim_playback_intent()
+    intent = claim_control_intent(expected_generation)
+    _begin_seek()
     try:
         restarted = play_now(
             dict(now),
@@ -191,6 +447,7 @@ def seek_plex_conversion(
             cec=None,
             clear_queue=False,
             mode="plex_seek",
+            pause=was_paused,
             start_pos=target,
             raise_on_superseded=True,
             playback_intent=intent,
@@ -208,11 +465,13 @@ def seek_plex_conversion(
     if was_paused:
         should_persist_pause = False
 
-        def _restore_pause() -> None:
-            nonlocal should_persist_pause
+        if player.playback_intent_current(intent):
             pause_result = player.mpv_set_result("pause", True)
             if not isinstance(pause_result, dict) or pause_result.get("error") != "success":
                 raise RuntimeError("Plex seek could not restore the paused state")
+
+        def _restore_pause() -> None:
+            nonlocal should_persist_pause
             if mark_paused is _MARK_PAUSED_DEFAULT:
                 _record_paused(True, reason=pause_reason, persist=False)
                 should_persist_pause = True
@@ -469,9 +728,153 @@ def queue_item_next(item: dict) -> tuple[int, list[dict]]:
     return qlen, snapshot
 
 
+def restore_superseded_queue_head(item: dict, revision: int) -> None:
+    """Return a dequeued item only if no newer queue decision replaced it."""
+    with state.QUEUE_LOCK:
+        if state.queue_revision() != revision:
+            return
+        state.QUEUE.insert(0, item)
+    state.persist_queue()
+
+
+def _independent_next(pos: object, count: object) -> bool:
+    return (
+        type(pos) is int and type(count) is int and 0 <= pos < count - 1
+        and not player.queue_preload_pending()
+    )
+
+
+def has_next_item(runtime_snapshot: dict | None = None) -> bool:
+    with state.QUEUE_LOCK:
+        if state.QUEUE:
+            return True
+    if runtime_snapshot is None:
+        runtime_snapshot = player._qt_shell_runtime_snapshot()
+        if runtime_snapshot is None:
+            bounds = player._current_playlist_bounds()
+            return bool(bounds and _independent_next(*bounds))
+    return _independent_next(
+        runtime_snapshot.get("mpv_runtime_playlist_pos"), runtime_snapshot.get("mpv_runtime_playlist_count")
+    )
+
+
+def _confirm_playlist_advance(
+    intent: int, pos: int, old_path: str, sleep: Callable[[float], None],
+) -> dict | None:
+    """Position can lead path, and both can lead time-pos by several seconds."""
+    deadline = time.monotonic() + 3.0
+    confirmed = None
+    for attempt in range(61):
+        if attempt:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(0.05, remaining))
+        try:
+            props = player.mpv_get_many(["playlist-pos", "path", "time-pos", "pause"], fresh=True)
+        except Exception:
+            props = {}
+        if not player.playback_intent_current(intent) or state.SESSION_STATE == "closed":
+            raise HTTPException(409, "superseded")
+        path = str(props.get("path") or "").strip()
+        new_pos = props.get("playlist-pos")
+        moved = type(new_pos) is int and new_pos >= 0 and new_pos != pos
+        if path and path != old_path and (old_path or moved):
+            return {**props, "playlist-pos": new_pos if moved else pos + 1}
+        if moved and confirmed is None:
+            # During teardown mpv may still report the outgoing path and clock.
+            # Allow one Qt heartbeat for metadata, keeping the position proof
+            # even if opening the new stream takes much longer.
+            confirmed = {"playlist-pos": new_pos, "pause": props.get("pause")}
+            deadline = min(deadline, time.monotonic() + 0.35)
+    return confirmed
+
+
+def advance_independent_playlist(*, expected_generation: str | None, poll_sleep=None) -> dict:
+    """Advance an mpv-owned list under ADVANCE_LOCK, without locking out Stop."""
+    runtime = player._qt_shell_runtime_snapshot() or {}
+    count = runtime.get("mpv_runtime_playlist_count")
+    pos = runtime.get("mpv_runtime_playlist_pos")
+    if count is None:
+        cached = player._mpv_cache_get_many(["playlist-pos", "playlist-count"], max_age_sec=3)
+        pos, count = cached.get("playlist-pos"), cached.get("playlist-count")
+    if type(count) is int and (count <= 1 or (type(pos) is int and pos >= count - 1)):
+        raise QueueAdvanceEmptyError("Queue is empty")
+
+    intent = player.current_playback_intent()
+    previous = state.NOW_PLAYING
+    generation = playback_generation() if expected_generation is None else expected_generation
+    require_generation(generation)
+    initial = player.mpv_get_many(["playlist-pos", "playlist-count", "path"], fresh=True)
+    pos, count = initial.get("playlist-pos"), initial.get("playlist-count")
+    old_path = str(
+        initial.get("path") or runtime.get("mpv_runtime_path")
+        or (previous or {}).get("stream") or (previous or {}).get("url") or ""
+    ).strip()
+    require_generation(generation)
+    with state.QUEUE_LOCK:
+        queued = bool(state.QUEUE)
+    if queued or not _independent_next(pos, count) or state.SESSION_STATE == "closed":
+        raise QueueAdvanceEmptyError("Queue is empty")
+    suppress_auto_next(player.queue_handoff_suppress_sec(), extend_only=True)
+    # Weak mode cannot stop playback if the playlist shrank since the read.
+    result = player.mpv_command(["playlist-next", "weak"])
+    if not player.playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    if result.get("error") != "success":
+        raise HTTPException(409, "Playlist advance refused")
+    player._mpv_cache_clear_media_state()
+
+    props = _confirm_playlist_advance(intent, pos, old_path, poll_sleep or time.sleep)
+    if props is None:
+        return {
+            "status": "pending", "method": "mpv_playlist_next",
+            "ack_observed": False, "ack_reason": "control_pending",
+        }
+
+    # IPTV credentials can also live in arbitrary path segments. Use an opaque
+    # reference there, and never fall back to the raw mpv path on parse failure.
+    path = str(props.get("path") or "").strip()
+    new_pos = props["playlist-pos"]
+    provider = player.provider_from_url(path)
+    safe_url = public_media.sanitize_public_url(path)
+    if provider == "iptv" or (previous or {}).get("provider") == "iptv" or not safe_url:
+        safe_url = f"playlist://item/{new_pos}"
+    position = _seconds(props.get("time-pos")) or 0.0
+    paused = bool(props.get("pause"))
+    item = {
+        "url": safe_url, "input": safe_url, "stream": safe_url, "provider": provider,
+        "title": f"Playlist item {new_pos + 1}", "mode": "next", "started": int(time.time()),
+        "playlist_pos": new_pos, "resume_pos": position, "_playback_started_pos": 0.0,
+    }
+
+    def publish() -> None:
+        if state.SESSION_STATE == "closed" or state.NOW_PLAYING is not previous:
+            raise HTTPException(409, "superseded")
+        player.note_playback_started(0.0)
+        player._add_history_entry(item, persist=False)
+        state.update_session(
+            now_playing=item, session_state="paused" if paused else "playing",
+            pause_reason=state.get_pause_reason() if paused else None, session_position=position,
+            new_control=True, persist=False,
+        )
+
+    if player._LAST_MPV_SUB_FORCED_OFF or player._LAST_MPV_SUB_HIDDEN:
+        player._sync_mpv_language_preferences(provider=item["provider"], reset_when_unset=True)
+    if not player.apply_playback_intent(intent, publish):
+        raise HTTPException(409, "superseded")
+    player.update_history_progress(previous, force=True)
+    state.persist_history()
+    state.persist_session()
+    if not player.playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    return {"status": "playing_next", "method": "mpv_playlist_next", "now_playing": item}
+
+
 def advance_queue(
     *,
     mode: str,
+    expected_generation: str | None = None,
     prefer_playlist_next: bool = False,
     poll_sleep: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
@@ -481,6 +884,9 @@ def advance_queue(
     and existing test doubles assert the exact kwargs they receive).
     """
     kwargs: dict[str, Any] = {"mode": mode, "prefer_playlist_next": prefer_playlist_next}
+    if expected_generation is not None:
+        require_generation(expected_generation)
+        kwargs["expected_generation"] = expected_generation
     if poll_sleep is not None:
         kwargs["poll_sleep"] = poll_sleep
     return player.advance_queue_playback(**kwargs)
@@ -1802,16 +2208,30 @@ def apply_cec_remote(press: RemotePress) -> None:
         player._cec_notify_timelines(now, "paused" if target else "playing", position)
 
 
-def set_paused(paused: bool | None = None) -> tuple[dict[str, Any], bool]:
-    """Apply pause/resume (or toggle) and its session update across restarts."""
-    with player.MPV_LOCK:
-        intent = player.current_playback_intent()
+_PAUSE_COMMAND_LOCK = threading.Lock()
+
+
+def set_paused(
+    paused: bool | None = None, *, expected_generation: str | None = None
+) -> tuple[dict[str, Any], bool]:
+    """Wait out an in-flight restart, then serialize toggles without blocking Stop."""
+    with _PAUSE_COMMAND_LOCK:
+        with player.MPV_LOCK:
+            intent = player.current_playback_intent()
+        require_generation(expected_generation)
         target = not bool(player.mpv_get("pause")) if paused is None else bool(paused)
+        require_generation(expected_generation)
+        if not player.playback_intent_current(intent):
+            raise HTTPException(409, "superseded")
         result = player.mpv_set_result("pause", target)
         success = isinstance(result, dict) and result.get("error") == "success"
         now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
         if success:
-            _record_paused(target)
+            require_generation(expected_generation)
+            if not player.apply_playback_intent(intent, lambda: _record_paused(target, persist=False)):
+                raise HTTPException(409, "superseded")
+            state.persist_session()
+            require_generation(expected_generation)
     # Server timeline I/O must not hold the player lock and delay Stop/Play.
     if success:
         if not target and now and result.get("ack_observed") is not False:
@@ -1858,6 +2278,26 @@ def update_now_playing(now: dict, *, persist: bool = True) -> None:
     """
     kwargs = {} if persist else {"persist": False}
     state.set_now_playing(now, **kwargs)
+
+
+def commit_track_switch(
+    intent: int, now: dict, *, was_paused: bool = False, pause_reason: str | None = None,
+) -> None:
+    """Publish the verified selection atomically, then persist outside player locks."""
+    def publish():
+        update_now_playing(now, persist=False)
+        if was_paused:
+            _record_paused(True, reason=pause_reason, persist=False)
+
+    if not player.apply_playback_intent(intent, publish):
+        raise HTTPException(409, "superseded")
+    state.persist_session()
+    if not player.playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    if was_paused:
+        player._emit_plex_timeline_from_now(now, "paused")
+        if not player.playback_intent_current(intent):
+            raise HTTPException(409, "superseded")
 
 
 def mark_resumed_now_playing(resumed: dict) -> None:

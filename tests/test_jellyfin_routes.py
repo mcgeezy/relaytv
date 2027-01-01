@@ -307,8 +307,9 @@ def test_jellyfin_audio_select_switches_runtime_track_in_place(monkeypatch) -> N
     monkeypatch.setattr(
         jellyfin_service, "try_set_mpv_audio_track", lambda language="", display="": True
     )
+    monkeypatch.setattr(routes.state, "persist_session", lambda: True)
     monkeypatch.setattr(
-        routes.state, "set_now_playing", lambda data: now_playing.append(dict(data))
+        routes.state, "set_now_playing", lambda data, **kw: now_playing.append(dict(data))
     )
     monkeypatch.setattr(jellyfin_service, "emit_progress_hint", lambda: emitted.append(True))
 

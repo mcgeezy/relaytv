@@ -141,6 +141,7 @@ from .playback import (
     seek_abs as seek_abs, share as share, share_target as share_target, smart as smart,
     stop as stop, toggle_pause as toggle_pause, volume as volume,
 )
+from .playback_controls import router as playback_controls_router
 from .plex import router as plex_router
 from .postlive import router as postlive_router
 from .queue import router as queue_router
@@ -180,7 +181,8 @@ router = APIRouter()
 for _subrouter in (
     app_info_router, assets_router, browse_router, capabilities_router, devices_router, dismiss_router,
     health_router, idle_router, iptv_router, jellyfin_router, overlay_router, peers_router,
-    playback_router, plex_router, postlive_router, queue_router, realtime_router, seerr_router,
+    playback_router, playback_controls_router, plex_router, postlive_router, queue_router,
+    realtime_router, seerr_router,
     settings_router, snapshots_router, status_router, ui_router, uploads_router,
     youtube_stream_router,
 ):

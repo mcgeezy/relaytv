@@ -1042,14 +1042,15 @@ class _QtLibMpvPlayer(LibMpvEngine):
         )
 
     def _runtime_track_list(
-        self, *, aid: int | None, path: str, read_node, refresh_sec: float | None = None
+        self, *, aid: int | None, path: str, read_node, refresh_sec: float | None = None,
+        sid: object = None, playlist_pos: int | None = None,
     ) -> list[dict[str, object]] | None:
         if refresh_sec is None:
             refresh_sec = max(
                 1.0, float(os.getenv("RELAYTV_QT_TRACKLIST_REFRESH_SEC", "5.0") or "5.0")
             )
         return super()._runtime_track_list(
-            aid=aid,
+            aid=aid, sid=sid, playlist_pos=playlist_pos,
             path=path,
             read_node=read_node,
             refresh_sec=refresh_sec,
@@ -1139,13 +1140,17 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--window-title", default="RelayTV Qt Shell")
     ap.add_argument("--dismiss-url", default="")
     ap.add_argument("--dismiss-token-file", default="")
+    ap.add_argument("--control-token-file", default="")
     args = ap.parse_args(argv)
     # Never derive a capability destination from the configurable WebEngine URL.
     match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/x11/overlay/dismiss", args.dismiss_url)
     port = int(match[1]) if match else 0
     if not 1 <= port <= 65535:
         port = server_port()
-    args.dismiss_url = f"http://127.0.0.1:{port}/x11/overlay/dismiss"
+    base = f"http://127.0.0.1:{port}/x11/overlay"
+    args.dismiss_url = f"{base}/dismiss"
+    args.playback_controls_url = f"{base}/playback_controls"
+    args.playback_control_url = f"{base}/playback_control"
     return args
 
 
@@ -1468,6 +1473,41 @@ def _playback_surface_active(
     return bool(path) and snap.get("mpv_runtime_eof_reached") is not True
 
 
+def _video_controls_eligible(sample):
+    """A paused, loaded video can be core-idle. Loading and audio art cannot qualify."""
+    paused = sample.get("mpv_runtime_paused") is True
+    return bool(
+        str(sample.get("mpv_runtime_path") or "").strip()
+        and sample.get("mpv_runtime_initialized") is not False
+        and sample.get("mpv_runtime_stream_loaded")
+        and not sample.get("mpv_runtime_eof_reached")
+        and not sample.get("mpv_runtime_error")
+        and not sample.get("mpv_runtime_hang_recovered")
+        and not sample.get("qt_native_idle_visible")
+        and sample.get("alive") is not False
+        and (paused or sample.get("mpv_runtime_playback_started"))
+        and any(
+            isinstance(track, dict) and track.get("type") == "video"
+            and track.get("selected") and not track.get("albumart")
+            for track in sample.get("mpv_runtime_track_list") or ()
+        )
+    )
+
+
+def _attach_controls_clearance(controls, toast, overlay):
+    def apply(pixels):
+        if toast is not None:
+            toast.set_controls_clearance(pixels)
+        if overlay is not None:
+            overlay.page().runJavaScript(f"window.relaySetControlsClearance?.({int(pixels)})")
+
+    controls.clearance_changed.connect(apply)
+    if overlay is not None:
+        overlay.loadFinished.connect(
+            lambda ok: ok and apply(controls.height() + controls.MARGIN if controls.isVisible() else 0)
+        )
+
+
 class _DismissDisplay:
     """Track the surfaces that can be dismissed without querying mpv on motion."""
 
@@ -1476,6 +1516,12 @@ class _DismissDisplay:
         self.dashboard = _env_bool("RELAYTV_IDLE_DASHBOARD_ENABLED", True)
         self.playing = bool(stream)
         self.button = None
+        self.controls = None
+        self.video = False
+
+    def bind_controls(self, controls):
+        self.controls = controls
+        self.button.clicked.connect(controls.hide)
 
     def eligible(self) -> bool:
         return not self.drm_qt or self.dashboard or self.playing
@@ -1485,16 +1531,27 @@ class _DismissDisplay:
         if enabled and not self.dashboard:
             self.button.rearm()
         self.dashboard = enabled
-        self.button.set_locale(_resolve_native_tv_locale(settings))
+        locale = _resolve_native_tv_locale(settings)
+        self.button.set_locale(locale)
+        if self.controls is not None:
+            self.controls.set_locale(locale)
         if not self.eligible():
             self.button.hide()
 
     def stream_loaded(self) -> None:
+        if self.controls is not None:
+            self.video = False
+            self.controls.hide()
         self.playing = True
         if self.button is not None:
             self.button.rearm()
 
     def sample(self, payload) -> None:
+        if self.controls is not None:
+            self.video = _video_controls_eligible(payload)
+            if not self.video or not self.button.available():
+                self.controls.hide()
+            self.controls.sample(payload)
         if not self.drm_qt or self.button is None or "mpv_runtime_playback_active" not in payload:
             return
         active = _libmpv_surface_active(payload)
@@ -1507,6 +1564,8 @@ class _DismissDisplay:
     def sync_stack(self) -> None:
         if self.button is not None:
             self.button.sync_stack()
+        if self.controls is not None:
+            self.controls.sync_stack()
 
 
 def _watch_display_settings(watcher, apply) -> None:
@@ -1602,6 +1661,7 @@ def _setup_cursor_management(
     resize_filter_cls,
     cursor_filter_cls,
     dismiss_button=None,
+    controls=None,
     use_libmpv: bool = True,
 ) -> dict[str, object]:
     cursor_mode = _cursor_mode()
@@ -1733,12 +1793,48 @@ def _setup_cursor_management(
             dismiss_button.reveal()
             if overlay is not None and dismiss_button.isWindow() and dismiss_button.isVisible():
                 cursor_filter.watch_windows(dismiss_button)
-        cursor_hide_timer.start(cursor_autohide_timeout_ms)
+        if controls is not None and not controls.isVisible():
+            controls.reveal()
+            if overlay is not None and controls.isWindow() and controls.isVisible():
+                cursor_filter.watch_windows(controls)
+        _restart_timeout()
+
+    def _restart_timeout():
+        if closed or cursor_hide_timer is None:
+            return
+        timeout = cursor_autohide_timeout_ms
+        if controls is not None and controls.isVisible():
+            timeout = controls.activity_timeout(timeout, qcursor_cls.pos())
+        if timeout:
+            cursor_hide_timer.start(timeout)
+        else:
+            cursor_hide_timer.stop()
+
+    def _on_input(event):
+        if closed or controls is None or not controls.isVisible():
+            return False
+        from PySide6.QtCore import QEvent
+
+        if event.type() == QEvent.KeyPress:
+            if event.key() == qt_ns.Key_Escape and controls.drawer_kind:
+                controls.close_drawer()
+                return True
+            return False
+        point = event.globalPosition().toPoint()
+        if controls.rect().contains(controls.mapFromGlobal(point)):
+            _restart_timeout()
+        elif event.type() == QEvent.MouseButtonPress:
+            controls.close_drawer()
+        return False
 
     def _hide_cursor(reason: str = "timer") -> None:
         nonlocal cursor_force_hide_remaining, last_hide
         if closed or not cursor_management_enabled:
             return
+        if controls is not None:
+            if reason == "timer" and controls.slider.isSliderDown():
+                return
+            controls.hide()
         if dismiss_button is not None:
             dismiss_button.hide()
         if cursor_mode == "visible":
@@ -1801,6 +1897,8 @@ def _setup_cursor_management(
     def _shutdown() -> None:
         nonlocal closed
         closed = True
+        if controls is not None:
+            controls.hide()
         for timer in (cursor_hide_timer, cursor_force_hide_timer, cursor_sweep_timer, pointer_timer):
             if timer is not None:
                 timer.stop()
@@ -1812,7 +1910,7 @@ def _setup_cursor_management(
     video_widget.installEventFilter(resize_filter)
     win.installEventFilter(resize_filter)
     for widget in (
-        win, video_widget, overlay, overlay_win, native_idle_host, native_toast_host, dismiss_button,
+        win, video_widget, overlay, overlay_win, native_idle_host, native_toast_host, dismiss_button, controls,
     ):
         _set_mouse_tracking(widget)
     cursor_filter = None
@@ -1829,11 +1927,14 @@ def _setup_cursor_management(
             cursor_force_hide_timer = qtimer_cls(win)
             cursor_force_hide_timer.setInterval(750)
             cursor_force_hide_timer.timeout.connect(_force_hide_refresh)
+        if controls is not None:
+            controls.interaction_changed.connect(_restart_timeout)
         cursor_filter = cursor_filter_cls(
             persistent_hidden=cursor_persistent_hidden,
             on_hide=_hide_cursor,
             on_show=_show_cursor,
             on_synthetic_move=_reset_pointer,
+            on_input=_on_input if controls is not None else None,
             parent=win,
         )
         if overlay is None:
@@ -1842,7 +1943,7 @@ def _setup_cursor_management(
             # WebEngine needs the window-level equivalent (see watch_windows).
             qtimer_cls.singleShot(
                 0, lambda: cursor_filter.watch_windows(
-                    win, video_widget, overlay_win, overlay, native_toast_host, native_idle_host,
+                    win, video_widget, overlay_win, overlay, native_toast_host, native_idle_host, controls,
                 ),
             )
         if cursor_persistent_hidden:
@@ -2159,6 +2260,7 @@ def main(argv: list[str] | None = None) -> int:
         from .qt_shell_widgets import (
             _CursorActivityFilter,
             _DismissButton,
+            _PlaybackControlsBar,
             _LibMpvVideoWidget,
             _NativeIdleLayer,
             _NativeToastLayer,
@@ -2397,7 +2499,17 @@ def main(argv: list[str] | None = None) -> int:
         dismiss.button = _DismissButton(
             win, tool_window=tool_window, use_wayland_window_flags=use_wayland_window_flags,
             url=args.dismiss_url, token_file=args.dismiss_token_file, eligible=dismiss.eligible,
+            gl_overlay=bool(not tool_window and overlay is not None and overlay_win is None),
         )
+        if args.control_token_file:
+            controls = _PlaybackControlsBar(
+                win, tool_window=tool_window, use_wayland_window_flags=use_wayland_window_flags,
+                snapshot_url=args.playback_controls_url, action_url=args.playback_control_url,
+                token_file=args.control_token_file,
+                eligible=lambda: dismiss.video and dismiss.button.available(),
+            )
+            dismiss.bind_controls(controls)
+            _attach_controls_clearance(controls, native_toast_host, overlay)
         if app_state is not None:
             settings_watcher = QFileSystemWatcher(win)
             _watch_display_settings(settings_watcher, dismiss.apply_settings)
@@ -2444,6 +2556,7 @@ def main(argv: list[str] | None = None) -> int:
         resize_filter_cls=_ResizeFilter,
         cursor_filter_cls=_CursorActivityFilter,
         dismiss_button=dismiss.button,
+        controls=dismiss.controls,
         use_libmpv=use_libmpv,
     )
 
@@ -2641,7 +2754,7 @@ def main(argv: list[str] | None = None) -> int:
         return not shutting_down and runtime_controller.handle_control_file()
 
     def _write_runtime_status() -> None:
-        if shutting_down or not (runtime_status_file or inhibitor or render_watchdog):
+        if shutting_down or not (runtime_status_file or inhibitor or render_watchdog or dismiss.controls):
             return
         payload = _build_runtime_status_payload(
             runtime_control_file=runtime_control_file,

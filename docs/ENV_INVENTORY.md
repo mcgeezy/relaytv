@@ -286,7 +286,7 @@ from the environment and which settings child processes consume.
 | `RELAYTV_RTSP_TRANSPORT` | `player.py`<br>`qt_shell_app.py` | - | child process input |
 | `RELAYTV_SEAMLESS_REPLACE_RETRIES` | `player.py` | - | static env |
 | `RELAYTV_SEAMLESS_REPLACE_RETRY_DELAY_SEC` | `player.py` | - | static env |
-| `RELAYTV_SEEK_TRANSITION_HOLD_SEC` | `routes/_shared.py` | - | static env |
+| `RELAYTV_SEEK_TRANSITION_HOLD_SEC` | `playback_service.py` | - | static env |
 | `RELAYTV_SEERR_API_KEY` | `config.py`<br>`integrations/seerr_client.py`<br>`settings_registry.py` | - | static env |
 | `RELAYTV_SEERR_ENABLED` | `config.py`<br>`integrations/seerr_client.py`<br>`settings_registry.py` | - | static env |
 | `RELAYTV_SEERR_REQUEST_MODE` | `config.py`<br>`integrations/seerr_client.py`<br>`settings_registry.py` | - | static env |

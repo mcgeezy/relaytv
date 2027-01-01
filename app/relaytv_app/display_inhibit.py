@@ -18,6 +18,7 @@ import time
 def playing_video(snapshot: dict) -> bool:
     if not (
         snapshot.get("mpv_runtime_playback_started") is True
+        and snapshot.get("mpv_runtime_core_idle") is not True
         and snapshot.get("mpv_runtime_paused") is False
     ):
         return False

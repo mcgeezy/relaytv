@@ -207,6 +207,8 @@ EXPECTED_ROUTES = {
     ("POST", "/x11/overlay/client_state", "x11_overlay_client_state"),
     ("POST", "/x11/overlay/dismiss", "x11_overlay_dismiss"),
     ("GET", "/x11/overlay/events", "x11_overlay_events"),
+    ("POST", "/x11/overlay/playback_control", "x11_overlay_playback_control"),
+    ("GET", "/x11/overlay/playback_controls", "x11_overlay_playback_controls"),
     ("WEBSOCKET", "/x11/overlay/ws", "x11_overlay_websocket"),
     ("GET", "/youtube-stream/{token}", "youtube_stream_proxy"),
     ("HEAD", "/youtube-stream/{token}", "youtube_stream_proxy"),
