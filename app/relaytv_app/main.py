@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from starlette._utils import get_route_path
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -31,6 +32,7 @@ from . import api_auth
 from .config import runtime_config, warn_subtitle_no_means_norwegian
 from .routes import router, start_realtime_runtime, stop_realtime_runtime
 from .routes.playback import cancel_scheduled_play_at_timers
+from .routes.playback_controls import CONTROL_CACHE_HEADERS
 from .settings_registry import sync_runtime_config_from_settings
 from .state import get_settings, load_state_from_disk
 from .thumb_cache import THUMB_DIR, start_worker as start_thumb_worker
@@ -167,6 +169,9 @@ def create_app(*, testing: bool = False) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError):
+        if api_auth.is_control_request(request.method, get_route_path(request.scope)):
+            # Even rejected fields can contain private file names or credentials.
+            return JSONResponse({"detail": "Invalid playback control request"}, status_code=422)
         # JSONResponse cannot echo a rejected NaN or Infinity. Keep the field
         # locations and error types, omitting the non-JSON inputs.
         errors = exc.errors()
@@ -193,25 +198,38 @@ def create_app(*, testing: bool = False) -> FastAPI:
             if scope["type"] != "http":
                 return await app(scope, receive, send)
             path = get_route_path(scope)
-            if not api_auth.is_write_request(scope["method"], path):
+            controls = api_auth.is_control_request(scope["method"], path)
+            # Cover auth failures, validation errors and method mismatches
+            # as well as successful route responses.
+            if api_auth.is_control_request("GET", path) or api_auth.is_control_request("POST", path):
+                downstream = send
+
+                async def send_uncached(message: Message) -> None:
+                    if message["type"] == "http.response.start":
+                        MutableHeaders(scope=message).update(CONTROL_CACHE_HEADERS)
+                    await downstream(message)
+
+                send = send_uncached
+            if not controls and not api_auth.is_write_request(scope["method"], path):
                 return await app(scope, receive, send)
             request = Request(scope)
             headers = request.headers
-            valid = api_auth.check_api_token(headers.get("authorization"))
-            if valid is not True and api_auth.cross_site_write_request(
+            authorization = headers.get("authorization")
+            if api_auth.cross_site_write_request(
                 request.method, path,
                 sec_fetch_site=headers.get("sec-fetch-site"),
                 origin=headers.get("origin"),
                 referer=headers.get("referer"),
                 host=headers.get("host"),
                 scheme=scope.get("scheme", "http"),
-            ):
+            ) and (controls or api_auth.check_api_token(authorization) is not True):
                 response = JSONResponse(
                     {"detail": "cross-site write request rejected", "error_code": "not_authorized"},
                     status_code=403,
                 )
-            elif valid is False and not api_auth.display_request_allowed(
-                request.method, path,
+            elif not api_auth.write_request_allowed(
+                request.method, authorization, path=path,
+                control_token=headers.get(api_auth.CONTROL_TOKEN_HEADER),
                 overlay_token=headers.get(api_auth.OVERLAY_TOKEN_HEADER),
                 dismiss_token=headers.get(api_auth.DISMISS_TOKEN_HEADER),
                 client_host=request.client.host if request.client else "",

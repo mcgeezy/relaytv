@@ -176,6 +176,9 @@ def test_subprocess_and_libmpv_snapshot_schema_and_type_parity(
             "ff-index": 1,
             "lang": "jpn",
             "title": "Japanese Stereo",
+            "codec": "aac",
+            "forced": False,
+            "external": True,
             "selected": True,
             "default": False,
         },
@@ -195,6 +198,9 @@ def test_subprocess_and_libmpv_snapshot_schema_and_type_parity(
             "current-vo": "gpu",
             "current-ao": "alsa",
             "aid": 2,
+            "sid": 3,
+            "sub-visibility": False,
+            "seekable": True,
             "playlist-pos": 0,
             "playlist-count": 3,
             "demuxer-cache-state": sample_cache,
@@ -225,6 +231,9 @@ def test_subprocess_and_libmpv_snapshot_schema_and_type_parity(
             "current-vo": "gpu",
             "current-ao": "alsa",
             "aid": "2",
+            "sid": "3",
+            "sub-visibility": "no",
+            "seekable": "yes",
             "playlist-pos": "0",
             "playlist-count": "3",
         }
@@ -236,6 +245,10 @@ def test_subprocess_and_libmpv_snapshot_schema_and_type_parity(
         monkeypatch.setattr(lib_engine, "_get_property_node", lambda k: lib_node_props.get(k))
         lib_snap = lib_engine.runtime_snapshot()
 
+        assert sub_snap["mpv_runtime_sid"] == 3
+        assert sub_snap["mpv_runtime_sub_visibility"] is False
+        assert sub_snap["mpv_runtime_seekable"] is True
+        assert sub_snap["mpv_runtime_track_list"] == sample_tracks
         assert set(sub_snap.keys()) == set(CANONICAL_SNAPSHOT_KEYS)
         assert set(lib_snap.keys()) == set(CANONICAL_SNAPSHOT_KEYS)
 
@@ -274,6 +287,28 @@ def test_subprocess_and_libmpv_snapshot_schema_and_type_parity(
             1 for cmd in server.received_commands if cmd == ["get_property", "track-list"]
         )
         assert track_queries_aid_changed == 2
+
+        # Unavailable, disabled and active are distinct even while the path stays put.
+        for sid in (False, "no", None, 4):
+            server.props["sid"] = sid
+            server.props["track-list"] = [*sample_tracks, {"type": "sub", "id": 4, "selected": sid == 4}]
+            before = server.received_commands.count(["get_property", "track-list"])
+            snap = sub_engine.runtime_snapshot(max_age_sec=0.0)
+            assert snap["mpv_runtime_sid"] == sid
+            assert server.received_commands.count(["get_property", "track-list"]) > before
+        for key, val in (("sid", 4), ("aid", 3), ("sub-auto", "no"), ("sub-visibility", True)):
+            before = server.received_commands.count(["get_property", "track-list"])
+            sub_engine.set_property(key, val)
+            sub_engine.runtime_snapshot()
+            assert server.received_commands.count(["get_property", "track-list"]) > before
+        lib_str_props["sid"] = "no"
+        lib_node_props["track-list"] = [{"type": "sub", "id": 5}]
+        changed = lib_engine.runtime_snapshot()
+        assert changed["mpv_runtime_sid"] == "no"
+        assert changed["mpv_runtime_track_list"] == lib_node_props["track-list"]
+        lib_str_props["playlist-pos"] = "1"
+        lib_node_props["track-list"] = sample_tracks
+        assert lib_engine.runtime_snapshot()["mpv_runtime_track_list"] == sample_tracks
 
         # Control mutation invalidates the 0.35s snapshot cache immediately.
         server.emit_event_before_reply = True
@@ -2469,3 +2504,24 @@ def test_preencoded_snapshot(monkeypatch, tmp_path):
             assert engine.get_props(list(keys)) == dict.fromkeys(keys, 1)
             assert len(right.recv(65536).splitlines()) == len(keys)
         encode.assert_not_called()
+
+
+def test_local_dvr_uses_same_contiguous_window_as_controls_api():
+    sample = qt_shell_engine.build_runtime_snapshot(
+        initialized=True, path="live", time_pos=95,
+        demuxer_cache_state={"seekable-ranges": [
+            {"start": 90, "end": 110}, {"start": 10, "end": 30}, {"start": 80, "end": 100},
+        ]},
+    )
+    cache = sample["mpv_runtime_demuxer_cache_state"]
+    bounds = qt_shell_engine.extract_dvr_status(cache, pos=95, is_live=True)
+    assert bounds == player.extract_dvr_status(cache, pos=95, is_live=True)
+    assert (bounds["buffer_start"], bounds["live_edge"], bounds["delay_sec"]) == (80, 110, 15)
+
+
+def test_core_idle_with_clock_has_started_but_is_not_active():
+    snapshot = qt_shell_engine.build_runtime_snapshot(
+        initialized=True, path="movie", time_pos=35, core_idle=True, paused=False
+    )
+    assert snapshot["mpv_runtime_playback_started"]
+    assert not snapshot["mpv_runtime_playback_active"]

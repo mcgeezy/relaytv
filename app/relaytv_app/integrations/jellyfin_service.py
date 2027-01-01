@@ -46,6 +46,7 @@ from ..config import (
 )
 from ..debug import get_logger
 from ..thumb_cache import attach_local_thumbnail
+from ..track_normalization import subtitle_state, track_id
 from . import jellyfin_receiver
 
 logger = get_logger("jellyfin")
@@ -2803,6 +2804,7 @@ def enrich_now_stream_metadata(
     detail: dict | None = None,
     audio_stream_index: str | int | None = "",
     subtitle_stream_index: str | int | None = "",
+    sample_runtime: bool = True,
 ) -> dict:
     out = dict(now or {})
     meta = detail if isinstance(detail, dict) else {}
@@ -2834,10 +2836,7 @@ def enrich_now_stream_metadata(
 
     # Server conversions renumber demux streams. Keep the original selected
     # stream indexes rather than mistaking output index 1 for source index 1.
-    original_stream_layout = str(out.get("jellyfin_stream_mode") or "").lower() not in {
-        "transcode",
-        "remux",
-    }
+    original_stream_layout = not server_selects_tracks(out) and sample_runtime
     if original_stream_layout and isinstance(audio_streams, list) and audio_streams:
         try:
             runtime_a_idx, _ = runtime_selected_audio_stream(audio_streams)
@@ -2934,7 +2933,7 @@ def _mpv_track_matches_stream_index(row: dict, stream_index: int | None) -> bool
     ``ff-index`` is authoritative; ``src-id`` (a one-based demuxer id) only stands
     in when mpv does not report one.
     """
-    if stream_index is None:
+    if stream_index is None or (row.get("external") and track_type_is_subtitle(row.get("type"))):
         return False
     for key, offset in (("ff-index", 0), ("src-id", 1)):
         try:
@@ -2950,6 +2949,7 @@ def _try_set_mpv_track(
     language: str = "",
     display: str = "",
     preferred_stream_index: int | None = None,
+    sampled_tracks: object = _UNSET,
     off: bool = False,
 ) -> bool:
     is_subtitle = kind == "subtitle"
@@ -2963,6 +2963,10 @@ def _try_set_mpv_track(
         try:
             player.disable_live_subtitle_track()
             return True
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise
+            return False
         except Exception:
             return False
 
@@ -2971,8 +2975,9 @@ def _try_set_mpv_track(
     target_display_tokens = [
         tok for tok in re.split(r"[^a-z0-9]+", target_display) if len(tok) >= 3
     ]
+    intent = player.current_playback_intent()
     try:
-        track_list = player.mpv_get("track-list")
+        track_list = player.mpv_get("track-list") if sampled_tracks is _UNSET else sampled_tracks
     except Exception:
         track_list = None
     if not isinstance(track_list, list):
@@ -2982,11 +2987,8 @@ def _try_set_mpv_track(
     for idx, row in enumerate(track_list):
         if not isinstance(row, dict) or not matches_type(row.get("type")):
             continue
-        try:
-            tid = int(row.get("id"))
-        except Exception:
-            continue
-        if tid <= 0:
+        tid = track_id(row.get("id"))
+        if tid is None:
             continue
         lang = _normalize_lang_pref(str(row.get("lang") or row.get("language") or ""))
         title = str(row.get("title") or row.get("name") or "").strip().lower()
@@ -3013,14 +3015,18 @@ def _try_set_mpv_track(
         return False
     candidates.sort(reverse=True)
     selected_tid = int(candidates[0][2])
+    if not player.playback_intent_current(intent):
+        return False
 
     try:
-        player.mpv_set(prop_name, selected_tid)
         if is_subtitle:
-            try:
-                player.mpv_set("sub-visibility", True)
-            except Exception:
-                pass
+            player.enable_live_subtitle_track(selected_tid)
+        else:
+            player.mpv_set(prop_name, selected_tid)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            raise
+        return False
     except Exception:
         return False
 
@@ -3054,12 +3060,14 @@ def try_set_mpv_audio_track(
     language: str = "",
     display: str = "",
     preferred_stream_index: int | None = None,
+    sampled_tracks: object = _UNSET,
 ) -> bool:
     return _try_set_mpv_track(
         kind="audio",
         language=language,
         display=display,
         preferred_stream_index=preferred_stream_index,
+        sampled_tracks=sampled_tracks,
     )
 
 
@@ -3068,6 +3076,7 @@ def try_set_mpv_subtitle_track(
     language: str = "",
     display: str = "",
     preferred_stream_index: int | None = None,
+    sampled_tracks: object = _UNSET,
     off: bool = False,
 ) -> bool:
     return _try_set_mpv_track(
@@ -3075,6 +3084,7 @@ def try_set_mpv_subtitle_track(
         language=language,
         display=display,
         preferred_stream_index=preferred_stream_index,
+        sampled_tracks=sampled_tracks,
         off=off,
     )
 
@@ -3214,9 +3224,9 @@ def apply_startup_stream_tracks(
 
     def _apply(detail_source: dict | None = None, *, select_tracks: bool = True) -> None:
         cur = _current_item()
-        if cur is None:
+        if cur is None or not player.playback_intent_current(intent):
             return
-        converted = str(cur.get("jellyfin_stream_mode") or "").lower() in {"transcode", "remux"}
+        converted = server_selects_tracks(cur)
         if converted and not _needs_stream_detail(cur):
             return
         # The server has already selected/remapped tracks for conversions.
@@ -3226,6 +3236,8 @@ def apply_startup_stream_tracks(
                     preferred_stream_index=target_audio_idx,
                     language=target_audio_lang,
                 )
+            if not player.playback_intent_current(intent) or _current_item() is not cur:
+                return
             if sub_off:
                 try_set_mpv_subtitle_track(off=True)
             elif target_sub_idx is not None or target_sub_lang:
@@ -3244,7 +3256,14 @@ def apply_startup_stream_tracks(
             audio_stream_index=target_audio_idx if select_tracks else None,
             subtitle_stream_index=("-1" if sub_off else target_sub_idx) if select_tracks else None,
         )
-        playback_service.update_now_playing(updated_now)
+        # Selection and runtime enrichment can wait on mpv. Only commit the
+        # result if the startup item is still current after those reads.
+        def publish():
+            if _current_item() is cur:
+                playback_service.update_now_playing(updated_now, persist=False)
+
+        if player.apply_playback_intent(intent, publish):
+            state.persist_session()
 
     def _worker() -> None:
         want_audio = target_audio_idx is not None or bool(target_audio_lang)
@@ -3290,8 +3309,7 @@ def apply_startup_stream_tracks(
                 # fetch, enrichment must use current selections rather than
                 # replaying startup choices over an in-place user track switch.
                 try:
-                    if not player.apply_playback_intent(intent, _apply):
-                        return
+                    _apply()
                 except Exception:
                     logger.debug("jellyfin_startup_tracks_failed", exc_info=True)
                 _enrich_missing_detail()
@@ -3311,7 +3329,7 @@ def apply_startup_stream_tracks(
         ):
             return
         try:
-            player.apply_playback_intent(intent, lambda: _apply(detail_source, select_tracks=False))
+            _apply(detail_source, select_tracks=False)
         except Exception:
             logger.debug("jellyfin_startup_tracks_failed", exc_info=True)
 
@@ -3366,6 +3384,9 @@ def _match_runtime_selected_stream(
     except Exception:
         src_id = None
 
+    if kind == "subtitle" and selected.get("external"):
+        ff_index = src_id = None
+        streams = [s for s in streams if isinstance(s, dict) and s.get("is_external")]
     if ff_index is not None:
         for row in streams:
             if not isinstance(row, dict):
@@ -3432,9 +3453,7 @@ def runtime_selected_subtitle_stream(
     track_list = props.get("track-list") if isinstance(props, dict) else None
     sid_raw = props.get("sid") if isinstance(props, dict) else None
     sub_visible = props.get("sub-visibility") if isinstance(props, dict) else None
-    sid_text = str(sid_raw or "").strip().lower()
-    sid_off = sid_text in {"no", "0", "-1", "false"}
-    if sub_visible is False or sid_off:
+    if subtitle_state(sid_raw, sub_visible) == "off":
         return None, "off", True
     idx, selected_lang = _match_runtime_selected_stream(
         subtitle_streams, track_list, kind="subtitle"
@@ -3599,6 +3618,75 @@ def emit_playback_start_hint() -> None:
         _abandon_outbound_ticket(ticket)
 
 
+def server_selects_tracks(now: dict) -> bool:
+    """A converted output's demux indexes are unrelated to its source catalog."""
+    return (
+        str(now.get("jellyfin_stream_mode") or "").lower() in {"transcode", "remux"}
+        or "burn" in str(now.get("jellyfin_stream_reason") or "").lower()
+        or bool(now.get("jellyfin_subtitle_burned_in"))
+    )
+
+
+def _custom_track_server(now: dict) -> dict | None:
+    if not _is_custom_jellyfin_item(now):
+        return None
+    from . import browse_service
+
+    sentinel = media_identity.parse_jellyfin_sentinel_url(now.get("url")) or {}
+    sid = str(now.get("browse_server_id") or sentinel.get("server_id") or "").strip()
+    server = browse_service._find_server_by_id(sid)
+    origin = url_origin(str(now.get("url") or "")) if not sentinel else ""
+    if (
+        not server or server.get("type") not in {"emby", "jellyfin"}
+        or server.get("enabled") is False
+        or (origin and not _same_origin(origin, str(server.get("server_url") or "")))
+    ):
+        raise HTTPException(409, "Jellyfin playback server is unavailable")
+    return server
+
+
+def _stored_index(now: dict, field: str) -> str:
+    value = now.get(field)
+    return "" if value is None else str(value).strip()
+
+
+def _track_user(now: dict) -> str:
+    return _first_nonempty_str([
+        now.get("jellyfin_controlling_user_id"), now.get("_jellyfin_metadata_user_id"),
+    ])
+
+
+def track_detail(now: dict, *, refresh: bool = False, server_url: str | None = None) -> dict:
+    """Look up only the originating server, user and media version."""
+    sentinel = media_identity.parse_jellyfin_sentinel_url(now.get("url")) or {}
+    url = str(now.get("url") or "")
+    item_id = str(now.get("jellyfin_item_id") or sentinel.get("item_id") or extract_item_id_from_url_raw(url))
+    mid = str(now.get("jellyfin_media_source_id") or sentinel.get("media_source_id")
+              or extract_media_source_id_from_url(url))
+    if not item_id:
+        raise HTTPException(409, "missing jellyfin item_id for current playback")
+    server = _custom_track_server(now)
+    if server:
+        from . import browse_service
+
+        sid = str(now.get("browse_server_id") or sentinel.get("server_id"))
+        encoded = browse_service.encode_item_id(sid, item_id)
+        if browse_service.decode_item_id(encoded) != (sid, item_id):
+            raise HTTPException(409, "unexpected Jellyfin item origin")
+        detail = _project_detail_media_source(
+            browse_service.get_unified_item_detail(encoded, refresh=refresh), mid,
+        )
+    else:
+        if not _belongs_to_primary_jellyfin(now, configured_server_url=server_url):
+            raise HTTPException(409, "now_playing is not a primary jellyfin item")
+        detail = _get_item_detail_for_source(
+            item_id, media_source_id=mid, user_id_override=_track_user(now), refresh=refresh,
+        )
+    if not detail or (mid and detail.get("media_source_id") and detail["media_source_id"] != mid):
+        raise HTTPException(502, "Jellyfin media source is unavailable")
+    return detail
+
+
 def _require_current_jellyfin_item(
     *, server_status: dict | None = None
 ) -> tuple[dict, str]:
@@ -3609,7 +3697,8 @@ def _require_current_jellyfin_item(
     provider = str(now.get("provider") or "").strip().lower()
     item_id = str(now.get("jellyfin_item_id") or "").strip()
     if not item_id:
-        item_id = extract_item_id_from_url_raw(str(now.get("url") or ""))
+        sentinel = media_identity.parse_jellyfin_sentinel_url(now.get("url")) or {}
+        item_id = sentinel.get("item_id") or extract_item_id_from_url_raw(str(now.get("url") or ""))
     if provider != "jellyfin" and not item_id:
         raise HTTPException(status_code=409, detail="now_playing is not a jellyfin item")
     status_url = (
@@ -3617,7 +3706,9 @@ def _require_current_jellyfin_item(
         if isinstance(server_status, dict) and "server_url" in server_status
         else None
     )
-    if not _belongs_to_primary_jellyfin(now, configured_server_url=status_url):
+    if not _is_custom_jellyfin_item(now) and not _belongs_to_primary_jellyfin(
+        now, configured_server_url=status_url
+    ):
         raise HTTPException(status_code=409, detail="now_playing is not a primary jellyfin item")
     if not item_id:
         raise HTTPException(status_code=409, detail="missing jellyfin item_id for current playback")
@@ -3628,7 +3719,11 @@ def _capture_switch_position(now: dict) -> tuple[float | None, bool, str | None]
     """Return (start_pos, was_paused, pause_reason) for an in-place restart."""
     was_playing = bool(player.is_playing())
     try:
-        props = player.mpv_get_many(["time-pos", "pause"]) if was_playing else {}
+        props = {}
+        if was_playing:
+            getter = player.mpv_get_many
+            options = {"fresh": True} if player._accepts_kwarg(getter, "fresh") else {}
+            props = getter(["time-pos", "pause"], **options)
     except Exception:
         props = {}
     start_pos: float | None = None
@@ -3665,6 +3760,9 @@ def _restart_with_stream_params(
     subtitle_stream_index: str,
     start_pos: float | None,
     mode: str,
+    expected_generation: str | None = None,
+    retry_direct: Callable[[], bool] | None = None,
+    control_revisions: tuple[int, int] | None = None,
 ) -> dict:
     """Restart current playback with rewritten stream params; returns now_playing."""
     try:
@@ -3673,78 +3771,67 @@ def _restart_with_stream_params(
         settings_snapshot = {}
     settings_dict = settings_snapshot if isinstance(settings_snapshot, dict) else {}
     effective_mode = effective_playback_mode(settings_dict)
-    configured_server_url = str(server_url or "").strip()
-    now_raw_url = str(now.get("url") or "")
-    now_origin = (
-        ""
-        if media_identity.is_sentinel_media_url(now_raw_url) == "jellyfin"
-        else url_origin(now_raw_url)
+    custom = _custom_track_server(now)
+    params = dict(
+        media_source_id=media_source_id,
+        audio_stream_index=audio_stream_index,
+        subtitle_stream_index=subtitle_stream_index,
     )
-    effective_server_url = configured_server_url or now_origin
-    same_cfg_origin = not now_origin or (
-        bool(configured_server_url) and _same_origin(now_origin, configured_server_url)
-    )
-    auth_token = (
-        (catalog_token() if same_cfg_origin else "")
-        or _extract_api_key_from_url(str(now.get("url") or ""))
-    )
+    if custom:
+        from . import browse_service
 
-    source_url = build_item_stream_url(
-        item_id,
-        server_url=effective_server_url,
-        api_key=auth_token,
-        media_source_id=media_source_id,
-        audio_stream_index=audio_stream_index,
-        subtitle_stream_index=subtitle_stream_index,
-    )
-    selected_stream = select_playback_url(
-        item_id=item_id,
-        source_url=source_url,
-        server_url=effective_server_url,
-        api_key=auth_token,
-        media_source_id=media_source_id,
-        audio_stream_index=audio_stream_index,
-        subtitle_stream_index=subtitle_stream_index,
-        settings=settings_dict,
-    )
-    if (
-        str(selected_stream.get("mode") or "") == "direct"
-        and effective_mode in {"auto", "transcode"}
-        and effective_server_url
-        and "static=true" in str(selected_stream.get("url") or source_url).lower()
-    ):
-        transcode_settings = dict(settings_dict)
-        transcode_settings["jellyfin_playback_mode"] = "transcode"
-        renegotiated = select_playback_url(
-            item_id=item_id,
-            source_url=source_url,
-            server_url=effective_server_url,
-            api_key=auth_token,
-            media_source_id=media_source_id,
-            audio_stream_index=audio_stream_index,
-            subtitle_stream_index=subtitle_stream_index,
-            settings=transcode_settings,
+        selected_stream = browse_service._resolve_custom_jf_playback_url(
+            custom, item_id, detail=detail, settings=settings_dict, **params,
         )
-        if str(renegotiated.get("url") or "").strip():
-            selected_stream = dict(renegotiated)
-            if selected_stream.get("reason") == "forced_transcode_mode" and effective_mode == "auto":
-                selected_stream["reason"] = "track_switch_transcode"
-    source_url = normalize_source_url(
-        str(selected_stream.get("url") or source_url),
-        server_url=effective_server_url,
-        api_key=auth_token,
-    )
+        source_url = str(selected_stream.get("url") or "")
+        playback_service.require_generation(expected_generation)
+        if not _same_origin(source_url, str(custom.get("server_url") or "")):
+            raise HTTPException(502, "invalid custom Jellyfin playback origin")
+    else:
+        effective_server_url = server_url or _active_configured_server_url()
+        if not _belongs_to_primary_jellyfin(now, configured_server_url=effective_server_url):
+            raise HTTPException(409, "unexpected Jellyfin playback origin")
+        auth_token = catalog_token() if effective_server_url else ""
+        effective_server_url = effective_server_url or url_origin(str(now.get("url") or ""))
+        auth_token = auth_token or _extract_api_key_from_url(str(now.get("url") or ""))
+        source_url = build_item_stream_url(
+            item_id, server_url=effective_server_url, api_key=auth_token, **params,
+        )
+
+        def negotiate(settings: dict) -> dict:
+            return select_playback_url(
+                item_id=item_id, source_url=source_url, server_url=effective_server_url,
+                api_key=auth_token, settings=settings, item_detail=detail,
+                user_id_override=_track_user(now), **params,
+            )
+
+        selected_stream = negotiate(settings_dict)
+        if (
+            selected_stream.get("mode") == "direct"
+            # Only retry a static stream when in-player selection already failed
+            # on the original direct file. A converted stream has no such evidence.
+            and not server_selects_tracks(now)
+            and effective_mode in {"auto", "transcode"}
+            and effective_server_url
+            and "static=true" in str(selected_stream.get("url") or source_url).lower()
+        ):
+            playback_service.require_generation(expected_generation)
+            renegotiated = negotiate({**settings_dict, "jellyfin_playback_mode": "transcode"})
+            if renegotiated.get("url"):
+                selected_stream = dict(renegotiated)
+                if selected_stream.get("reason") == "forced_transcode_mode" and effective_mode == "auto":
+                    selected_stream["reason"] = "track_switch_transcode"
+        source_url = normalize_source_url(
+            str(selected_stream.get("url") or source_url),
+            server_url=effective_server_url, api_key=auth_token,
+        )
+    playback_service.require_generation(expected_generation)
+    selected_mid = selected_stream.get("media_source_id") or extract_media_source_id_from_url(source_url)
+    if media_source_id and selected_mid and media_source_id != selected_mid:
+        raise HTTPException(502, "unexpected Jellyfin media source")
+    media_source_id = media_source_id or selected_mid
     source_url = apply_stream_params(
-        source_url,
-        audio_stream_index=audio_stream_index,
-        subtitle_stream_index=subtitle_stream_index,
-    )
-    media_source_id = _first_nonempty_str(
-        [
-            str(selected_stream.get("media_source_id") or "").strip(),
-            extract_media_source_id_from_url(source_url),
-            media_source_id,
-        ]
+        source_url, audio_stream_index=audio_stream_index, subtitle_stream_index=subtitle_stream_index,
     )
     if not source_url:
         raise HTTPException(status_code=502, detail="unable to build jellyfin stream url")
@@ -3755,9 +3842,33 @@ def _restart_with_stream_params(
             _extract_play_session_id_from_url(source_url),
         ]
     )
+    reason = str(selected_stream.get("reason") or "")
+    burned_in = bool(
+        subtitle_stream_index and subtitle_stream_index != "-1" and (
+            selected_stream.get("jellyfin_subtitle_burned_in")
+            or selected_stream.get("subtitle_burned_in")
+            or "burn" in reason.lower()
+            or (
+                selected_stream.get("mode") == "transcode"
+                and (
+                    _subtitle_requires_transcode(detail, subtitle_stream_index)[1] == "image_subtitle_burn_in"
+                    or (
+                        now.get("jellyfin_subtitle_burned_in")
+                        and _stored_index(now, "jellyfin_subtitle_stream_index") == subtitle_stream_index
+                    )
+                )
+            )
+        )
+    )
     play_payload = {
         "url": source_url,
-        "provider": "jellyfin",
+        "jellyfin_subtitle_burned_in": burned_in,
+        "provider": now.get("provider") or "jellyfin",
+        **({"browse_server_id": custom["id"], "browse_server_type": custom["type"]} if custom else {}),
+        "jellyfin_stream_mode": selected_stream.get("mode") or "direct",
+        "jellyfin_stream_reason": reason,
+        **{k: now[k] for k in ("duration_sec", "browse_server_id", "browse_server_type") if k in now},
+        **{k: detail[k] for k in ("audio_streams", "subtitle_streams") if k in detail},
         "title": str(now.get("title") or "").strip() or f"Jellyfin item {item_id}",
         **({"channel": now.get("channel")} if now.get("channel") else {}),
         **({"thumbnail": now.get("thumbnail")} if now.get("thumbnail") else {}),
@@ -3787,43 +3898,58 @@ def _restart_with_stream_params(
         ),
     }
 
+    # Claim only after negotiation. A Stop or another Play during lookup wins.
+    was_paused, pause_reason = False, None
+    if control_revisions is None:
+        intent = playback_service.claim_control_intent(expected_generation)
+    else:
+        # A fresh property read may still lag a just-acknowledged seek or
+        # resume. Serialize the final sample and claim with those commands.
+        with playback_service.track_restart_controls():
+            playback_service.require_generation(expected_generation)
+            current = state.NOW_PLAYING or now
+            start_pos, was_paused, pause_reason = _capture_switch_position(current)
+            pause_rev, seek_rev = control_revisions
+            if pause_rev != state.SESSION_PAUSE_REVISION:
+                was_paused = state.SESSION_STATE == "paused"
+                pause_reason = state.get_pause_reason()
+            if seek_rev != player._SEEK_COMMAND_REVISION:
+                seek = player.active_playback_seek_baseline(current)
+                if seek is not None:
+                    start_pos = seek[0]
+            intent = playback_service.claim_control_intent(expected_generation)
     playback_service.suppress_auto_next(2.0)
-    switched = playback_service.play_now(
-        play_payload,
-        use_resolver=False,
-        cec=None,
-        clear_queue=False,
-        mode=mode,
-        start_pos=start_pos,
-    )
-    now_out = switched if isinstance(switched, dict) else dict(play_payload)
-    now_out["jellyfin_item_id"] = item_id
-    if media_source_id:
-        now_out["jellyfin_media_source_id"] = media_source_id
-    if now.get("jellyfin_controlling_user_id"):
-        now_out["jellyfin_controlling_user_id"] = now.get("jellyfin_controlling_user_id")
-    if now.get("_jellyfin_metadata_user_id"):
-        now_out["_jellyfin_metadata_user_id"] = now.get("_jellyfin_metadata_user_id")
-    now_out["jellyfin_stream_mode"] = str(selected_stream.get("mode") or "direct")
-    now_out["jellyfin_stream_reason"] = str(selected_stream.get("reason") or "")
+    try:
+        switched = playback_service.play_now(
+            play_payload, use_resolver=False, cec=None, clear_queue=False,
+            mode=mode, start_pos=start_pos, pause=was_paused,
+            playback_intent=intent, raise_on_superseded=True,
+        )
+    except player.PlaybackSupersededError:
+        raise HTTPException(409, "superseded") from None
+    now_out = {**play_payload, **(switched or {})}
+
+    if not player.playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    generation = playback_service.playback_generation()
+    pause_revision = state.SESSION_PAUSE_REVISION
+    if retry_direct and not server_selects_tracks(now_out):
+        with player.control_dispatch(generation):
+            confirmed = retry_direct()
+        playback_service.require_generation(generation)
+        if not confirmed:
+            raise HTTPException(502, "Track selection was not confirmed")
     now_out = enrich_now_stream_metadata(
-        now_out,
-        detail=detail,
-        audio_stream_index=audio_stream_index,
+        now_out, detail=detail, audio_stream_index=audio_stream_index,
         subtitle_stream_index=subtitle_stream_index,
     )
+    playback_service.require_generation(generation)
+    if retry_direct:
+        playback_service.commit_track_switch(
+            intent, now_out, was_paused=was_paused, pause_reason=pause_reason,
+            pause_revision=pause_revision,
+        )
     return now_out
-
-
-def _finish_switch(now_out: dict, *, was_paused: bool, pause_reason: str | None) -> None:
-    playback_service.update_now_playing(now_out)
-    if was_paused:
-        try:
-            player.mpv_set("pause", True)
-        except Exception:
-            pass
-        playback_service.mark_paused(True, reason=pause_reason)
-    emit_progress_hint()
 
 
 def stream_options_for_item(
@@ -3855,16 +3981,10 @@ def stream_options_for_item(
         raise HTTPException(status_code=409, detail="now_playing is not a jellyfin item")
     if not item_id:
         raise HTTPException(status_code=409, detail="missing jellyfin item_id for current playback")
-    media_source_id = _first_nonempty_str(
-        [
-            str(now_obj.get("jellyfin_media_source_id") or "").strip(),
-            extract_media_source_id_from_url(str(now_obj.get("url") or "")),
-        ]
-    )
     try:
-        detail = _get_item_detail_for_source(
-            item_id, media_source_id=media_source_id, refresh=bool(refresh)
-        )
+        detail = track_detail({**now_obj, "jellyfin_item_id": item_id}, refresh=refresh)
+    except HTTPException:
+        raise
     except Exception as e:
         jellyfin_receiver.mark_error(str(e))
         raise HTTPException(
@@ -3888,11 +4008,15 @@ def stream_options_for_item(
     )
     current_idx = _first_nonempty_str(
         [
-            str(now_obj.get(index_field) or "").strip(),
+            _stored_index(now_obj, index_field),
             extract_idx(str(now_obj.get("url") or "")),
         ]
     )
-    if is_subtitle:
+    converted = server_selects_tracks(now_obj)
+    if converted:
+        runtime_lang = ""
+        current_is_off = is_subtitle and current_idx == "-1"
+    elif is_subtitle:
         runtime_fn = runtime_selected_fn or runtime_selected_subtitle_stream
         runtime_idx, runtime_lang, runtime_off = runtime_fn(streams)
         if runtime_off:
@@ -3958,13 +4082,13 @@ def stream_options_for_item(
             current_opt = opt
         options.append(opt)
 
-    if current_opt is None and fallback_default is not None:
+    if not converted and current_opt is None and fallback_default is not None:
         for opt in options:
             if int(opt.get("index")) == int(fallback_default.get("index")):
                 opt["is_current"] = True
                 current_opt = opt
                 break
-    if current_opt is None and fallback_first is not None:
+    if not converted and current_opt is None and fallback_first is not None:
         for opt in options:
             if int(opt.get("index")) == int(fallback_first.get("index")):
                 opt["is_current"] = True
@@ -4011,24 +4135,28 @@ def _switch_stream_track(
     *,
     kind: Literal["audio", "subtitle"],
     server_status: dict,
+    persist_preference: bool = True,
+    expected_generation: str | None = None,
 ) -> dict:
+    if expected_generation is None:
+        expected_generation = playback_service.playback_generation()
+    playback_service.require_generation(expected_generation)
+    intent = player.current_playback_intent()
     is_subtitle = kind == "subtitle"
     now, item_id = _require_current_jellyfin_item(server_status=server_status)
-    current_media_source_id = _first_nonempty_str(
-        [
-            str(now.get("jellyfin_media_source_id") or "").strip(),
-            extract_media_source_id_from_url(str(now.get("url") or "")),
-        ]
-    )
-
+    control_revisions = state.SESSION_PAUSE_REVISION, player._SEEK_COMMAND_REVISION
     try:
-        detail = _get_item_detail_for_source(
-            item_id, media_source_id=current_media_source_id
-        )
+        detail = track_detail(now, server_url=server_status.get("server_url"))
+    except HTTPException:
+        playback_service.require_generation(expected_generation)
+        raise
     except Exception as e:
-        jellyfin_receiver.mark_error(str(e))
+        playback_service.require_generation(expected_generation)
+        if not _is_custom_jellyfin_item(now):
+            jellyfin_receiver.mark_error(str(e))
         raise HTTPException(status_code=502, detail="failed to fetch jellyfin item detail")
 
+    playback_service.require_generation(expected_generation)
     streams_key = "subtitle_streams" if is_subtitle else "audio_streams"
     streams = (
         detail.get(streams_key)
@@ -4036,6 +4164,8 @@ def _switch_stream_track(
         else []
     )
     try:
+        if type(requested_index) not in (int, str):
+            raise ValueError
         requested_idx = int(requested_index)
     except Exception:
         raise HTTPException(
@@ -4052,13 +4182,13 @@ def _switch_stream_track(
 
     requested_language = ""
     requested_display = ""
-    if (not is_subtitle or requested_idx >= 0) and streams:
+    if not is_subtitle or requested_idx >= 0:
         valid = False
         for row in streams:
             if not isinstance(row, dict):
                 continue
             try:
-                if int(row.get("index")) == requested_idx:
+                if track_id(row.get("index"), catalog=True) == requested_idx:
                     valid = True
                     requested_language = str(row.get("language") or "").strip()
                     requested_display = str(row.get("display") or "").strip()
@@ -4080,8 +4210,10 @@ def _switch_stream_track(
         if (is_subtitle and requested_idx < 0)
         else _normalize_lang_pref(requested_language)
     )
-    queue_retargeted = 0
-    if is_subtitle or preferred_lang:
+
+    def save_preference() -> int:
+        if not persist_preference or not (is_subtitle or preferred_lang):
+            return 0
         setting_key = "jellyfin_sub_lang" if is_subtitle else "jellyfin_audio_lang"
         try:
             state.update_settings({setting_key: preferred_lang})
@@ -4095,23 +4227,21 @@ def _switch_stream_track(
         except Exception:
             pass
         try:
-            queue_retargeted = int(retarget_queue_stream_preferences())
+            return int(retarget_queue_stream_preferences())
         except Exception:
-            queue_retargeted = 0
-
-    start_pos, was_paused, pause_reason = _capture_switch_position(now)
+            return 0
 
     media_source_id = _first_nonempty_str(
         [
             str(now.get("jellyfin_media_source_id") or "").strip(),
             extract_media_source_id_from_url(str(now.get("url") or "")),
-            str(detail.get("media_source_id") if isinstance(detail, dict) else "").strip(),
+            str(detail.get("media_source_id") or "").strip(),
         ]
     )
     if is_subtitle:
         audio_stream_index = _first_nonempty_str(
             [
-                str(now.get("jellyfin_audio_stream_index") or "").strip(),
+                _stored_index(now, "jellyfin_audio_stream_index"),
                 extract_audio_stream_index_from_url(str(now.get("url") or "")),
             ]
         )
@@ -4119,38 +4249,26 @@ def _switch_stream_track(
     else:
         subtitle_stream_index = _first_nonempty_str(
             [
-                str(now.get("jellyfin_subtitle_stream_index") or "").strip(),
+                _stored_index(now, "jellyfin_subtitle_stream_index"),
                 extract_subtitle_stream_index_from_url(str(now.get("url") or "")),
             ]
         )
         audio_stream_index = str(requested_idx)
 
-    def _try_mpv() -> bool:
+    def _try_mpv(sampled_tracks: object = _UNSET) -> bool:
+        setter = try_set_mpv_subtitle_track if is_subtitle else try_set_mpv_audio_track
+        kwargs = {"language": requested_language, "display": requested_display}
         if is_subtitle:
-            return bool(
-                try_set_mpv_subtitle_track(
-                    language=requested_language,
-                    display=requested_display,
-                    preferred_stream_index=(requested_idx if requested_idx >= 0 else None),
-                    off=(requested_idx < 0),
-                )
-            )
-        try:
-            return bool(
-                try_set_mpv_audio_track(
-                    language=requested_language,
-                    display=requested_display,
-                    preferred_stream_index=requested_idx,
-                )
-            )
-        except TypeError:
-            return bool(
-                try_set_mpv_audio_track(
-                    language=requested_language, display=requested_display
-                )
-            )
+            kwargs["off"] = requested_idx < 0
+        if player._accepts_kwarg(setter, "preferred_stream_index"):
+            kwargs["preferred_stream_index"] = requested_idx if requested_idx >= 0 else None
+        if player._accepts_kwarg(setter, "sampled_tracks"):
+            kwargs["sampled_tracks"] = sampled_tracks
+        return bool(setter(**kwargs))
 
     def _result(now_out: dict, *, method: str = "") -> dict:
+        queue_retargeted = save_preference()
+        emit_progress_hint()
         lang_val = str(
             now_out.get(
                 "jellyfin_subtitle_language" if is_subtitle else "jellyfin_audio_language"
@@ -4179,19 +4297,28 @@ def _switch_stream_track(
         }
         return res
 
-    if _try_mpv():
-        now_out = enrich_now_stream_metadata(
-            dict(now),
-            detail=detail if isinstance(detail, dict) else {},
-            audio_stream_index=audio_stream_index,
-            subtitle_stream_index=subtitle_stream_index,
-        )
-        playback_service.update_now_playing(now_out)
-        emit_progress_hint()
-        return _result(
-            now_out,
-            method=("mpv_runtime_sid" if is_subtitle else "mpv_runtime_aid"),
-        )
+    playback_service.require_generation(expected_generation)
+    if not server_selects_tracks(now):
+        # The track read and selection acknowledgement can both outlive the item.
+        sampled_tracks = None
+        if requested_idx >= 0:
+            try:
+                sampled_tracks = player.mpv_get("track-list")
+            except Exception:
+                sampled_tracks = None
+
+        playback_service.require_generation(expected_generation)
+        with player.control_dispatch(expected_generation):
+            switched = _try_mpv(sampled_tracks)
+        playback_service.require_generation(expected_generation)
+        if switched:
+            updated = enrich_now_stream_metadata(
+                dict(state.NOW_PLAYING), detail=detail, sample_runtime=False,
+                audio_stream_index=audio_stream_index,
+                subtitle_stream_index=subtitle_stream_index,
+            )
+            playback_service.commit_track_switch(intent, updated)
+            return _result(updated, method="mpv_runtime_sid" if is_subtitle else "mpv_runtime_aid")
 
     now_out = _restart_with_stream_params(
         now=now,
@@ -4201,31 +4328,43 @@ def _switch_stream_track(
         media_source_id=media_source_id,
         audio_stream_index=audio_stream_index,
         subtitle_stream_index=subtitle_stream_index,
-        start_pos=start_pos,
+        start_pos=None,
         mode=("jellyfin_subtitle_switch" if is_subtitle else "jellyfin_audio_switch"),
+        expected_generation=expected_generation, retry_direct=_try_mpv,
+        control_revisions=control_revisions,
     )
-    _try_mpv()
-    _finish_switch(now_out, was_paused=was_paused, pause_reason=pause_reason)
     return _result(now_out)
 
 
-def switch_audio_track(requested_index: object, *, server_status: dict) -> dict:
+def switch_audio_track(
+    requested_index: object, *, server_status: dict, persist_preference: bool = True,
+    expected_generation: str | None = None,
+) -> dict:
     """Switch the audio track of the current Jellyfin item.
 
     Prefers an in-place mpv track change; falls back to restarting playback
     with a rewritten stream URL at the captured position. Raises HTTPException
     with the same statuses the route historically returned.
     """
-    return _switch_stream_track(requested_index, kind="audio", server_status=server_status)
+    return _switch_stream_track(
+        requested_index, kind="audio", server_status=server_status,
+        persist_preference=persist_preference, expected_generation=expected_generation,
+    )
 
 
-def switch_subtitle_track(requested_index: object, *, server_status: dict) -> dict:
+def switch_subtitle_track(
+    requested_index: object, *, server_status: dict, persist_preference: bool = True,
+    expected_generation: str | None = None,
+) -> dict:
     """Switch (or turn off) the subtitle track of the current Jellyfin item.
 
     Same in-place-first strategy and HTTP error statuses as
     ``switch_audio_track``; index -1 turns subtitles off.
     """
-    return _switch_stream_track(requested_index, kind="subtitle", server_status=server_status)
+    return _switch_stream_track(
+        requested_index, kind="subtitle", server_status=server_status,
+        persist_preference=persist_preference, expected_generation=expected_generation,
+    )
 
 
 def complete_ratio() -> float:

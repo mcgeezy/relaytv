@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -18,14 +19,15 @@ from typing import Callable
 from urllib.parse import urljoin, urlsplit
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QOpenGLContext, QPainter, QPixmap, QRegion
+from PySide6.QtGui import QColor, QGuiApplication, QOpenGLContext, QPainter, QPainterPath, QPixmap, QRegion
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkProxy, QNetworkRequest
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import i18n
+from .qt_shell_engine import extract_dvr_status
 from .qt_cursor_filter import _CursorActivityFilter
 from .qt_shell_app import (
     _QtLibMpvPlayer,
@@ -55,12 +57,75 @@ from .qt_shell_app import (
 )
 
 
+def _configure_control_window(widget, use_wayland_window_flags):
+    flags = (
+        Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        | Qt.WindowDoesNotAcceptFocus
+    )
+    if not use_wayland_window_flags:
+        flags |= Qt.X11BypassWindowManagerHint
+    widget.setWindowFlags(flags)
+    widget.setAttribute(Qt.WA_ShowWithoutActivating, True)
+    widget.setAttribute(Qt.WA_TranslucentBackground, True)
+
+
+class _DismissGLSurface(QOpenGLWidget):
+    """GPU-composited disc so the red × stays above child QWebEngineView RHI layers.
+
+    QtWebEngine's internal QQuickWidget sets WA_AlwaysStackOnTop for transparent
+    pages, which composites after the regular QWidget backing store. A child
+    QOpenGLWidget with WA_AlwaysStackOnTop composites after that QQuickWidget
+    when raised, keeping the × visible over opaque idle pages while preserving
+    QPushButton hit-testing and cursor behavior.
+    """
+
+    def __init__(self, button: QPushButton):
+        super().__init__(button)
+        self._button = button
+        self.setAttribute(Qt.WA_AlwaysStackOnTop, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setGeometry(button.rect())
+
+    def paintGL(self) -> None:  # noqa: N802
+        try:
+            ctx = QOpenGLContext.currentContext()
+            if ctx is None or not ctx.isValid() or not self.isValid():
+                raise RuntimeError("Invalid dismiss context")
+            self._paint_disc(ctx)
+        except Exception:
+            # Retire the broken layer outside the current GL paint callback.
+            QTimer.singleShot(0, self._button._fallback_surface)
+
+    def _paint_disc(self, ctx):
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QPen
+
+        funcs = ctx.functions()
+        funcs.glClearColor(0.0, 0.0, 0.0, 0.0)
+        funcs.glClear(0x00004000)
+        painter = QPainter(self)
+        if not painter.isActive():
+            raise RuntimeError("Dismiss painter unavailable")
+        painter.setRenderHint(QPainter.Antialiasing)
+        fill = QColor("#ef4444" if self._button.underMouse() else "#dc2626")
+        painter.setPen(QPen(QColor(0, 0, 0, 150), 2.0))
+        painter.setBrush(fill)
+        painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+        painter.setPen(QPen(QColor("#ffffff"), 3.2, Qt.SolidLine, Qt.RoundCap))
+        cx, cy, arm = self.width() / 2.0, self.height() / 2.0, 8.0
+        painter.drawLine(QPointF(cx - arm, cy - arm), QPointF(cx + arm, cy + arm))
+        painter.drawLine(QPointF(cx + arm, cy - arm), QPointF(cx - arm, cy + arm))
+        painter.end()
+
+
 class _DismissButton(QPushButton):
     """A composited child, or a small non-activating window above native X11 surfaces."""
 
     def __init__(
         self, win, *, tool_window: bool, use_wayland_window_flags: bool,
         url: str, token_file: str, eligible: Callable[[], bool],
+        gl_overlay: bool = False,
     ):
         super().__init__("×", win)
         self._win = win
@@ -70,26 +135,23 @@ class _DismissButton(QPushButton):
         self._pending = False
         self._dismissed = False
         self._generation = 0
+        self._surface: _DismissGLSurface | None = None
         self._net = QNetworkAccessManager(self)
         self._net.setProxy(QNetworkProxy(QNetworkProxy.NoProxy))
         if tool_window:
-            flags = (
-                Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
-                | Qt.WindowDoesNotAcceptFocus
-            )
-            if not use_wayland_window_flags:
-                flags |= Qt.X11BypassWindowManagerHint
-            self.setWindowFlags(flags)
-            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            _configure_control_window(self, use_wayland_window_flags)
         self.setFixedSize(50, 50)
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.PointingHandCursor)
+        # Always paint the native button underneath. A failed context may
+        # prevent initializeGL and paintGL from being called at all.
         self.setStyleSheet(
             "QPushButton { color:white; background:#dc2626; border:2px solid rgba(0,0,0,150);"
             "border-radius:25px; font-size:36px; font-weight:bold; padding:0; }"
             "QPushButton:hover { background:#ef4444; }"
         )
+        if gl_overlay and not tool_window:
+            self._surface = _DismissGLSurface(self)
         self.set_locale(_resolve_native_tv_locale())
         self.clicked.connect(self._dismiss)
         self.hide()
@@ -107,9 +169,12 @@ class _DismissButton(QPushButton):
         self._generation += 1
         self._dismissed = False
 
+    def available(self):
+        return not self._pending and not self._dismissed
+
     def _can_show(self) -> bool:
         return (
-            not self._pending and not self._dismissed and self._eligible()
+            self.available() and self._eligible()
             and self._win.isVisible() and not self._win.isMinimized()
             # Some XWayland WMs transfer focus to the tool on mouse press.
             and (not self.isWindow() or self._win.isActiveWindow() or self.isActiveWindow())
@@ -120,19 +185,72 @@ class _DismissButton(QPushButton):
             # Bare X11 has no compositor to blend the transparent corners.
             self.setMask(QRegion(self.rect(), QRegion.Ellipse))
 
+    def _check_surface(self):
+        # Qt can skip paintGL altogether when context creation fails.
+        if self.isVisible() and self._surface is not None and not self._surface.isValid():
+            self._fallback_surface()
+
+    def _fallback_surface(self):
+        if self._surface is None:
+            return
+        surface, self._surface = self._surface, None
+        surface.hide()
+        # WebEngine's opaque RHI layer can obscure even a raised backing
+        # store button. On X11 use the same non-activating tool as native mpv.
+        if QGuiApplication.platformName() == "xcb":
+            visible = self.isVisible()
+            _configure_control_window(self, False)
+            if visible:
+                self.reveal()
+        self.update()
+
+    def _sync_gl_surface(self) -> None:
+        if self._surface is not None:
+            try:
+                self._surface.setGeometry(self.rect())
+                self._surface.raise_()
+                self._surface.update()
+                self._win.update()
+            except RuntimeError:
+                pass
+
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self._mask_tool_window()
+        if self._surface is not None:
+            self._surface.setGeometry(self.rect())
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
         self._mask_tool_window()
+        self._sync_gl_surface()
+        if self._surface is not None:
+            QTimer.singleShot(100, self._check_surface)
+
+    def hideEvent(self, event):  # noqa: N802
+        super().hideEvent(event)
+        if self._surface is not None:
+            try:
+                self._win.update()
+            except RuntimeError:
+                pass
+
+    def enterEvent(self, event):  # noqa: N802
+        super().enterEvent(event)
+        if self._surface is not None:
+            self._surface.update()
+
+    def leaveEvent(self, event):  # noqa: N802
+        super().leaveEvent(event)
+        if self._surface is not None:
+            self._surface.update()
 
     def reveal(self) -> None:
         if not self.isVisible() and self._can_show():
             self._position()
             self.show()
             self.raise_()
+            self._sync_gl_surface()
 
     def _position(self) -> None:
         rect = self._win.frameGeometry() if self.isWindow() else self._win.rect()
@@ -146,6 +264,7 @@ class _DismissButton(QPushButton):
             return
         self._position()
         self.raise_()
+        self._sync_gl_surface()
 
     def _dismiss(self) -> None:
         if not self.isVisible() or not self._can_show():
@@ -182,6 +301,869 @@ class _DismissButton(QPushButton):
         reply.finished.connect(finished)
 
 
+def _seconds(value):
+    number = _optional_float(value)
+    return number if number is not None and math.isfinite(number) else 0.0
+
+
+def _timestamp(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return (f"{hours}:" if hours else "") + f"{minutes:02}:{seconds:02}"
+
+
+class _SeekSlider(QSlider):
+    """Thin monochromatic/cyan seek bar that expands smoothly on hover or drag."""
+
+    cancelled = Signal()
+
+    def __init__(self, parent):
+        super().__init__(Qt.Horizontal, parent)
+        self.setRange(0, 10000)
+        self.setFixedHeight(26)
+        self.setMouseTracking(True)
+        self._hovered = False
+        self._expand = 0.0
+        self._expand_target = 0.0
+        self._expand_timer = QTimer(self)
+        self._expand_timer.setInterval(16)
+        self._expand_timer.timeout.connect(self._step_expand)
+
+    def _set_expand_target(self, target: float) -> None:
+        self._expand_target = 1.0 if target else 0.0
+        if abs(self._expand - self._expand_target) < 0.01:
+            self._expand = self._expand_target
+            self._expand_timer.stop()
+            self.update()
+            return
+        if not self._expand_timer.isActive():
+            self._expand_timer.start()
+
+    def _step_expand(self) -> None:
+        delta = self._expand_target - self._expand
+        if abs(delta) <= 0.18:
+            self._expand = self._expand_target
+            self._expand_timer.stop()
+        else:
+            self._expand += delta * 0.35
+        self.update()
+
+    def _sync_hover_expand(self) -> None:
+        self._set_expand_target(1.0 if (self._hovered or self.isSliderDown()) else 0.0)
+
+    def enterEvent(self, event):  # noqa: N802
+        self._hovered = True
+        self._sync_hover_expand()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802
+        self._hovered = False
+        self._sync_hover_expand()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):  # noqa: N802
+        self._hovered = False
+        self._expand = 0.0
+        self._expand_target = 0.0
+        self._expand_timer.stop()
+        super().hideEvent(event)
+
+    def _move(self, event):
+        fraction = (event.position().x() - 8) / max(1, self.width() - 16)
+        self.setSliderPosition(round(self.maximum() * fraction))
+        event.accept()
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.setSliderDown(True)
+            self._sync_hover_expand()
+            self._move(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self.isSliderDown():
+            self._move(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if self.isSliderDown() and event.button() == Qt.LeftButton:
+            self._move(event)
+            self.setSliderDown(False)
+            self._sync_hover_expand()
+
+    def wheelEvent(self, event):  # noqa: N802
+        event.accept()
+
+    def event(self, event):
+        if event.type() == QEvent.UngrabMouse and self.isSliderDown():
+            self.cancelled.emit()
+        return super().event(event)
+
+    def paintEvent(self, event):  # noqa: N802
+        from PySide6.QtCore import QRectF
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        margin = 8.0
+        track_w = max(1.0, float(self.width()) - margin * 2.0)
+        cy = float(self.height()) / 2.0
+        expand = 1.0 if self.isSliderDown() else self._expand
+        track_h = 4.0 + 3.5 * expand
+        knob_r = 5.5 + 2.5 * expand
+        radius = track_h / 2.0
+        maximum = max(1, self.maximum())
+        fraction = max(0.0, min(1.0, float(self.sliderPosition()) / float(maximum)))
+        knob_x = margin + track_w * fraction
+
+        painter.setPen(Qt.NoPen)
+        # Unfilled track
+        painter.setBrush(QColor(255, 255, 255, 64 if self.isEnabled() else 36))
+        painter.drawRoundedRect(QRectF(margin, cy - radius, track_w, track_h), radius, radius)
+
+        # Played progress — RelayTV cyan reserved exclusively for playback progress
+        fill_w = max(0.0, knob_x - margin)
+        if fill_w > 0.0:
+            painter.setBrush(QColor("#38bdf8") if self.isEnabled() else QColor(255, 255, 255, 72))
+            painter.drawRoundedRect(QRectF(margin, cy - radius, fill_w, track_h), radius, radius)
+
+        # Monochromatic white handle knob
+        if self.isEnabled():
+            if expand > 0.05:
+                painter.setBrush(QColor(255, 255, 255, int(46 * expand)))
+                painter.drawEllipse(
+                    QRectF(knob_x - (knob_r + 3.0), cy - (knob_r + 3.0), (knob_r + 3.0) * 2, (knob_r + 3.0) * 2)
+                )
+            painter.setBrush(QColor("#ffffff"))
+            painter.drawEllipse(QRectF(knob_x - knob_r, cy - knob_r, knob_r * 2, knob_r * 2))
+        painter.end()
+
+
+class _TransportIcon(QPushButton):
+    """Draw crisp white monochromatic media symbols, independent of emoji fonts."""
+
+    symbol = ""
+
+    def paintEvent(self, event):  # noqa: N802
+        super().paintEvent(event)
+        if not self.symbol:
+            return
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QFont, QPen
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(self.width() / 2.0, self.height() / 2.0)
+        white = QColor("#ffffff")
+        if not self.isEnabled():
+            painter.setOpacity(0.38)
+
+        if self.symbol == "pause":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(white)
+            for x in (-7.5, 2.5):
+                painter.drawRoundedRect(QRectF(x, -11.0, 5.0, 22.0), 1.6, 1.6)
+        elif self.symbol == "play":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(white)
+            path = QPainterPath()
+            path.moveTo(-7.0, -11.0)
+            path.lineTo(10.0, 0.0)
+            path.lineTo(-7.0, 11.0)
+            path.closeSubpath()
+            painter.drawPath(path)
+        elif self.symbol == "next":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(white)
+            path = QPainterPath()
+            path.moveTo(-9.0, -8.5)
+            path.lineTo(4.0, 0.0)
+            path.lineTo(-9.0, 8.5)
+            path.closeSubpath()
+            painter.drawPath(path)
+            painter.drawRoundedRect(QRectF(6.0, -8.5, 3.0, 17.0), 1.0, 1.0)
+        elif self.symbol in ("back10", "forward10"):
+            r = 12.0
+            pen = QPen(white, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            rect = QRectF(-r, -r, r * 2.0, r * 2.0)
+            if self.symbol == "back10":
+                # Open top-left gap, arrow pointing counter-clockwise at top
+                painter.drawArc(rect, 92 * 16, -295 * 16)
+                arrow = QPainterPath()
+                arrow.moveTo(-0.5, -r - 3.6)
+                arrow.lineTo(-5.2, -r + 0.2)
+                arrow.lineTo(0.2, -r + 3.6)
+                painter.drawPath(arrow)
+            else:
+                # Open top-right gap, arrow pointing clockwise at top
+                painter.drawArc(rect, 88 * 16, 295 * 16)
+                arrow = QPainterPath()
+                arrow.moveTo(0.5, -r - 3.6)
+                arrow.lineTo(5.2, -r + 0.2)
+                arrow.lineTo(-0.2, -r + 3.6)
+                painter.drawPath(arrow)
+            font = QFont(self.font())
+            font.setPixelSize(10)
+            font.setWeight(QFont.DemiBold)
+            painter.setFont(font)
+            painter.setPen(white)
+            painter.drawText(QRectF(-10.0, -6.5, 20.0, 15.0), Qt.AlignCenter, "10")
+        elif self.symbol == "audio":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(white)
+            cone = QPainterPath()
+            cone.moveTo(-10.5, -3.5)
+            cone.lineTo(-6.0, -3.5)
+            cone.lineTo(-1.0, -8.0)
+            cone.lineTo(-1.0, 8.0)
+            cone.lineTo(-6.0, 3.5)
+            cone.lineTo(-10.5, 3.5)
+            cone.closeSubpath()
+            painter.drawPath(cone)
+            wave_pen = QPen(white, 1.8, Qt.SolidLine, Qt.RoundCap)
+            painter.setPen(wave_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawArc(QRectF(-3.5, -5.0, 9.0, 10.0), -48 * 16, 96 * 16)
+            painter.drawArc(QRectF(-1.5, -8.0, 12.5, 16.0), -50 * 16, 100 * 16)
+        elif self.symbol == "subtitle":
+            box = QRectF(-14.5, -10.5, 29.0, 21.0)
+            active = self.isChecked()
+            if active:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(white)
+                painter.drawRoundedRect(box, 4.5, 4.5)
+                text_color = QColor(20, 22, 26)
+            else:
+                painter.setPen(QPen(white, 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(box, 4.5, 4.5)
+                text_color = white
+            font = QFont(self.font())
+            font.setPixelSize(11)
+            font.setWeight(QFont.Bold)
+            painter.setFont(font)
+            painter.setPen(text_color)
+            painter.drawText(box, Qt.AlignCenter, "CC")
+        painter.end()
+
+
+class _PlaybackControlsBar(QFrame):
+    """Bottom-anchored dock. Only the server supplies actionable track IDs."""
+
+    clearance_changed = Signal(int)
+    interaction_changed = Signal()
+    MARGIN = 24
+
+    def __init__(self, win, *, tool_window, use_wayland_window_flags, snapshot_url,
+                 action_url, token_file, eligible):
+        from .qt_playback_client import PlaybackClient
+
+        super().__init__(win)
+        self._win = win
+        self._eligible = eligible
+        self.client = PlaybackClient(self, snapshot_url, action_url, token_file)
+        self._poll = QTimer(self)
+        self._poll.setInterval(1500)
+        self._poll.timeout.connect(self.refresh)
+        self.local = {}
+        self.snapshot = {}
+        self.generation = None
+        self._discovery_attempts = 0
+        self._pending_next = None
+        self._pending_pause = None
+        self._pause_deadline = 0
+        self._paused = False
+        self._drag = None
+        self._bounds = (0, 0, False)
+        self.drawer_kind = None
+        self._rows = None
+        self._clearance = 0
+        self._compact = False
+        if tool_window:
+            _configure_control_window(self, use_wayland_window_flags)
+        self.setObjectName("dock")
+        self.setStyleSheet("""
+            QFrame#dock {
+                background: qlineargradient(
+                    x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba(36, 39, 44, 178),
+                    stop:0.45 rgba(22, 24, 28, 192),
+                    stop:1 rgba(14, 16, 20, 210)
+                );
+                border: 1px solid rgba(255, 255, 255, 40);
+                border-radius: 20px;
+            }
+            QLabel, QPushButton {
+                color: rgba(255, 255, 255, 242);
+                background: transparent;
+                border: 0;
+                font-size: 14px;
+                font-weight: 500;
+            }
+            QLabel { font-size: 14px; font-weight: 500; }
+            QPushButton { border-radius: 18px; padding: 0; }
+            QPushButton:hover { background: rgba(255, 255, 255, 24); }
+            QPushButton:pressed { background: rgba(255, 255, 255, 40); }
+            QPushButton:checked { background: rgba(255, 255, 255, 26); color: #ffffff; }
+            QPushButton:disabled { color: rgba(255, 255, 255, 90); }
+            QPushButton#primary { background: transparent; border: 0; border-radius: 22px; }
+            QPushButton#primary:hover { background: rgba(255, 255, 255, 24); }
+            QPushButton#primary:pressed { background: rgba(255, 255, 255, 40); }
+            QPushButton#subtitleBtn:checked { background: transparent; }
+            QPushButton#subtitleBtn:checked:hover { background: rgba(255, 255, 255, 24); }
+            QPushButton#live {
+                color: #ffffff;
+                background: rgba(255, 255, 255, 24);
+                border: 1px solid rgba(255, 255, 255, 36);
+                border-radius: 12px;
+                padding: 0 10px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton#live:hover { background: rgba(255, 255, 255, 40); }
+            QPushButton#live:disabled {
+                color: rgba(255, 255, 255, 224);
+                background: rgba(255, 255, 255, 20);
+            }
+            QScrollArea, QScrollArea QWidget { background: transparent; border: 0; }
+            QScrollBar:vertical { background: transparent; width: 6px; }
+            QScrollBar::handle:vertical {
+                background: rgba(255, 255, 255, 72);
+                border-radius: 3px;
+                min-height: 20px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 12, 18, 12)
+        layout.setSpacing(6)
+        self.drawer = QFrame(self)
+        drawer_layout = QVBoxLayout(self.drawer)
+        drawer_layout.setContentsMargins(0, 0, 0, 4)
+        self.scroll = QScrollArea(self.drawer)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        drawer_layout.addWidget(self.scroll)
+        self.drawer.hide()
+        layout.addWidget(self.drawer)
+
+        self.timeline = QWidget(self)
+        self.timeline.setLayoutDirection(Qt.LeftToRight)
+        seek = QHBoxLayout(self.timeline)
+        seek.setContentsMargins(0, 0, 0, 0)
+        seek.setSpacing(12)
+        self.elapsed = QLabel()
+        self.duration = QLabel()
+        self.slider = _SeekSlider(self.timeline)
+        self.slider.sliderPressed.connect(self._begin_drag)
+        self.slider.sliderMoved.connect(self._preview)
+        self.slider.sliderReleased.connect(self._release)
+        self.slider.cancelled.connect(self.hide)
+        self.live = QPushButton()
+        self.live.setObjectName("live")
+        self.live.setFixedHeight(26)
+        self.live.clicked.connect(lambda: self.send("live"))
+        seek.addWidget(self.elapsed)
+        seek.addWidget(self.slider, 1)
+        seek.addWidget(self.duration)
+        seek.addWidget(self.live)
+        layout.addWidget(self.timeline)
+
+        self.transport = QHBoxLayout()
+        self.transport.setContentsMargins(0, 0, 0, 0)
+        self.transport.setSpacing(0)
+        layout.addLayout(self.transport)
+
+        self._left_balance = QWidget(self)
+        self._left_balance.setFixedWidth(0)
+        self._center_box = QHBoxLayout()
+        self._center_box.setContentsMargins(0, 0, 0, 0)
+        self._center_box.setSpacing(18)
+        self._right_box = QHBoxLayout()
+        self._right_box.setContentsMargins(0, 0, 0, 0)
+        self._right_box.setSpacing(8)
+
+        self.back = _TransportIcon()
+        self.back.symbol = "back10"
+        self.play = _TransportIcon()
+        self.play.setObjectName("primary")
+        self.forward = _TransportIcon()
+        self.forward.symbol = "forward10"
+        self.next = _TransportIcon()
+        self.next.symbol = "next"
+        self.audio = _TransportIcon()
+        self.audio.symbol = "audio"
+        self.subtitles = _TransportIcon()
+        self.subtitles.symbol = "subtitle"
+        self.subtitles.setObjectName("subtitleBtn")
+        self.audio.setCheckable(True)
+        self.subtitles.setCheckable(True)
+        self.back.clicked.connect(lambda: self.send("seek", sec=-10))
+        self.forward.clicked.connect(lambda: self.send("seek", sec=10))
+        self.play.clicked.connect(lambda: self.send("toggle_pause", paused=not self._paused))
+        self.next.clicked.connect(lambda: self.send("next"))
+        self.audio.clicked.connect(lambda: self.toggle_drawer("audio"))
+        self.subtitles.clicked.connect(lambda: self.toggle_drawer("subtitle"))
+
+        for button in (self.back, self.play, self.forward, self.next):
+            self._center_box.addWidget(button)
+        for button in (self.audio, self.subtitles):
+            self._right_box.addWidget(button)
+
+        self.transport.addWidget(self._left_balance)
+        self.transport.addStretch(1)
+        self.transport.addLayout(self._center_box)
+        self.transport.addStretch(1)
+        self.transport.addLayout(self._right_box)
+
+        self.back.setFixedSize(40, 40)
+        self.play.setFixedSize(44, 44)
+        self.forward.setFixedSize(40, 40)
+        self.next.setFixedSize(40, 40)
+        self.audio.setFixedSize(38, 38)
+        self.subtitles.setFixedSize(42, 38)
+
+        for child in [self, *self.findChildren(QWidget)]:
+            child.setFocusPolicy(Qt.NoFocus)
+            child.setMouseTracking(True)
+            if isinstance(child, (QPushButton, QSlider)) or child is self.scroll.verticalScrollBar():
+                child.setCursor(Qt.PointingHandCursor)
+        self.set_locale(_resolve_native_tv_locale())
+        self.hide()
+
+    def _t(self, key, **values):
+        return i18n.t(key, locale=self._locale, **values)
+
+    def set_locale(self, locale_code):
+        self._locale = locale_code
+        self.setLayoutDirection(Qt.RightToLeft if native_qt_is_rtl(locale_code) else Qt.LeftToRight)
+        self.back.setText("")
+        self.forward.setText("")
+        self.back.setToolTip(self._t("remote.back_10_seconds"))
+        self.forward.setToolTip(self._t("remote.forward_10_seconds"))
+        self.back.setAccessibleName(self._t("remote.back_10_seconds"))
+        self.forward.setAccessibleName(self._t("remote.forward_10_seconds"))
+        self.slider.setAccessibleName(self._t("remote.drag_to_seek_or_tap"))
+        self.next.setToolTip(self._t("remote.next"))
+        self.next.setAccessibleName(self._t("remote.next"))
+        self.play.symbol = ""
+        self.play.setToolTip(self._t("remote.play_or_pause"))
+        self.play.setAccessibleDescription(self._t("remote.play_or_pause"))
+        self.live.setAccessibleName(self._t("remote.return_to_live"))
+        self.audio.setToolTip(self._t("remote.audio"))
+        self.audio.setAccessibleName(self._t("remote.audio"))
+        self.subtitles.setToolTip(self._t("remote.subtitles"))
+        self.subtitles.setAccessibleName(self._t("remote.subtitles"))
+        self._rows = None
+        self._labels()
+        if self.isVisible():
+            self._render()
+
+    def _labels(self):
+        self._center_box.setSpacing(4 if self._compact else 18)
+        self._right_box.setSpacing(4 if self._compact else 8)
+        btn_size = 34 if self._compact else 40
+        for button in (self.back, self.forward, self.next):
+            button.setFixedSize(btn_size, btn_size)
+        self.play.setFixedSize(38 if self._compact else 44, 38 if self._compact else 44)
+        self.audio.setFixedSize(34 if self._compact else 38, 34 if self._compact else 38)
+        self.subtitles.setFixedSize(38 if self._compact else 42, 34 if self._compact else 38)
+        self._sync_center_balance()
+
+    def _sync_center_balance(self):
+        if self._compact:
+            self._left_balance.setFixedWidth(0)
+            return
+        visible_right = [b for b in (self.audio, self.subtitles) if not b.isHidden()]
+        right_w = sum(b.width() for b in visible_right)
+        if len(visible_right) > 1:
+            right_w += self._right_box.spacing() * (len(visible_right) - 1)
+        self._left_balance.setFixedWidth(right_w)
+
+    def _mask(self):
+        if self.isWindow():
+            path = QPainterPath()
+            path.addRoundedRect(0, 0, self.width(), self.height(), 20, 20)
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._mask()
+        self._compact = self.width() < 480
+        self._labels()
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._mask()
+        self._set_clearance(self.height() + self.MARGIN)
+
+    def _set_clearance(self, value):
+        if value != self._clearance:
+            self._clearance = value
+            self.clearance_changed.emit(value)
+
+    def hideEvent(self, event):  # noqa: N802
+        self._poll.stop()
+        was_dragging = self._drag is not None
+        self.client.cancel()
+        self._discovery_attempts = 0
+        self._drag = None
+        self.slider.setSliderDown(False)
+        self.drawer_kind = None
+        self.drawer.hide()
+        self.generation = None
+        self.snapshot = {}
+        self._pending_pause = None
+        self._set_clearance(0)
+        if was_dragging:
+            # Cancellation must not leave the cursor and dismiss affordance pinned.
+            self.interaction_changed.emit()
+        super().hideEvent(event)
+
+    def _position(self):
+        rect = self._win.frameGeometry() if self.isWindow() else self._win.rect()
+        width = min(rect.width(), max(280, min(780, rect.width() - 48)))
+        extra = 0
+        if self.drawer_kind:
+            cap = min(220, max(120, int(rect.height() * 0.32)), max(36, rect.height() - 150))
+            height = min(cap, self.scroll.widget().sizeHint().height())
+            self.drawer.setFixedHeight(height)
+            extra = height + 6
+        self.setFixedSize(width, 102 + extra)
+        self.move(rect.x() + (rect.width() - width) // 2,
+                  rect.y() + rect.height() - self.height() - self.MARGIN)
+        if self.isVisible():
+            self._set_clearance(self.height() + self.MARGIN)
+
+    def _can_show(self):
+        return (self.local and self._eligible() and self._win.isVisible()
+                and not self._win.isMinimized()
+                and (not self.isWindow() or self._win.isActiveWindow() or self.isActiveWindow()))
+
+    def event(self, event):
+        # A Wayland surface can receive pointer motion without keyboard focus.
+        # Cancel on focus loss, but allow later motion over a composited child.
+        if event.type() == QEvent.WindowDeactivate and self.isVisible():
+            self.hide()
+        return super().event(event)
+
+    def sync_stack(self):
+        if not self.isHidden():
+            if not self._can_show():
+                self.hide()
+                return
+            self._position()
+            self.raise_()
+
+    def reveal(self):
+        if self.isVisible() or not self._can_show():
+            return
+        # Only the server knows whether these are source tracks or a converted output.
+        self.snapshot = {}
+        self._render()
+        self._position()
+        self.show()
+        self.raise_()
+        self._poll.start()
+        self.refresh()
+
+    def sample(self, payload):
+        if self.isVisible() and any(
+            payload.get(key) != self.local.get(key)
+            for key in ("mpv_runtime_path", "mpv_runtime_playlist_pos")
+        ):
+            self.hide()
+        self.local = payload
+        if self.isVisible():
+            self._clock()
+
+    def refresh(self, discover=False):
+        if not self.isVisible():
+            return
+
+        def received(status, data):
+            self._received(status, data, discovery=discover)
+
+        if self.client.request(received, discover=discover) and discover:
+            self._discovery_attempts += 1
+            self._populate()
+
+    def _received(self, status, data, *, discovery=False):
+        if not self.isVisible():
+            return
+        if status == 409:
+            # The poll timer supplies the next sample even during rapid
+            # replacements. Never enter an immediate GET/409 loop.
+            self._resync(immediate=False)
+            return
+        if not data.get("ok") or not data.get("playback_generation"):
+            self._populate()
+            return
+        if not data.get("playing") or not data.get("has_video"):
+            self.hide()
+            return
+        if self.generation and self.generation != data["playback_generation"]:
+            self.hide()
+            return
+        self.generation = data["playback_generation"]
+        self.snapshot = data
+        self._render()
+        # Retry on a later ordinary poll, at most twice per reveal. A
+        # completed discovery that is still incomplete must not recurse.
+        if not discovery and data.get("needs_discovery") and self._discovery_attempts < 2:
+            self.refresh(discover=True)
+
+    def _resync(self, *, immediate=True):
+        self.generation = None
+        self._pending_pause = None
+        self._drag = None
+        self.slider.setSliderDown(False)
+        self.close_drawer()
+        self.interaction_changed.emit()
+        self._render()
+        if immediate:
+            self.refresh()
+
+    def send(self, action, **params):
+        if not self.isVisible() or not self.generation or self.client.action:
+            return
+        if action == "next" and self._pending_next == self.generation:
+            return
+        generation = self.generation
+        body = dict(action=action, playback_generation=generation, **params)
+
+        def finished(status, data):
+            if not self.isVisible() or generation != self.generation:
+                return
+            if (status == 409 or not data.get("ok") or data.get("action") != action
+                    or not data.get("playback_generation")):
+                self._resync()
+                return
+            if action == "next" and data.get("ack_observed") is False:
+                self._pending_next = generation
+            if data.get("playback_generation") != generation:
+                self.hide()
+                return
+            self._render()
+            self.refresh()
+
+        if self.client.request(finished, body=body):
+            if action == "toggle_pause":
+                # control_pending is a target, not confirmation. Wait for
+                # engine telemetry, even if the HTTP response arrives first.
+                self._pending_pause = params["paused"]
+                self._pause_deadline = time.monotonic() + 5
+            self._render()
+
+    def _render(self):
+        ready = bool(self.generation and not self.client.action)
+        self.next.setEnabled(
+            ready and self._pending_next != self.generation and bool(self.snapshot.get("has_next"))
+        )
+        self.audio.setVisible(self.snapshot.get("audio_count", 0) >= 2)
+        self.subtitles.setVisible(self.snapshot.get("subtitle_count", 0) >= 1)
+        for button, kind in ((self.audio, "audio"), (self.subtitles, "subtitle")):
+            button.setEnabled(ready)
+            if self.drawer_kind == kind and button.isHidden():
+                self.close_drawer()
+        self._sync_center_balance()
+        self._populate()
+        self._clock()
+
+    def _clock(self):
+        data = self.snapshot
+        local = self.local
+        ready = bool(self.generation and not self.client.action)
+        paused = local.get("mpv_runtime_paused")
+        if paused is None:
+            paused = data.get("paused", False)
+        if paused == self._pending_pause or time.monotonic() >= self._pause_deadline:
+            self._pending_pause = None
+        self._paused = paused if self._pending_pause is None else self._pending_pause
+        symbol = "play" if self._paused else "pause"
+        if self.play.symbol != symbol:
+            self.play.symbol = symbol
+            self.play.setAccessibleName(self._t("remote." + symbol))
+            self.play.update()
+        self.play.setEnabled(ready and self._pending_pause is None)
+        if self._drag:
+            return
+        pos = local.get("mpv_runtime_time_pos")
+        duration = local.get("mpv_runtime_duration")
+        if pos is None:
+            pos = data.get("position")
+        elif data.get("clock_projected"):
+            pos = _seconds(pos) + _seconds(data.get("clock_offset"))
+        if duration is None or data.get("clock_projected"):
+            duration = data.get("duration")
+        pos, duration = _seconds(pos), _seconds(duration)
+        rtsp = str(local.get("mpv_runtime_path")).lower().startswith("rtsp:")
+        live = data.get("live", rtsp or duration <= 0)
+        dvr = data.get("dvr") or {}
+        cache = local.get("mpv_runtime_demuxer_cache_state")
+        if live and not rtsp and cache is not None and (dvr or not self.generation):
+            dvr = extract_dvr_status(cache, pos=pos, is_live=True)
+        start = _seconds(dvr.get("buffer_start")) if live else 0
+        end = _seconds(dvr.get("live_edge")) if live else duration
+        if live:
+            start_value = _optional_float(dvr.get("buffer_start"))
+            seekable = (dvr.get("seekable") and start_value is not None
+                        and math.isfinite(start_value) and not rtsp)
+        else:
+            seekable = data.get("seekable")
+            if data.get("clock_projected") and duration > 0:
+                pos = min(pos, duration)
+        enabled = bool(ready and seekable and end > start >= 0)
+        self._bounds = (start, end, live)
+        self.slider.setEnabled(enabled)
+        fraction = (pos - start) / (end - start) if end > start else 0
+        self.slider.setValue(round(self.slider.maximum() * max(0, min(1, fraction))))
+        self.duration.setVisible(not live)
+        self.duration.setText(_timestamp(duration) if duration > 0 else "--:--")
+        self.live.setVisible(live)
+        self.live.setEnabled(enabled)
+        self.live.setCursor(Qt.PointingHandCursor if enabled else Qt.ArrowCursor)
+        self._elapsed(pos)
+        for button in (self.back, self.forward):
+            button.setEnabled(ready and bool(data.get("can_skip_relative")) and (not live or enabled))
+
+    def _elapsed(self, pos):
+        self.elapsed.setText(_timestamp(pos))
+        _, end, live = self._bounds
+        self.slider.setAccessibleDescription(
+            f"{_timestamp(pos)} / {_timestamp(end) if end > 0 else '--:--'}"
+        )
+        if live:
+            delay = end - pos
+            self.live.setText(self._t("remote.live_behind", time=_timestamp(delay))
+                              if delay >= 5 and self.live.isEnabled() else self._t("remote.live_badge"))
+
+    def _begin_drag(self):
+        self._drag = self._bounds
+        self.interaction_changed.emit()
+
+    def _target(self, value):
+        start, end, _ = self._drag
+        return start + (end - start) * value / self.slider.maximum()
+
+    def _preview(self, value):
+        if self._drag:
+            self._elapsed(self._target(value))
+
+    def _release(self):
+        if not self._drag:
+            return
+        value = self.slider.sliderPosition()
+        target = self._target(value)
+        live = self._drag[2] and value >= 0.98 * self.slider.maximum()
+        self._drag = None
+        if live:
+            self.send("live")
+        else:
+            self.send("seek_abs", sec=target)
+        self.interaction_changed.emit()
+
+    def toggle_drawer(self, kind):
+        if self.drawer_kind == kind:
+            self.close_drawer()
+            return
+        self.drawer_kind = kind
+        if self.snapshot.get("needs_discovery"):
+            self.refresh(discover=True)
+        self._populate()
+        self.drawer.show()
+        self._position()
+        self.interaction_changed.emit()
+
+    def close_drawer(self):
+        if self.drawer_kind:
+            self.drawer_kind = None
+            self.drawer.hide()
+            self._populate()
+            self._position()
+            self.interaction_changed.emit()
+
+    def _populate(self):
+        kind = self.drawer_kind
+        self.audio.setChecked(kind == "audio")
+        self.subtitles.setChecked(kind == "subtitle" or self.snapshot.get("subtitle_state") == "active")
+        if not kind:
+            self._rows = None
+            return
+        rows = self.snapshot.get(kind + "_tracks", [])
+        loading = self.client.discovering
+        signature = (kind, rows, loading)
+        if self._rows == signature:
+            return
+        self._rows = signature
+        content = QWidget()
+        content.setLayoutDirection(self.layoutDirection())
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        if loading:
+            layout.addWidget(QLabel(self._t("common.loading")))
+        else:
+            for row in rows:
+                label = row["label"]
+                if row.get("is_off"):
+                    label = self._t("common.off")
+                elif label.startswith("Track #"):
+                    label = label.replace("Track", self._t("tracks.unknown_language"), 1)
+                if row.get("default"):
+                    label += " · " + self._t("tracks.default")
+                button = _TrackRow(label, row.get("selected"), content)
+                button.clicked.connect(lambda checked=False, r=row: self._select(r))
+                layout.addWidget(button)
+        self.scroll.setWidget(content)
+        if self.isVisible():
+            self._position()
+
+    def _select(self, row):
+        action = "select_" + self.drawer_kind
+        self.close_drawer()
+        if row.get("is_off"):
+            self.send(action, off=True)
+        else:
+            self.send(action, track_id=row["id"])
+
+    def activity_timeout(self, normal, point):
+        if self._drag:
+            return 0
+        if self.drawer_kind:
+            return max(normal, 10000)
+        if self.rect().contains(self.mapFromGlobal(point)):
+            return max(normal, 5000)
+        return normal
+
+    def wheelEvent(self, event):  # noqa: N802
+        event.accept()
+
+
+class _TrackRow(QPushButton):
+    def __init__(self, label, active, parent):
+        super().__init__(parent)
+        self._label = ("✓  " if active else "    ") + label
+        self.setAccessibleName(label)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+        self.setFixedHeight(36)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setCheckable(True)
+        self.setChecked(bool(active))
+        align = "right" if parent.isRightToLeft() else "left"
+        weight = "600" if active else "400"
+        self.setStyleSheet(
+            f"text-align:{align}; padding:0 12px; border-radius:10px; font-weight:{weight};"
+        )
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        text = self.fontMetrics().elidedText(self._label, Qt.ElideRight, max(1, self.width() - 24))
+        # QPushButton treats ampersands as mnemonic markers, never as HTML.
+        self.setText(text.replace("&", "&&"))
+
+
 class _NativeToastLayer(QWidget):
     def __init__(self, parent: QWidget | None, *, overlay_url: str, on_raised=None):
         super().__init__(parent)
@@ -199,6 +1181,9 @@ class _NativeToastLayer(QWidget):
         self._layout.setContentsMargins(22, 22, 22, 22)
         self._layout.setSpacing(11)
         self._layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+
+    def set_controls_clearance(self, pixels):
+        self._layout.setContentsMargins(22, 22, 22, 22 + pixels)
 
     def set_locale(self, locale_code: object) -> None:
         self._locale = _resolve_native_tv_locale({"locale": locale_code})

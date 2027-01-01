@@ -18,6 +18,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict, deque
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from fastapi import HTTPException
@@ -30,6 +31,10 @@ MPV_MEDIA_PROP_KEYS: tuple[str, ...] = (
     "playlist-pos",
     "playlist-count",
     "track-list",
+    "aid",
+    "sid",
+    "sub-visibility",
+    "seekable",
     "paused-for-cache",
     "demuxer-cache-state",
 )
@@ -163,7 +168,10 @@ def cache_merge_update(
     merged_ts = dict(key_ts)
     cached_path = merged.get("path")
     cached_path_text = cached_path.strip() if isinstance(cached_path, str) else ""
-    if incoming_path_text and cached_path_text and incoming_path_text != cached_path_text:
+    if (incoming_path_text and cached_path_text and incoming_path_text != cached_path_text) or (
+        "playlist-pos" in values and "playlist-pos" in merged
+        and values["playlist-pos"] != merged["playlist-pos"]
+    ):
         for media_key in MPV_MEDIA_PROP_KEYS:
             merged.pop(media_key, None)
             merged_ts.pop(media_key, None)
@@ -781,6 +789,7 @@ def _send_ipc_frames(
     backoff: float | None,
     make_parser: Callable[[], tuple[Callable[[bytes], bool], Callable[[], tuple[Any, bool]]]],
     expected_pid: int | None = None,
+    dispatch_guard: Callable | None = None,
 ) -> Any:
     if not ipc_path or _stat_ipc_signature(ipc_path) is None:
         _retire_ipc_endpoint(ipc_path)
@@ -839,8 +848,9 @@ def _send_ipc_frames(
                     creds = s.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
                     if struct.unpack("3i", creds)[0] != expected_pid:
                         raise HTTPException(status_code=409, detail="mpv IPC peer changed")
-                sent_bytes = True
-                s.sendall(encoded_data)
+                with dispatch_guard() if dispatch_guard else nullcontext():
+                    sent_bytes = True
+                    s.sendall(encoded_data)
                 buf = b""
                 done = False
                 eof = False
@@ -912,6 +922,7 @@ def mpv_ipc_request(
     attempts: int | None = None,
     backoff: float | None = None,
     expected_pid: int | None = None,
+    dispatch_guard: Callable | None = None,
 ) -> dict:
     """Send one JSON IPC command to mpv and return parsed JSON response."""
     outgoing, req_id = _prepare_ipc_payload(payload)
@@ -954,6 +965,7 @@ def mpv_ipc_request(
         backoff=backoff,
         make_parser=_make_parser,
         expected_pid=expected_pid,
+        dispatch_guard=dispatch_guard,
     )
 
 

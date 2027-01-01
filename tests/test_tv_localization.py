@@ -1512,3 +1512,20 @@ console.log('OVERLAY_SYNC_OK');
         assert "OVERLAY_SYNC_OK" in proc.stdout
     finally:
         runtime_config.set_value("RELAYTV_LOCALE", "auto")
+
+
+def test_overlay_bottom_clearance_for_both_corners():
+    html = routes.x11_overlay_page().body.decode()
+    for side in ("left", "right"):
+        assert re.search(r"\.toasts\.bottom-" + side + r"\{\s*bottom:var\(--toast-bottom\)", html)
+    assert "--toast-bottom:calc(var(--toast-edge-y) + var(--controls-clearance-bottom))" in html
+    script = _extract_inline_scripts(html)[0]
+    start = script.index("window.relaySetControlsClearance =")
+    setter = script[start:script.index("};", start) + 2]
+    result = subprocess.check_output(["node", "-e", """
+        const window = {}, document = {documentElement: {style: {setProperty(k,v){console.log(k,v)}}}};
+    """ + setter + """
+        window.relaySetControlsClearance(126);
+        window.relaySetControlsClearance(0);
+    """], text=True)
+    assert result.splitlines() == ["--controls-clearance-bottom 126px", "--controls-clearance-bottom 0px"]

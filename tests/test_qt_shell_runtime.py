@@ -119,8 +119,17 @@ def test_dismiss_destination_is_independent_of_overlay(monkeypatch, url):
     monkeypatch.setenv("RELAYTV_PORT", "9123")
     args = _parse_cli_args(["--overlay-url=https://remote:8888", f"--dismiss-url={url}"])
     assert args.dismiss_url == "http://127.0.0.1:9123/x11/overlay/dismiss"
+    assert args.playback_controls_url == "http://127.0.0.1:9123/x11/overlay/playback_controls"
+    assert args.playback_control_url == "http://127.0.0.1:9123/x11/overlay/playback_control"
+    assert args.control_token_file == ""
     trusted = "http://127.0.0.1:9393/x11/overlay/dismiss"
-    args = _parse_cli_args([f"--dismiss-url={trusted}", "--dismiss-token-file=/private/token"])
+    args = _parse_cli_args([
+        f"--dismiss-url={trusted}", "--dismiss-token-file=/private/token",
+        "--control-token-file=/private/control",
+    ])
+    assert args.control_token_file == "/private/control"
+    assert args.playback_controls_url == "http://127.0.0.1:9393/x11/overlay/playback_controls"
+    assert args.playback_control_url == "http://127.0.0.1:9393/x11/overlay/playback_control"
     assert args.dismiss_url == trusted and args.dismiss_token_file == "/private/token"
 
 
@@ -1557,13 +1566,22 @@ def test_subprocess_snapshot_telemetry_props_and_monotonic_ack_wait(
         "mpv_runtime_volume": 65.0,
         "mpv_runtime_mute": False,
         "mpv_runtime_aid": 2,
+        "mpv_runtime_sid": False,
+        "mpv_runtime_sub_visibility": True,
+        "mpv_runtime_seekable": False,
         "mpv_runtime_current_vo": "gpu",
         "mpv_runtime_current_ao": "alsa",
         "mpv_runtime_sample_detail": "subprocess_runtime_idle",
     }
     monkeypatch.setattr(player, "_qt_shell_runtime_snapshot", lambda max_age_sec=3.0: dict(snap))
 
-    for prop, expected in (("aid", 2), ("current-vo", "gpu"), ("current-ao", "alsa")):
+    monkeypatch.setattr(player, "_qt_shell_runtime_read", lambda: (snap, 0.01, "ok"))
+    telemetry = player.qt_shell_runtime_telemetry()
+    assert telemetry["mpv_runtime_sid"] is False
+    assert telemetry["mpv_runtime_sub_visibility"] is True
+    assert telemetry["mpv_runtime_seekable"] is False
+    for prop, expected in (("aid", 2), ("current-vo", "gpu"), ("current-ao", "alsa"),
+                           ("sid", False), ("sub-visibility", True), ("seekable", False)):
         assert player._qt_shell_runtime_supports_mpv_property(prop) is True
         assert player._qt_shell_runtime_mpv_property(prop) == expected
 
@@ -1980,3 +1998,28 @@ def test_orphan_cleanup_requires_matching_pid_namespace(monkeypatch, namespace):
     monkeypatch.setattr(player, "_clear_active_audio_volume_state", lambda: None)
     player._stop_qt_shell()
     assert signals == ([(8, signal.SIGTERM)] if namespace == "same" else [])
+
+
+@pytest.mark.parametrize("overrides, expected", [
+    ({}, True),
+    ({"paused": True, "core_idle": True}, True),
+    ({"core_idle": True}, True),
+    ({"core_idle": True, "time_pos": None}, False),
+    ({"path": "  "}, False),
+    ({"eof_reached": True}, False),
+    ({"time_pos": None}, False),
+    ({"error": "mpv_ipc_unresponsive"}, False),
+    ({"track_list": [{"type": "video", "selected": True, "albumart": True}]}, False),
+    ({"track_list": [{"type": "audio", "selected": True}]}, False),
+    ({"track_list": [{"type": "video", "selected": False}]}, False),
+])
+def test_controls_require_confirmed_video(overrides, expected):
+    from relaytv_app.qt_shell_app import _video_controls_eligible
+    from relaytv_app.qt_shell_engine import build_runtime_snapshot
+
+    args = dict(initialized=True, paused=False, path="movie", time_pos=0,
+                track_list=[{"type": "video", "selected": True}])
+    sample = build_runtime_snapshot(**(args | overrides))
+    assert _video_controls_eligible(sample) is expected
+    for change in ({"mpv_runtime_hang_recovered": True}, {"qt_native_idle_visible": True}, {"alive": False}):
+        assert not _video_controls_eligible(sample | change)

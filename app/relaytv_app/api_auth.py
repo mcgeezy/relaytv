@@ -6,7 +6,7 @@ docs/ARCHITECTURE.md, API Trust Boundary). Setting ``RELAYTV_API_TOKEN``
 turns on bearer auth for write requests (``POST``/``PUT``/``PATCH``/
 ``DELETE``) across the whole app via middleware, so future write routes
 are covered by default. Health, status, ``/ui`` and static assets stay
-open. The private TV traffic endpoint checks its own read credentials.
+open. Private TV traffic and playback controls require read credentials.
 
 Guarding by method is the right default because a GET is *supposed* to be
 safe, but a handful of compatibility aliases predate the guard and are
@@ -47,7 +47,13 @@ MUTATING_GET_PATHS = frozenset({"/snapshot"})
 
 OVERLAY_TOKEN_HEADER = "x-relaytv-overlay-token"
 DISMISS_TOKEN_HEADER = "x-relaytv-dismiss-token"
-_DISMISS_LOCK = threading.Lock()
+CONTROL_TOKEN_HEADER = "x-relaytv-control-token"
+_CONTROL_ROUTES = {
+    ("GET", "/x11/overlay/playback_controls"),
+    ("POST", "/x11/overlay/playback_control"),
+}
+_CONTROL_TOKENS: dict[str, str] = {}
+_DISPLAY_LOCK = threading.RLock()
 _DISMISS_TOKENS: dict[str, str] = {}
 _OVERLAY_CLIENT_TOKEN = secrets.token_urlsafe(24)
 _LOOPBACK_CLIENT_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
@@ -60,20 +66,77 @@ def overlay_client_token() -> str:
 
 def issue_dismiss_token(owner: str) -> str:
     """Rotate the capability for one managed display, leaving others intact."""
-    with _DISMISS_LOCK:
+    with _DISPLAY_LOCK:
         token = secrets.token_urlsafe(32)
         _DISMISS_TOKENS[owner] = token
         return token
 
 
 def revoke_dismiss_token(owner: str) -> None:
-    with _DISMISS_LOCK:
+    with _DISPLAY_LOCK:
         _DISMISS_TOKENS.pop(owner, None)
 
 
 def current_dismiss_token(owner: str) -> str:
-    with _DISMISS_LOCK:
+    with _DISPLAY_LOCK:
         return _DISMISS_TOKENS.get(owner, "")
+
+
+def issue_control_token(owner: str) -> str:
+    with _DISPLAY_LOCK:
+        token = secrets.token_urlsafe(32)
+        _CONTROL_TOKENS[owner] = token
+        return token
+
+
+def revoke_control_token(owner: str) -> None:
+    with _DISPLAY_LOCK:
+        _CONTROL_TOKENS.pop(owner, None)
+
+
+def current_control_token(owner: str) -> str:
+    with _DISPLAY_LOCK:
+        return _CONTROL_TOKENS.get(owner, "")
+
+
+def issue_shell_tokens() -> tuple[str, str]:
+    with _DISPLAY_LOCK:
+        return issue_dismiss_token("qt_shell"), issue_control_token("qt_shell")
+
+
+def revoke_shell_tokens() -> None:
+    with _DISPLAY_LOCK:
+        revoke_dismiss_token("qt_shell")
+        revoke_control_token("qt_shell")
+
+
+def is_control_request(method: str, path: str) -> bool:
+    return (method, _normalized_path(path)) in _CONTROL_ROUTES
+
+
+def _local_token_matches(
+    tokens: dict[str, str], presented: str | None, client_host: str | None, testing: bool
+) -> bool:
+    host = (client_host or "").strip().lower()
+    if host not in _LOOPBACK_CLIENT_HOSTS and not (testing and host == "testclient"):
+        return False
+    if not presented or not presented.isascii():
+        return False
+    with _DISPLAY_LOCK:
+        return any(hmac.compare_digest(presented, token) for token in tokens.values())
+
+
+def control_request_allowed(
+    method: str,
+    path: str,
+    *,
+    control_token: str | None = None,
+    client_host: str | None = None,
+    testing: bool = False,
+) -> bool:
+    return is_control_request(method, path) and _local_token_matches(
+        _CONTROL_TOKENS, control_token, client_host, testing
+    )
 
 
 def dismiss_request_allowed(
@@ -86,13 +149,7 @@ def dismiss_request_allowed(
 ) -> bool:
     if method != "POST" or _normalized_path(path) != "/x11/overlay/dismiss":
         return False
-    host = (client_host or "").strip().lower()
-    if host not in _LOOPBACK_CLIENT_HOSTS and not (testing and host == "testclient"):
-        return False
-    if not dismiss_token or not dismiss_token.isascii():
-        return False
-    with _DISMISS_LOCK:
-        return any(hmac.compare_digest(dismiss_token, token) for token in _DISMISS_TOKENS.values())
+    return _local_token_matches(_DISMISS_TOKENS, dismiss_token, client_host, testing)
 
 
 def configured_api_token() -> str:
@@ -320,17 +377,21 @@ def write_request_allowed(
     path: str = "",
     overlay_token: str | None = None,
     dismiss_token: str | None = None,
+    control_token: str | None = None,
     client_host: str | None = None,
     testing: bool = False,
 ) -> bool:
     """Return True when a request may proceed under the token policy."""
-    if not is_write_request(method, path):
+    controls = is_control_request(method, path)
+    if not controls and not is_write_request(method, path):
         return True
-    if api_token_matches(authorization):
+    # Disabled operator auth never grants access to the private shell API.
+    valid = check_api_token(authorization)
+    if valid is True or (valid is None and not controls):
         return True
     return display_request_allowed(
         method, path, overlay_token=overlay_token, dismiss_token=dismiss_token,
-        client_host=client_host, testing=testing,
+        control_token=control_token, client_host=client_host, testing=testing,
     )
 
 
@@ -340,11 +401,14 @@ def display_request_allowed(
     *,
     overlay_token: str | None,
     dismiss_token: str | None,
+    control_token: str | None = None,
     client_host: str | None,
     testing: bool,
 ) -> bool:
     """Check display exceptions after the middleware's cross-site check."""
-    return overlay_client_state_allowed(
+    return control_request_allowed(
+        method, path, control_token=control_token, client_host=client_host, testing=testing,
+    ) or overlay_client_state_allowed(
         method,
         path,
         overlay_token=overlay_token,

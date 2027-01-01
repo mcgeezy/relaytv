@@ -16,9 +16,11 @@ class _CursorActivityFilter(QObject):
         on_hide: Callable[[str], None],
         on_show: Callable[[str], None],
         on_synthetic_move: Callable[[], None] | None = None,
+        on_input=None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self._on_input = on_input
         self._persistent_hidden = bool(persistent_hidden)
         self._on_hide = on_hide
         self._on_show = on_show
@@ -42,6 +44,10 @@ class _CursorActivityFilter(QObject):
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt naming)
         etype = event.type()
+        if self._on_input and etype in (
+            QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.Wheel, QEvent.KeyPress,
+        ) and event.spontaneous() and self._on_input(event):
+            return True
         if etype == QEvent.Show and hasattr(obj, "windowHandle"):
             obj.removeEventFilter(self)
             self.watch_windows(obj)

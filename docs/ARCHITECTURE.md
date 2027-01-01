@@ -95,7 +95,8 @@ checks, and open product work.
 - `app/relaytv_app/cursor_policy.py` sets the shared cursor mode and timeout.
   By default, mouse movement reveals the cursor and red × for three seconds
   (`RELAYTV_QT_CURSOR_AUTOHIDE_MS`, 250–15000 ms). `RELAYTV_QT_CURSOR_MODE=hidden`
-  suppresses both; `visible` keeps the cursor visible while the × still expires.
+  suppresses the cursor, × and playback bar. With `visible`, the cursor stays
+  visible while both sets of controls still time out.
   Qt owns embedded surfaces. The managed `/idle?kiosk=1` browser and standalone
   or external mpv (`static/overlay/relaytv_dismiss.lua`) handle their own input.
   The Lua script uses curl 8.3+ to expand a private token file into a loopback
@@ -107,6 +108,23 @@ checks, and open product work.
   and assigns consecutive event numbers inside the container. Rerun the
   installer after attaching, unplugging or swapping a mouse or touchpad.
   A missing mapped device can prevent Docker from starting the container.
+- The Qt shell shows `_PlaybackControlsBar` in `qt_shell_widgets.py` only for
+  loaded, playing or paused video. It shares the × placement and stack repair
+  path. The inline track drawer keeps EGLFS on one window. Native and WebEngine
+  toasts reserve space above the dock. WebEngine pointer tracking stays on
+  mapped windows to avoid wrapping private Chromium objects. Hover and drawer
+  inactivity expire after at least five and ten seconds respectively. A drag
+  freezes the seek range until release or cancellation.
+- `qt_playback_client.py` serializes asynchronous commands and visible-only
+  snapshot reads against `routes/playback_controls.py`. The 300 ms engine
+  heartbeat drives local time and DVR bounds. A 1.5 second refresh supplies
+  capabilities, projected Plex clocks, track IDs and the playback generation.
+  Missing catalog metadata triggers one automatic discovery attempt per
+  generation and can be requested again on drawer open. Hiding the dock
+  retires outstanding replies. The scoped loopback token is separate from
+  dismissal and never enters WebEngine. `playback_service.py` fences commands
+  against replacement and `playback_tracks.py` routes item-specific track
+  choices to mpv or the originating Jellyfin or Emby server.
 - `app/relaytv_app/host_topology.py`, `app/relaytv_app/video_profile.py`,
   `app/relaytv_app/ytdlp_format_policy.py`, and `app/relaytv_app/ytdlp_update.py`:
   pure-stdlib sysfs host/Pi/GPU/V4L2 topology and hotplug fingerprinting shared
@@ -310,11 +328,20 @@ UI — stay open. The private CEC traffic viewer requires the same bearer
 token when configured. See `app/relaytv_app/api_auth.py` and
 `tests/test_api_auth.py` for the contract.
 
+The Qt controls are an exception to open reads and optional write authentication.
+Both `GET /x11/overlay/playback_controls` and `POST /x11/overlay/playback_control`
+require a loopback request with the shell's scoped `X-RelayTV-Control-Token`
+or a valid operator Bearer token. The latter also works remotely when
+`RELAYTV_API_TOKEN` is configured. With it unset, only the loopback shell
+capability works. Neither the dismiss nor the overlay heartbeat token grants
+access. Cross-site POST checks still apply.
+
 All write requests (`POST`/`PUT`/`PATCH`/`DELETE`) and compatibility mutating
 `GET` aliases (`GET /snapshot`) reject cross-site browser requests when
 `Sec-Fetch-Site`, `Origin`, or `Referer` indicates a foreign origin (including
 cross-port mismatches), and require bearer authentication whenever
-`RELAYTV_API_TOKEN` is configured. With the token unset, a request carrying no
+`RELAYTV_API_TOKEN` is configured, except for explicitly scoped local display
+capabilities. With the token unset, a request carrying no
 browser provenance headers is indistinguishable from a legacy local API client;
 that is an accepted consequence of the tokenless local-first contract. A
 fail-closed default would be a breaking API migration requiring a documented

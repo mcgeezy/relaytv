@@ -595,6 +595,7 @@ def test_qt_shell_app_imports_and_exits_cleanly_without_pyside6_and_main_is_comp
     top_classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     assert {
         "_DismissButton",
+        "_PlaybackControlsBar",
         "_NativeToastLayer",
         "_NativeIdleLayer",
         "_LibMpvFrameBridge",
@@ -944,6 +945,7 @@ qt_gui = _make_stub_mod("PySide6.QtGui")
 qt_gui.QCursor = _DummyObj
 qt_gui.QGuiApplication = _DummyObj
 qt_gui.QOpenGLContext = _DummyObj
+qt_gui.QColor = qt_gui.QPainterPath = _DummyObj
 qt_gui.QPainter = _DummyObj
 qt_gui.QPixmap = _DummyObj
 qt_gui.QRegion = _DummyObj
@@ -961,6 +963,7 @@ qt_widgets.QApplication = _StubQApp
 qt_widgets.QMainWindow = _DummyObj
 qt_widgets.QWidget = _DummyObj
 qt_widgets.QPushButton = _DummyObj
+qt_widgets.QScrollArea = qt_widgets.QSlider = _DummyObj
 qt_widgets.QFrame = _DummyObj
 qt_widgets.QLabel = _DummyObj
 qt_widgets.QHBoxLayout = _DummyObj
@@ -1088,7 +1091,9 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     qt_core.Signal = lambda *_a, **_k: _SignalDesc()
 
     qt_gui = ModuleType("PySide6.QtGui")
+    qt_gui.QGuiApplication = SimpleNamespace(platformName=lambda: "xcb")
     qt_gui.QOpenGLContext = type("QOpenGLContext", (), {"currentContext": staticmethod(lambda: None)})
+    qt_gui.QColor = qt_gui.QPainterPath = object
     qt_gui.QPainter = object
     qt_gui.QPixmap = object
     qt_gui.QRegion = object
@@ -1102,6 +1107,7 @@ def test_qt_shell_widgets_imports_and_instantiates_with_stubbed_pyside6(
     qt_gl.QOpenGLWidget = _StubQWidget
 
     qt_widgets = ModuleType("PySide6.QtWidgets")
+    qt_widgets.QSlider = qt_widgets.QScrollArea = _StubQWidget
     qt_widgets.QFrame = _StubQWidget
     qt_widgets.QHBoxLayout = _StubQObject
     qt_widgets.QLabel = _StubQWidget

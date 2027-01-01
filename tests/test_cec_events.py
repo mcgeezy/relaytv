@@ -219,7 +219,7 @@ def test_delayed_departure_cannot_pause_new_control(media, monkeypatch, competin
             else:
                 item = {"url": "https://example.test/b", "provider": "generic"}
                 monkeypatch.setattr(state, "QUEUE", [item])
-                monkeypatch.setattr(state, "persist_queue_payload", lambda payload: True)
+                monkeypatch.setattr(state, "persist_queue", lambda: True)
                 monkeypatch.setattr(
                     player, "_MPV_UPNEXT_ARMED_ID", player._queue_item_identity(item)
                 )
@@ -418,7 +418,7 @@ def test_delayed_qt_pause_ack_must_confirm_this_request(media, monkeypatch, outc
     ],
 )
 def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path, duplicate):
-    """mpv is on B, but the tracker is still publishing the removal of B from the queue."""
+    """mpv is on B while the tracker prepares the queue and session transition."""
     old = "https://example.test/video?id=A"
     new = old if duplicate else "https://example.test/video?id=B"
     item = {"url": new, "provider": "generic"}
@@ -431,9 +431,10 @@ def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path, dupli
     monkeypatch.setattr(player, "_prime_mpv_up_next_from_queue", lambda **kw: None)
     entered, release, completed = (threading.Event() for _ in range(3))
 
-    def persist(snapshot):
+    def prepare_handoff(now):
         entered.set()
         assert release.wait(5)
+        return True
 
     def sample(keys, *, fresh=False):
         # Either field can arrive first. Identical entries can only be
@@ -452,7 +453,8 @@ def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path, dupli
         apply(event)
         completed.set()
 
-    monkeypatch.setattr(state, "persist_queue_payload", persist)
+    monkeypatch.setattr(player, "_natural_end_item_completed", prepare_handoff)
+    monkeypatch.setattr(state, "persist_queue", lambda: True)
     monkeypatch.setattr(player, "mpv_get_many", sample)
     monkeypatch.setattr(playback_service, "apply_cec_event", observe)
     player._CEC_EVENTS.start()
@@ -460,7 +462,7 @@ def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path, dupli
         tracker = pool.submit(player._session_tracker_tick)
         try:
             assert entered.wait(2)
-            assert state.NOW_PLAYING["url"] == old and not state.QUEUE
+            assert state.NOW_PLAYING["url"] == old and state.QUEUE == [item]
             player._CEC_EVENTS.submit("input_changed")
             assert completed.wait(2)
             assert media.commands == media.hints == []
@@ -468,7 +470,7 @@ def test_cec_during_unpublished_playlist_handoff(media, monkeypatch, path, dupli
         finally:
             release.set()
         tracker.result(timeout=2)
-    assert state.NOW_PLAYING["url"] == new
+    assert state.NOW_PLAYING["url"] == new and not state.QUEUE
     leave()
     assert media.commands == [True]
 

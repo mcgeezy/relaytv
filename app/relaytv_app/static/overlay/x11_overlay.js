@@ -1,4 +1,7 @@
     window.RELAYTV_I18N = __I18N_BOOTSTRAP__;
+    window.relaySetControlsClearance = (pixels) => {
+      document.documentElement.style.setProperty('--controls-clearance-bottom', Math.max(0, pixels) + 'px');
+    };
     const $ = (id)=>document.getElementById(id);
     let _toastSvgSeq = 0;
     function buildToastIconSvg(iconKey, level){

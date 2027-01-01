@@ -721,6 +721,7 @@
   "remote.drag_to_seek_or_tap": "ドラッグまたはタップでシーク",
   "remote.dvr_behind": "DVR -{time}",
   "remote.ended": "終了",
+  "remote.forward_10_seconds": "10秒進める",
   "remote.forward_30_seconds": "30秒進める",
   "remote.live": "ライブ",
   "remote.live_badge": "LIVE",

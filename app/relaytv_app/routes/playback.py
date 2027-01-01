@@ -26,10 +26,6 @@ from ._shared import (
     _jellyfin_emit_stopped_hint as _shared_jellyfin_emit_stopped_hint,
     _resume_paused_current_session_in_place as _shared_resume_paused_current_session_in_place,
     _routes_seam,
-    _seek_absolute_result as _shared_seek_absolute_result,
-    _seek_relative_result as _shared_seek_relative_result,
-    _seek_to_live_result as _shared_seek_to_live_result,
-    _seek_transition_hold_sec as _shared_seek_transition_hold_sec,
     _smart_item_from_url as _shared_smart_item_from_url,
     _temporary_watchdog as _shared_temporary_watchdog,
     _tv_locale_settings as _shared_tv_locale_settings,
@@ -159,22 +155,6 @@ def _control_result_or_raise(result: dict | None, *, action: str) -> dict[str, o
 
 def _annotate_upload_item(item: object) -> object:
     return _routes_seam("_annotate_upload_item", _shared_annotate_upload_item)(item)
-
-
-def _seek_transition_hold_sec() -> float:
-    return _routes_seam("_seek_transition_hold_sec", _shared_seek_transition_hold_sec)()
-
-
-def _seek_relative_result(delta_sec: float) -> dict[str, object]:
-    return _routes_seam("_seek_relative_result", _shared_seek_relative_result)(delta_sec)
-
-
-def _seek_absolute_result(target_sec: float) -> dict[str, object]:
-    return _routes_seam("_seek_absolute_result", _shared_seek_absolute_result)(target_sec)
-
-
-def _seek_to_live_result() -> dict[str, object]:
-    return _routes_seam("_seek_to_live_result", _shared_seek_to_live_result)()
 
 
 def _playback_state_fast_snapshot() -> dict[str, object]:
@@ -1203,43 +1183,23 @@ def playback_toggle():
 
 @router.post("/seek")
 def seek(req: SeekReq):
-    hold_sec = _seek_transition_hold_sec()
-    playback_service.suppress_auto_next(hold_sec, extend_only=True)
-    try:
-        player._mark_playback_transition(hold_sec)
-    except Exception:
-        pass
-    result = _seek_relative_result(float(req.sec))
-    extra = {"action": "live"} if (isinstance(result, dict) and result.get("action") == "live") else {}
+    result = playback_service.seek_relative(req.sec)
+    extra = {"action": "live"} if result.get("action") == "live" else {}
     return {"ok": True, "seeked": req.sec, **extra, **_control_ack_payload(result)}
 
 
 @router.post("/seek_abs")
 def seek_abs(req: SeekAbsReq):
-    hold_sec = _seek_transition_hold_sec()
-    playback_service.suppress_auto_next(hold_sec, extend_only=True)
-    try:
-        player._mark_playback_transition(hold_sec)
-    except Exception:
-        pass
     if req.live or req.sec is None:
-        result = _seek_to_live_result()
+        result = playback_service.seek_to_live(require_playing=False)
         return {"ok": True, "action": "live", **_control_ack_payload(result)}
-    result = _seek_absolute_result(float(req.sec))
+    result = playback_service.seek_absolute(req.sec)
     return {"ok": True, "seeked_to": req.sec, **_control_ack_payload(result)}
 
 
 @router.post("/playback/live")
 def playback_live():
-    if not player.is_playing():
-        raise HTTPException(status_code=409, detail="Not playing")
-    hold_sec = _seek_transition_hold_sec()
-    playback_service.suppress_auto_next(hold_sec, extend_only=True)
-    try:
-        player._mark_playback_transition(hold_sec)
-    except Exception:
-        pass
-    result = _seek_to_live_result()
+    result = playback_service.seek_to_live()
     return {"ok": True, "action": "live", **_control_ack_payload(result)}
 
 

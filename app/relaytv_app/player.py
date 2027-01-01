@@ -2,6 +2,7 @@
 from copy import deepcopy
 import os
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import inspect
 import math
 import importlib.util
@@ -17,7 +18,7 @@ from .config import (
 )
 from .display_credentials import display_child_env, refresh_display_credentials
 from .drm_qt import enabled as _drm_qt_enabled
-from .qt_shell_engine import DEFAULT_SAFE_HWDEC
+from .qt_shell_engine import DEFAULT_SAFE_HWDEC, extract_dvr_status as extract_dvr_status
 import shlex
 import subprocess
 import json
@@ -943,7 +944,7 @@ def _mpv_cache_clear_media_state() -> None:
     )
 
 
-def _mpv_cache_update(values: dict[str, Any]) -> None:
+def _mpv_cache_update(values: dict[str, Any], *, invalidate_tracks: bool = False) -> None:
     global _MPV_PROP_CACHE_TS, _MPV_PROP_CACHE, _MPV_PROP_KEY_TS
     if not isinstance(values, dict) or not values:
         return
@@ -951,6 +952,9 @@ def _mpv_cache_update(values: dict[str, Any]) -> None:
         merged, merged_ts, now = mpv_ipc.cache_merge_update(
             _MPV_PROP_CACHE, _MPV_PROP_KEY_TS, values
         )
+        if invalidate_tracks:
+            merged.pop("track-list", None)
+            merged_ts.pop("track-list", None)
         _MPV_PROP_CACHE = merged
         _MPV_PROP_KEY_TS = merged_ts
         _MPV_PROP_CACHE_TS = now
@@ -1189,7 +1193,12 @@ def _qt_runtime_uses_external_mpv() -> bool:
 def _qt_shell_running() -> bool:
     global QT_SHELL_PROC
     with QT_SHELL_LOCK:
-        return QT_SHELL_PROC is not None and QT_SHELL_PROC.poll() is None
+        if QT_SHELL_PROC is None:
+            return False
+        if QT_SHELL_PROC.poll() is None:
+            return True
+        _clear_dismiss_file("qt_shell")
+        return False
 
 
 def _qt_shell_supervisor_enabled() -> bool:
@@ -1233,24 +1242,39 @@ def _dismiss_url() -> str:
 
 
 def _clear_dismiss_file(owner: str) -> None:
-    api_auth.revoke_dismiss_token(owner)
+    if owner == "qt_shell":
+        api_auth.revoke_shell_tokens()
+    else:
+        api_auth.revoke_dismiss_token(owner)
     directory = _DISMISS_DIRS.pop(owner, None)
     if directory is not None:
         directory.cleanup()
 
 
-def _issue_dismiss_file(owner: str) -> str:
+def _issue_display_files(owner: str) -> tuple[str, ...]:
     """Called under the owner's launch lock. Only the filename goes in argv."""
     _clear_dismiss_file(owner)
     directory = tempfile.TemporaryDirectory(prefix="relaytv-dismiss-", ignore_cleanup_errors=True)
     _DISMISS_DIRS[owner] = directory
     try:
-        with tempfile.NamedTemporaryFile(dir=directory.name, delete=False) as token_file:
-            token_file.write(api_auth.issue_dismiss_token(owner).encode("ascii"))
-            return token_file.name
+        tokens = (
+            api_auth.issue_shell_tokens() if owner == "qt_shell"
+            else (api_auth.issue_dismiss_token(owner),)
+        )
+        paths = []
+        for token in tokens:
+            with tempfile.NamedTemporaryFile(dir=directory.name, delete=False) as token_file:
+                token_file.write(token.encode("ascii"))
+                paths.append(token_file.name)
+        return tuple(paths)
     except Exception:
         _clear_dismiss_file(owner)
         raise
+
+
+def _issue_dismiss_file(owner: str) -> str:
+    (path,) = _issue_display_files(owner)
+    return path
 
 
 def _stop_qt_shell() -> None:
@@ -1555,14 +1579,19 @@ def _start_qt_shell(
             launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(mpv_options)).strip()
         if kms is not None:
             _stop_qt_shell()
-        args.extend([
-            f"--dismiss-url={_dismiss_url()}",
-            f"--dismiss-token-file={_issue_dismiss_file('qt_shell')}",
-        ])
         try:
+            dismiss_file, control_file = _issue_display_files("qt_shell")
+            args.extend([
+                f"--dismiss-url={_dismiss_url()}",
+                f"--dismiss-token-file={dismiss_file}",
+                f"--control-token-file={control_file}",
+            ])
             QT_SHELL_PROC = subprocess.Popen(args, env=display_child_env(launch_env))
-            if kms is not None and QT_SHELL_PROC.poll() is not None:
-                raise RuntimeError("EGLFS shell exited during startup")
+            if QT_SHELL_PROC is not None and QT_SHELL_PROC.poll() is not None:
+                if kms is not None:
+                    raise RuntimeError("EGLFS shell exited during startup")
+                _clear_dismiss_file("qt_shell")
+                return False
         except Exception:
             _clear_dismiss_file("qt_shell")
             raise
@@ -2748,6 +2777,7 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
         "runtime": str((data or {}).get("runtime") or "qt_shell_native"),
         "alive": bool((data or {}).get("alive")) if data is not None else False,
         "qt_shell_pid": (data or {}).get("qt_shell_pid"),
+        "playback_instance": (data or {}).get("playback_instance"),
         "qt_screen_mode": (data or {}).get("qt_screen_mode"),
         "control_file": str((data or {}).get("control_file") or ""),
         "last_control_action": str((data or {}).get("last_control_action") or ""),
@@ -2786,6 +2816,9 @@ def qt_shell_runtime_telemetry(*, max_age_sec: float = 3.0) -> dict[str, Any]:
             (data or {}).get("mpv_runtime_hwdec_current") or ""
         ).strip(),
         "mpv_runtime_aid": (data or {}).get("mpv_runtime_aid"),
+        "mpv_runtime_sid": (data or {}).get("mpv_runtime_sid"),
+        "mpv_runtime_sub_visibility": (data or {}).get("mpv_runtime_sub_visibility"),
+        "mpv_runtime_seekable": (data or {}).get("mpv_runtime_seekable"),
         "mpv_runtime_playlist_pos": (data or {}).get("mpv_runtime_playlist_pos"),
         "mpv_runtime_playlist_count": (data or {}).get("mpv_runtime_playlist_count"),
         "mpv_runtime_track_list": _qt_mpv_property(data, "track-list"),
@@ -2804,6 +2837,9 @@ _QT_MPV_FIELDS = {
     "mute": "mpv_runtime_mute",
     "core-idle": "mpv_runtime_core_idle",
     "eof-reached": "mpv_runtime_eof_reached",
+    "sid": "mpv_runtime_sid",
+    "sub-visibility": "mpv_runtime_sub_visibility",
+    "seekable": "mpv_runtime_seekable",
     "aid": "mpv_runtime_aid",
     "current-vo": "mpv_runtime_current_vo",
     "current-ao": "mpv_runtime_current_ao",
@@ -2996,12 +3032,47 @@ def notify_native_idle_settings_changed() -> None:
         logger.debug("qt_idle_settings_notify_failed error=%s", type(exc).__name__)
 
 
+# Scope the fence to the actual writes (including multi-property subtitle
+# changes), never to a subsequent Play or its initialization commands.
+_control_generation = ContextVar("control_generation", default=None)
+
+
+@contextmanager
+def control_dispatch(generation: str | None):
+    token = _control_generation.set(generation)
+    try:
+        yield
+    finally:
+        _control_generation.reset(token)
+
+
+def _check_control_dispatch() -> dict:
+    from . import playback_service
+
+    expected = _control_generation.get()
+    intent = current_playback_intent()
+    runtime = _qt_shell_runtime_snapshot() or {}
+    with state.SESSION_LOCK:
+        generation = playback_service.sample_generation(
+            intent, state.NOW_PLAYING, state.SESSION_STATE, runtime,
+        )
+    if generation != expected or not playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    return runtime
+
+
 def _qt_shell_send_control_command(
     payload: dict[str, Any], *, timeout_sec: float | None = None
 ) -> dict[str, Any]:
     """Send a Qt shell control payload over the UNIX socket, falling back to JSON file."""
     path = _qt_shell_runtime_resolve_control_file()
     control_payload = dict(payload or {})
+    if _control_generation.get() is not None:
+        sample = _check_control_dispatch()
+        if not sample.get("playback_instance"):
+            raise HTTPException(409, "superseded")
+        control_payload["expected_instance"] = sample["playback_instance"]
+        control_payload["expected_playlist_pos"] = sample.get("mpv_runtime_playlist_pos")
     request_id = str(control_payload.get("request_id") or "").strip()
     if not request_id:
         request_id = f"qtctl-{time.time_ns()}"
@@ -3040,6 +3111,15 @@ def _qt_shell_send_control_command(
             "detail": str(sock_ack.get("error") or "qt runtime control failed"),
         }
 
+    if _control_generation.get() is not None:
+        with _QT_SHELL_RUNTIME_CONTROL_LOCK:
+            _check_control_dispatch()
+            result = _write_qt_control_file(path, control_payload, request_id)
+            return _qt_shell_runtime_finalize_control_result(result, timeout_sec=wait_sec)
+    return _write_qt_control_file(path, control_payload, request_id)
+
+
+def _write_qt_control_file(path: str, control_payload: dict, request_id: str) -> dict:
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp.", dir=parent)
@@ -3384,16 +3464,19 @@ def _qt_shell_runtime_submit_command(
     cmd_list: list, *, timeout_sec: float | None = None
 ) -> dict[str, Any]:
     """Serialize an mpv-shaped command through the Qt control channel."""
-    with _QT_SHELL_RUNTIME_CONTROL_LOCK:
+    # Fenced socket commands are serialized by the Qt main thread. Keep
+    # the single-slot control file serialized through acknowledgement.
+    fenced = _control_generation.get() is not None
+    with nullcontext() if fenced else _QT_SHELL_RUNTIME_CONTROL_LOCK:
         result = _call_with_optional_timeout(
             _qt_shell_runtime_command,
             cmd_list,
             timeout_sec=timeout_sec,
         )
-        return _qt_shell_runtime_finalize_control_result(
-            result,
-            timeout_sec=timeout_sec,
-        )
+        result = _qt_shell_runtime_finalize_control_result(result, timeout_sec=timeout_sec)
+        if fenced and "superseded" in str(result.get("detail", "")):
+            raise HTTPException(409, "superseded")
+        return result
 
 
 def _qt_runtime_active(*, require_active_session: bool = True) -> bool:
@@ -4351,6 +4434,21 @@ def _sync_mpv_language_preferences(
                 pass
 
 
+def enable_live_subtitle_track(track_id: int) -> None:
+    """Undo both item-local Off writes, including the next-load bookkeeping."""
+    global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
+    intent = current_playback_intent()
+    mpv_set("sid", track_id)
+    if not playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
+    _LAST_MPV_SUB_FORCED_OFF = False
+    _LAST_MPV_SUB_HIDDEN = False
+    try:
+        mpv_set("sub-visibility", True)
+    except Exception:
+        pass
+
+
 def disable_live_subtitle_track() -> None:
     """Turn subtitles off for the current item only, and record it for the next load.
 
@@ -4360,7 +4458,10 @@ def disable_live_subtitle_track() -> None:
     """
     global _LAST_MPV_SUB_FORCED_OFF, _LAST_MPV_SUB_HIDDEN
 
+    intent = current_playback_intent()
     mpv_set("sid", "no")
+    if not playback_intent_current(intent):
+        raise HTTPException(409, "superseded")
     _LAST_MPV_SUB_FORCED_OFF = True
     # A timed-out set may still have landed, so record it before trying.
     _LAST_MPV_SUB_HIDDEN = True
@@ -4874,6 +4975,7 @@ def _load_stream_in_existing_mpv(
             if not isinstance(pause_resp, dict) or pause_resp.get("error") != "success":
                 return False
 
+    _mpv_cache_clear_media_state()
     if pause is not None:
         _mpv_cache_update({"pause": pause})
 
@@ -5176,11 +5278,32 @@ def get_mpv_log_tail(lines: int = 80) -> list[str]:
     return mpv_ipc.get_mpv_log_tail(lines=lines)
 
 
+@contextmanager
+def _ipc_dispatch_guard():
+    # Serialize just the send with standalone player replacement. Neither
+    # slot acquisition nor acknowledgement waits own the playback lock.
+    with nullcontext() if MPV_LOCK.owned_by_current_thread() else MPV_LOCK:
+        _check_control_dispatch()
+        yield
+
+
 def _mpv_ipc_request(payload: dict, timeout: float = 1.0) -> dict:
     """Send one JSON IPC command to mpv and return parsed JSON response."""
+    options = {}
+    if _control_generation.get() is not None:
+        # Never downgrade an instance-bound Qt write to an unfenced raw IPC
+        # command. Standalone mpv binds to the connected process and checks
+        # ownership again after waiting for the IPC slot.
+        if _check_control_dispatch().get("playback_instance"):
+            raise HTTPException(409, "superseded")
+        options = {
+            "expected_pid": getattr(MPV_PROC, "pid", None),
+            "dispatch_guard": _ipc_dispatch_guard,
+        }
     return mpv_ipc.mpv_ipc_request(
         IPC_PATH,
         payload,
+        **options,
         timeout=timeout,
         attempts=_mpv_ipc_retry_count(),
         backoff=_mpv_ipc_retry_backoff_sec(),
@@ -5227,7 +5350,7 @@ def mpv_seek_absolute_with_retry(
     )
 
 
-def _project_plex_conversion_property(key: str, value):
+def _project_plex_conversion_property(key: str, value, *, now: dict | None = None):
     """Translate a conversion stream's zero-based clock and duration to library time."""
     if key not in {"time-pos", "duration"}:
         return value
@@ -5235,7 +5358,8 @@ def _project_plex_conversion_property(key: str, value):
         return value
     if key == "duration" and value is not None and not isinstance(value, (int, float)):
         return value
-    now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
+    if now is None:
+        now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
     if (
         not now
         or str(now.get("provider") or "").strip().lower() != "plex"
@@ -5363,8 +5487,10 @@ def mpv_set_result(prop: str, value) -> dict[str, Any]:
     if r.get("error") != "success":
         raise HTTPException(status_code=500, detail=f"mpv set_property failed: {r}")
     if key:
-        _mpv_cache_update({key: value})
         key_lower = key.lower()
+        _mpv_cache_update(
+            {key: value}, invalidate_tracks=key_lower in {"aid", "sid", "sub-visibility", "sub-auto"}
+        )
         if key_lower == "audio-device":
             _sync_active_runtime_owner()
             cleaned_audio = str(value or "").strip()
@@ -5494,62 +5620,6 @@ def _provider_item_is_live_stream(item: object, url: str, provider: str) -> bool
         if live_status:
             item["live_status"] = live_status
     return is_live
-
-
-def extract_dvr_status(
-    cache_state: dict[str, Any] | None,
-    *,
-    pos: float | None = None,
-    dur: float | None = None,
-    is_live: bool = False,
-) -> dict[str, Any] | None:
-    """Expose only the newest contiguous range usable for cached seeking.
-
-    Duration and cache-end can extend beyond decodable cached packets. Neither
-    is a safe seek boundary, even when mpv reports no seekable ranges at all.
-    """
-    if not is_live:
-        return None
-    cache = cache_state if isinstance(cache_state, dict) else {}
-    ranges: list[tuple[float, float]] = []
-    raw_ranges = cache.get("seekable-ranges")
-    for entry in raw_ranges if isinstance(raw_ranges, list) else []:
-        if not isinstance(entry, dict):
-            continue
-        try:
-            start, end = float(entry["start"]), float(entry["end"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if math.isfinite(start) and math.isfinite(end) and end > max(0.0, start):
-            ranges.append((max(0.0, start), end))
-
-    # mpv returns ranges in arbitrary order, sometimes with overlapping ranges.
-    # Join overlaps, but never bridge a gap the demuxer cannot seek within.
-    merged: list[tuple[float, float]] = []
-    for start, end in sorted(ranges):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    buffer_start, live_edge = merged[-1] if merged else (None, None)
-    window_sec = live_edge - buffer_start if merged else 0.0
-    try:
-        position = float(pos)
-    except (TypeError, ValueError):
-        position = math.nan
-    delay_sec = max(0.0, live_edge - position) if merged and math.isfinite(position) else 0.0
-
-    return {
-        "supported": True,
-        "seekable": window_sec >= 2.0,
-        # Keep the actual boundaries: rounding outward can advertise uncached data.
-        "buffer_start": buffer_start,
-        "buffer_end": live_edge,
-        "live_edge": live_edge,
-        "window_sec": round(window_sec, 2),
-        "delay_sec": round(delay_sec, 2),
-        "is_at_live": delay_sec < 5.0,
-    }
 
 
 _QUEUE_PREFETCH_DEFER_COOLDOWN_SEC = 300.0
@@ -6021,6 +6091,11 @@ def _mpv_up_next_eligible_item(item: object) -> bool:
     return True
 
 
+def queue_preload_pending() -> bool:
+    with _MPV_UPNEXT_LOCK:
+        return bool(_MPV_UPNEXT_ARMED_ID or _MPV_UPNEXT_ARMED_URL or _MPV_UPNEXT_PENDING)
+
+
 def _reset_mpv_up_next_state(*, pending: bool = False) -> None:
     global _MPV_UPNEXT_ARMED_ID, _MPV_UPNEXT_ARMED_URL, _MPV_UPNEXT_ARMED_AT, _MPV_UPNEXT_PENDING
     with _MPV_UPNEXT_LOCK:
@@ -6070,34 +6145,47 @@ def _current_playlist_bounds() -> tuple[int, int] | None:
     return pos, count
 
 
-def _remove_mpv_playlist_entry(index: int) -> bool:
-    result = mpv_command(["playlist-remove", index])
+def _playlist_edit(command: list, expected_generation: str | None) -> dict:
+    """Fence edits after the bounds read, without locking across a slow sample."""
+    if expected_generation is None:
+        return mpv_command(command)
+    from . import playback_service
+
+    playback_service.require_generation(expected_generation)
+    with control_dispatch(expected_generation):
+        result = mpv_command(command)
+    playback_service.require_generation(expected_generation)
+    return result
+
+
+def _remove_mpv_playlist_entry(index: int, expected_generation: str | None) -> bool:
+    result = _playlist_edit(["playlist-remove", index], expected_generation)
     return isinstance(result, dict) and result.get("error") == "success"
 
 
-def _clear_mpv_playlist_after_current() -> bool:
+def _clear_mpv_playlist_after_current(expected_generation: str | None = None) -> bool:
     bounds = _current_playlist_bounds()
     if bounds is None:
         return False
     pos, count = bounds
-    return all(_remove_mpv_playlist_entry(idx) for idx in range(count - 1, pos, -1))
+    return all(_remove_mpv_playlist_entry(idx, expected_generation) for idx in range(count - 1, pos, -1))
 
 
-def _clear_mpv_playlist_before_current() -> bool:
+def _clear_mpv_playlist_before_current(expected_generation: str | None = None) -> bool:
     bounds = _current_playlist_bounds()
     if bounds is None:
         return False
     pos, _ = bounds
-    return all(_remove_mpv_playlist_entry(0) for _ in range(pos))
+    return all(_remove_mpv_playlist_entry(0, expected_generation) for _ in range(pos))
 
 
-def _prime_mpv_up_next_from_queue(*, force: bool = False) -> bool:
+def _prime_mpv_up_next_from_queue(*, force: bool = False, expected_generation: str | None = None) -> bool:
     """Serialize trim and append without holding queue or player state locks over IPC."""
     with _MPV_UPNEXT_RECONCILE_LOCK:
-        return _reconcile_mpv_up_next(force=force)
+        return _reconcile_mpv_up_next(force=force, expected_generation=expected_generation)
 
 
-def _reconcile_mpv_up_next(*, force: bool) -> bool:
+def _reconcile_mpv_up_next(*, force: bool, expected_generation: str | None = None) -> bool:
     global _MPV_UPNEXT_ARMED_ID, _MPV_UPNEXT_ARMED_URL, _MPV_UPNEXT_ARMED_AT, _MPV_UPNEXT_PENDING
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
@@ -6140,17 +6228,23 @@ def _reconcile_mpv_up_next(*, force: bool) -> bool:
     # Invalidate the fast path *before* editing. A failed read, partial
     # trim or lost append reply leaves work for the next ordinary tick,
     # even if the desired head is unchanged or the queue is now empty.
+    playback_service.require_generation(expected_generation)
     _reset_mpv_up_next_state(pending=True)
     try:
-        if not _clear_mpv_playlist_before_current() or not _clear_mpv_playlist_after_current():
+        fence = {"expected_generation": expected_generation} if expected_generation is not None else {}
+        if not _clear_mpv_playlist_before_current(**fence) or not _clear_mpv_playlist_after_current(**fence):
             return False
         if target is None:
             _reset_mpv_up_next_state()
             return False
         load_cmd, armed_url = target
-        result = mpv_command(load_cmd)
+        result = _playlist_edit(load_cmd, expected_generation)
         if not isinstance(result, dict) or result.get("error") != "success":
             return False
+    except HTTPException as exc:
+        if expected_generation is not None and exc.status_code == 409:
+            raise
+        return False
     except Exception:
         return False
 
@@ -6162,8 +6256,10 @@ def _reconcile_mpv_up_next(*, force: bool) -> bool:
     return True
 
 
-def prime_mpv_up_next_from_queue(*, force: bool = False) -> bool:
+def prime_mpv_up_next_from_queue(*, force: bool = False, expected_generation: str | None = None) -> bool:
     """Public wrapper for routes/tests."""
+    if expected_generation is not None:
+        return _prime_mpv_up_next_from_queue(force=force, expected_generation=expected_generation)
     return _prime_mpv_up_next_from_queue(force=force)
 
 
@@ -6186,8 +6282,12 @@ def _auto_next_suppressed() -> bool:
 
 
 def _attempt_playlist_next_handoff(
-    *, poll_sleep: Callable[[float], None] | None = None
+    *, expected_generation: str | None = None, poll_sleep: Callable[[float], None] | None = None
 ) -> str | None:
+    from . import playback_service
+
+    intent = current_playback_intent()
+    previous = playback_service.session_identity(state.NOW_PLAYING)
     with state.QUEUE_LOCK:
         if not state.QUEUE:
             raise QueueAdvanceEmptyError("Queue is empty")
@@ -6215,14 +6315,25 @@ def _attempt_playlist_next_handoff(
         seamless_ready = True
     else:
         try:
-            seamless_ready = bool(prime_mpv_up_next_from_queue(force=False))
+            fence = {"expected_generation": expected_generation} if expected_generation is not None else {}
+            seamless_ready = bool(prime_mpv_up_next_from_queue(force=False, **fence))
+        except HTTPException as exc:
+            if expected_generation is not None and exc.status_code == 409:
+                raise
+            seamless_ready = False
         except Exception:
             seamless_ready = False
     if not seamless_ready:
         return None
 
+    playback_service.require_generation(expected_generation)
     try:
-        result = mpv_command(["playlist-next", "force"])
+        with control_dispatch(expected_generation):
+            result = mpv_command(["playlist-next", "force"])
+    except HTTPException as exc:
+        if exc.status_code == 409 and expected_generation is not None:
+            raise
+        return None
     except Exception:
         result = {"error": "exception"}
     if not isinstance(result, dict) or result.get("error") != "success":
@@ -6249,8 +6360,22 @@ def _attempt_playlist_next_handoff(
                 fresh=True,
             )
             last_props = sample if isinstance(sample, dict) else {}
-            if _consume_mpv_queued_next_if_started(last_props, force_playlist_advance=True):
+        except Exception:
+            last_props = {}
+        if expected_generation is not None and (
+            not playback_intent_current(intent)
+            or playback_service.session_identity(state.NOW_PLAYING) != previous
+        ):
+            raise HTTPException(409, "superseded")
+        try:
+            if _consume_mpv_queued_next_if_started(
+                last_props, force_playlist_advance=True, expected_intent=intent,
+            ):
+                if expected_generation is not None and not playback_intent_current(intent):
+                    raise HTTPException(409, "superseded")
                 return "mpv_playlist_next"
+        except HTTPException:
+            raise
         except Exception:
             pass
         if i < (confirm_polls - 1):
@@ -6272,8 +6397,9 @@ def _attempt_playlist_next_handoff(
         last_props.get("playlist-count"),
         bool(str(last_props.get("path") or "").strip()),
     )
+    playback_service.require_generation(expected_generation)
     try:
-        cleanup = mpv_command(["playlist-clear"])
+        cleanup = _playlist_edit(["playlist-clear"], expected_generation)
         if not isinstance(cleanup, dict) or cleanup.get("error") != "success":
             logger.warning("mpv_playlist_next_cleanup_failed error=%s", cleanup)
     except Exception as exc:
@@ -6723,12 +6849,23 @@ def cec_sample_matches_playback(props: dict[str, Any], now: dict | None) -> bool
     )
 
 
+_playlist_path: tuple[str, str] = ("", "")
+
+
+def remember_playlist_path(reference: str, path: str) -> None:
+    global _playlist_path
+    _playlist_path = reference, path
+
+
 def _telemetry_matches_active_playback_path(
     runtime_path: str | None, now_item: dict | None, *, require_match: bool = False
 ) -> bool:
     path = str(runtime_path or "").strip()
     if not path or not isinstance(now_item, dict):
         return not require_match
+    reference, private_path = _playlist_path
+    if reference and now_item.get("url") == reference:
+        return bool(private_path and _same_media_ref(path, private_path))
     candidates: set[str] = set()
     for key in ("stream", "_resolved_stream", "_postlive_spool_path", "_local_stream_path", "url"):
         raw_val = str(now_item.get(key) or "").strip()
@@ -6946,6 +7083,7 @@ def _arm_playback_start_watchdog(now_item: dict, *, retained: bool = False) -> N
 def advance_queue_playback(
     *,
     mode: str,
+    expected_generation: str | None = None,
     prefer_playlist_next: bool = False,
     poll_sleep: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
@@ -6953,17 +7091,33 @@ def advance_queue_playback(
     from . import playback_service
 
     handoff_guard = queue_handoff_suppress_sec()
-    playback_service.suppress_auto_next(handoff_guard)
+    if expected_generation is None:
+        playback_service.suppress_auto_next(handoff_guard)
     # Keep explicit Next behavior, but automatic advancement must preserve
     # unclassified resolver failures: yt-dlp timeouts also surface as HTTP 400.
     allow_skip_unplayable = mode in {"next", "play_next"}
     skipped_unplayable = 0
 
     with state.ADVANCE_LOCK, playback_queue_handoff():
+        playback_service.require_generation(expected_generation)
+        with state.QUEUE_LOCK:
+            empty = not state.QUEUE
+        # Legacy /next still prefers a seamless *queued* handoff. Only
+        # generation-bound TV controls may step an independent mpv playlist.
+        if mode == "next" and expected_generation is not None:
+            if playback_service.pending_playlist_next():
+                return playback_service.pending_next_result()
+            if empty:
+                return playback_service.advance_independent_playlist(
+                    expected_generation=expected_generation, poll_sleep=poll_sleep,
+                )
+        if expected_generation is not None:
+            playback_service.suppress_auto_next(handoff_guard)
         if mode == "auto_next" and _auto_next_suppressed():
             raise QueueAdvanceSuppressedError("auto-next suppressed while session is closed")
         if prefer_playlist_next:
-            method = _attempt_playlist_next_handoff(poll_sleep=poll_sleep)
+            fence = {"expected_generation": expected_generation} if expected_generation is not None else {}
+            method = _attempt_playlist_next_handoff(poll_sleep=poll_sleep, **fence)
             if method:
                 playback_service.suppress_auto_next(handoff_guard, extend_only=True)
                 return {
@@ -6971,7 +7125,12 @@ def advance_queue_playback(
                     "now_playing": state.NOW_PLAYING,
                     "method": method,
                 }
+        control_intent = None
         while True:
+            if control_intent is None:
+                playback_service.require_generation(expected_generation)
+            elif not playback_intent_current(control_intent):
+                raise HTTPException(409, "superseded")
             prev_now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
             with state.QUEUE_LOCK:
                 if not state.QUEUE:
@@ -6984,6 +7143,7 @@ def advance_queue_playback(
                             "auto-next suppressed for interrupted resume item"
                         )
                 next_item = state.QUEUE.pop(0)
+                queue_revision = state.queue_revision()
                 snapshot = {"queue": list(state.QUEUE), "saved_at": int(time.time())}
 
             try:
@@ -7016,15 +7176,25 @@ def advance_queue_playback(
             _emit_plex_timeline_from_now(prev_now, "stopped")
             start_pos = next_item.get("resume_pos") if isinstance(next_item, dict) else None
             try:
+                if expected_generation is not None and control_intent is None:
+                    control_intent = playback_service.claim_control_intent(expected_generation)
                 now = play_item(
                     next_item,
                     use_resolver=True,
                     cec=None if mode == "auto_next" else False,
                     clear_queue=False,
                     mode=mode,
+                    **({"playback_intent": control_intent, "raise_on_superseded": True}
+                       if control_intent is not None else {}),
                     start_pos=(float(start_pos) if start_pos is not None else None),
                 )
             except Exception as exc:
+                if expected_generation is not None and (
+                    isinstance(exc, PlaybackSupersededError)
+                    or (isinstance(exc, HTTPException) and exc.detail == "superseded")
+                ):
+                    playback_service.restore_superseded_queue_head(next_item, queue_revision)
+                    raise HTTPException(409, "superseded") from None
                 # A bot check will not clear on retry, so skip the item in
                 # every mode; re-queueing it makes auto-next retry it forever.
                 bot_check = isinstance(exc, YouTubeBotCheckError)
@@ -7115,8 +7285,12 @@ def _consume_mpv_queued_next_if_started(
     props: dict[str, Any] | None = None,
     *,
     force_playlist_advance: bool = False,
+    expected_intent: int | None = None,
 ) -> bool:
     """When mpv auto-advances to queued item, consume queue head into app state."""
+    from . import playback_service
+
+    intent = current_playback_intent() if expected_intent is None else expected_intent
     if str(getattr(state, "SESSION_STATE", "idle") or "idle").strip().lower() == "closed":
         _reset_mpv_up_next_state()
         return False
@@ -7187,8 +7361,10 @@ def _consume_mpv_queued_next_if_started(
         ):
             return False
 
+    if not playback_intent_current(intent):
+        return False
+    previous = playback_service.session_identity(prev_now)
     consumed = None
-    snapshot = None
     with state.QUEUE_LOCK:
         if state.QUEUE:
             idx = next(
@@ -7210,15 +7386,11 @@ def _consume_mpv_queued_next_if_started(
                 ) and not _runtime_gap_completion_plausible(prev_now):
                     _reset_mpv_up_next_state()
                     return False
-                consumed = state.QUEUE.pop(idx)
-                snapshot = {"queue": list(state.QUEUE), "saved_at": int(time.time())}
+                consumed = candidate_item
+                revision = state.queue_revision()
 
-    if snapshot is not None:
-        try:
-            state.persist_queue_payload(snapshot)
-        except Exception as e:
-            logger.warning("queue_persist_failed source=consume_up_next error=%s", e)
-
+    if not playback_intent_current(intent):
+        return False
     if consumed is None:
         _reset_mpv_up_next_state()
         try:
@@ -7227,19 +7399,11 @@ def _consume_mpv_queued_next_if_started(
             pass
         return False
 
-    update_history_progress(
-        prev_now,
-        completed=(
-            _natural_end_item_completed(prev_now)
-            if not force_playlist_advance
-            else _history_item_completed(prev_now)
-        ),
-        force=True,
+    completed = (
+        _natural_end_item_completed(prev_now)
+        if not force_playlist_advance
+        else _history_item_completed(prev_now)
     )
-    _emit_jellyfin_stopped_from_now(prev_now)
-    _emit_plex_timeline_from_now(prev_now, "stopped")
-    note_playback_started(0.0)
-
     url = _queue_item_play_url(consumed)
     title = url
     provider = provider_from_url(url)
@@ -7306,6 +7470,7 @@ def _consume_mpv_queued_next_if_started(
             now_item["subtitle_streams"] = list(consumed["subtitle_streams"])
         for jf_key in (
             "jellyfin_play_session_id",
+            "jellyfin_subtitle_burned_in",
             "jellyfin_controlling_user_id",
             "browse_server_id",
             "browse_server_type",
@@ -7359,20 +7524,48 @@ def _consume_mpv_queued_next_if_started(
         except Exception:
             pass
 
-    try:
-        pos = props.get("time-pos")
-        if pos is not None:
-            now_item["resume_pos"] = float(pos)
-            state.set_session_position(float(pos))
-    except Exception:
-        pass
+    if time_pos is not None:
+        now_item["resume_pos"] = time_pos
 
-    _add_history_entry(now_item)
-    # mpv can advance its own playlist without claiming a playback intent.
-    state.update_session(
-        now_playing=now_item, session_state="playing", pause_reason=None, new_control=True
-    )
-    _reset_mpv_up_next_state()
+    # Prepare outside the locks. Commit only against the same queue decision
+    # and media. Pop last so a failed publication never requires reinsertion
+    # over a newer Clear or queue edit.
+    def publish():
+        with state.QUEUE_LOCK, state.SESSION_LOCK:
+            if (
+                state.SESSION_STATE == "closed"
+                or playback_service.session_identity(state.NOW_PLAYING) != previous
+                or state.queue_revision() != revision
+                or idx >= len(state.QUEUE) or state.QUEUE[idx] is not consumed
+            ):
+                raise HTTPException(409, "superseded")
+            note_playback_started(0.0)
+            if _accepts_kwarg(_add_history_entry, "persist"):
+                _add_history_entry(now_item, persist=False)
+            else:
+                _add_history_entry(now_item)
+            state.update_session(
+                now_playing=now_item, session_state="playing", pause_reason=None, new_control=True,
+                session_position=time_pos or 0.0, persist=False,
+            )
+            state.QUEUE.pop(idx)
+            _reset_mpv_up_next_state()
+
+    if not apply_playback_intent(intent, publish):
+        return False
+    try:
+        state.persist_queue()
+    except Exception as e:
+        logger.warning("queue_persist_failed source=consume_up_next error=%s", e)
+    update_history_progress(prev_now, completed=completed, force=True)
+    state.persist_history()
+    state.persist_session()
+    _emit_jellyfin_stopped_from_now(prev_now)
+    _emit_plex_timeline_from_now(prev_now, "stopped")
+    if not playback_intent_current(intent):
+        return True
+    if _LAST_MPV_SUB_FORCED_OFF or _LAST_MPV_SUB_HIDDEN:
+        _sync_mpv_language_preferences(provider=now_item["provider"], reset_when_unset=True)
     if str(now_item.get("provider") or "").strip().lower() in ("jellyfin", "emby") and now_item.get(
         "jellyfin_item_id"
     ):
@@ -7383,12 +7576,13 @@ def _consume_mpv_queued_next_if_started(
                 audio_stream_index=now_item.get("jellyfin_audio_stream_index"),
                 subtitle_stream_index=now_item.get("jellyfin_subtitle_stream_index"),
                 expected_item_id=str(now_item["jellyfin_item_id"]),
-                playback_intent=current_playback_intent(),
+                playback_intent=intent,
             )
             jellyfin_service.emit_playback_start_hint()
         except Exception:
             pass
-    _prime_mpv_up_next_from_queue(force=True)
+    if playback_intent_current(intent):
+        _prime_mpv_up_next_from_queue(force=True)
     return True
 
 
@@ -8698,6 +8892,10 @@ def _play_item_owned(
                 {"jellyfin_stream_mode": item.get("jellyfin_stream_mode")}
                 if item.get("jellyfin_stream_mode")
                 else {}
+            ),
+            **(
+                {"jellyfin_subtitle_burned_in": True}
+                if item.get("jellyfin_subtitle_burned_in") else {}
             ),
             **(
                 {"jellyfin_stream_reason": item.get("jellyfin_stream_reason")}
@@ -10549,8 +10747,16 @@ def _session_tracker_tick() -> None:
     # handoff and retiring it for dequeue/play_item fallback. Do not let this
     # telemetry path consume the queue between the advance path's final sample
     # and its stale-playlist cleanup.
+    from . import playback_service
+
     persist_session = False
     with state.ADVANCE_LOCK:
+        if playback_service.pending_playlist_next():
+            if playback_intent_current(intent) and playback_service.session_identity(
+                sampled_now
+            ) == playback_service.session_identity(state.NOW_PLAYING):
+                playback_service.reconcile_playlist_next(props)
+            return
         consumed = _consume_mpv_queued_next_if_started(props)
         now = state.NOW_PLAYING if isinstance(state.NOW_PLAYING, dict) else None
         current_identity = (
@@ -10575,6 +10781,11 @@ def _session_tracker_tick() -> None:
             # A pathless idle heartbeat may include a synthetic zero position.
             path_matches_now = props.get("core-idle") is not True
         else:
+            if (
+                _playlist_path == (now.get("url"), "")
+                and props.get("playlist-pos") == now.get("playlist_pos")
+            ):
+                remember_playlist_path(now["url"], runtime_path)
             path_matches_now = consumed or _telemetry_matches_active_playback_path(runtime_path, now)
         pos = props.get("time-pos") if path_matches_now else None
         updated = None
@@ -11258,6 +11469,8 @@ def _repair_idle_qt_shell(reason: str) -> bool:
 
 def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
     global _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC
+    # Retire a dead child's credentials even when repair is deferred or disabled.
+    _qt_shell_running()
     if not _qt_shell_supervisor_enabled():
         _qt_shell_supervisor_set(
             enabled=False,

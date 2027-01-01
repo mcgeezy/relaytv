@@ -12,15 +12,18 @@ import ctypes
 import ctypes.util
 from dataclasses import dataclass
 import json
+import math
 import os
 import platform
 import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from typing import Any, Callable, Mapping
 
 from .debug import get_logger
+from .track_normalization import track_id
 from .mpv_options import (
     LIBMPV_PROTECTED_OPTIONS,
     PROTECTED_STRUCTURAL_OPTIONS,  # noqa: F401
@@ -57,6 +60,9 @@ CANONICAL_SNAPSHOT_KEYS: tuple[str, ...] = (
     "mpv_runtime_current_ao",
     "mpv_runtime_hwdec_current",
     "mpv_runtime_aid",
+    "mpv_runtime_sid",
+    "mpv_runtime_sub_visibility",
+    "mpv_runtime_seekable",
     "mpv_runtime_playlist_pos",
     "mpv_runtime_playlist_count",
     "mpv_runtime_track_list",
@@ -80,6 +86,9 @@ SUBPROCESS_SNAPSHOT_PROPS: tuple[str, ...] = (
     "current-ao",
     "hwdec-current",
     "aid",
+    "sid",
+    "sub-visibility",
+    "seekable",
     "playlist-pos",
     "playlist-count",
     "demuxer-cache-state",
@@ -391,6 +400,14 @@ def build_mpv_args(
     return args
 
 
+def _subtitle_id(raw: object) -> int | str | bool | None:
+    if raw is False or raw == "no":
+        return raw
+    if str(raw).lower() in {"false", "0", "-1"}:
+        return False
+    return track_id(raw)
+
+
 def normalize_track_list(raw: object) -> list[dict[str, object]] | None:
     if not isinstance(raw, list):
         return None
@@ -402,55 +419,58 @@ def normalize_track_list(raw: object) -> list[dict[str, object]] | None:
         kind = str(row.get("type") or "").strip().lower()
         if kind:
             item["type"] = kind
-        try:
-            tid = int(row.get("id"))
-            if tid > 0:
-                item["id"] = tid
-        except Exception:
-            pass
+        tid = track_id(row.get("id"))
+        if tid is not None:
+            item["id"] = tid
         for key in ("src-id", "ff-index"):
             try:
                 item[key] = int(row.get(key))
             except Exception:
                 pass
-        for key in ("lang", "language", "title", "name"):
+        external_name = str(row.get("external-filename") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        for key in ("lang", "language", "title", "name", "codec"):
             val = str(row.get(key) or "").strip()
+            if key in ("title", "name") and val == external_name:
+                continue
             if val:
                 item[key] = val
         if "selected" in row:
             item["selected"] = bool(row.get("selected"))
         if kind == "video" and row.get("albumart"):
             item["albumart"] = True
-        if "default" in row:
-            item["default"] = bool(row.get("default"))
+        for key in ("default", "forced", "external"):
+            if key in row:
+                item[key] = bool(row[key])
         if item:
             out.append(item)
     return out
 
 
 class TrackListCache:
-    """Shared `(path, aid, refresh_sec)` track-list cache for both mpv engines."""
+    """Shared per-item and per-selection track-list cache for both mpv engines."""
 
     def __init__(self, *, refresh_sec: float = 5.0) -> None:
         self.tracks: list[dict[str, object]] | None = None
         self.ts: float = 0.0
-        self.aid: int | None = None
+        self.selection: tuple | None = None
         self.path: str = ""
         self.refresh_sec: float = max(1.0, float(refresh_sec or 5.0))
 
     def clear(self) -> None:
         self.tracks = None
         self.ts = 0.0
-        self.aid = None
+        self.selection = None
         self.path = ""
 
     def invalidate(self) -> None:
-        self.ts = 0.0
+        self.clear()
 
     def get_or_refresh(
         self,
         *,
         aid: int | None,
+        sid: object = None,
+        playlist_pos: int | None = None,
         path: str,
         fetch_fn: Callable[[], object],
         refresh_sec: float | None = None,
@@ -466,26 +486,73 @@ class TrackListCache:
         )
         # mpv can report an empty list before the first frame. Recheck on
         # the next sample so short videos also get a display inhibitor.
-        should_refresh = not self.tracks or self.ts <= 0.0
-        if not should_refresh and path_norm != self.path:
-            should_refresh = True
-        if not should_refresh and aid is not None and aid != self.aid:
-            should_refresh = True
-        if not should_refresh and (current - float(self.ts or 0.0)) >= eff_refresh:
-            should_refresh = True
-        if should_refresh:
+        selection = (aid, sid, playlist_pos)
+        if path_norm != self.path or selection != self.selection:
+            self.clear()
+        if not self.tracks or self.ts <= 0 or current - self.ts >= eff_refresh:
             normalized = normalize_track_list(fetch_fn())
             if normalized is not None:
                 self.tracks = normalized
                 self.ts = current
-                self.aid = aid
-                self.path = path_norm
-            elif self.path != path_norm:
-                self.tracks = None
-                self.ts = 0.0
-                self.aid = aid
+                self.selection = selection
                 self.path = path_norm
         return self.tracks
+
+
+def extract_dvr_status(
+    cache_state: dict[str, Any] | None,
+    *,
+    pos: float | None = None,
+    dur: float | None = None,
+    is_live: bool = False,
+) -> dict[str, Any] | None:
+    """Expose only the newest contiguous range usable for cached seeking.
+
+    Duration and cache-end can extend beyond decodable cached packets. Neither
+    is a safe seek boundary, even when mpv reports no seekable ranges at all.
+    """
+    if not is_live:
+        return None
+    cache = cache_state if isinstance(cache_state, dict) else {}
+    ranges: list[tuple[float, float]] = []
+    raw_ranges = cache.get("seekable-ranges")
+    for entry in raw_ranges if isinstance(raw_ranges, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            start, end = float(entry["start"]), float(entry["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and end > max(0.0, start):
+            ranges.append((max(0.0, start), end))
+
+    # mpv returns ranges in arbitrary order, sometimes with overlapping ranges.
+    # Join overlaps, but never bridge a gap the demuxer cannot seek within.
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    buffer_start, live_edge = merged[-1] if merged else (None, None)
+    window_sec = live_edge - buffer_start if merged else 0.0
+    try:
+        position = float(pos)
+    except (TypeError, ValueError):
+        position = math.nan
+    delay_sec = max(0.0, live_edge - position) if merged and math.isfinite(position) else 0.0
+
+    return {
+        "supported": True,
+        "seekable": window_sec >= 2.0,
+        # Keep the actual boundaries: rounding outward can advertise uncached data.
+        "buffer_start": buffer_start,
+        "buffer_end": live_edge,
+        "live_edge": live_edge,
+        "window_sec": round(window_sec, 2),
+        "delay_sec": round(delay_sec, 2),
+        "is_at_live": delay_sec < 5.0,
+    }
 
 
 def build_runtime_snapshot(
@@ -504,6 +571,9 @@ def build_runtime_snapshot(
     current_ao: str = "",
     hwdec_current: str = "",
     aid: int | None = None,
+    sid: int | str | bool | None = None,
+    sub_visibility: bool | None = None,
+    seekable: bool | None = None,
     playlist_pos: int | None = None,
     playlist_count: int | None = None,
     track_list: list[dict[str, object]] | None = None,
@@ -513,8 +583,9 @@ def build_runtime_snapshot(
     """Build the canonical ``mpv_runtime_*`` telemetry dictionary shared by all engines."""
     path_norm = str(path or "").strip()
     playback_active = bool(path_norm) and (core_idle is not True) and (eof_reached is not True)
+    # A valid playback clock survives core-idle during seeks and cache stalls.
     playback_started = bool(
-        playback_active
+        path_norm and eof_reached is not True
         and isinstance(time_pos, (int, float))
         and not isinstance(time_pos, bool)
         and float(time_pos) >= 0.0
@@ -535,6 +606,9 @@ def build_runtime_snapshot(
         "mpv_runtime_current_ao": str(current_ao or "").strip(),
         "mpv_runtime_hwdec_current": str(hwdec_current or "").strip(),
         "mpv_runtime_aid": aid,
+        "mpv_runtime_sid": sid,
+        "mpv_runtime_sub_visibility": sub_visibility,
+        "mpv_runtime_seekable": seekable,
         "mpv_runtime_playlist_pos": playlist_pos,
         "mpv_runtime_playlist_count": playlist_count,
         "mpv_runtime_track_list": track_list,
@@ -773,10 +847,7 @@ class LibMpvEngine:
         self.require_render_context = require_render_context
         self.rendered_frames = 0
         self._sub_forced_off = False
-        self._track_list_cache: list[dict[str, object]] | None = None
-        self._track_list_cache_ts = 0.0
-        self._track_list_cache_aid: int | None = None
-        self._track_list_cache_path = ""
+        self._track_list_cache = TrackListCache(refresh_sec=self._track_list_refresh_sec)
 
     def _bind_api(self) -> None:
         if self._lib is not None:
@@ -897,6 +968,11 @@ class LibMpvEngine:
         items = [self._command_arg(part) for part in list(parts or [])]
         if not items:
             raise RuntimeError("command list empty")
+        if items[0] == "set_property" and len(parts) >= 3:
+            self.set_property(items[1], parts[2])
+            return
+        if items[0] in {"loadfile", "playlist-next", "playlist-prev", "stop"}:
+            self._track_list_cache.clear()
         self._command(*items)
 
     def load_stream(
@@ -923,8 +999,7 @@ class LibMpvEngine:
                 self.set_property(prop_name, prop_val)
             self._sub_forced_off = next_sub_off
 
-        self._track_list_cache = None
-        self._track_list_cache_ts = 0.0
+        self._track_list_cache.clear()
 
         a = str(audio or "").strip() if isinstance(audio, str) else ""
         pos = optional_float(start_pos)
@@ -949,8 +1024,8 @@ class LibMpvEngine:
         if not key:
             raise RuntimeError("property name required")
         key_lower = key.lower()
-        if key_lower in ("aid", "sid", "sub-auto"):
-            self._track_list_cache_ts = 0.0
+        if key_lower in ("aid", "sid", "sub-auto", "sub-visibility"):
+            self._track_list_cache.clear()
 
         setter = (
             getattr(self._lib, "mpv_set_property_string", None) if self._lib is not None else None
@@ -1054,31 +1129,16 @@ class LibMpvEngine:
         self,
         *,
         aid: int | None,
+        sid: object = None,
+        playlist_pos: int | None = None,
         path: str,
         read_node,
         refresh_sec: float | None = None,
     ) -> list[dict[str, object]] | None:
-        cache = TrackListCache(
-            refresh_sec=float(
-                refresh_sec
-                if refresh_sec is not None
-                else getattr(self, "_track_list_refresh_sec", 5.0)
-            )
+        return self._track_list_cache.get_or_refresh(
+            aid=aid, sid=sid, playlist_pos=playlist_pos, path=path,
+            refresh_sec=refresh_sec, fetch_fn=lambda: read_node("track-list"),
         )
-        cache.tracks = getattr(self, "_track_list_cache", None)
-        cache.ts = float(getattr(self, "_track_list_cache_ts", 0.0) or 0.0)
-        cache.aid = getattr(self, "_track_list_cache_aid", None)
-        cache.path = str(getattr(self, "_track_list_cache_path", "") or "")
-        tracks = cache.get_or_refresh(
-            aid=aid,
-            path=path,
-            fetch_fn=lambda: read_node("track-list"),
-        )
-        self._track_list_cache = cache.tracks
-        self._track_list_cache_ts = cache.ts
-        self._track_list_cache_aid = cache.aid
-        self._track_list_cache_path = cache.path
-        return tracks
 
     def runtime_snapshot(self) -> dict[str, object]:
         rotate_fn = getattr(self, "_on_rotate_log", None)
@@ -1111,10 +1171,13 @@ class LibMpvEngine:
         current_vo = str(_read("current-vo") or "").strip()
         current_ao = str(_read("current-ao") or "").strip()
         hwdec_current = str(_read("hwdec-current") or "").strip()
-        aid = optional_int(_read("aid"))
+        aid = track_id(_read("aid"))
+        sid = _subtitle_id(_read("sid"))
         playlist_pos = optional_int(_read("playlist-pos"))
         playlist_count = optional_int(_read("playlist-count"))
-        track_list = self._runtime_track_list(aid=aid, path=path, read_node=_read_node)
+        track_list = self._runtime_track_list(
+            aid=aid, sid=sid, playlist_pos=playlist_pos, path=path, read_node=_read_node
+        )
         demuxer_cache_state = None
         try:
             demuxer_cache_state = self._get_property_node("demuxer-cache-state")
@@ -1137,6 +1200,9 @@ class LibMpvEngine:
             current_ao=current_ao,
             hwdec_current=hwdec_current,
             aid=aid,
+            sid=sid,
+            sub_visibility=optional_bool(_read("sub-visibility")),
+            seekable=optional_bool(_read("seekable")),
             playlist_pos=playlist_pos,
             playlist_count=playlist_count,
             track_list=track_list,
@@ -2107,7 +2173,8 @@ class SubprocessMpvEngine:
                 # player: carry the last answered values for the gaps.
                 sample_detail = "subprocess_runtime_ipc_partial"
                 for name in missing:
-                    props[name] = self._last_good_props.get(name)
+                    props[name] = (None if name in {"sid", "sub-visibility", "seekable"}
+                                   else self._last_good_props.get(name))
 
         paused = optional_bool(props.get("pause"))
         time_pos = optional_float(props.get("time-pos"))
@@ -2120,7 +2187,8 @@ class SubprocessMpvEngine:
         current_vo = str(props.get("current-vo") or "").strip()
         current_ao = str(props.get("current-ao") or "").strip()
         hwdec_current = str(props.get("hwdec-current") or "").strip()
-        aid = optional_int(props.get("aid"))
+        aid = track_id(props.get("aid"))
+        sid = _subtitle_id(props.get("sid"))
         playlist_pos = optional_int(props.get("playlist-pos"))
         playlist_count = optional_int(props.get("playlist-count"))
         demuxer_cache_state = props.get("demuxer-cache-state")
@@ -2138,10 +2206,11 @@ class SubprocessMpvEngine:
             # The core just stalled mid-batch; another blocking read would
             # only stall the UI again. Reuse what the cache already holds.
             cache = self._track_list_cache
-            track_list = cache.tracks if path and cache.path == path else None
+            track_list = (cache.tracks if path and cache.path == path
+                          and cache.selection == (aid, sid, playlist_pos) else None)
         else:
             track_list = self._track_list_cache.get_or_refresh(
-                aid=aid,
+                aid=aid, sid=sid, playlist_pos=playlist_pos,
                 path=path,
                 fetch_fn=_fetch_tracks,
             )
@@ -2161,6 +2230,9 @@ class SubprocessMpvEngine:
             current_ao=current_ao,
             hwdec_current=hwdec_current,
             aid=aid,
+            sid=sid,
+            sub_visibility=optional_bool(props.get("sub-visibility")),
+            seekable=optional_bool(props.get("seekable")),
             playlist_pos=playlist_pos,
             playlist_count=playlist_count,
             track_list=track_list,
@@ -2177,7 +2249,7 @@ class SubprocessMpvEngine:
             raise RuntimeError("property name required")
         self.invalidate_snapshot_cache()
         key_lower = key.lower()
-        if key_lower in ("aid", "sid", "sub-auto"):
+        if key_lower in ("aid", "sid", "sub-auto", "sub-visibility"):
             self._track_list_cache.invalidate()
 
         running = self.is_running()
@@ -2211,6 +2283,9 @@ class SubprocessMpvEngine:
             raise RuntimeError(str(result.get("error") or "mpv_command_failed"))
         if stop_like:
             self._forget_media()
+        elif first in {"loadfile", "playlist-next", "playlist-prev"}:
+            self._track_list_cache.clear()
+            self._last_good_props.clear()
 
     def _forget_media(self) -> None:
         """Drop the stopped item so no later hang snapshot claims it is active."""
@@ -2404,6 +2479,7 @@ class QtRuntimeController:
         self._last_file_stat: tuple[int, int, int] | None = None
         self._recent_acks: OrderedDict[str, dict[str, object]] = OrderedDict()
         self.control_state: dict[str, object] = {
+            "playback_instance": uuid.uuid4().hex,
             "last_ts": 0.0,
             "last_action": "",
             "last_request_id": "",
@@ -2499,6 +2575,17 @@ class QtRuntimeController:
             err = ""
             ok = True
             try:
+                if "expected_instance" in payload:
+                    if payload["expected_instance"] != self.control_state["playback_instance"]:
+                        raise RuntimeError("superseded")
+                    pos = payload.get("expected_playlist_pos")
+                    if pos is not None:
+                        if isinstance(self.engine, SubprocessMpvEngine):
+                            current = self.engine.get_props(["playlist-pos"]).get("playlist-pos")
+                        else:
+                            current = self.engine._get_property_string("playlist-pos")
+                        if optional_int(current) != pos:
+                            raise RuntimeError("superseded")
                 if action == "overlay_toast":
                     if not callable(self._on_overlay_toast):
                         raise RuntimeError("native_toast_unavailable")
@@ -2520,6 +2607,7 @@ class QtRuntimeController:
                             pause = False if parsed_pause is None else parsed_pause
                     else:
                         pause = False
+                    self.control_state["playback_instance"] = uuid.uuid4().hex
                     self.engine.load_stream(
                         stream_url,
                         audio_url,
@@ -2533,6 +2621,10 @@ class QtRuntimeController:
                     command = payload.get("command")
                     if not isinstance(command, list) or not command:
                         raise RuntimeError("command_empty")
+                    if command[0] in {"stop", "playlist-next", "playlist-prev"} or (
+                        command[0] == "loadfile" and (len(command) < 3 or command[2] == "replace")
+                    ):
+                        self.control_state["playback_instance"] = uuid.uuid4().hex
                     self.engine.command_list(command)
                 else:
                     raise RuntimeError("invalid_action")

@@ -1546,3 +1546,27 @@ def test_subprocess_runtime_requires_live_mpv_ipc_for_demuxer_cache_state(monkey
         lambda **kwargs: {"mpv_runtime_sample_detail": "subprocess_runtime"},
     )
     assert routes.player._qt_shell_runtime_requires_live_mpv_ipc(["demuxer-cache-state"]) is True
+
+
+@pytest.mark.parametrize("provider", ["rtsp", "iptv", "generic", "plex"])
+def test_legacy_seek_ignores_tv_only_restrictions(route_app, monkeypatch, provider):
+    item = {"provider": provider, "plex_stream_mode": "transcode"}
+    monkeypatch.setattr(routes.state, "NOW_PLAYING", item)
+    monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: True)
+    monkeypatch.setattr(routes.player, "_mark_playback_transition", lambda *a: None)
+    monkeypatch.setattr(routes.player, "_qt_shell_runtime_accepts_mpv_commands", lambda: False)
+    monkeypatch.setattr(routes.player, "mpv_get_many", lambda *a, **kw: {
+        "time-pos": 50, "seekable": False,
+        "demuxer-cache-state": {"seekable-ranges": [{"start": 10, "end": 110}]},
+    })
+    commands = []
+    monkeypatch.setattr(routes.player, "mpv_command", lambda cmd: commands.append(cmd) or {"error": "success"})
+    client = TestClient(route_app)
+    assert client.post("/seek_abs", json={"sec": 108}).status_code == 200
+    assert client.post("/seek", json={"sec": -10}).status_code == 200
+    if provider in {"rtsp", "iptv"}:
+        assert client.post("/playback/live").status_code == 200
+        assert commands == [["seek", t, "absolute+exact"] for t in (108, 40, 109.5)]
+    else:
+        assert commands == [["seek", 108, "absolute"], ["seek", -10, "relative"]]
