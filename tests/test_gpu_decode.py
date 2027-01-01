@@ -210,3 +210,17 @@ def test_gpu_choice_honors_mapped_render_nodes(tmp_path):
         vp._select_vainfo_render_node(topology["gpu_devices"], topology["render_nodes"], "intel")
         == ""
     )
+
+
+def test_container_identity_cache_tracks_library_search_path(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    probe = Mock(return_value="/nonexistent/mpv")
+    monkeypatch.setattr(gpu_decode.shutil, "which", probe)
+    monkeypatch.setattr(gpu_probe, "PROBE_CLIPS_DIR", tmp_path)
+    gpu_decode._driver_identity("vaapi")
+    gpu_decode._driver_identity("vaapi")
+    probe.assert_called_once()
+    monkeypatch.setenv("LIBVA_DRIVERS_PATH", str(tmp_path))
+    gpu_decode._driver_identity("vaapi")
+    assert probe.call_count == 2

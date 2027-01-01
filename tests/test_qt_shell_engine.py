@@ -1131,21 +1131,20 @@ def test_libmpv_render_context_update_callback_and_gl_widget_coalescing(
     assert widget_override._render_timer.interval == 20
 
 
-def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def native_layers():
     classes = _extract_main_classes("_NativeToastLayer", "_NativeIdleLayer")
 
     class _FakeSignal:
-        def connect(self, _cb) -> None:
-            pass
+        def connect(self, callback) -> None:
+            self.callback = callback
 
     class _FakeTimer:
         def __init__(self, *_a, **_kw) -> None:
             self.timeout = _FakeSignal()
 
-        def setInterval(self, _ms: int) -> None:  # noqa: N802
-            pass
+        def setInterval(self, ms: int) -> None:  # noqa: N802
+            self.interval = ms
 
         def setSingleShot(self, _single: bool) -> None:  # noqa: N802
             pass
@@ -1280,6 +1279,13 @@ def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
     )
     exec(compile(mod, "<native_layers>", "exec"), ns)
 
+    return ns, info_logs
+
+
+def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
+    monkeypatch: pytest.MonkeyPatch, native_layers,
+) -> None:
+    ns, info_logs = native_layers
     toast = ns["_NativeToastLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
     assert toast._sanitize_image_url("data:image/png;base64,AAA") == "data:image/png;base64,AAA"
     assert toast._sanitize_image_url("/thumbs/abc.jpg") == "http://127.0.0.1:8787/thumbs/abc.jpg"
@@ -1331,6 +1337,235 @@ def test_native_toast_ssrf_defense_and_native_idle_host_urls_and_log_demotion(
     idle._apply_settings({"device_name": "Living Room", "idle_qr_enabled": True, "idle_qr_size": 168})
     idle._apply_host_urls({"public_urls": ["https://tv.custom.example/ui"]})
     assert info_logs == []
+
+
+@pytest.mark.parametrize("visible", [True, False, None])
+def test_idle_socket_refresh_preserves_playback_ack_and_skips_hooks(visible):
+    controller = qt_shell_app.QtRuntimeController(control_file="", engine=MagicMock())
+    assert controller.handle_control_request({
+        "action": "set_property", "request_id": "player", "name": "volume", "value": 50,
+    })["ok"]
+    before = controller.control_state.copy()
+    assert before["last_request_id"] == "player"
+    controller.handle_control_request = MagicMock(wraps=controller.handle_control_request)
+    idle, sync, write = MagicMock(), MagicMock(), MagicMock()
+    idle.isVisible.return_value = visible
+    dispatch = qt_shell_app._make_socket_control_dispatcher(
+        controller, sync_idle_visibility=sync, write_runtime_status=write,
+        native_idle_host=idle if visible is not None else None,
+    )
+    assert dispatch({"action": "refresh_idle_settings"}) == {"ok": True}
+    assert controller.control_state == before
+    assert idle.refresh_settings.call_count == int(visible is True)
+    controller.handle_control_request.assert_not_called()
+    sync.assert_not_called()
+    write.assert_not_called()
+
+
+def test_native_idle_json_reply_and_timer_overlap(native_layers):
+    from enum import Enum
+
+    class NetworkError(Enum):
+        NoError = 0
+        ServiceUnavailableError = 403
+
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.setVisible(True)
+    pending = []
+    idle._request_json = lambda path, cb: pending.append((path, cb))
+
+    def reply(error, name):
+        response = MagicMock(NetworkError=NetworkError)
+        response.error.return_value = error
+        response.readAll.return_value = json.dumps({"device_name": name}).encode()
+        idle._replies.add(response)
+        idle._finish_json_request(response, pending[0][1])
+        response.deleteLater.assert_called_once()
+        assert response not in idle._replies
+
+    idle.refresh_settings()
+    idle._qr_refresh.timeout.callback()
+    assert [path for path, _ in pending] == ["/settings", "/x11/host_urls"]
+    reply(NetworkError.NoError, "Kitchen")
+    assert idle._device_name == "Kitchen"
+    pending.clear()
+    idle._qr_refresh.timeout.callback()
+    reply(NetworkError.ServiceUnavailableError, "Error page")
+    assert idle._device_name == "Kitchen"
+    assert [path for path, _ in pending] == ["/settings", "/x11/host_urls"]
+
+
+def test_native_idle_forecast_tracks_completed_location_and_units(native_layers):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.setVisible(True)
+    pending = []
+    idle._request_json = lambda path, cb: pending.append((path, cb))
+    settings = {"idle_panels": {"weather": {"enabled": True, "layout": "minimal"}}}
+    idle._apply_settings({**settings, "weather": {"units": "imperial"}})
+    pending.pop()[1]({"current": {"temperature_2m": 73}})
+    assert idle._weather_temp.text == "73°F"
+    london = {"latitude": 51.5, "longitude": -0.12, "units": "metric"}
+    idle._apply_settings({**settings, "weather": london})
+    idle._apply_settings({**settings, "weather": {**london, "location_name": "My London"}})
+    assert idle._weather_temp.text == "--"
+    assert [path for path, _ in pending] == ["/idle/weather"]
+    pending.pop()[1]({"current": {"temperature_2m": 21}})
+    assert idle._weather_temp.text == "21°C"
+    assert idle._weather_location.text == "My London"
+
+    idle._refresh_weather(force=True)
+    stale = pending.pop()[1]
+    idle._apply_settings({**settings, "weather": {"units": "imperial"}})
+    stale({"current": {"temperature_2m": 20}})
+    assert idle._weather_temp.text == "--"
+    idle.setVisible(False)
+    pending.pop()[1]({"current": {"temperature_2m": 75}})
+    assert idle._weather_temp.text == "--"
+
+
+@pytest.mark.parametrize("change", [{"units": "metric"}, {"latitude": 51.5}, {"longitude": -0.12}])
+def test_cached_forecast_can_be_translated_but_not_reassigned(native_layers, change):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.setVisible(True)
+    idle._request_json = MagicMock()
+    original = {"latitude": 40.7, "longitude": -74, "units": "imperial"}
+    settings = {
+        "locale": "en", "idle_panels": {"weather": {"enabled": True, "layout": "minimal"}},
+        "weather": original,
+    }
+    idle._apply_settings(settings)
+    idle._request_json.call_args.args[1]({"current": {"temperature_2m": 73, "weather_code": 0}})
+    summary = idle._weather_summary.text
+    idle._apply_settings({**settings, "locale": "es"})
+    assert idle._weather_temp.text == "73°F"
+    assert idle._weather_summary.text != summary
+    idle._apply_settings({**settings, "locale": "de", "weather": {**original, **change}})
+    assert idle._weather_temp.text == "--"
+
+
+def test_idle_reentry_invalidates_pending_forecast_before_settings_reply(native_layers):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = lambda: idle.setVisible(False)
+    pending = []
+    idle._request_json = lambda path, cb: pending.append((path, cb))
+    settings = {"idle_panels": {"weather": {"enabled": True, "layout": "minimal"}}}
+    idle.set_idle_active(True)
+    pending[0][1](settings)
+    stale = pending[-1][1]
+    idle.set_idle_active(False)
+    pending.clear()
+    idle.set_idle_active(True)
+    stale({"current": {"temperature_2m": 82}})
+    assert idle._weather_temp.text == "--"
+    pending[0][1](settings)
+    assert [path for path, _ in pending] == ["/settings", "/x11/host_urls", "/idle/weather"]
+    late = pending[-1][1]
+    idle._apply_settings({"idle_panels": {"weather": {"enabled": False}}})
+    late({"current": {"temperature_2m": 90}})
+    assert not idle._weather_frame.isVisible()
+    pending.clear()
+    idle._apply_settings(settings)
+    assert [path for path, _ in pending] == ["/idle/weather"]
+
+
+def test_native_idle_activation_fetches_weather_once_and_repairs_visibility(native_layers):
+    ns, _ = native_layers
+    scheduled = []
+    ns["QTimer"].singleShot = lambda ms, cb: scheduled.append(cb)
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = MagicMock(side_effect=lambda: idle.setVisible(False))
+    idle.activateWindow = MagicMock()
+    idle._request_json = MagicMock()
+    idle._refresh_qr_image = MagicMock()
+    settings = {"idle_panels": {"weather": {"enabled": True}}}
+
+    def requests():
+        return [call.args[0] for call in idle._request_json.call_args_list]
+
+    idle.set_idle_active(True)
+    for callback in scheduled:
+        callback()
+    assert requests() == ["/settings", "/x11/host_urls"]
+    idle._request_json.call_args_list[0].args[1](settings)
+    for _ in range(10):
+        idle.set_idle_active(True)
+    assert requests() == ["/settings", "/x11/host_urls", "/idle/weather"]
+    idle.activateWindow.assert_called_once()
+    idle._refresh_qr_image.assert_called_once()
+
+    idle.set_idle_active(False)
+    idle.set_idle_active(False)
+    idle.hide.assert_called_once()
+    idle._weather_frame.setVisible(True)
+    for payload in (settings, None):
+        idle.setVisible(False)
+        idle._request_json.reset_mock()
+        idle.set_idle_active(True)
+        assert idle.isVisible()
+        assert requests() == ["/settings", "/x11/host_urls"]
+        idle._request_json.call_args_list[0].args[1](payload)
+        assert requests().count("/idle/weather") == 1
+
+
+@pytest.mark.parametrize("coordinate", ["latitude", "longitude"])
+def test_native_idle_zero_coordinate_replaces_default_forecast(native_layers, coordinate):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle._request_json = MagicMock()
+    settings = {"idle_panels": {"weather": {"enabled": True}}}
+    idle._apply_settings(settings)
+    idle._weather_frame.setVisible(True)
+    idle._request_json.reset_mock()
+    updated = {**settings, "weather": {coordinate: 0}}
+    idle._apply_settings(updated)
+    idle._apply_settings(updated)
+    assert [call.args[0] for call in idle._request_json.call_args_list] == ["/idle/weather"]
+
+
+def test_native_idle_timer_failure_and_stale_reply_preserve_newer_settings(native_layers):
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = lambda: idle.setVisible(False)
+    pending = []
+    idle._request_json = lambda path, callback: pending.append((path, callback))
+    settings = {"idle_panels": {"weather": {"enabled": True}}, "idle_qr_enabled": False}
+    idle.set_idle_active(True)
+    pending[0][1](settings)
+    pending[-1][1](None)  # Render the unavailable forecast and keep the panel visible.
+    assert idle._qr_refresh.interval == 30000
+    assert idle._weather_refresh.interval == 180000
+    pending.clear()
+    idle._qr_refresh.timeout.callback()
+    stale = pending[0][1]
+    idle.refresh_settings()
+    pending[-1][1]({**settings, "device_name": "New"})
+    stale({**settings, "device_name": "Old"})
+    assert idle._device_name == "New"
+
+    for _ in range(3):
+        pending.clear()
+        idle._qr_refresh.timeout.callback()
+        pending[0][1](None)
+        assert [path for path, _ in pending] == ["/settings", "/x11/host_urls"]
+        assert not idle._qr_enabled
+    idle._weather_refresh.timeout.callback()
+    assert pending[-1][0] == "/idle/weather"
+
+    pending.clear()
+    idle.refresh_settings()
+    idle.set_idle_active(False)
+    pending[0][1]({**settings, "device_name": "Hidden"})
+    assert idle._device_name == "New"
+    idle.set_idle_active(True)
+    pending[1][1](None)
+    assert [path for path, _ in pending].count("/idle/weather") == 1
 
 
 def test_qt_shell_app_wires_qfilesystemwatcher_and_last_recycle_ts() -> None:
@@ -1791,6 +2026,61 @@ def test_main_resets_lc_numeric_and_releases_render_context_before_mpv(
     assert log == ["start LC_NUMERIC=C", "release", "terminate"]
 
 
+@pytest.mark.parametrize("mode", ["hidden", "autohide"])
+def test_cursor_sweeps_reuse_blank_and_throttle_only_mouse_moves(monkeypatch, mode):
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", mode)
+    debug = MagicMock(return_value=False)
+    monkeypatch.setattr(qt_shell_app, "_env_bool", debug)
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(qt_shell_app, "time", clock)
+    now = 0.0
+    app, widget, window = MagicMock(), MagicMock(), MagicMock()
+    widget.windowHandle.return_value = window
+    app.allWidgets.return_value = [widget]
+    app.topLevelWindows.return_value = [window]
+    app.overrideCursor.return_value = None
+    cursor = MagicMock(side_effect=lambda shape: object())
+    state = qt_shell_app._setup_cursor_management(
+        app=app, win=widget, video_widget=MagicMock(), overlay_win=None, overlay=None,
+        native_idle_host=None, native_toast_host=None, headless_qpa=False, qpa_platform="xcb",
+        is_wayland=False, layout_overlay=lambda: None, qt_ns=SimpleNamespace(BlankCursor=1),
+        qapp_cls=app, qgui_cls=app, qcursor_cls=cursor, qwidget_cls=MagicMock,
+        qtimer_cls=MagicMock(), resize_filter_cls=MagicMock(), cursor_filter_cls=SimpleNamespace,
+    )
+    activity = state["cursor_filter"]
+    activity.on_hide("startup")
+    blank = app.setOverrideCursor.call_args.args[0]
+    assert app.allWidgets.call_count == 1
+    if mode == "hidden":
+        now = 0.249
+        activity.on_hide("event:5")
+        activity.on_hide("event:5")
+        assert app.allWidgets.call_count == 1
+        now = 0.250
+        activity.on_hide("event:5")
+        assert app.allWidgets.call_count == 2
+        activity.on_hide("event:2")  # button press
+        activity.on_hide("sweep")
+        assert app.allWidgets.call_count == 4
+        hides = 4
+    else:
+        activity.on_show("event:5")
+        activity.on_show("event:5")
+        assert app.allWidgets.call_count == 2
+        widget.unsetCursor.assert_called_once()
+        window.unsetCursor.assert_called_once()
+        assert state["timers"][0].start.call_count == 2
+        activity.on_hide("timer")
+        assert app.allWidgets.call_count == 3
+        hides = 2
+    cursor.assert_called_once_with(1)
+    debug.assert_called_once_with("RELAYTV_QT_CURSOR_DEBUG", False)
+    widget.objectName.assert_not_called()
+    for setter in (app.setOverrideCursor, widget.setCursor, window.setCursor):
+        assert setter.call_count == hides
+        assert all(call.args[0] is blank for call in setter.call_args_list)
+
+
 def test_cursor_management_does_not_retain_destroyed_widgets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1956,3 +2246,107 @@ def test_qt_overlay_window_flags_follow_click_through(
         qt_widgets.QMainWindow.return_value.setCursor.assert_not_called()
     else:
         qt_widgets.QApplication.return_value.setOverrideCursor.assert_called_once()
+
+
+def test_snapshot_batches_reuse_socket_ignore_events_and_reconnect(tmp_path, monkeypatch):
+    path = tmp_path / "mpv.sock"
+    server = _MockMpvUnixServer(path, {"path": "movie", "volume": 7, "track-list": [{"id": 1}]})
+    server.emit_event_before_reply = True
+    engine = SubprocessMpvEngine(ipc_path=str(path), proc=_FakeRunningProc())
+    batches = []
+    read = engine.get_props
+
+    def observe(names):
+        batches.append(names)
+        return read(names)
+
+    monkeypatch.setattr(engine, "get_props", observe)
+    try:
+        assert engine.runtime_snapshot(0)["mpv_runtime_volume"] == 7
+        assert len(batches) == 1 and "track-list" in batches[0]
+        server.props["volume"] = 8
+        assert engine.runtime_snapshot(0)["mpv_runtime_volume"] == 8
+        assert len(batches) == 2 and server.connection_count == 1
+        server.close()
+        server = _MockMpvUnixServer(path, {"volume": 9})
+        assert read(["volume"]) == {"volume": 9}
+        client = engine._props_socket
+        engine.terminate()
+        assert client.fileno() == -1
+    finally:
+        engine.terminate()
+        server.close()
+
+
+def test_heartbeat_shares_visibility_sample_and_refreshes_idle_status(tmp_path, monkeypatch):
+    clock = SimpleNamespace(t=0)
+    monkeypatch.setattr(qt_shell_app, "time", SimpleNamespace(
+        monotonic=lambda: clock.t, time=lambda: clock.t
+    ))
+    path = tmp_path / "status.json"
+    writer = qt_shell_app._RuntimeStatusWriter(str(path))
+    samples = []
+    active = False
+
+    def snapshot():
+        samples.append(clock.t)
+        return {"mpv_runtime_playback_active": active}
+
+    engine = SimpleNamespace(runtime_snapshot=snapshot)
+
+    def publish():
+        writer.write(qt_shell_app._build_runtime_status_payload(
+            runtime_control_file="", control_state={}, overlay_health={}, overlay=None,
+            native_idle_host=None, libmpv_player=engine, subprocess_engine=None,
+        ))
+
+    def sync():
+        assert qt_shell_app._playback_surface_active(engine, None) is active
+
+    stamps = []
+    for clock.t in (0, 0.3, 0.6, 0.9, 1.2, 1.5):
+        active = clock.t >= 1.2
+        qt_shell_app._publish_heartbeat(sync, publish)
+        stamps.append(json.loads(path.read_text())["ts"])
+    assert samples == [0, 0.3, 0.6, 0.9, 1.2, 1.5]
+    assert stamps == [0, 0, 0, 0.9, 1.2, 1.5]
+
+
+def test_event_with_request_id_is_ignored(tmp_path):
+    left, right = socket.socketpair()
+    engine = SubprocessMpvEngine(ipc_path=str(tmp_path / "mpv.sock"))
+    left.bind(engine.ipc_path)
+    engine._props_socket = left
+    with left, right:
+        right.sendall(b'{"event":"property-change","request_id":0,"data":88}\n')
+        right.shutdown(socket.SHUT_WR)
+        with pytest.raises(RuntimeError, match="mpv_ipc_no_response"):
+            engine.get_props(["pause"])
+
+
+def test_failed_spawn_drops_old_socket(tmp_path):
+    left, right = socket.socketpair()
+    engine = SubprocessMpvEngine(
+        ipc_path=str(tmp_path / "socket"), popen_factory=MagicMock(side_effect=OSError)
+    )
+    engine._props_socket = left
+    with left, right:
+        with pytest.raises(OSError):
+            engine.spawn("movie")
+        assert left.fileno() == -1
+
+
+def test_preencoded_snapshot(monkeypatch, tmp_path):
+    left, right = socket.socketpair()
+    engine = SubprocessMpvEngine(ipc_path=str(tmp_path / "mpv.sock"))
+    left.bind(engine.ipc_path)
+    engine._props_socket = left
+    encode = MagicMock(wraps=qt_shell_engine._property_batch)
+    monkeypatch.setattr(qt_shell_engine, "_property_batch", encode)
+    with left, right:
+        for keys in (qt_shell_engine.SUBPROCESS_SNAPSHOT_PROPS, qt_shell_engine._SNAPSHOT_WITH_TRACKS):
+            for i in range(len(keys)):
+                right.sendall(('{"request_id":%d,"error":"success","data":1}\n' % i).encode())
+            assert engine.get_props(list(keys)) == dict.fromkeys(keys, 1)
+            assert len(right.recv(65536).splitlines()) == len(keys)
+        encode.assert_not_called()

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import cached_property
 import os
 import re
 
@@ -14,6 +15,8 @@ from ..realtime import OVERLAY_CHANNEL, realtime_hub
 from ._shared import _env_choice, _routes_seam
 
 router = APIRouter()
+_default_idle_notifications = player.idle_notifications_enabled
+_default_profile = video_profile.get_profile
 
 
 def _qt_shell_runtime_running() -> bool:
@@ -23,8 +26,49 @@ def _qt_shell_runtime_running() -> bool:
         return False
 
 
-def _overlay_prefers_native_qt_toast(image_url: str | None = None) -> bool:
-    if not _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)():
+class _CapabilitySample:
+    """One request's probes, shared by runtime and notification policy."""
+
+    def __init__(self, settings=None):
+        self.settings = state.get_settings() if settings is None else settings
+
+    @cached_property
+    def qt_running(self):
+        return _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)()
+
+    @cached_property
+    def displays(self):
+        return _probe_displays()
+
+    @cached_property
+    def display_available(self):
+        fn = _routes_seam("_display_session_available", _display_session_available)
+        return fn(self) if fn is _display_session_available else fn()
+
+    @cached_property
+    def x11_mode(self):
+        fn = _routes_seam("_x11_mode_notifications", _x11_mode_notifications)
+        return fn(self) if fn is _x11_mode_notifications else fn()
+
+    @cached_property
+    def profile(self):
+        try:
+            fn = video_profile.get_profile
+            if fn is _default_profile:
+                return fn(settings_snapshot=self.settings)
+            return dict(fn() or {})
+        except Exception:
+            return {}
+
+    @cached_property
+    def idle_notifications(self):
+        fn = _routes_seam("_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player)
+        return fn(self.settings) if fn is _idle_notifications_enabled_for_player else fn()
+
+
+def _overlay_prefers_native_qt_toast(image_url: str | None = None, *, sample=None) -> bool:
+    sample = sample or _CapabilitySample()
+    if not sample.qt_running:
         return False
     override = _env_choice("RELAYTV_QT_NATIVE_TOASTS")
     if override is not None:
@@ -35,13 +79,13 @@ def _overlay_prefers_native_qt_toast(image_url: str | None = None) -> bool:
     if overlay_enabled:
         return False
     try:
-        profile = video_profile.get_profile() or {}
+        profile = sample.profile
         return str(profile.get("decode_profile") or "").strip().lower() == "arm_safe"
     except Exception:
         return False
 
 
-def _x11_mode_notifications() -> bool:
+def _x11_mode_notifications(sample=None) -> bool:
     if (os.getenv("RELAYTV_X11_OVERLAY") or "0").strip().lower() in ("1", "true", "yes", "on"):
         return True
 
@@ -54,10 +98,8 @@ def _x11_mode_notifications() -> bool:
         .strip()
         .lower()
     )
-    settings_mode = (
-        ((getattr(state, "get_settings", lambda: {})().get("video_mode")) or "").strip().lower()
-    )
-    mode = env_mode or settings_mode
+    sample = sample or _CapabilitySample()
+    mode = env_mode or str(sample.settings.get("video_mode") or "").strip().lower()
     if mode == "x11":
         return True
     if mode == "drm":
@@ -67,14 +109,7 @@ def _x11_mode_notifications() -> bool:
     xdg = os.getenv("XDG_SESSION_TYPE", "").strip().lower()
     if xdg == "wayland":
         return False
-    try:
-        return bool(
-            getattr(
-                player, "_has_x11_display", lambda: bool((os.getenv("DISPLAY") or "").strip())
-            )()
-        )
-    except Exception:
-        return bool((os.getenv("DISPLAY") or "").strip())
+    return sample.displays[0]
 
 
 def _host_session_type() -> str:
@@ -85,7 +120,7 @@ def _host_session_type() -> str:
     )
 
 
-def _display_session_available() -> bool:
+def _probe_displays() -> tuple[bool, bool]:
     try:
         has_x11 = bool(
             getattr(
@@ -104,6 +139,11 @@ def _display_session_available() -> bool:
         )
     except Exception:
         has_wayland = bool((os.getenv("WAYLAND_DISPLAY") or "").strip())
+    return has_x11, has_wayland
+
+
+def _display_session_available(sample=None) -> bool:
+    has_x11, has_wayland = sample.displays if sample else _probe_displays()
     if has_x11 or has_wayland:
         return True
     # Permissive fallback for CI/tests/containerized sessions where socket
@@ -125,37 +165,21 @@ def _headless_runtime() -> bool:
     return _visual_runtime_mode() == "headless"
 
 
-def _visual_runtime_mode() -> str:
+def _visual_runtime_mode(sample=None) -> str:
     """Runtime visual mode: drm | qt_shell | x11_display | wayland_display | headless."""
     if player.drm_notification_mode():
         return "drm"
-    if drm_qt.enabled() or _routes_seam("_qt_shell_runtime_running", _qt_shell_runtime_running)():
+    sample = sample or _CapabilitySample()
+    if drm_qt.enabled() or sample.qt_running:
         return "qt_shell"
-    try:
-        has_x11 = bool(
-            getattr(
-                player, "_has_x11_display", lambda: bool((os.getenv("DISPLAY") or "").strip())
-            )()
-        )
-    except Exception:
-        has_x11 = bool((os.getenv("DISPLAY") or "").strip())
-    try:
-        has_wayland = bool(
-            getattr(
-                player,
-                "_has_wayland_display",
-                lambda: bool((os.getenv("WAYLAND_DISPLAY") or "").strip()),
-            )()
-        )
-    except Exception:
-        has_wayland = bool((os.getenv("WAYLAND_DISPLAY") or "").strip())
+    has_x11, has_wayland = sample.displays
     if has_wayland and not has_x11:
         return "wayland_display"
     if has_x11:
         return "x11_display"
     if _host_session_type() == "wayland":
         return "wayland_display"
-    if _routes_seam("_display_session_available", _display_session_available)():
+    if sample.display_available:
         return "x11_display"
     return "headless"
 
@@ -167,9 +191,12 @@ def _idle_dashboard_enabled_for_player() -> bool:
         return True
 
 
-def _idle_notifications_enabled_for_player() -> bool:
+def _idle_notifications_enabled_for_player(settings=None) -> bool:
     try:
-        return bool(getattr(player, "idle_notifications_enabled", lambda: True)())
+        fn = player.idle_notifications_enabled
+        if settings is not None and fn is _default_idle_notifications:
+            return bool(fn(settings))
+        return bool(fn())
     except Exception:
         return True
 
@@ -185,45 +212,45 @@ def _idle_visual_surface_enabled_for_player() -> bool:
         )()
 
 
-def _native_qt_notification_runtime_enabled() -> bool:
+def _native_qt_notification_runtime_enabled(sample=None) -> bool:
     try:
-        return _routes_seam(
-            "_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast
-        )(None)
+        fn = _routes_seam("_overlay_prefers_native_qt_toast", _overlay_prefers_native_qt_toast)
+        return fn(None, sample=sample) if fn is _overlay_prefers_native_qt_toast else fn(None)
     except Exception:
         return False
 
 
-def _notification_strategy(visual_mode: str | None = None) -> str:
-    visual_mode = visual_mode or _visual_runtime_mode()
+def _notification_strategy(visual_mode: str | None = None, *, sample=None) -> str:
+    visual_mode = visual_mode or _visual_runtime_mode(sample)
     if visual_mode == "drm":
         return "mpv_osd"
     if visual_mode == "headless":
         return "headless"
-    if _native_qt_notification_runtime_enabled():
+    if _native_qt_notification_runtime_enabled(sample):
         return "native_qt"
     return "overlay"
 
 
-def _drm_qt_overlay_unavailable() -> str | None:
+def _drm_qt_overlay_unavailable(sample=None) -> str | None:
     if not drm_qt.enabled():
         return None
-    if not _qt_shell_runtime_running():
+    sample = sample or _CapabilitySample()
+    if not sample.qt_running:
         return "qt_shell_unavailable"
     if state.SESSION_STATE not in (
         "playing", "paused"
-    ) and not _idle_notifications_enabled_for_player():
+    ) and not sample.idle_notifications:
         return "idle_notifications_disabled"
     return None
 
 
-def _notifications_available(strategy: str | None = None) -> tuple[bool, str]:
+def _notifications_available(strategy: str | None = None, *, sample=None) -> tuple[bool, str]:
     strategy = strategy or _notification_strategy()
     if strategy == "headless":
         return False, "headless_runtime"
     if strategy == "mpv_osd" and not player.drm_notification_ready():
         return False, "mpv_osd_unavailable"
-    if strategy == "overlay" and (reason := _drm_qt_overlay_unavailable()):
+    if strategy == "overlay" and (reason := _drm_qt_overlay_unavailable(sample)):
         return False, reason
     return True, strategy
 
@@ -241,10 +268,11 @@ def _native_qt_overlay_compat_metadata() -> dict[str, object]:
     }
 
 
-def _notification_capabilities() -> dict:
-    visual_runtime_mode = _visual_runtime_mode()
-    strategy = _notification_strategy(visual_runtime_mode)
-    available, reason = _notifications_available(strategy)
+def _notification_capabilities(sample=None) -> dict:
+    sample = sample or _CapabilitySample()
+    visual_runtime_mode = _visual_runtime_mode(sample)
+    strategy = _notification_strategy(visual_runtime_mode, sample=sample)
+    available, reason = _notifications_available(strategy, sample=sample)
     subscribers = realtime_hub.subscriber_count(OVERLAY_CHANNEL)
     overlay_info = (
         state.get_overlay_delivery_state_info()
@@ -300,33 +328,28 @@ def _notification_capabilities() -> dict:
                 client_event="server",
                 client_reason="subscriber_connected",
             )
-    idle_notifications_fn = _routes_seam(
-        "_idle_notifications_enabled_for_player", _idle_notifications_enabled_for_player
-    )
     return {
         "visual_runtime_mode": visual_runtime_mode,
         "notification_strategy": strategy,
-        "idle_notifications_enabled": idle_notifications_fn(),
+        "idle_notifications_enabled": sample.idle_notifications,
         "notifications_available": available,
         "notifications_reason": reason,
         "overlay_subscribers": max(0, int(subscribers)),
         "notifications_deliverable": available and (strategy != "overlay" or subscribers > 0),
         "headless_runtime": strategy == "headless",
-        "overlay_only_notifications": strategy != "mpv_osd" and _overlay_only_notifications_mode(),
+        "overlay_only_notifications": strategy != "mpv_osd" and (sample.x11_mode or sample.qt_running),
         **_native_qt_overlay_compat_metadata(),
         **overlay_info,
     }
 
 
-def _runtime_capabilities(*, playing: bool | None = None) -> dict:
-    qt_backend = False
-    qt_running = False
+def _runtime_capabilities(*, playing: bool | None = None, settings_snapshot=None) -> dict:
+    sample = _CapabilitySample(settings_snapshot)
+    qt_running = sample.qt_running
     try:
         qt_backend = bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)())
-        qt_running = bool(getattr(player, "_qt_shell_running", lambda: False)())
     except Exception:
         qt_backend = False
-        qt_running = False
 
     qt_mode_configured = str(
         getattr(player, "qt_runtime_mode_configured", lambda: "auto")() or "auto"
@@ -352,9 +375,7 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
 
     if playing is None:
         playing = bool(player.is_playing())
-    display_session_available = _routes_seam(
-        "_display_session_available", _display_session_available
-    )()
+    display_session_available = sample.display_available
     mpv_ipc_path = str(
         getattr(player, "IPC_PATH", os.getenv("MPV_IPC_PATH", "/tmp/mpv.sock")) or "/tmp/mpv.sock"
     )
@@ -402,12 +423,9 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
     else:
         backend_runtime_mismatch = player_runtime_engine in ("qt_shell", "qt_external_mpv")
 
-    caps = _routes_seam("_notification_capabilities", _notification_capabilities)()
-    profile: dict[str, object] = {}
-    try:
-        profile = dict(video_profile.get_profile() or {})
-    except Exception:
-        profile = {}
+    notifications = _routes_seam("_notification_capabilities", _notification_capabilities)
+    caps = notifications(sample) if notifications is _notification_capabilities else notifications()
+    profile = sample.profile
     qt_external_runtime = {}
     try:
         qt_external_runtime = dict(getattr(player, "qt_external_runtime_state", lambda: {})() or {})
@@ -486,12 +504,12 @@ def _runtime_capabilities(*, playing: bool | None = None) -> dict:
         "display_session_available": display_session_available,
         "x11_overlay_mode": (
             caps.get("notification_strategy") != "mpv_osd"
-            and _routes_seam("_x11_mode_notifications", _x11_mode_notifications)()
+            and sample.x11_mode
         ),
         "overlay_only_notifications": bool(caps.get("overlay_only_notifications")),
         "headless_runtime": bool(caps.get("headless_runtime")),
-        "visual_runtime_mode": str(caps.get("visual_runtime_mode") or _visual_runtime_mode()),
-        "notification_strategy": str(caps.get("notification_strategy") or _notification_strategy()),
+        "visual_runtime_mode": str(caps.get("visual_runtime_mode") or _visual_runtime_mode(sample)),
+        "notification_strategy": str(caps.get("notification_strategy") or _notification_strategy(sample=sample)),
         "notifications_available": bool(caps.get("notifications_available")),
         "notifications_reason": str(caps.get("notifications_reason") or ""),
         "overlay_subscribers": int(caps.get("overlay_subscribers") or 0),

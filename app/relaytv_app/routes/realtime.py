@@ -222,7 +222,21 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
     event_task: asyncio.Task | None = None
     initial_snapshot_task: asyncio.Task | None = None
 
+    initial_event: RealtimeEvent | None = None
+    sent_playback = False
+
+    async def _send_overlay_event(event: RealtimeEvent) -> None:
+        nonlocal sent_playback
+        # A worker can finish its initial read after live playback has
+        # already been queued. Decide in delivery order, even within a batch.
+        if event.event == "playback_state":
+            if sent_playback and event is initial_event:
+                return
+            sent_playback = True
+        await _ws_send_json(websocket, event.envelope())
+
     async def _send_initial_overlay_playback_state() -> None:
+        nonlocal initial_event
         await asyncio.sleep(0.05)
         if subscription.closed:
             return
@@ -230,12 +244,12 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
         fast = await asyncio.to_thread(fast_fn)
         if subscription.closed:
             return
-        snapshot_event = RealtimeEvent.create(
+        initial_event = RealtimeEvent.create(
             "playback_state",
             realtime_hub.current_sequence(OVERLAY_CHANNEL),
             _overlay_playback_state_payload(fast),
         )
-        subscription.schedule(snapshot_event)
+        subscription.schedule(initial_event)
 
     try:
         hello = RealtimeEvent.create(
@@ -265,13 +279,13 @@ async def _x11_overlay_websocket_session(websocket: WebSocket) -> None:
                 break
             if event_task in done:
                 event = event_task.result()
-                await _ws_send_json(websocket, event.envelope())
+                await _send_overlay_event(event)
                 while True:
                     try:
                         event = subscription.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    await _ws_send_json(websocket, event.envelope())
+                    await _send_overlay_event(event)
                 event_task = asyncio.create_task(subscription.get())
                 continue
             ping = RealtimeEvent.create(
@@ -458,9 +472,18 @@ def _snapshot_dedupe_json(
     )
 
 
+# Keep in sync with overlayPlaybackVisible and idleDashboardEnabled in x11_overlay.js.
+_OVERLAY_VISIBILITY_FIELDS = (
+    "state", "playing", "playback_runtime_state", "transition_in_progress",
+    "transitioning_between_items", "native_qt_telemetry_selected",
+    "native_qt_mpv_runtime_playback_active", "native_qt_mpv_runtime_stream_loaded",
+    "native_qt_mpv_runtime_playback_started", "idle_dashboard_enabled",
+)
+
+
 async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
     last_fast_json = ""
-    last_overlay_fast_json = ""
+    last_visibility = None
     last_status_json = ""
     last_has_now_playing = None
     last_queue_length = None
@@ -474,10 +497,12 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
 
     while not stop_event.is_set():
         ui_subscribers = realtime_hub.subscriber_count(UI_CHANNEL)
-        overlay_subscribers = realtime_hub.subscriber_count(OVERLAY_CHANNEL)
-        if ui_subscribers <= 0 and overlay_subscribers <= 0:
+        # Capture before sampling. An attachment during a slow read must
+        # still get a settled sample on the next tick, even at equal counts.
+        attachment = realtime_hub.attachment_generation(OVERLAY_CHANNEL)
+        if ui_subscribers <= 0 and attachment is None:
             last_fast_json = ""
-            last_overlay_fast_json = ""
+            last_visibility = None
             last_status_json = ""
             last_has_now_playing = None
             last_queue_length = None
@@ -489,7 +514,6 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             now_ts = time.monotonic()
             fast_fn = _routes_seam("_playback_state_fast_snapshot", _playback_state_fast_snapshot)
             fast = await asyncio.to_thread(fast_fn)
-            fast_json = _snapshot_dedupe_json(fast)
             queue_length = int(fast.get("queue_length") or 0)
             has_now_playing = bool(fast.get("has_now_playing"))
             force_full = ui_subscribers > 0 and (
@@ -500,33 +524,27 @@ async def _ui_snapshot_sampler(stop_event: asyncio.Event) -> None:
             )
 
             if ui_subscribers > 0:
+                fast_json = _snapshot_dedupe_json(fast)
                 if fast_json != last_fast_json:
                     last_fast_json = fast_json
                     realtime_hub.publish(UI_CHANNEL, "playback", fast)
             else:
                 last_fast_json = ""
 
-            if overlay_subscribers > 0:
-                if not last_overlay_fast_json:
+            if attachment is not None:
+                if last_visibility is None or last_visibility[0] != attachment:
                     await _wait(0.05)
-                    if not stop_event.is_set() and realtime_hub.subscriber_count(OVERLAY_CHANNEL) > 0:
-                        fast = await asyncio.to_thread(fast_fn)
-                        fast_json = _snapshot_dedupe_json(fast)
-                        last_overlay_fast_json = fast_json
-                        realtime_hub.publish(
-                            OVERLAY_CHANNEL,
-                            "playback_state",
-                            _overlay_playback_state_payload(fast),
-                        )
-                elif fast_json != last_overlay_fast_json:
-                    last_overlay_fast_json = fast_json
+                    if stop_event.is_set() or not realtime_hub.subscriber_count(OVERLAY_CHANNEL):
+                        continue
+                    fast = await asyncio.to_thread(fast_fn)
+                visibility = (attachment, tuple(fast.get(key) for key in _OVERLAY_VISIBILITY_FIELDS))
+                if visibility != last_visibility:
                     realtime_hub.publish(
-                        OVERLAY_CHANNEL,
-                        "playback_state",
-                        _overlay_playback_state_payload(fast),
+                        OVERLAY_CHANNEL, "playback_state", _overlay_playback_state_payload(fast),
                     )
+                    last_visibility = visibility
             else:
-                last_overlay_fast_json = ""
+                last_visibility = None
 
             if force_full:
                 status_fn = _routes_seam("_status_payload", _status_payload)

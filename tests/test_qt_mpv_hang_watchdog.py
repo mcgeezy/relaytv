@@ -56,13 +56,16 @@ def handle(conn):
         buf += chunk
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
+            req = json.loads(line)
+            # Failure injection is per sample, including on a reused connection.
+            if req.get("request_id") == 0:
+                served = 0
             m = mode()
             if m == "hang" or (m == "partial" and served >= 3) or (m == "partial_path" and served >= 8):
                 while True:
                     time.sleep(3600)
             if m.startswith("slow:"):
                 time.sleep(float(m[5:]))
-            req = json.loads(line)
             cmd = req.get("command") or [""]
             resp = {"request_id": req.get("request_id"), "error": "success"}
             props = load_props()

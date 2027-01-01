@@ -327,7 +327,7 @@ def plex_server_select(req: PlexServerSelectReq, response: Response):
                 if requested and requested == selected_machine_id:
                     return {"server": selected}
                 raise _active_playback_error("changing the selected server")
-            return {"server": plex_auth.auth_manager.select_server(requested)}
+        return {"server": plex_auth.auth_manager.select_server(requested)}
     except PlexError as exc:
         raise _http_error(exc) from None
 

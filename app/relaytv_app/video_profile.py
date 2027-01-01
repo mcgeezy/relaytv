@@ -45,12 +45,13 @@ def _cache_ttl_sec() -> float:
 
 
 def invalidate_cache() -> None:
-    global _CACHE_TS, _CACHE_KEY
+    global _CACHE_TS, _CACHE_KEY, _REFRESH_GENERATION
     with _REFRESH_COND:
         # A display settings change forces rediscovery on the next profile
         # read, but an immediate player launch still needs the startup result.
         _CACHE_TS = 0.0
         _CACHE_KEY = None
+        _REFRESH_GENERATION += 1
 
 
 def reset_cache_for_tests() -> None:
@@ -85,34 +86,6 @@ def _normalize_mode_string(mode: str) -> str:
         return str(mode or "").strip()
     w, h = parsed
     return f"{w}x{h}"
-
-
-def _configured_drm_connector() -> str:
-    try:
-        from . import state
-
-        settings = state.get_settings()
-        if isinstance(settings, dict):
-            val = str(settings.get("drm_connector") or "").strip()
-            if val:
-                return val
-    except Exception:
-        pass
-    return ""
-
-
-def _configured_drm_mode() -> str:
-    try:
-        from . import state
-
-        settings = state.get_settings()
-        if isinstance(settings, dict):
-            val = str(settings.get("drm_mode") or "").strip()
-            if val:
-                return val
-    except Exception:
-        pass
-    return ""
 
 
 def _display_active_mode_from_sysfs(
@@ -567,9 +540,18 @@ def playback_display_cap_height(settings: dict[str, Any]) -> int | None:
     return None
 
 
-def _cache_key() -> tuple[Any, ...]:
+def _display_settings(settings_snapshot=None) -> tuple[str, str, int | None]:
+    from . import state
+
+    settings = state.get_settings() if settings_snapshot is None else settings_snapshot
+    connector = str(settings.get("drm_connector") or "").strip()
+    mode = str(settings.get("drm_mode") or "").strip()
+    return connector, mode, _env_display_cap()
+
+
+def _cache_key(settings_snapshot=None) -> tuple[Any, ...]:
     return (
-        (_configured_drm_connector(), _configured_drm_mode(), _env_display_cap()),
+        _display_settings(settings_snapshot),
         (os.getenv("RELAYTV_VIDEO_PROFILE_ALLOW_AV1") or "").strip(),
         (os.getenv("RELAYTV_PI_GENERATION") or "").strip(),
         host_topology.hardware_hotplug_fingerprint(),
@@ -602,7 +584,9 @@ def _select_vainfo_render_node(
     return render_nodes[0] if render_nodes else ""
 
 
-def _build_profile(*, startup: bool = False) -> dict[str, Any]:
+def _build_profile(
+    *, startup: bool = False, display: tuple[str, str, int | None] | None = None,
+) -> dict[str, Any]:
     arch = (platform.machine() or "").strip() or "unknown"
     topology = host_topology.probe_gpu_topology()
     gpu_vendor = str(topology.get("gpu_vendor") or "").strip().lower()
@@ -614,14 +598,12 @@ def _build_profile(*, startup: bool = False) -> dict[str, Any]:
     render_node = _select_vainfo_render_node(gpu_devices, render_nodes, gpu_vendor)
 
     connectors = devices.list_drm_connectors()
-    configured_connector = _configured_drm_connector()
-    configured_drm_mode = _configured_drm_mode()
+    configured_connector, configured_drm_mode, env_cap = display or _display_settings()
     conn_name, preferred_mode, detected_cap = _display_cap_from_drm(
         connectors, preferred_connector=configured_connector
     )
     active_mode, active_cap = _display_active_mode_from_sysfs()
     conn_mode = preferred_mode
-    env_cap = _env_display_cap()
 
     if detected_cap is not None:
         display_cap_height: int | None = int(detected_cap)
@@ -728,56 +710,63 @@ def _build_profile(*, startup: bool = False) -> dict[str, Any]:
     return profile
 
 
-def _get_or_refresh(*, force_refresh: bool, startup: bool = False) -> dict[str, Any]:
+def _get_or_refresh(*, force_refresh: bool, startup: bool = False, settings_snapshot=None) -> dict[str, Any]:
     global _CACHE_TS, _CACHE_KEY, _CACHE_PROFILE, _REFRESH_IN_PROGRESS, _REFRESH_GENERATION
     ttl = _cache_ttl_sec()
-    key = _cache_key()
-    now = time.monotonic()
-
     with _REFRESH_COND:
-        if (
-            not force_refresh
-            and ttl > 0.0
-            and _CACHE_PROFILE is not None
-            and _CACHE_KEY == key
-            and (now - _CACHE_TS) <= ttl
-        ):
-            return copy.deepcopy(_CACHE_PROFILE)
-
-        if _REFRESH_IN_PROGRESS:
-            target_gen = _REFRESH_GENERATION
-            while _REFRESH_IN_PROGRESS and _REFRESH_GENERATION == target_gen:
-                _REFRESH_COND.wait()
-            if not force_refresh and _CACHE_PROFILE is not None and _CACHE_KEY == key:
-                return copy.deepcopy(_CACHE_PROFILE)
-
-        while _REFRESH_IN_PROGRESS:
+        generation = _REFRESH_GENERATION
+    while True:
+        key = _cache_key(settings_snapshot)
+        with _REFRESH_COND:
+            if (
+                not force_refresh
+                and _CACHE_PROFILE is not None
+                and _CACHE_KEY == key
+                and (generation != _REFRESH_GENERATION or (
+                    ttl > 0 and time.monotonic() - _CACHE_TS <= ttl
+                ))
+            ):
+                cached = _CACHE_PROFILE
+                break
+            # Request settings are a cache-hit hint only. A slow status
+            # request or a waiter may predate a display change.
+            if settings_snapshot is not None or generation != _REFRESH_GENERATION:
+                settings_snapshot = None
+                generation = _REFRESH_GENERATION
+                continue
+            if not _REFRESH_IN_PROGRESS:
+                _REFRESH_IN_PROGRESS = True
+                cached = None
+                break
             _REFRESH_COND.wait()
-        _REFRESH_IN_PROGRESS = True
 
+    # Published profiles are replaced wholesale. A captured reference remains
+    # stable while the next generation builds, even across invalidation.
+    if cached is not None:
+        return copy.deepcopy(cached)
     computed = False
     try:
-        build_key = _cache_key()
-        profile = _build_profile(startup=True) if startup else _build_profile()
-        computed = True
+        profile = _build_profile(startup=startup, display=key[0])
+        snapshot = copy.deepcopy(profile)
+        computed = key[0] == _display_settings()
     finally:
         with _REFRESH_COND:
-            if computed:
-                _CACHE_PROFILE = copy.deepcopy(profile)
-                _CACHE_KEY = build_key
+            if computed and generation == _REFRESH_GENERATION:
+                _CACHE_PROFILE = snapshot
+                _CACHE_KEY = key
                 _CACHE_TS = time.monotonic()
             _REFRESH_IN_PROGRESS = False
             _REFRESH_GENERATION += 1
             _REFRESH_COND.notify_all()
-    return copy.deepcopy(profile)
+    return copy.deepcopy(snapshot)
 
 
 def refresh_profile() -> dict[str, Any]:
     return _get_or_refresh(force_refresh=True)
 
 
-def get_profile(*, force_refresh: bool = False) -> dict[str, Any]:
-    return _get_or_refresh(force_refresh=force_refresh)
+def get_profile(*, force_refresh: bool = False, settings_snapshot=None) -> dict[str, Any]:
+    return _get_or_refresh(force_refresh=force_refresh, settings_snapshot=settings_snapshot)
 
 
 def verified_mpv_options() -> list[str]:

@@ -351,3 +351,210 @@ def test_startup_toasts_have_distinct_sequences_for_browser_deduplication(
         first, second = ws.receive_json(), ws.receive_json()
         assert [first["data"]["text"], second["data"]["text"]] == ["one", "two"]
         assert 0 < first["sequence"] < second["sequence"]
+
+
+def test_delayed_initial_overlay_snapshot_cannot_overwrite_live_event(monkeypatch):
+    import threading
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_initial():
+        entered.set()
+        assert release.wait(5)
+        return {"playing": False, "state": "idle"}
+
+    to_thread = asyncio.to_thread
+
+    async def observe(fn, *args, **kwargs):
+        if fn is slow_initial:
+            asyncio.current_task().add_done_callback(lambda task: done.set())
+        return await to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", slow_initial)
+    monkeypatch.setattr(asyncio, "to_thread", observe)
+    # No lifespan sampler. Drive live publication explicitly so no later
+    # position sample can repair a stale idle notification.
+    client = TestClient(create_app(testing=True))
+    with client.websocket_connect(
+        "/x11/overlay/ws", subprotocols=["relaytv.realtime.v1"],
+        headers={"origin": "http://testserver"},
+    ) as websocket:
+        assert websocket.receive_json()["event"] == "hello"
+        try:
+            assert entered.wait(3)
+            realtime_hub.publish(OVERLAY_CHANNEL, "playback_state",
+                                 {"type": "playback_state", "state": {"playing": True}})
+            assert websocket.receive_json()["data"]["state"]["playing"] is True
+        finally:
+            release.set()
+        assert done.wait(3)
+        realtime_hub.publish(OVERLAY_CHANNEL, "toast", {"type": "toast", "text": "barrier"})
+        assert websocket.receive_json()["event"] == "toast"
+
+
+def test_overlay_visibility_survives_blocked_websocket_and_toast_overflow(monkeypatch):
+    from starlette.websockets import WebSocket
+    from relaytv_app.realtime import RealtimeHub
+    from relaytv_app.routes import realtime
+
+    hub = RealtimeHub()
+    monkeypatch.setattr(realtime, "realtime_hub", hub)
+    positions = []
+
+    def sample():
+        positions.append(len(positions))
+        playing = len(positions) > 1
+        return {"playing": playing, "state": "playing" if playing else "idle",
+                "position": positions[-1]}
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", sample)
+
+    async def run():
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "websocket.connect"})
+        idle, blocked, release, stop, drained = (asyncio.Event() for _ in range(5))
+        sent = []
+
+        async def send(message):
+            if message["type"] != "websocket.send":
+                return
+            event = json.loads(message["text"])
+            sent.append(event)
+            if event["event"] == "playback_state":
+                idle.set()
+            if event["data"].get("text") == "hold":
+                blocked.set()
+                await release.wait()
+            if event["data"].get("text") == "49":
+                drained.set()
+
+        ws = WebSocket({
+            "type": "websocket", "scheme": "ws", "path": "/x11/overlay/ws",
+            "headers": [(b"host", b"testserver"), (b"origin", b"http://testserver"),
+                        (b"sec-websocket-protocol", b"relaytv.realtime.v1")],
+        }, incoming.get, send)
+        tasks = [asyncio.create_task(realtime._x11_overlay_websocket_session(ws))]
+        try:
+            await asyncio.wait_for(idle.wait(), 2)
+            sub, = realtime._ACTIVE_REALTIME_SUBSCRIPTIONS
+            hub.publish(OVERLAY_CHANNEL, "toast", {"text": "hold"})
+            await asyncio.wait_for(blocked.wait(), 2)
+            tasks.append(asyncio.create_task(realtime._ui_snapshot_sampler(stop)))
+            async with asyncio.timeout(2):
+                while not sub._items:
+                    await asyncio.sleep(0.005)
+            assert sub._items[0].data["state"]["playing"]
+            for n in range(50):
+                hub.publish(OVERLAY_CHANNEL, "toast", {"text": str(n)})
+            await asyncio.sleep(0)
+            assert len(sub._items) == sub.maxsize == 50 and sub.dropped == 1
+            release.set()
+            await asyncio.wait_for(drained.wait(), 2)
+            async with asyncio.timeout(3):
+                while len(positions) < 5:
+                    await asyncio.sleep(0.01)
+        finally:
+            release.set()
+            stop.set()
+            incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        states = [e["data"]["state"]["state"] for e in sent if e["event"] == "playback_state"]
+        assert states == ["idle", "playing"]
+        assert [e["data"]["text"] for e in sent if e["event"] == "toast"] == [
+            "hold", *(str(n) for n in range(1, 50))
+        ]
+        seq = [e["sequence"] for e in sent if e["event"] != "hello"]
+        assert seq == sorted(seq)
+
+    asyncio.run(run())
+
+
+def test_single_slot_overlay_keeps_latest_visibility_over_toasts():
+    from relaytv_app.realtime import RealtimeHub
+
+    async def run():
+        hub = RealtimeHub()
+        sub = hub.subscribe(OVERLAY_CHANNEL, transport="sse", maxsize=1)
+        try:
+            hub.publish(OVERLAY_CHANNEL, "playback_state", {"playing": False})
+            hub.publish(OVERLAY_CHANNEL, "playback_state", {"playing": True})
+            hub.publish(OVERLAY_CHANNEL, "toast", {"text": "lost"})
+            await asyncio.sleep(0)
+            assert sub.get_nowait().data == {"playing": True}
+            assert sub.dropped == 2
+            with pytest.raises(asyncio.QueueEmpty):
+                sub.get_nowait()
+        finally:
+            sub.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["reload", "second-client"])
+def test_new_overlay_attachment_revalidates_unchanged_playback(monkeypatch, replace):
+    from starlette.websockets import WebSocket
+    from relaytv_app.realtime import RealtimeHub
+    from relaytv_app.routes import realtime
+
+    hub = RealtimeHub()
+    monkeypatch.setattr(realtime, "realtime_hub", hub)
+    playing = True
+    samples = []
+
+    def sample():
+        samples.append(playing)
+        return {"playing": playing, "state": "playing" if playing else "idle",
+                "position": len(samples)}
+
+    monkeypatch.setattr(routes, "_playback_state_fast_snapshot", sample)
+
+    async def run():
+        nonlocal playing
+        stop, initial = asyncio.Event(), asyncio.Event()
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "websocket.connect"})
+        delivered = []
+
+        async def send(message):
+            if message["type"] == "websocket.send":
+                envelope = json.loads(message["text"])
+                if envelope["event"] == "playback_state":
+                    delivered.append(envelope["data"]["state"])
+                    initial.set()
+
+        ws = WebSocket({
+            "type": "websocket", "scheme": "ws", "path": "/x11/overlay/ws",
+            "headers": [(b"host", b"testserver"), (b"origin", b"http://testserver"),
+                        (b"sec-websocket-protocol", b"relaytv.realtime.v1")],
+        }, incoming.get, send)
+        prior = hub.subscribe(OVERLAY_CHANNEL, transport="websocket", maxsize=50)
+        tasks = [asyncio.create_task(realtime._ui_snapshot_sampler(stop))]
+        try:
+            first = await asyncio.wait_for(prior.get(), 2)
+            assert first.data["state"]["playing"]
+            # Attach before the sampler wakes again. Only the new socket's
+            # initial worker sees idle, so the sampler never sees a transition.
+            if replace:
+                prior.close()
+            playing = False
+            tasks.append(asyncio.create_task(realtime._x11_overlay_websocket_session(ws)))
+            await asyncio.wait_for(initial.wait(), 2)
+            assert delivered[0]["state"] == "idle"
+            playing = True
+            async with asyncio.timeout(5):
+                while len(samples) < 7:
+                    await asyncio.sleep(0.01)
+            assert not tasks[1].done()
+        finally:
+            stop.set()
+            prior.close()
+            incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        assert samples.count(False) == 1
+        assert [event["state"] for event in delivered] == ["idle", "playing"]
+        # The revalidation uses the settled second sample. Further position
+        # changes must not trigger a stream of playback events.
+        assert delivered[1]["position"] == delivered[0]["position"] + 2
+        assert hub.attachment_generation(OVERLAY_CHANNEL) is None
+
+    asyncio.run(run())

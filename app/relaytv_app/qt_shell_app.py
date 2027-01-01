@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import json  # noqa: F401
 import locale
 import os
@@ -259,13 +260,9 @@ def _cursor_hidden_refresh_ms(default: int = 1000) -> int:
         return int(default)
 
 
-def _cursor_autohide_debug_enabled() -> bool:
-    return _env_bool("RELAYTV_QT_CURSOR_DEBUG", False)
-
-
-def _cursor_debug(msg: str) -> None:
-    if _cursor_autohide_debug_enabled():
-        _eprint(f"qt-shell cursor: {msg}")
+# _CursorActivityFilter encodes QEvent.MouseMove as its numeric Qt event type.
+_CURSOR_MOUSE_MOVE_REASON = "event:5"
+_CURSOR_REHIDE_COOLDOWN_SEC = 0.250
 
 
 def _split_env_args(name: str) -> list[str]:
@@ -924,20 +921,25 @@ def _native_idle_weather_url(settings_payload: object) -> str:
     return "https://api.open-meteo.com/v1/forecast?" + urlencode(params)
 
 
-def _native_idle_weather_signature(settings_payload: object) -> str:
+def _native_idle_forecast_key(settings_payload: object) -> str:
     settings = settings_payload if isinstance(settings_payload, dict) else {}
     idle_panels = settings.get("idle_panels") if isinstance(settings, dict) else {}
     weather_panel = idle_panels.get("weather") if isinstance(idle_panels, dict) else {}
     weather = settings.get("weather") if isinstance(settings, dict) else {}
     weather = weather if isinstance(weather, dict) else {}
     enabled = bool(isinstance(weather_panel, dict) and weather_panel.get("enabled"))
-    lat = str(weather.get("latitude") or "40.7128").strip()
-    lon = str(weather.get("longitude") or "-74.0060").strip()
+    lat = str(weather.get("latitude", "40.7128")).strip()
+    lon = str(weather.get("longitude", "-74.0060")).strip()
     units = str(weather.get("units") or "imperial").strip().lower()
     days = str(weather.get("forecast_days") or "7").strip()
+    return f"{enabled}|{lat}|{lon}|{units}|{days}"
+
+
+def _native_idle_weather_signature(settings_payload: object) -> str:
+    settings = settings_payload if isinstance(settings_payload, dict) else {}
     locale = _resolve_native_tv_locale(settings)
     clock_format = _resolve_native_tv_clock_format(settings)
-    return f"{enabled}|{lat}|{lon}|{units}|{days}|{locale}|{clock_format}"
+    return f"{_native_idle_forecast_key(settings)}|{locale}|{clock_format}"
 
 
 def _native_idle_weather_layout(settings_payload: object) -> str:
@@ -1403,13 +1405,57 @@ def _attach_overlay_lifecycle(
     return _load_overlay, overlay_watchdog
 
 
+# Visibility and status are separate consumers of the same heartbeat.
+_heartbeat_samples: ContextVar[dict | None] = ContextVar("heartbeat_samples", default=None)
+
+
+def _runtime_sample(engine):
+    samples = _heartbeat_samples.get()
+    if samples is None:
+        return engine.runtime_snapshot()
+    if id(engine) not in samples:
+        samples[id(engine)] = engine.runtime_snapshot()
+    return samples[id(engine)]
+
+
+def _publish_heartbeat(sync_visibility, write_status) -> None:
+    token = _heartbeat_samples.set({})
+    try:
+        sync_visibility()
+        write_status()
+    finally:
+        _heartbeat_samples.reset(token)
+
+
+class _RuntimeStatusWriter:
+    def __init__(self, path):
+        self.path = path
+        self.last_idle = None
+        self.written_at = 0.0
+
+    def write(self, payload):
+        now = time.monotonic()
+        idle = None
+        if not any(payload.get(key) for key in (
+            "mpv_runtime_playback_active", "mpv_runtime_stream_loaded", "mpv_runtime_path",
+        )):
+            idle = payload.copy()
+            idle.pop("ts", None)
+            # Three 300ms ticks keep even the 1s freshness window covered.
+            if idle == self.last_idle and now - self.written_at < 0.85:
+                return
+        _atomic_write_json(self.path, payload)
+        self.last_idle = idle
+        self.written_at = now
+
+
 def _playback_surface_active(
     libmpv_player: _QtLibMpvPlayer | None,
     subprocess_engine: SubprocessMpvEngine | None,
 ) -> bool:
     if libmpv_player is not None:
         try:
-            snap = libmpv_player.runtime_snapshot()
+            snap = _runtime_sample(libmpv_player)
             if not isinstance(snap, dict):
                 return False
             if snap.get("mpv_runtime_playback_active") is True:
@@ -1433,7 +1479,7 @@ def _playback_surface_active(
         return False
     # mpv runs --idle=yes, so process liveness alone does not imply
     # active playback; consult the IPC snapshot when available.
-    snap = subprocess_engine.runtime_snapshot()
+    snap = _runtime_sample(subprocess_engine)
     if snap is None:
         return True
     if snap.get("mpv_runtime_playback_active") is True:
@@ -1470,11 +1516,19 @@ def _setup_cursor_management(
     cursor_autohide_enabled = cursor_management_enabled and cursor_mode == "autohide"
     cursor_autohide_timeout_ms = _cursor_autohide_timeout_ms()
     cursor_hidden_refresh_ms = _cursor_hidden_refresh_ms()
+    blank = qcursor_cls(qt_ns.BlankCursor) if cursor_management_enabled else None
+    debug = _env_bool("RELAYTV_QT_CURSOR_DEBUG", False)
+    last_hide = 0.0
     cursor_hidden = False
     cursor_hide_timer = None
     cursor_force_hide_timer = None
     cursor_sweep_timer = None
     cursor_force_hide_remaining = 0
+
+    def _cursor_debug(msg: str) -> None:
+        if debug:
+            _eprint(f"qt-shell cursor: {msg}")
+
     _cursor_debug(
         "startup "
         f"mode={cursor_mode} enabled={cursor_management_enabled} "
@@ -1507,10 +1561,10 @@ def _setup_cursor_management(
         except Exception:
             return []
 
-    def _live_cursor_windows() -> list[tuple[object, str]]:
+    def _live_cursor_windows(widgets: list) -> list[tuple[object, str]]:
         out: list[tuple[object, str]] = []
         seen: set[int] = set()
-        for widget in _live_cursor_widgets():
+        for widget in widgets:
             try:
                 handle = widget.windowHandle()
             except Exception:
@@ -1524,7 +1578,7 @@ def _setup_cursor_management(
             if hid in seen:
                 continue
             seen.add(hid)
-            label = f"{widget.__class__.__name__}:{widget.objectName() or '-'}"
+            label = f"{widget.__class__.__name__}:{widget.objectName() or '-'}" if debug else ""
             out.append((handle, label))
         try:
             for handle in qgui_cls.topLevelWindows():
@@ -1542,7 +1596,6 @@ def _setup_cursor_management(
         return out
 
     def _set_app_blank_cursor() -> None:
-        blank = qcursor_cls(qt_ns.BlankCursor)
         try:
             if qapp_cls.overrideCursor() is None:
                 app.setOverrideCursor(blank)
@@ -1566,6 +1619,37 @@ def _setup_cursor_management(
             except Exception:
                 pass
 
+    def _apply_cursor(*, hide: bool, reason: str) -> int:
+        widgets = _live_cursor_widgets()
+        action = "set-blank" if hide else "unset"
+        for widget in widgets:
+            try:
+                if hide:
+                    widget.setCursor(blank)
+                else:
+                    widget.unsetCursor()
+                if debug:
+                    _cursor_debug(
+                        f"{action}-cursor reason={reason} class={widget.__class__.__name__} "
+                        f"name={widget.objectName() or '-'}"
+                    )
+            except Exception as exc:
+                _cursor_debug(f"{action}-cursor-failed reason={reason} err={exc!r}")
+        for window, owner in _live_cursor_windows(widgets):
+            try:
+                if hide:
+                    window.setCursor(blank)
+                else:
+                    window.unsetCursor()
+                if debug:
+                    _cursor_debug(
+                        f"{action}-window-cursor reason={reason} class={window.__class__.__name__} "
+                        f"owner={owner}"
+                    )
+            except Exception as exc:
+                _cursor_debug(f"{action}-window-cursor-failed reason={reason} owner={owner} err={exc!r}")
+        return len(widgets)
+
     def _show_cursor(reason: str = "activity") -> None:
         nonlocal cursor_hidden, cursor_force_hide_remaining
         if not cursor_management_enabled:
@@ -1581,34 +1665,9 @@ def _setup_cursor_management(
             pass
         if cursor_hidden:
             _restore_app_cursor()
-            widgets = _live_cursor_widgets()
-            for widget in widgets:
-                try:
-                    widget.unsetCursor()
-                    _cursor_debug(
-                        "unset-cursor "
-                        f"reason={reason} class={widget.__class__.__name__} name={widget.objectName() or '-'}"
-                    )
-                except Exception:
-                    _cursor_debug(
-                        "unset-cursor-failed "
-                        f"reason={reason} class={widget.__class__.__name__} "
-                        f"name={widget.objectName() or '-'}"
-                    )
-            for window, owner in _live_cursor_windows():
-                try:
-                    window.unsetCursor()
-                    _cursor_debug(
-                        f"unset-window-cursor reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner}"
-                    )
-                except Exception as exc:
-                    _cursor_debug(
-                        f"unset-window-cursor-failed reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner} err={exc!r}"
-                    )
+            count = _apply_cursor(hide=False, reason=reason)
             cursor_hidden = False
-            _cursor_debug(f"show reason={reason} widgets={len(widgets)}")
+            _cursor_debug(f"show reason={reason} widgets={count}")
         try:
             if cursor_hide_timer is not None:
                 cursor_hide_timer.start(cursor_autohide_timeout_ms)
@@ -1619,41 +1678,22 @@ def _setup_cursor_management(
             pass
 
     def _hide_cursor(reason: str = "timer") -> None:
-        nonlocal cursor_hidden, cursor_force_hide_remaining
+        nonlocal cursor_hidden, cursor_force_hide_remaining, last_hide
         if not cursor_management_enabled:
+            return
+        if (
+            cursor_persistent_hidden
+            and cursor_hidden
+            and reason == _CURSOR_MOUSE_MOVE_REASON
+            and time.monotonic() - last_hide < _CURSOR_REHIDE_COOLDOWN_SEC
+        ):
             return
         try:
             _set_app_blank_cursor()
-            widgets = _live_cursor_widgets()
-            for widget in widgets:
-                try:
-                    widget.setCursor(qcursor_cls(qt_ns.BlankCursor))
-                    _cursor_debug(
-                        "set-blank-cursor "
-                        f"reason={reason} class={widget.__class__.__name__} name={widget.objectName() or '-'}"
-                    )
-                except Exception:
-                    _cursor_debug(
-                        "set-blank-cursor-failed "
-                        f"reason={reason} class={widget.__class__.__name__} "
-                        f"name={widget.objectName() or '-'}"
-                    )
-            for window, owner in _live_cursor_windows():
-                try:
-                    window.setCursor(qcursor_cls(qt_ns.BlankCursor))
-                    _cursor_debug(
-                        f"set-blank-window-cursor reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner}"
-                    )
-                except Exception as exc:
-                    _cursor_debug(
-                        f"set-blank-window-cursor-failed reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner} err={exc!r}"
-                    )
-            if not cursor_hidden:
-                _cursor_debug(f"hide reason={reason} widgets={len(widgets)}")
-            else:
-                _cursor_debug(f"rehide reason={reason} widgets={len(widgets)}")
+            count = _apply_cursor(hide=True, reason=reason)
+            action = "rehide" if cursor_hidden else "hide"
+            _cursor_debug(f"{action} reason={reason} widgets={count}")
+            last_hide = time.monotonic()
             cursor_hidden = True
             try:
                 if (
@@ -1798,11 +1838,34 @@ def _install_shutdown_signals(on_shutdown, *, notifier_cls, timer_cls):
         yield source
 
 
+def _make_idle_visibility_sync(native_idle_host, native_toast_host, playback_active):
+    """Share one transition guard across startup, control events and heartbeats."""
+    last_idle_active: bool | None = None
+
+    def _sync_idle_visibility() -> None:
+        nonlocal last_idle_active
+        if native_idle_host is None:
+            return
+        idle_active = not playback_active()
+        if idle_active == last_idle_active:
+            # A standalone window can be closed independently of playback.
+            if native_idle_host.isVisible() != idle_active:
+                native_idle_host.set_idle_active(idle_active)
+            return
+        if idle_active and native_toast_host is not None:
+            native_toast_host.clear_all()
+        native_idle_host.set_idle_active(idle_active)
+        last_idle_active = idle_active
+
+    return _sync_idle_visibility
+
+
 def _make_socket_control_dispatcher(
     runtime_controller: QtRuntimeController,
     *,
     sync_idle_visibility,
     write_runtime_status,
+    native_idle_host=None,
 ):
     """Build the socket control dispatch handler with guarded post-hooks.
 
@@ -1811,6 +1874,12 @@ def _make_socket_control_dispatcher(
     """
 
     def _dispatch_socket_control(payload: dict[str, object]) -> dict[str, object]:
+        # Already on the Qt thread. This UI-only notification must leave
+        # the playback command acknowledgement and visibility state alone.
+        if payload.get("action") == "refresh_idle_settings":
+            if native_idle_host is not None and native_idle_host.isVisible():
+                native_idle_host.refresh_settings()
+            return {"ok": True}
         ack = runtime_controller.handle_control_request(payload)
         try:
             sync_idle_visibility()
@@ -1865,10 +1934,10 @@ def _build_runtime_status_payload(
         ),
     }
     if libmpv_player is not None:
-        payload.update(libmpv_player.runtime_snapshot())
+        payload.update(_runtime_sample(libmpv_player))
     elif subprocess_engine is not None:
         if subprocess_engine.is_running():
-            snap = subprocess_engine.runtime_snapshot()
+            snap = _runtime_sample(subprocess_engine)
             if snap is not None:
                 payload.update(snap)
             else:
@@ -2044,6 +2113,7 @@ def main(argv: list[str] | None = None) -> int:
     stream = (args.stream or "").strip()
     ipc_path = (args.ipc_path or "").strip()
     runtime_status_file = _qt_runtime_status_file()
+    status_writer = _RuntimeStatusWriter(runtime_status_file)
     runtime_control_file = _qt_runtime_control_file()
     _cleanup_stale_runtime_files(
         ipc_path,
@@ -2284,13 +2354,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         native_idle_host.hide()
 
-    def _sync_idle_visibility() -> None:
-        if native_idle_host is None:
-            return
-        idle_active = not _playback_surface_active(libmpv_player, subprocess_engine)
-        if idle_active and native_toast_host is not None:
-            native_toast_host.clear_all()
-        native_idle_host.set_idle_active(idle_active)
+    _sync_idle_visibility = _make_idle_visibility_sync(
+        native_idle_host,
+        native_toast_host,
+        lambda: _playback_surface_active(libmpv_player, subprocess_engine),
+    )
 
     def _nudge_overlay_stack() -> None:
         try:
@@ -2541,11 +2609,7 @@ def main(argv: list[str] | None = None) -> int:
         if inhibitor is not None:
             inhibitor.update(payload)
         if runtime_status_file:
-            _atomic_write_json(runtime_status_file, payload)
-
-    def _tick() -> None:
-        if _subprocess_engine_tick(subprocess_engine):
-            app.quit()
+            status_writer.write(payload)
 
     if runtime_control_file:
         try:
@@ -2553,6 +2617,7 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_controller,
                 sync_idle_visibility=_sync_idle_visibility,
                 write_runtime_status=_write_runtime_status,
+                native_idle_host=native_idle_host,
             )
 
             schedule_main_thread = None
@@ -2634,10 +2699,10 @@ def main(argv: list[str] | None = None) -> int:
     timer = QTimer()
 
     def _heartbeat() -> None:
-        _tick()
+        if _subprocess_engine_tick(subprocess_engine):
+            app.quit()
         _handle_runtime_control()
-        _sync_idle_visibility()
-        _write_runtime_status()
+        _publish_heartbeat(_sync_idle_visibility, _write_runtime_status)
 
     timer.timeout.connect(_heartbeat)
     timer.start(300)

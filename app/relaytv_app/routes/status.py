@@ -17,6 +17,7 @@ from ._shared import _annotate_queue_items, _annotate_upload_item, _routes_seam
 from .capabilities import _runtime_capabilities
 
 router = APIRouter()
+_default_ytdl_format = player._effective_ytdl_format
 
 
 @router.get("/discovery/status")
@@ -214,18 +215,11 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
         and (not has_now_playing)
         and sess in ("idle", "closed")
     )
+    settings_snapshot = state.get_settings()
     payload: dict[str, object] = {
         "state": sess,
-        "idle_dashboard_enabled": bool(
-            (state.get_settings() if hasattr(state, "get_settings") else {}).get(
-                "idle_dashboard_enabled", True
-            )
-        ),
-        "idle_notifications_enabled": bool(
-            (state.get_settings() if hasattr(state, "get_settings") else {}).get(
-                "idle_notifications_enabled", True
-            )
-        ),
+        "idle_dashboard_enabled": bool(settings_snapshot.get("idle_dashboard_enabled", True)),
+        "idle_notifications_enabled": bool(settings_snapshot.get("idle_notifications_enabled", True)),
         "playing": bool(playing),
         "paused": bool(paused),
         "has_now_playing": has_now_playing,
@@ -485,7 +479,10 @@ def _status_payload() -> dict[str, object]:
         playing = False
         transitioning_between_items = False
     runtime_caps_fn = _routes_seam("_runtime_capabilities", _runtime_capabilities)
-    runtime = runtime_caps_fn(playing=playing)
+    runtime = (
+        runtime_caps_fn(playing=playing, settings_snapshot=settings_snapshot)
+        if runtime_caps_fn is _runtime_capabilities else runtime_caps_fn(playing=playing)
+    )
     # Treat the status assembler as the final trust boundary too. Runtime
     # adapters need the signed playback URL internally, but no adapter or test
     # double should be able to publish its credential-bearing form.
@@ -494,9 +491,11 @@ def _status_payload() -> dict[str, object]:
     )
     effective_ytdlp_format = None
     try:
-        effective_ytdlp_format = str(
-            getattr(player, "_effective_ytdl_format", lambda s=None: "")(settings_snapshot) or ""
-        )
+        format_fn = player._effective_ytdl_format
+        if format_fn is _default_ytdl_format:
+            effective_ytdlp_format = str(format_fn(settings_snapshot, profile=runtime.get("video_profile")) or "")
+        else:
+            effective_ytdlp_format = str(format_fn(settings_snapshot) or "")
     except Exception:
         effective_ytdlp_format = ""
     now_playing_item = getattr(state, "NOW_PLAYING", None)

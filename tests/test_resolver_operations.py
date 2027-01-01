@@ -1038,3 +1038,56 @@ def test_youtube_enrichment_registers_artwork_before_publishing_url(monkeypatch)
         thread.join(3)
     assert not thread.is_alive()
     assert item["thumbnail"] == new and "thumbnail_local" not in item
+
+
+@pytest.mark.parametrize("enrich", [False, True])
+@pytest.mark.parametrize("returncode,stdout", [(1, ""), (0, '{"title":"  ","uploader":"Studio"}')])
+def test_missing_title_uses_one_metadata_command(monkeypatch, enrich, returncode, stdout):
+    url = "https://example.test/episode?token=secret&part=2"
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, stdout, "")
+
+    monkeypatch.setattr(url_boundary, "has_forbidden_resolved_address", lambda host: False)
+    monkeypatch.setattr(resolver, "_YTDLP_INFO_CACHE", resolver.OrderedDict())
+    monkeypatch.setattr(resolver, "build_ytdlp_base_args", lambda: ["yt-dlp"])
+    monkeypatch.setattr(resolver, "run", run)
+    monkeypatch.setattr(resolver, "attach_local_thumbnail", lambda item: None)
+    if enrich:
+        item = {"url": url, "title": url, "provider": "other", "_metadata_lightweight": True}
+        assert resolver.enrich_item_metadata(item)
+    else:
+        item = resolver.make_item(url)
+    assert len(commands) == 1
+    assert "-J" in commands[0] and commands[0][-2:] == ["--", url]
+    expected = {"url": url, "provider": "other", "title": "https://example.test/episode?part=2"}
+    if not returncode:
+        expected.update(channel="Studio", is_live=False)
+    assert item == expected
+
+
+@pytest.mark.parametrize(
+    "url,expected_title",
+    [
+        ("https://www.youtube.com/watch?v=abcdefghijk", "Original"),
+        ("https://example.test/episode", "New"),
+    ],
+)
+def test_enrich_preserves_provider_title_policy(monkeypatch, url, expected_title):
+    monkeypatch.setattr(url_boundary, "has_forbidden_resolved_address", lambda host: False)
+    monkeypatch.setattr(resolver, "attach_local_thumbnail", lambda item: None)
+    info = {
+        "title": " New ", "uploader_id": " Studio ", "thumbnail": " https://example.test/art ",
+        "duration": 41.5, "live_status": "not_live",
+    }
+    monkeypatch.setattr(resolver, "ytdlp_info", lambda url: info)
+    item = {"url": url, "title": "Original"}
+    assert resolver.enrich_item_metadata(item)
+    assert item == {
+        "url": url, "title": expected_title, "channel": "Studio",
+        "thumbnail": "https://example.test/art", "duration_sec": 41,
+        "live_status": "not_live", "is_live": False,
+    }
+    assert not resolver.enrich_item_metadata(item)

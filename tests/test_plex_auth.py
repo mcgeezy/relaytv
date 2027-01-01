@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import os
+import socket
 import threading
 import time
 
@@ -273,6 +274,21 @@ def test_server_token_upgrade_cannot_restore_a_disconnected_account(
     assert auth.store.load()["server"] == {}
 
 
+@pytest.fixture
+def fake_plex_dns(monkeypatch):
+    # Keep the two-second race deadlines independent of external DNS latency.
+    # The real URL validator still inspects the fake server's resolved IP.
+    resolve = socket.getaddrinfo
+
+    def lookup(host, *args, **kwargs):
+        if host in {"server-123-168-1-20.example.plex.direct", "relay.example"}:
+            host = "192.168.1.20"
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+
+
+@pytest.mark.usefixtures("fake_plex_dns")
 def test_server_reselection_rejects_a_blocked_catalog_result(manager) -> None:
     auth, factory = manager
     started = auth.start_link("browser-a")
@@ -327,6 +343,7 @@ def test_server_reselection_rejects_a_blocked_catalog_result(manager) -> None:
     assert failures[0].code == "plex_credentials_changed"
 
 
+@pytest.mark.usefixtures("fake_plex_dns")
 def test_disconnect_invalidates_a_blocked_link_completion(
     tmp_path,
     monkeypatch,

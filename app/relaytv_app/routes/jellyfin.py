@@ -34,7 +34,7 @@ from .realtime import (
     _ui_event_push as _realtime_ui_event_push,
     _ui_event_push_queue as _realtime_ui_event_push_queue,
 )
-from .settings import clear_repointed_receiver_credentials
+from .settings import clear_repointed_receiver_credentials, ordered_settings_effects
 
 
 router = APIRouter()
@@ -296,29 +296,31 @@ def jellyfin_catalog_cache_clear():
 
 @router.post("/integrations/jellyfin/connect")
 def jellyfin_integration_connect(req: JellyfinConnectReq):
-    server_url = jellyfin_service.validate_server_url(req.server_url)
-    settings_name = ""
-    try:
-        settings_name = str(
-            (state.get_settings() if hasattr(state, "get_settings") else {}).get("device_name")
-            or ""
-        ).strip()
-    except Exception:
+    # Keep credential clearing and receiver replacement ordered with /settings.
+    with ordered_settings_effects({"jellyfin_enabled"}):
+        server_url = jellyfin_service.validate_server_url(req.server_url)
         settings_name = ""
-    clear_repointed_receiver_credentials(
-        server_url,
-        clear_api_key=(req.api_key is None),
-    )
-    out = jellyfin_receiver.connect(
-        server_url=server_url,
-        api_key=req.api_key,
-        device_name=(req.device_name or settings_name or None),
-        heartbeat_sec=req.heartbeat_sec,
-    )
-    if bool(req.register_now):
-        out = dict(out)
-        out["register"] = jellyfin_receiver.register_receiver_once()
-    _reset_jellyfin_command_state()
+        try:
+            settings_name = str(
+                (state.get_settings() if hasattr(state, "get_settings") else {}).get("device_name")
+                or ""
+            ).strip()
+        except Exception:
+            settings_name = ""
+        clear_repointed_receiver_credentials(
+            server_url,
+            clear_api_key=(req.api_key is None),
+        )
+        out = jellyfin_receiver.connect(
+            server_url=server_url,
+            api_key=req.api_key,
+            device_name=(req.device_name or settings_name or None),
+            heartbeat_sec=req.heartbeat_sec,
+        )
+        if bool(req.register_now):
+            out = dict(out)
+            out["register"] = jellyfin_receiver.register_receiver_once()
+        _reset_jellyfin_command_state()
     _ui_event_push_jellyfin(
         "connect", refresh_active_tab=True, refresh_settings=True, refresh_status=True
     )
@@ -327,8 +329,9 @@ def jellyfin_integration_connect(req: JellyfinConnectReq):
 
 @router.post("/integrations/jellyfin/disconnect")
 def jellyfin_integration_disconnect():
-    _reset_jellyfin_command_state()
-    out = jellyfin_receiver.disconnect()
+    with ordered_settings_effects({"jellyfin_enabled"}):
+        _reset_jellyfin_command_state()
+        out = jellyfin_receiver.disconnect()
     _ui_event_push_jellyfin(
         "disconnect", refresh_active_tab=True, refresh_settings=True, refresh_status=True
     )

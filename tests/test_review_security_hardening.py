@@ -151,8 +151,8 @@ def test_peers_blocks_dns_rebinding_in_normalize_connect_and_redirect(
     # Unresolvable LAN/mDNS hostnames remain accepted at normalization time.
     assert peers.normalize_base_url("http://offline-peer.local:8787") == "http://offline-peer.local:8787"
 
-    # Simulate TOCTOU DNS rebinding: normalization resolutions (probe_identity + _request)
-    # return a LAN IP, then connect-time resolution inside _open_peer_request returns 169.254.169.254.
+    # Simulate TOCTOU DNS rebinding: a single normalization lookup returns
+    # a LAN IP, then connect-time resolution inside _open_peer_request returns 169.254.169.254.
     connect_attempts: list[object] = []
     lookup_count = 0
     real_connect = socket.socket.connect
@@ -160,7 +160,7 @@ def test_peers_blocks_dns_rebinding_in_normalize_connect_and_redirect(
     def _toctou_getaddrinfo(host, port=None, *args, **kwargs):
         nonlocal lookup_count
         lookup_count += 1
-        ip = "192.168.1.42" if lookup_count <= 2 else "169.254.169.254"
+        ip = "192.168.1.42" if lookup_count == 1 else "169.254.169.254"
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 8787))]
 
     monkeypatch.setattr(url_boundary.socket, "getaddrinfo", _toctou_getaddrinfo)
@@ -173,7 +173,7 @@ def test_peers_blocks_dns_rebinding_in_normalize_connect_and_redirect(
     with pytest.raises(peers.PeerError) as exc_info:
         peers.probe_identity("http://toctou-peer.lan:8787")
     assert exc_info.value.status_code == 502
-    assert lookup_count == 3
+    assert lookup_count == 2
     assert connect_attempts == [], "rebinding target must be blocked before socket.connect()"
 
     # Same-origin redirect where DNS flips to a forbidden IP on the second hop is blocked.

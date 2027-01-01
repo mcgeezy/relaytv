@@ -16,7 +16,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from relaytv_app import upload_store
+from relaytv_app import state, upload_store
 from relaytv_app.main import create_app
 from relaytv_app.routes import uploads
 
@@ -744,3 +744,87 @@ def test_chunked_upload_rejected_before_spool_when_quota_is_full(
         upload_store.release_upload_slot("full-slot")
 
     assert upload_store._INFLIGHT_UPLOADS == {}
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_upload_pruning_checks_disk_once_outside_queue_lock(uploads_root, monkeypatch, standalone):
+    live, evicted, missing = [upload_store.new_upload_id() for _ in range(3)]
+    for uid, age in [(live, 0), (evicted, 10)]:
+        upload_store.write_metadata(uid, {
+            "id": uid, "stored_name": "clip.mp4", "created_unix": time.time() - age,
+        })
+        (uploads_root / uid / "clip.mp4").write_bytes(b"x")
+    kept = [
+        {"upload_id": live},
+        {"url": upload_store.upload_public_path(live, "clip.mp4")},
+        {"url": upload_store.upload_public_path(missing, "remote.mp4"), "peer_hosted": True},
+        {"url": "https://example.org/other"},
+    ]
+    queue = [*kept, {"upload_id": evicted}, {"url": upload_store.upload_public_path(missing, "x")}]
+    monkeypatch.setattr(state, "QUEUE", queue)
+    monkeypatch.setattr(state, "NOW_PLAYING", None)
+    persisted = []
+    monkeypatch.setattr(state, "persist_queue_payload", persisted.append)
+    monkeypatch.setattr(upload_store, "max_upload_bytes", lambda _: 1)
+    reads = []
+    load = upload_store.load_metadata
+
+    def read(uid):
+        assert not state.QUEUE_LOCK.locked()
+        reads.append(uid)
+        return load(uid)
+
+    monkeypatch.setattr(upload_store, "load_metadata", read)
+    if standalone:
+        result = upload_store._prune_missing_upload_refs()
+        assert result["queue_removed"] == 1
+        kept.append({"upload_id": evicted})
+        assert sorted(reads) == sorted([live, evicted, missing])
+    else:
+        result = upload_store.cleanup_uploads()
+        assert result == {"deleted_uploads": 1, "queue_removed": 2}
+        assert sorted(reads) == sorted([live, evicted])
+    assert queue == kept
+    assert persisted[0]["queue"] == kept
+
+
+def test_cleanup_preserves_upload_enqueued_during_scan(uploads_root, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    queue = [{"upload_id": upload_store.new_upload_id()}]
+    monkeypatch.setattr(state, "QUEUE", queue)
+    monkeypatch.setattr(state, "persist_queue_payload", lambda _: None)
+    scanned, release = threading.Event(), threading.Event()
+    scan = upload_store.list_upload_metadata
+
+    def paused_scan():
+        metas = scan()
+        scanned.set()
+        assert release.wait(5)
+        return metas
+
+    monkeypatch.setattr(upload_store, "list_upload_metadata", paused_scan)
+    with ThreadPoolExecutor(1) as pool:
+        cleanup = pool.submit(upload_store.cleanup_uploads)
+        try:
+            assert scanned.wait(3)
+            uid = upload_store.new_upload_id()
+            upload_store.write_metadata(uid, {"id": uid, "stored_name": "new.mp4"})
+            (uploads_root / uid / "new.mp4").write_bytes(b"x")
+            with state.QUEUE_LOCK:
+                queue.append({"upload_id": uid})
+        finally:
+            release.set()
+        assert cleanup.result(timeout=3)["queue_removed"] == 1
+    assert queue == [{"upload_id": uid}]
+
+
+def test_non_upload_url_skips_parsing(monkeypatch):
+    parsed = []
+    original = upload_store.urlparse
+    monkeypatch.setattr(upload_store, "urlparse", lambda raw: parsed.append(raw) or original(raw))
+    assert not upload_store.is_upload_url("https://example.org/movie.mp4")
+    assert parsed == []
+    assert not upload_store.is_upload_url("https://example.org/?url=/media/uploads/")
+    assert upload_store.is_upload_url("https://example.org/media/uploads/id/x")
+    assert len(parsed) == 2

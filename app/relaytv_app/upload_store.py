@@ -324,7 +324,10 @@ def upload_public_path(upload_id: str, filename: str) -> str:
 
 def is_upload_url(url: object) -> bool:
     try:
-        path = urlparse(str(url or "")).path or ""
+        raw = str(url or "")
+        if _UPLOAD_URL_PREFIX not in raw:
+            return False
+        path = urlparse(raw).path or ""
     except Exception:
         return False
     return path.startswith(_UPLOAD_URL_PREFIX)
@@ -866,25 +869,45 @@ def delete_upload(upload_id: str) -> None:
             )
 
 
-def _prune_missing_upload_refs() -> dict[str, int]:
-    try:
-        from . import state
-    except Exception:
+def _local_upload_id(item: object) -> str | None:
+    if not isinstance(item, dict) or item.get("peer_hosted"):
+        return None
+    upload_id = str(item.get("upload_id") or "").strip()
+    if upload_id:
+        return upload_id
+    url = item.get("url")
+    if not is_upload_url(url):
+        return None
+    ref = upload_ref_from_url(url)
+    return ref[0] if ref else ""  # Malformed local upload references are missing.
+
+
+def _queued_upload_ids() -> set[str]:
+    from . import state
+
+    with state.QUEUE_LOCK:
+        items = list(state.QUEUE)
+    return {uid for item in items if (uid := _local_upload_id(item)) is not None}
+
+
+def _prune_missing_upload_refs(
+    *, available_ids: set[str] | None = None, queued_ids: set[str] | None = None
+) -> dict[str, int]:
+    from . import state
+
+    if queued_ids is None:
+        queued_ids = _queued_upload_ids()
+    if available_ids is None:
+        available_ids = {uid for uid in queued_ids if uid and media_exists(uid)}
+    # Only prune IDs present before the scan. A new upload can finish and
+    # enter the queue while the filesystem checks are in flight.
+    missing = queued_ids - available_ids
+    if not missing:
         return {"queue_removed": 0}
-    removed = 0
     snapshot = None
     with state.QUEUE_LOCK:
-        updated: list[dict] = []
-        for item in list(state.QUEUE):
-            annotated = annotate_item(item)
-            if (
-                isinstance(annotated, dict)
-                and annotated.get("provider") == "upload"
-                and (annotated.get("available") is False)
-            ):
-                removed += 1
-                continue
-            updated.append(item)
+        updated = [item for item in state.QUEUE if _local_upload_id(item) not in missing]
+        removed = len(state.QUEUE) - len(updated)
         if removed:
             state.QUEUE[:] = updated
             snapshot = {"queue": list(state.QUEUE), "saved_at": int(time.time())}
@@ -961,6 +984,7 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
         orphans = _sweep_orphan_upload_dirs(playing_id)
         max_bytes = max_upload_bytes(settings_payload)
         expire_before = time.time() - retention_seconds(settings_payload)
+        queued_ids = _queued_upload_ids()
         metas = list_upload_metadata()
         deleted = orphans
         total_bytes = sum(
@@ -986,6 +1010,9 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
             else:
                 valid_metas.append(meta)
 
+        available_ids = {
+            str(meta["id"]) for meta in valid_metas if meta.get("available")
+        }
         if total_bytes > max_bytes:
             for meta in valid_metas:
                 if total_bytes <= max_bytes:
@@ -995,10 +1022,11 @@ def cleanup_uploads(settings_payload: dict | None = None) -> dict[str, int]:
                     continue
 
                 delete_upload(upload_id)
+                available_ids.discard(upload_id)
                 deleted += 1
                 total_bytes -= int(meta.get("size_bytes") or 0)
 
-        pruned = _prune_missing_upload_refs()
+        pruned = _prune_missing_upload_refs(available_ids=available_ids, queued_ids=queued_ids)
     return {
         "deleted_uploads": deleted,
         "queue_removed": int(pruned.get("queue_removed") or 0),

@@ -1,24 +1,41 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Exercise the EGLFS shell startup, rendering and shutdown paths without a display."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import ctypes
+import json
 from pathlib import Path
+from queue import Queue
 import runpy
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from fastapi.testclient import TestClient
+from test_qt_shell_engine import native_layers as native_layers
 
+from relaytv_app import player, state
 from relaytv_app import qt_shell_app as shell
 from relaytv_app import qt_shell_engine as engine
+from relaytv_app.main import create_app
+from relaytv_app.routes import settings as settings_routes
 
 pytestmark = pytest.mark.native
 
 
 @pytest.fixture
 def qt(monkeypatch, tmp_path):
+    # The shell reads the environment, while the in-process API has already
+    # captured its paths and may carry a previous player's saved volume.
+    monkeypatch.setenv("RELAYTV_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(state, "SETTINGS_STATE_FILE", "settings.json")
+    monkeypatch.setattr(state, "SETTINGS", {**state._default_settings(), "volume": 100.0})
+    monkeypatch.setattr(player, "_ACTIVE_VOLUME", None)
+    monkeypatch.setattr(player, "_LAST_SYNCED_SETTINGS_VOLUME", None)
     # Deliberately conflicting options left by an older desktop installation.
     for k, value in {
         "RELAYTV_MODE": "drm-qt",
@@ -60,15 +77,15 @@ def qt(monkeypatch, tmp_path):
     video.isValid.return_value = True
     app = ui.QApplication.return_value
     app.exec.return_value = 0
-    player = Mock(rendered_frames=0)
-    player.render_context_ready.return_value = True
-    player.runtime_snapshot.return_value = {}
+    fake_player = Mock(rendered_frames=0)
+    fake_player.render_context_ready.return_value = True
+    fake_player.runtime_snapshot.return_value = {}
     signals = Mock(return_value=nullcontext())
     status = Mock()
     subprocess = Mock(side_effect=AssertionError("attempted --wid"))
     lifecycle = Mock(return_value=(Mock(), None))
     monkeypatch.setattr(shell, "locale", Mock())
-    monkeypatch.setattr(shell, "_QtLibMpvPlayer", Mock(return_value=player))
+    monkeypatch.setattr(shell, "_QtLibMpvPlayer", Mock(return_value=fake_player))
     monkeypatch.setattr(shell, "SubprocessMpvEngine", subprocess)
     monkeypatch.setattr(shell, "_install_shutdown_signals", signals)
     monkeypatch.setattr(shell, "_attach_overlay_lifecycle", lifecycle)
@@ -77,7 +94,7 @@ def qt(monkeypatch, tmp_path):
     monkeypatch.setattr(shell, "_atomic_write_json", status)
     return SimpleNamespace(
         app=app,
-        player=player,
+        player=fake_player,
         video=video,
         widgets=widgets,
         ui=ui,
@@ -358,3 +375,143 @@ def test_drm_qt_reports_physical_screen_dimensions(qt):
     qt.app.exec.side_effect = run
     assert shell.main([]) == 0
     assert any(call.args[1].get("qt_screen_mode") == "1920x1080" for call in qt.status.call_args_list)
+
+
+def test_native_idle_heartbeat_only_dispatches_transitions(qt, monkeypatch):
+    monkeypatch.setenv("RELAYTV_MODE", "x11")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setenv("RELAYTV_QT_LIBMPV", "1")
+    idle = qt.widgets._NativeIdleLayer.return_value
+    toast = qt.widgets._NativeToastLayer.return_value
+    idle.set_idle_active.side_effect = lambda active: setattr(idle.isVisible, "return_value", active)
+
+    def run():
+        timer = qt.core.QTimer.return_value
+        timer.start.assert_called_with(300)
+        heartbeat = timer.timeout.connect.call_args.args[0]
+        for playing in (False, False, True, True, False, False):
+            qt.player.runtime_snapshot.return_value = {"mpv_runtime_playback_active": playing}
+            heartbeat()
+        assert [c.args for c in idle.set_idle_active.call_args_list] == [(True,), (False,), (True,)]
+        assert toast.clear_all.call_count == 2
+        idle.isVisible.return_value = False
+        for _ in range(5):
+            heartbeat()
+        assert idle.isVisible() and idle.set_idle_active.call_count == 4
+        assert toast.clear_all.call_count == 2
+        return 0
+
+    qt.app.exec.side_effect = run
+    assert shell.main([]) == 0
+
+
+def test_post_settings_refreshes_visible_native_idle_via_qt_socket(
+    qt, native_layers, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("RELAYTV_MODE", "x11")
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    monkeypatch.setenv("RELAYTV_QT_LIBMPV", "1")
+    control = tmp_path / "control.json"
+    monkeypatch.setenv("RELAYTV_QT_RUNTIME_CONTROL_FILE", str(control))
+    monkeypatch.setattr(shell, "_qt_runtime_control_file", lambda: str(control))
+    monkeypatch.setattr(player, "QT_SHELL_PROC", Mock(poll=lambda: None))
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "can_apply_live_runtime_settings", lambda: False)
+    state.SETTINGS.update(device_name="Den", locale="en", clock_format="12h",
+                          idle_qr_enabled=True, idle_qr_size=168)
+    monkeypatch.setattr(settings_routes.discovery_mdns, "refresh_advertise_async", Mock())
+    monkeypatch.setattr(settings_routes.jellyfin_receiver, "set_device_identity", Mock())
+    client = TestClient(create_app(testing=True))
+
+    # Keep the real Qt socket server and dispatcher. Pump the queued signal
+    # on the shell thread and route the widget's settings GET through ASGI.
+    events = Queue()
+    qt.core.QObject = object
+    wake = qt.core.Signal.return_value
+    wake.emit.side_effect = lambda: events.put(wake.connect.call_args.args[0])
+    ns, _ = native_layers
+    idle = ns["_NativeIdleLayer"](None, overlay_url="http://127.0.0.1:8787/x11/overlay")
+    idle.show = lambda: idle.setVisible(True)
+    idle.hide = lambda: idle.setVisible(False)
+    idle._forecast_box.count = lambda: 0
+    qt.widgets._NativeIdleLayer.return_value = idle
+    requests = []
+    shell_thread = threading.get_ident()
+
+    def fetch(path, callback):
+        requests.append((path, threading.get_ident()))
+        if path == "/settings":
+            callback(client.get(path).json())
+        elif path == "/idle/weather":
+            callback({"current": {"temperature_2m": 18}})
+
+    idle._request_json = fetch
+    send = Mock(wraps=player.qt_control_ipc.send_control_command_socket)
+    monkeypatch.setattr(player.qt_control_ipc, "send_control_command_socket", send)
+
+    def run():
+        heartbeat = qt.core.QTimer.return_value.timeout.connect.call_args.args[0]
+        assert idle.isVisible()
+        assert [path for path, _ in requests].count("/settings") == 1
+        with ThreadPoolExecutor(1) as pool:
+            def save(patch, *, notify=True, visible=True):
+                send.reset_mock()
+                requests.clear()
+                post = pool.submit(client.post, "/settings", json=patch)
+                if notify:
+                    events.get(timeout=3)()
+                assert post.result(timeout=3).is_success
+                for _ in range(5):
+                    heartbeat()
+                assert events.empty()
+                assert send.call_count == int(notify)
+                if notify:
+                    assert send.call_args.args[1] == {"action": "refresh_idle_settings"}
+                assert requests.count(("/settings", shell_thread)) == int(notify and visible)
+                assert all(tid == shell_thread and path != "/x11/host_urls" for path, tid in requests)
+
+            save({"device_name": "Kitchen"})
+            assert idle._device_label.text == "Kitchen"
+            save({"locale": "es"})
+            assert idle._locale == "es"
+            save({"clock_format": "24h"})
+            assert idle._clock_format == "24h"
+            save({"idle_qr_enabled": False})
+            assert not idle._qr_enabled
+            save({"idle_qr_size": 223})
+            assert idle._qr_size == 223
+            save({"weather": {**state.get_settings()["weather"], "location_name": "Home"}})
+            assert idle._weather_location.text == "Home"
+            assert len(requests) == 1
+            save({"idle_panels": {"weather": {"enabled": True, "layout": "minimal"}}})
+            assert not idle._weather_location.isVisible()
+            assert len(requests) == 1
+            for coordinate in ("latitude", "longitude"):
+                save({"weather": {**state.get_settings()["weather"], coordinate: 0}})
+                assert requests.count(("/idle/weather", shell_thread)) == 1
+            multi = {
+                "device_name": "Patio", "idle_qr_enabled": True, "seerr_api_key": "private",
+                "weather": {"latitude": 37, "longitude": -122, "location_name": "Bay"},
+            }
+            save(multi)
+            assert idle._device_label.text == "Patio" and idle._qr_enabled
+            assert requests.count(("/idle/weather", shell_thread)) == 1
+            save(multi, notify=False)
+            assert state.get_settings()["volume"] == 100.0
+            save({"volume": 42}, notify=False)
+            assert json.loads((tmp_path / "settings.json").read_text())["volume"] == 42
+
+            qt.player.runtime_snapshot.return_value = {"mpv_runtime_playback_active": True}
+            heartbeat()
+            assert not idle.isVisible()
+            save({"device_name": "Office"}, visible=False)
+            assert not requests
+            qt.player.runtime_snapshot.return_value = {}
+            heartbeat()
+            assert requests.count(("/settings", shell_thread)) == 1
+            assert idle._device_label.text == "Office"
+        return 0
+
+    qt.app.exec.side_effect = run
+    assert shell.main([]) == 0
+    assert not control.exists()

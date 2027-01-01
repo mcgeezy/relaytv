@@ -522,3 +522,79 @@ def test_linux_virtual_port_preserves_pinned_device_and_rejects_second_node(bus,
     bus.set_proc(None)
     cec.tv_on_and_switch(bus)
     assert len(commands) == 2
+
+
+@pytest.mark.parametrize("retire", ["unregister", "exit", "stop", "adapter"])
+def test_tv_status_reuses_only_live_monitor_probe(bus, ports, monkeypatch, retire):
+    _connect(bus)
+    cec._handle_monitor_line(bus, "NOTICE: CEC client registered: Playback 1 (4)")
+    first = routes.tv_status()["cec_controller"]["availability"]
+    assert first["available"] and len(ports) == 1
+    first["devices"].clear()
+    # Expire the shared device cache as it would after ten seconds.
+    devices._CEC_CACHE.invalidate()
+    current = routes.tv_status()["cec_controller"]["availability"]
+    assert "/dev/cec8" in current["devices"]
+    current["devices"].clear()
+    assert "/dev/cec8" in routes.tv_status()["cec_controller"]["availability"]["devices"]
+    assert len(ports) == 1
+
+    if retire == "unregister":
+        cec._handle_monitor_line(bus, "NOTICE: unregistering client: Playback 1 (4)")
+    elif retire == "exit":
+        bus.get_proc().poll = lambda: 1
+    elif retire == "stop":
+        bus.monitor_stop.set()
+    else:
+        bus.get_proc().args = ["cec-client", "-d", "15", "/dev/cec9"]
+        monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec9")
+    status = routes.tv_status()["cec_controller"]["availability"]
+    assert len(ports) == 2
+    if retire == "adapter":
+        assert status["last_error"] == "cec_adapter_permission_denied"
+
+
+def test_tv_status_retries_failed_probe_and_honors_adapter_change(bus, ports, monkeypatch):
+    _connect(bus)
+    cec._handle_monitor_line(bus, "NOTICE: CEC client registered: Playback 1 (4)")
+    monkeypatch.setattr(devices.os, "access", lambda path, mode: False)
+    assert not routes.tv_status()["cec_controller"]["availability"]["available"]
+    monkeypatch.setattr(devices.os, "access", lambda path, mode: True)
+    devices._CEC_CACHE.invalidate()
+    assert routes.tv_status()["cec_controller"]["availability"]["available"]
+    assert len(ports) == 2
+
+    # A forced inventory refresh for a different port cannot authorize reuse
+    # while the old process still owns the original port.
+    monkeypatch.setenv("RELAYTV_CEC_ADAPTER", "/dev/cec8")
+    assert player.cec_probe_status(force=True)["selected_adapter"] == "/dev/cec8"
+    devices._CEC_CACHE.invalidate()
+    routes.tv_status()
+    assert len(ports) == 4
+
+
+def test_auto_monitor_restart_refreshes_inventory(bus, ports, monkeypatch):
+    assert player.cec_available()
+    snapshots = []
+
+    def popen(cmd, **kwargs):
+        lines = iter(["NOTICE: CEC client registered: Playback 1 (4)"])
+        proc = SimpleNamespace(pid=9, args=cmd, poll=lambda: None)
+
+        def read():
+            line = next(lines, "")
+            if not line:
+                snapshots.append(routes.tv_status()["cec_controller"]["availability"])
+                if len(snapshots) == 2:
+                    bus.monitor_stop.set()
+                proc.poll = lambda: 0
+            return line
+
+        proc.stdout = SimpleNamespace(readline=read)
+        return nullcontext(proc)
+
+    bus.popen_subprocess = popen
+    monkeypatch.setattr(bus.monitor_stop, "wait", lambda delay: False)
+    cec.monitor_loop(bus)
+    assert len(snapshots) == len(ports) == 2
+    assert all(snapshot["available"] for snapshot in snapshots)

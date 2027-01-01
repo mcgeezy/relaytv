@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from concurrent.futures import ThreadPoolExecutor
 import threading
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 
@@ -152,66 +154,56 @@ def test_plex_disconnect_is_blocked_during_active_plex_playback(monkeypatch) -> 
     assert disconnect_calls == []
 
 
-def test_plex_server_selection_serializes_with_playback_start(monkeypatch) -> None:
-    selection_started = threading.Event()
-    release_selection = threading.Event()
-    playback_started = threading.Event()
-    outcomes: dict[str, object] = {}
+def test_plex_server_selection_yields_to_playback_during_probe(monkeypatch, tmp_path):
+    probing, release = threading.Event(), threading.Event()
 
-    monkeypatch.setattr(
-        plex_auth.auth_manager,
-        "status",
-        lambda: {"server": {"machine_id": "server-1", "name": "Living Room"}},
-    )
+    def get(path, **kwargs):
+        if path == "/api/v2/resources":
+            return [{
+                "clientIdentifier": "server-2", "provides": "server",
+                "accessToken": "test", "connections": [{"uri": "https://plex.example"}],
+            }]
+        assert path == "/identity"
+        probing.set()
+        assert release.wait(5)
+        return {"MediaContainer": {"machineIdentifier": "server-2"}}
 
-    def select_server(machine_id: str) -> dict[str, str]:
-        selection_started.set()
-        assert release_selection.wait(timeout=2.0)
-        return {"machine_id": machine_id}
+    store = plex_auth.PlexAuthStore(str(tmp_path / "auth.json"))
+    store.save({"server": {"machine_id": "server-1", "access_token": "old"}})
+    auth = plex_auth.PlexAuthManager(store=store, client_factory=lambda *_: Mock(get=get))
+    monkeypatch.setattr(plex_auth, "auth_manager", auth)
+    monkeypatch.setattr(auth, "refresh_token", lambda **kw: None)
+    update = Mock()
+    monkeypatch.setattr(state, "update_settings", update)
+    monkeypatch.setattr(state, "SESSION_STATE", "idle")
+    monkeypatch.setattr(state, "NOW_PLAYING", None)
 
-    def start_playback(*args, **kwargs) -> dict[str, str]:
-        playback_started.set()
-        return {"provider": "plex", "plex_item_id": "opaque-item"}
+    def start_playback(item, *args, **kwargs):
+        with state.SESSION_LOCK:
+            state.NOW_PLAYING = item
+            state.SESSION_STATE = "playing"
+        return item
 
-    monkeypatch.setattr(plex_auth.auth_manager, "select_server", select_server)
     monkeypatch.setattr(player, "_play_item_owned", start_playback)
-    monkeypatch.setattr(state, "SESSION_STATE", "idle", raising=False)
-    monkeypatch.setattr(state, "NOW_PLAYING", None, raising=False)
     client = TestClient(create_app(testing=True))
-
-    select_thread = threading.Thread(
-        target=lambda: outcomes.update(
-            selection=client.post(
-                "/integrations/plex/server",
-                json={"machine_id": "server-2"},
-            )
+    with ThreadPoolExecutor(2) as pool:
+        selection = pool.submit(
+            client.post, "/integrations/plex/server", json={"machine_id": "server-2"}
         )
-    )
-    select_thread.start()
-    assert selection_started.wait(timeout=2.0)
-
-    play_thread = threading.Thread(
-        target=lambda: outcomes.update(
-            playback=player.play_item(
-                {"provider": "plex", "plex_item_id": "opaque-item"},
-                use_resolver=False,
-                cec=False,
-                clear_queue=False,
-                mode="play",
+        try:
+            assert probing.wait(3)
+            play = pool.submit(
+                player.play_item, {"provider": "plex", "plex_item_id": "opaque-item"},
+                use_resolver=False, cec=False, clear_queue=False, mode="play",
             )
-        )
-    )
-    play_thread.start()
-    assert not playback_started.wait(timeout=0.1)
-
-    release_selection.set()
-    select_thread.join(timeout=2.0)
-    play_thread.join(timeout=2.0)
-
-    assert not select_thread.is_alive()
-    assert not play_thread.is_alive()
-    assert outcomes["selection"].status_code == 200
-    assert playback_started.is_set()
+            assert play.result(timeout=2)["provider"] == "plex"
+        finally:
+            release.set()
+        response = selection.result(timeout=3)
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "plex_playback_active"
+    assert store.load()["server"]["machine_id"] == "server-1"
+    update.assert_not_called()
 
 
 def test_plex_catalog_routes_are_bounded_and_non_cacheable(monkeypatch) -> None:

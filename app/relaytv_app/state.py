@@ -401,6 +401,7 @@ class _Publisher:
         "_write_lock",
         "_version",
         "_written",
+        "_failed",
         "_on_commit",
     )
 
@@ -413,6 +414,7 @@ class _Publisher:
         self._write_lock = threading.Lock()
         self._version = 0
         self._written = 0
+        self._failed = 0
 
     def reserve(self) -> int:
         """Take the next version. Cheap; safe to call under a store lock."""
@@ -446,7 +448,15 @@ class _Publisher:
                 # Do not take a store lock while holding the counter lock.
                 if self._on_commit is not None:
                     self._on_commit(version, payload)
+            else:
+                with self._counter_lock:
+                    self._failed = max(self._failed, version)
             return ok
+
+    def needs_retry(self) -> bool:
+        """Only an unsuccessful write newer than the last commit needs repair."""
+        with self._counter_lock:
+            return self._failed > self._written
 
     def superseded(self, version: int) -> bool:
         """Whether a successful newer snapshot made ``version`` unnecessary."""
@@ -1112,11 +1122,17 @@ def _session_payload() -> dict:
     }
 
 
-def persist_session() -> bool:
+def reserve_session_snapshot() -> tuple[dict, int]:
     with SESSION_LOCK:
-        version = _SESSION_PUBLISHER.reserve()
-        payload = _session_payload()
-    return _persist_session_payload(payload, version)
+        return _session_payload(), _SESSION_PUBLISHER.reserve()
+
+
+def session_needs_retry() -> bool:
+    return _SESSION_PUBLISHER.needs_retry()
+
+
+def persist_session(snapshot: tuple[dict, int] | None = None) -> bool:
+    return _persist_session_payload(*(snapshot or reserve_session_snapshot()))
 
 
 _SESSION_UNSET = object()
@@ -1178,37 +1194,35 @@ def _persist_queue() -> bool:
         # ever held across disk I/O.
         version = _QUEUE_PUBLISHER.reserve()
         ensure_queue_item_ids(QUEUE)
-        queue = []
-        for it in list(QUEUE):
-            normalized = _persistable_queue_item(it)
-            if isinstance(normalized, dict):
-                queue.append(normalized)
-        payload = wrap_queue_envelope(queue, saved_at=int(time.time()))
+        snapshot = [dict(it) if isinstance(it, dict) else it for it in QUEUE]
+    queue = [item for it in snapshot if isinstance(item := _persistable_queue_item(it), dict)]
+    payload = wrap_queue_envelope(queue, saved_at=int(time.time()))
     return _persist_queue_payload(payload, version)
 
 
-def _persist_history() -> bool:
-    """Persist current history to disk (safe to call anywhere)."""
+def reserve_history_snapshot() -> tuple[list, int]:
     with HISTORY_LOCK:
         version = _HISTORY_PUBLISHER.reserve()
-        history = []
-        for it in list(HISTORY):
-            normalized = _persistable_history_item(it)
-            if isinstance(normalized, dict):
-                history.append(normalized)
-        payload = wrap_history_envelope(history, saved_at=int(time.time()))
+        return [dict(it) if isinstance(it, dict) else it for it in HISTORY], version
+
+
+def _persist_history(snapshot: tuple[list, int] | None = None) -> bool:
+    entries, version = snapshot or reserve_history_snapshot()
+    history = [item for it in entries if isinstance(item := _persistable_history_item(it), dict)]
+    payload = wrap_history_envelope(history, saved_at=int(time.time()))
     return _persist_history_payload(payload, version)
 
 
-def _history_add(entry: dict) -> None:
+def _history_add(entry: dict, *, persist: bool = True) -> None:
     with HISTORY_LOCK:
         HISTORY.insert(0, entry)
         if HISTORY_LIMIT > 0 and len(HISTORY) > HISTORY_LIMIT:
             del HISTORY[HISTORY_LIMIT:]
-    _persist_history()
+    if persist:
+        _persist_history()
 
 
-def _history_update(history_id: str, updates: dict) -> bool:
+def _history_update(history_id: str, updates: dict, *, persist: bool = True) -> bool:
     """Update one persisted history entry by its playback instance id."""
     key = str(history_id or "").strip()
     if not key or not isinstance(updates, dict):
@@ -1228,7 +1242,7 @@ def _history_update(history_id: str, updates: dict) -> bool:
                     entry[field] = value
                     changed = True
             break
-    if changed:
+    if changed and persist:
         _persist_history()
     return changed
 
@@ -1381,8 +1395,8 @@ def persist_queue() -> bool:
     return _persist_queue()
 
 
-def persist_history() -> bool:
-    return _persist_history()
+def persist_history(snapshot: tuple[list, int] | None = None) -> bool:
+    return _persist_history(snapshot)
 
 
 def set_session_state(val: str) -> None:
@@ -1634,12 +1648,12 @@ def get_tv_state(*, blocking: bool = True) -> dict:
         TV_STATE_LOCK.release()
 
 
-def history_add(entry: dict) -> None:
-    _history_add(entry)
+def history_add(entry: dict, *, persist: bool = True) -> None:
+    _history_add(entry, persist=persist)
 
 
-def history_update(history_id: str, updates: dict) -> bool:
-    return _history_update(history_id, updates)
+def history_update(history_id: str, updates: dict, *, persist: bool = True) -> bool:
+    return _history_update(history_id, updates, persist=persist)
 
 
 def history_contains(history_id: str) -> bool:
