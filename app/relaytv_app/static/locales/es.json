@@ -1227,6 +1227,7 @@
   "tracks.unknown_language": "Idioma desconocido",
   "tv.idle.connect_hint": "Escanea para abrir el mando",
   "tv.idle.dashboard_subtitle": "Pantalla en reposo de RelayTV",
+  "tv.idle.dismiss_screen": "Cerrar y desactivar la pantalla en reposo",
   "tv.idle.no_media": "Nada en reproducción",
   "tv.idle.scan_qr_alt": "Código QR para abrir el mando de RelayTV",
   "tv.idle.status_ended": "Finalizado: {title}",

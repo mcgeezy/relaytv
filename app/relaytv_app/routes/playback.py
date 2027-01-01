@@ -46,6 +46,7 @@ from .overlay import (
 )
 from .queue import maybe_queue_playlist
 from .realtime import _ui_event_push_queue as _realtime_ui_event_push_queue
+from .settings import ordered_settings_effects
 from .status import _playback_state_fast_snapshot as _status_playback_state_fast_snapshot
 
 
@@ -1011,27 +1012,41 @@ def clear_now_playing():
 @router.post("/close")
 def close():
     """Close the player but keep session resumable (queue preserved)."""
+    with ordered_settings_effects({"idle_dashboard_enabled"}):
+        intent = player.current_playback_intent()
+        result = _close_with_notifications(
+            idle_surface_enabled=_idle_visual_surface_enabled_for_player(),
+            keep_shell_allowed=player.qt_shell_backend_enabled(),
+            expected_intent=intent,
+        )
+    return {
+        "status": "superseded" if result["superseded"] else ("closed" if result["preserve_resume"] else "idle"),
+        "resume_available": result["preserve_resume"],
+        "position": result["position"],
+        "kept_player_shell": bool(result["stopped_in_place"]),
+    }
+
+
+def _close_with_notifications(
+    *, idle_surface_enabled: bool, keep_shell_allowed: bool, expected_intent: int,
+) -> dict:
     result = playback_service.close_current(
-        idle_surface_enabled=_idle_visual_surface_enabled_for_player(),
-        keep_shell_allowed=bool(getattr(player, "_qt_shell_backend_enabled", lambda: False)()),
+        idle_surface_enabled=idle_surface_enabled,
+        keep_shell_allowed=keep_shell_allowed,
+        expected_intent=expected_intent,
     )
-    preserve_resume = bool(result["preserve_resume"])
-    pos = result["position"]
-    if not result["stopped_in_place"]:
+    if not result["closed_playback"]:
+        return result
+    if not result["stopped_in_place"] and player.playback_intent_current(result["stopped_intent"]):
         _ensure_notification_surface(wait_for_subscriber=False)
-    if preserve_resume:
+    if result["preserve_resume"] and result["stopped_now"] is not None:
         _invoke_stopped_hint(
-            pos,
+            result["position"],
             result["duration"],
             now=result.get("stopped_now"),
             playback_intent=result.get("stopped_intent"),
         )
-    return {
-        "status": ("closed" if preserve_resume else "idle"),
-        "resume_available": bool(preserve_resume and state.NOW_PLAYING),
-        "position": pos,
-        "kept_player_shell": bool(result["stopped_in_place"]),
-    }
+    return result
 
 
 @router.post("/resume/clear")

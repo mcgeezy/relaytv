@@ -16,6 +16,71 @@
     let __idleQrSize = 168;
     let __idleQrUrl = '';
 
+    function _setupIdlePointer(){
+      const managedKiosk = __IDLE_MANAGED_KIOSK__;
+      if (window.self !== window.top || !managedKiosk) {
+        document.body.classList.remove('cursor-hidden');
+        return;
+      }
+      const cursorMode = __CURSOR_MODE__;
+      if (cursorMode === 'hidden') return;
+      const cursorAutohideMs = __CURSOR_AUTOHIDE_MS__;
+      const dismissEnabled = __IDLE_DISMISS_ENABLED__;
+      const token = __IDLE_DISMISS_TOKEN__;
+      const button = document.getElementById('idleDismissBtn');
+      let timer, lastX, lastY;
+      let inFlight = false;
+
+      function hideButton(){
+        button.hidden = true;
+        button.setAttribute('aria-hidden', 'true');
+        button.tabIndex = -1;
+      }
+      function onMovement(event){
+        if (event.pointerType && event.pointerType !== 'mouse') return;
+        // Chromium reports the same movement through both pointer and mouse events.
+        if (event.clientX === lastX && event.clientY === lastY) return;
+        const first = lastX === undefined;
+        lastX = event.clientX;
+        lastY = event.clientY;
+        // A synthetic move on initial layout only establishes the baseline.
+        if (first) return;
+        document.body.classList.remove('cursor-hidden');
+        if (dismissEnabled && !inFlight && button.hidden) {
+          button.hidden = false;
+          button.removeAttribute('aria-hidden');
+          button.tabIndex = 0;
+        }
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (cursorMode === 'autohide') document.body.classList.add('cursor-hidden');
+          hideButton();
+        }, cursorAutohideMs);
+      }
+      window.addEventListener('mousemove', onMovement);
+      window.addEventListener('pointermove', onMovement);
+      button.addEventListener('click', async () => {
+        if (inFlight || button.hidden || !dismissEnabled || !token) return;
+        inFlight = true;
+        hideButton();
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4000);
+        try {
+          const response = await fetch('/x11/overlay/dismiss', {
+            method: 'POST', redirect: 'error', signal: controller.signal,
+            headers: { 'X-RelayTV-Dismiss-Token': token },
+          });
+          // On success the server tears down this browser.
+          if (!response.ok) inFlight = false;
+        } catch (_e) {
+          inFlight = false;
+        } finally {
+          clearTimeout(timeout);
+        }
+      });
+    }
+    _setupIdlePointer();
+
     const IDLE_RTL_LANGS = new Set(['ar','dv','fa','he','ku','ps','sd','ug','ur','yi']);
     const IDLE_RTL_SCRIPTS = new Set(['Arab','Hebr','Syrc','Thaa']);
     const IDLE_CLOCK_FORMATS = new Set(['auto','12h','24h']);
@@ -171,6 +236,12 @@
       const qrImg = document.getElementById('idleQrImg');
       const qrAlt = _idleT('tv.idle.scan_qr_alt');
       if (qrImg && qrImg.getAttribute('alt') !== qrAlt) qrImg.setAttribute('alt', qrAlt);
+      const dismiss = document.getElementById('idleDismissBtn');
+      if (dismiss) {
+        const label = _idleT('tv.idle.dismiss_screen');
+        dismiss.setAttribute('aria-label', label);
+        dismiss.setAttribute('title', label);
+      }
     }
 
     async function _syncIdleLocale(settings){

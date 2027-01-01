@@ -8,7 +8,7 @@ from relaytv_app import qt_shell_app
 from relaytv_app import routes
 from relaytv_app.routes import _notification_capabilities
 from relaytv_app.routes import _overlay_prefers_native_qt_toast
-from relaytv_app.qt_shell_app import _cursor_hidden_refresh_ms
+from relaytv_app.qt_shell_app import _cursor_autohide_timeout_ms, _cursor_hidden_refresh_ms, _parse_cli_args
 from relaytv_app.qt_shell_app import _cursor_mode
 from relaytv_app.qt_shell_app import _embedded_web_overlay_enabled
 from relaytv_app.qt_shell_app import _libmpv_enabled
@@ -81,17 +81,22 @@ def test_qt_overlay_software_mode_defaults_on_for_pi(monkeypatch: pytest.MonkeyP
     assert _overlay_software_mode_enabled() is True
 
 
-def test_qt_cursor_defaults_to_persistent_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_qt_cursor_defaults_to_autohide(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("RELAYTV_QT_CURSOR_MODE", raising=False)
     monkeypatch.delenv("RELAYTV_CURSOR_MODE", raising=False)
     monkeypatch.delenv("RELAYTV_QT_CURSOR_AUTOHIDE", raising=False)
     monkeypatch.delenv("RELAYTV_QT_CURSOR_REFRESH_MS", raising=False)
 
-    assert _cursor_mode() == "hidden"
+    for key in ("RELAYTV_QT_CURSOR_AUTOHIDE_MS", "RELAYTV_QT_CURSOR_HIDE_MS", "RELAYTV_QT_CURSOR_AUTOHIDE_SEC"):
+        monkeypatch.delenv(key, raising=False)
+    assert _cursor_mode() == "autohide"
+    assert _cursor_autohide_timeout_ms() == 3000
     assert _cursor_hidden_refresh_ms() == 1000
 
 
 def test_qt_cursor_mode_supports_autohide_and_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "hidden")
+    assert _cursor_mode() == "hidden"
     monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "autohide")
     assert _cursor_mode() == "autohide"
 
@@ -106,13 +111,17 @@ def test_qt_cursor_mode_supports_autohide_and_visible(monkeypatch: pytest.Monkey
     assert _cursor_mode() == "visible"
 
 
-def test_qt_cursor_manager_uses_persistent_sweep() -> None:
-    text = (ROOT_DIR / "app/relaytv_app/qt_shell_app.py").read_text()
-
-    assert "cursor_mode = _cursor_mode()" in text
-    assert 'cursor_sweep_timer.timeout.connect(lambda: _hide_cursor(reason="sweep"))' in text
-    assert "QApplication.allWidgets()" in text
-    assert "app.changeOverrideCursor(blank)" in text
+@pytest.mark.parametrize("url", [
+    "", "http://other:8888/x11/overlay/dismiss", "http://127.0.0.1:8888@other/x11/overlay/dismiss",
+    "http://127.0.0.1:99999/x11/overlay/dismiss", "http://127.0.0.1:8787/elsewhere",
+])
+def test_dismiss_destination_is_independent_of_overlay(monkeypatch, url):
+    monkeypatch.setenv("RELAYTV_PORT", "9123")
+    args = _parse_cli_args(["--overlay-url=https://remote:8888", f"--dismiss-url={url}"])
+    assert args.dismiss_url == "http://127.0.0.1:9123/x11/overlay/dismiss"
+    trusted = "http://127.0.0.1:9393/x11/overlay/dismiss"
+    args = _parse_cli_args([f"--dismiss-url={trusted}", "--dismiss-token-file=/private/token"])
+    assert args.dismiss_url == trusted and args.dismiss_token_file == "/private/token"
 
 
 def test_qt_overlay_watchdog_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1724,7 +1733,7 @@ def test_reconcile_idle_surfaces_eof_stop_mpv_and_keep_shell_transitions(
     monkeypatch.setattr(
         playback_service,
         "stop_keep_shell",
-        lambda: stop_keep_calls.append(True) or True,
+        lambda **kw: stop_keep_calls.append(kw.get("retire_intents", True)) or True,
     )
     monkeypatch.setattr(
         playback_service,
@@ -1740,7 +1749,7 @@ def test_reconcile_idle_surfaces_eof_stop_mpv_and_keep_shell_transitions(
     close_res = playback_service.close_current(idle_surface_enabled=True, keep_shell_allowed=True)
     assert close_res["preserve_resume"] is False
     assert close_res["stopped_in_place"] is True
-    assert stop_keep_calls == [True, True]
+    assert stop_keep_calls == [True, False]
     assert stop_all_calls == []
 
     # 6. resume_session() marks playback transition under MPV_LOCK before loading stream.

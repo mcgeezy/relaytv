@@ -9,6 +9,8 @@
 // host URLs are served from fixtures so no outbound network is needed.
 
 const { option, check, trapErrors, api, postJson, main } = require('./lib/ui-smoke-harness');
+const { execFileSync } = require('node:child_process');
+const path = require('node:path');
 
 const BASE = option('base', 'http://127.0.0.1:8787').replace(/\/$/, '');
 const TV = { width: 1920, height: 1080 };
@@ -117,6 +119,63 @@ async function idleQr(browser) {
   }
 }
 
+async function idlePointer(browser) {
+  // The smoke server runs without a display. Render with a short-lived owner
+  // in a separate process so the fixture cannot dismiss a real display.
+  const { html, token } = JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c', `
+import json
+from fastapi import Request
+from relaytv_app import api_auth, config, routes
+token = api_auth.issue_dismiss_token("idle_browser")
+request = Request({"type": "http", "client": ("127.0.0.1", 1),
+                   "headers": [(b"host", f"127.0.0.1:{config.server_port()}".encode()),
+                               (b"sec-fetch-dest", b"document")],
+                   "query_string": b"kiosk=1"})
+print(json.dumps({"html": routes.idle_page(request).body.decode(), "token": token}))
+`], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONPATH: path.resolve(__dirname, '../app'),
+      RELAYTV_QT_CURSOR_MODE: 'autohide', RELAYTV_QT_CURSOR_AUTOHIDE_MS: '800' },
+  }));
+  const context = await browser.newContext({ viewport: TV });
+  const page = await context.newPage();
+  const trap = trapErrors(page);
+  const requests = [];
+  try {
+    await mockTvNetwork(page);
+    await page.route(`${BASE}/idle?kiosk=1`, (route) => route.fulfill({ contentType: 'text/html', body: html }));
+    await page.route('**/x11/overlay/dismiss', (route) => {
+      requests.push(route.request());
+      return route.fulfill({ status: requests.length === 1 ? 409 : 200, json: {} });
+    });
+    await page.goto(`${BASE}/idle`, { waitUntil: 'domcontentloaded' });
+    const button = page.locator('#idleDismissBtn');
+    const cursor = () => page.locator('body').evaluate((el) => getComputedStyle(el).cursor);
+    await page.mouse.move(200, 200);
+    check(await button.isHidden() && await cursor() !== 'none', 'idle preview owns the pointer');
+    await page.goto(`${BASE}/idle?kiosk=1`, { waitUntil: 'domcontentloaded' });
+    check(await button.isHidden() && await cursor() === 'none', 'kiosk cursor visible on load');
+    await page.mouse.move(300, 300, { steps: 3 });
+    await button.waitFor({ state: 'visible', timeout: 2000 });
+    check(await cursor() !== 'none' && await button.getAttribute('tabindex') === '0', 'kiosk did not wake');
+    await button.waitFor({ state: 'hidden', timeout: 3000 });
+    check(await cursor() === 'none' && await button.getAttribute('tabindex') === '-1'
+      && await button.getAttribute('aria-hidden') === 'true', 'kiosk did not hide after inactivity');
+    for (const status of [409, 200]) {
+      await page.mouse.move(400, 300);
+      const reply = page.waitForResponse(`${BASE}/x11/overlay/dismiss`, { timeout: 4000 });
+      await button.click({ timeout: 3000 });
+      check((await reply).status() === status && await button.isHidden(), 'dismiss failed to hide');
+    }
+    check(requests.length === 2 && requests.every((r) => r.method() === 'POST'
+      && r.headers()['x-relaytv-dismiss-token'] === token), 'unexpected kiosk dismiss request');
+    trap.assertClean('idle pointer');
+    return { autohide: true, retry: true };
+  } finally {
+    await context.close();
+  }
+}
+
 async function x11Overlay(browser) {
   const label = 'x11/overlay';
   await setTv({ locale: 'auto', clock_format: 'auto' });
@@ -169,6 +228,10 @@ async function overlayPlayback(browser) {
     await page.goto(`${BASE}/x11/overlay`, { waitUntil: 'domcontentloaded' });
     const frame = page.frameLocator('.idleFrame');
     await frame.locator('#clock').waitFor();
+    await frame.locator('body').dispatchEvent('mousemove', { clientX: 200, clientY: 200, bubbles: true });
+    check(await frame.locator('#idleDismissBtn').isHidden()
+      && await frame.locator('body').evaluate((el) => getComputedStyle(el).cursor !== 'none'),
+    'idle iframe took pointer ownership from Qt');
     const initialUrl = await frame.locator('html').evaluate(() => location.href);
     send('playback_state', {state:{state:'paused', idle_dashboard_enabled:true}});
     await page.waitForFunction(() => document.querySelector('.idleFrame')?.contentDocument?.URL === 'about:blank');
@@ -191,6 +254,7 @@ main('tv-surfaces-smoke', async (browser) => {
   try {
     return {
       idle: await idleScenarios(browser),
+      pointer: await idlePointer(browser),
       qr: await idleQr(browser),
       overlay: await x11Overlay(browser),
       playback: await overlayPlayback(browser),

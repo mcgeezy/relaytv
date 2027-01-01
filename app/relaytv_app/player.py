@@ -15,7 +15,7 @@ from .config import (
     normalize_video_mode,
     runtime_config,
 )
-from .display_credentials import refresh_display_credentials
+from .display_credentials import display_child_env, refresh_display_credentials
 from .drm_qt import enabled as _drm_qt_enabled
 from .qt_shell_engine import DEFAULT_SAFE_HWDEC
 import shlex
@@ -33,15 +33,18 @@ import shutil
 import sys
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from fastapi import HTTPException
 
 from . import (
+    api_auth,
     cec_automation,
     cec_controller,
     cec_events,
     cec_policy,
     cec_remote,
+    config,
+    cursor_policy,
     device_identity,
     devices,
     drm_idle_qr,
@@ -805,6 +808,31 @@ def retire_playback_intents(reason: str = "") -> int:
     return intent
 
 
+def retire_playback_intents_for_close(
+    expected_intent: int | None,
+) -> tuple[int | None, dict | None, bool] | None:
+    """Snapshot and retire atomically with respect to Play publication.
+
+    None means a newer command won. A closed item can coexist with a new,
+    still resolving Play: retire that Play but keep the old resume point.
+    """
+    global _PLAYBACK_INTENT, _SESSION_RESTORE_ATTEMPTED, _SESSION_RESTORE_JF_AUTH_WAIT_STARTED
+    with _INTENT_LOCK, state.SESSION_LOCK:
+        if expected_intent is not None and expected_intent != _PLAYBACK_INTENT:
+            return None
+        now = dict(state.NOW_PLAYING) if isinstance(state.NOW_PLAYING, dict) else None
+        closed = state.SESSION_STATE == "closed" and now is not None
+        pending = _PLAYBACK_INTENT in _PLAYBACK_ACTIVE_INTENTS or (
+            _PLAYBACK_INFLIGHT_LOAD_INTENT != 0 and _PLAYBACK_INFLIGHT_LOAD_INTENT == _PLAYBACK_INTENT
+        )
+        if closed and not pending:
+            return None, now, True
+        _SESSION_RESTORE_ATTEMPTED = True
+        _SESSION_RESTORE_JF_AUTH_WAIT_STARTED = None
+        _PLAYBACK_INTENT += 1
+        return _PLAYBACK_INTENT, now, closed
+
+
 class _PlaybackPreflightError(HTTPException):
     """A prepared stream must be released after unwinding the load lock."""
 
@@ -819,6 +847,9 @@ IPC_PATH = os.getenv("MPV_IPC_PATH", "/tmp/mpv.sock")
 _DRM_NOTIFY_SCRIPT = os.path.join(
     os.path.dirname(__file__), "static", "overlay", "relaytv_notify.lua"
 )
+_DISMISS_SCRIPT = os.path.join(os.path.dirname(__file__), "static", "overlay", "relaytv_dismiss.lua")
+_DISMISS_DIRS: dict[str, tempfile.TemporaryDirectory] = {}
+_IDLE_BROWSER_PROFILE: tempfile.TemporaryDirectory | None = None
 _DRM_TOAST_FIELDS = ("title", "text", "duration_ms", "level", "icon", "position", "dir", "locale")
 SPLASH_PROC: subprocess.Popen | None = None
 SPLASH_LOCK = threading.Lock()
@@ -1197,6 +1228,31 @@ def _cleanup_ipc_socket() -> None:
         pass
 
 
+def _dismiss_url() -> str:
+    return f"http://127.0.0.1:{config.server_port()}/x11/overlay/dismiss"
+
+
+def _clear_dismiss_file(owner: str) -> None:
+    api_auth.revoke_dismiss_token(owner)
+    directory = _DISMISS_DIRS.pop(owner, None)
+    if directory is not None:
+        directory.cleanup()
+
+
+def _issue_dismiss_file(owner: str) -> str:
+    """Called under the owner's launch lock. Only the filename goes in argv."""
+    _clear_dismiss_file(owner)
+    directory = tempfile.TemporaryDirectory(prefix="relaytv-dismiss-", ignore_cleanup_errors=True)
+    _DISMISS_DIRS[owner] = directory
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory.name, delete=False) as token_file:
+            token_file.write(api_auth.issue_dismiss_token(owner).encode("ascii"))
+            return token_file.name
+    except Exception:
+        _clear_dismiss_file(owner)
+        raise
+
+
 def _stop_qt_shell() -> None:
     global QT_SHELL_PROC, MPV_PROC
 
@@ -1257,6 +1313,7 @@ def _stop_qt_shell() -> None:
         return live
 
     with QT_SHELL_LOCK:
+        _clear_dismiss_file("qt_shell")
         if _qt_shell_running():
             try:
                 QT_SHELL_PROC.terminate()
@@ -1498,9 +1555,17 @@ def _start_qt_shell(
             launch_env["RELAYTV_QT_SHELL_MPV_ARGS"] = (base + " " + shlex.join(mpv_options)).strip()
         if kms is not None:
             _stop_qt_shell()
-        QT_SHELL_PROC = subprocess.Popen(args, env=launch_env)
-        if kms is not None and QT_SHELL_PROC.poll() is not None:
-            raise RuntimeError("EGLFS shell exited during startup")
+        args.extend([
+            f"--dismiss-url={_dismiss_url()}",
+            f"--dismiss-token-file={_issue_dismiss_file('qt_shell')}",
+        ])
+        try:
+            QT_SHELL_PROC = subprocess.Popen(args, env=display_child_env(launch_env))
+            if kms is not None and QT_SHELL_PROC.poll() is not None:
+                raise RuntimeError("EGLFS shell exited during startup")
+        except Exception:
+            _clear_dismiss_file("qt_shell")
+            raise
         _DRM_QT_OWNER_KMS = kms
         _record_startup_audio_volume_state(audio_dev, startup_volume)
         _record_startup_ytdl_format(ytdl_format)
@@ -1688,6 +1753,8 @@ def _build_qt_external_mpv_args(
         base = _strip_mpv_opt(base, "--rtsp-transport")
     if _has_opt(extra, "--hwdec"):
         base = _strip_mpv_opt(base, "--hwdec")
+    if _has_opt(extra, "--cursor-autohide"):
+        base = _strip_mpv_opt(base, "--cursor-autohide")
     return _first_wins_dedupe(base + extra) + file_spec
 
 
@@ -1768,7 +1835,7 @@ def _start_qt_external_mpv(
     debug = _env_bool("MPV_DEBUG") or _env_bool("RELAYTV_DEBUG")
     if debug:
         logger.info("starting_external_mpv args=%s", _redacted_mpv_args(args))
-    return subprocess.Popen(args, env=launch_env)
+    return _spawn_standalone_mpv(args, launch_env, "x11")
 
 
 def ensure_qt_shell_idle(*, force: bool = False) -> None:
@@ -1792,6 +1859,8 @@ def ensure_qt_shell_idle(*, force: bool = False) -> None:
         acquired_mpv_lock = True
     try:
         with QT_SHELL_LOCK:
+            if not _idle_qt_shell_enabled():
+                return
             if (not force) and (playback_transitioning() or playback_any_intent_loading()):
                 return
             # In external-mpv runtime mode, never start an idle Qt shell while media is
@@ -1873,7 +1942,7 @@ def _start_idle_browser() -> bool:
 
     Returns True when an idle browser window is active.
     """
-    global IDLE_BROWSER_PROC
+    global IDLE_BROWSER_PROC, _IDLE_BROWSER_PROFILE
     if not _has_x11_display():
         return False
 
@@ -1881,7 +1950,11 @@ def _start_idle_browser() -> bool:
     if not cmd:
         return False
 
-    url = (os.getenv("RELAYTV_IDLE_URL") or "http://127.0.0.1:8787/idle").strip()
+    url = (os.getenv("RELAYTV_IDLE_URL") or f"http://127.0.0.1:{config.server_port()}/idle").strip()
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["kiosk"] = "1"
+    url = parts._replace(query=urlencode(query)).geturl()
     args = [
         cmd,
         "--no-first-run",
@@ -1892,35 +1965,52 @@ def _start_idle_browser() -> bool:
     ]
 
     with SPLASH_LOCK:
+        if not _idle_dashboard_enabled():
+            return False
         if _idle_browser_process_running():
             return True
+        _clear_idle_browser_profile()
         try:
+            _IDLE_BROWSER_PROFILE = tempfile.TemporaryDirectory(
+                prefix="relaytv-kiosk-", ignore_cleanup_errors=True
+            )
+            args.append("--user-data-dir=" + _IDLE_BROWSER_PROFILE.name)
+            api_auth.issue_dismiss_token("idle_browser")
             IDLE_BROWSER_PROC = subprocess.Popen(
                 args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=refresh_display_credentials(os.environ),
+                env=display_child_env(refresh_display_credentials(os.environ)),
             )
         except Exception as e:
             print("Failed to launch idle browser:", e)
             IDLE_BROWSER_PROC = None
+            _clear_idle_browser_profile()
             return False
 
         try:
             IDLE_BROWSER_PROC.wait(timeout=0.8)
             IDLE_BROWSER_PROC = None
+            _clear_idle_browser_profile()
             return False
         except subprocess.TimeoutExpired:
             return True
 
 
+def _clear_idle_browser_profile() -> None:
+    global _IDLE_BROWSER_PROFILE
+    api_auth.revoke_dismiss_token("idle_browser")
+    if _IDLE_BROWSER_PROFILE is not None:
+        _IDLE_BROWSER_PROFILE.cleanup()
+        _IDLE_BROWSER_PROFILE = None
+
+
 def _stop_idle_browser() -> None:
     global IDLE_BROWSER_PROC
     with SPLASH_LOCK:
-        if not _idle_browser_process_running():
-            IDLE_BROWSER_PROC = None
-            return
         try:
+            if not _idle_browser_process_running():
+                return
             IDLE_BROWSER_PROC.terminate()
             IDLE_BROWSER_PROC.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -1931,7 +2021,9 @@ def _stop_idle_browser() -> None:
                 pass
         except Exception:
             pass
-        IDLE_BROWSER_PROC = None
+        finally:
+            IDLE_BROWSER_PROC = None
+            _clear_idle_browser_profile()
 
 
 def _ensure_private_log_file(path: str) -> None:
@@ -1985,6 +2077,8 @@ def _build_splash_args(image_path: str, mode: str, *, ipc_path: str | None = Non
         "--no-input-terminal",
         "--no-terminal",
     ]
+    if not _has_opt(extra, "--cursor-autohide"):
+        args.append(f"--cursor-autohide={cursor_policy.mpv_cursor_autohide_value()}")
     if debug and not _has_opt(args + extra, "--log-file"):
         _ensure_private_log_file("/tmp/mpv-splash.log")
         args.append("--log-file=/tmp/mpv-splash.log")
@@ -2012,7 +2106,7 @@ _SPLASH_QR_MESSAGE = "{}"
 def _mpv_launch_env(*, idle_qr: bool = False) -> dict[str, str]:
     # Pass the matrix only to the splash. Loading it at script startup avoids
     # racing the IPC listener and leaves the playback environment unchanged.
-    env = dict(refresh_display_credentials(os.environ))
+    env = display_child_env(refresh_display_credentials(os.environ))
     env.pop(_IDLE_QR_ENV, None)
     if idle_qr:
         try:
@@ -2113,7 +2207,7 @@ def start_splash_screen() -> None:
         return
 
     with SPLASH_LOCK:
-        if _splash_process_running():
+        if not _idle_dashboard_enabled() or _splash_process_running():
             return
         _cleanup_splash_ipc()
         # Idle reconciliation can arrive after start_mpv stopped the old
@@ -3497,6 +3591,7 @@ def stop_mpv(*, restart_splash: bool = True):
     this item", which live in playback_service.
     """
     global MPV_PROC
+    _clear_dismiss_file("standalone_mpv")
     if restart_splash and _drm_qt_enabled() and stop_playback_keep_qt_shell():
         return
     _persist_runtime_volume_before_stop()
@@ -3514,7 +3609,13 @@ def stop_mpv(*, restart_splash: bool = True):
     MPV_PROC = None
     _cleanup_ipc_socket()
 
-    if restart_splash and _qt_shell_backend_enabled():
+    if restart_splash:
+        restart_idle_surface()
+
+
+def restart_idle_surface() -> None:
+    """Restore the configured display after playback teardown."""
+    if _qt_shell_backend_enabled():
         if _idle_qt_shell_enabled():
             ensure_qt_shell_idle(force=True)
         elif _x11_idle_notifications_available():
@@ -3524,7 +3625,7 @@ def stop_mpv(*, restart_splash: bool = True):
                 x11_overlay.start_overlay()
             except Exception:
                 pass
-    elif restart_splash:
+    else:
         start_splash_screen()
 
 
@@ -3763,6 +3864,40 @@ def _demuxer_max_back_bytes(settings: dict[str, Any] | None = None) -> str:
     return "256MiB"
 
 
+def _interactive_mpv(mode: str) -> bool:
+    return mode in ("x11", "wayland") and (
+        os.getenv("RELAYTV_MODE") or ""
+    ).strip().lower() != "headless"
+
+
+def _spawn_standalone_mpv(
+    args: list[str], env: Mapping[str, str], mode: str,
+) -> subprocess.Popen:
+    # Allocate credentials only at spawn, never for an argv preview or a
+    # seamless loadfile. Put global options before the per-file group.
+    try:
+        if (
+            _interactive_mpv(mode)
+            and cursor_policy.dismiss_button_enabled()
+            and os.path.isfile(_DISMISS_SCRIPT)
+        ):
+            token_file = _issue_dismiss_file("standalone_mpv")
+            boundary = next(
+                (i for i, arg in enumerate(args) if arg in ("--{", "--")), len(args)
+            )
+            # A replacement --script-opts would erase earlier appends (Pi HLS).
+            args = args[:boundary] + [
+                f"--script={_DISMISS_SCRIPT}",
+                f"--script-opts-append=relaytv_dismiss-token_file={token_file}",
+                f"--script-opts-append=relaytv_dismiss-dismiss_url={_dismiss_url()}",
+                f"--script-opts-append=relaytv_dismiss-timeout_ms={cursor_policy.cursor_autohide_timeout_ms()}",
+            ] + args[boundary:]
+        return subprocess.Popen(args, env=display_child_env(env))
+    except Exception:
+        _clear_dismiss_file("standalone_mpv")
+        raise
+
+
 def _build_mpv_args(
     stream_url: str,
     audio_url: str | None,
@@ -3830,6 +3965,8 @@ def _build_mpv_args(
 
     # Safe hardware decode default (auto-safe); operators can opt into v4l2m2m-copy via RELAYTV_MPV_HWDEC or MPV_ARGS.
     mode_norm = (mode or "auto").strip().lower()
+    if _interactive_mpv(mode_norm) and not _has_opt(extra, "--cursor-autohide"):
+        mpv_args.append(f"--cursor-autohide={cursor_policy.mpv_cursor_autohide_value()}")
     env_mode_norm = (os.getenv("RELAYTV_MODE") or "").strip().lower()
     raw_hwdec = (os.getenv("RELAYTV_MPV_HWDEC") or "").strip()
     eff_hwdec = raw_hwdec or DEFAULT_SAFE_HWDEC
@@ -4925,7 +5062,7 @@ def start_mpv(
         )
         if debug:
             logger.info("starting_mpv mode=%s args=%s", mode_to_use, _redacted_mpv_args(args))
-        return subprocess.Popen(args, env=_mpv_launch_env())
+        return _spawn_standalone_mpv(args, _mpv_launch_env(), mode_to_use)
 
     if mode == "x11":
         MPV_PROC = _spawn("x11")

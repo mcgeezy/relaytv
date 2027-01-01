@@ -82,6 +82,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:8787;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         # Required for WebSocket realtime delivery:
         proxy_http_version 1.1;
@@ -99,6 +100,12 @@ matches the example above. If the reverse proxy reaches RelayTV from another
 source address, trust only that proxy address with Uvicorn's
 `--forwarded-allow-ips` option; forwarded scheme headers from untrusted clients
 must not control the WebSocket origin check.
+
+**Preserve the real client address.** A proxy connecting over loopback can
+make remote clients appear local. Overwrite incoming `X-Forwarded-For` with
+the verified client address as above. Otherwise a remote request for
+`/idle?kiosk=1` could receive a running kiosk's dismiss token and use it
+through that proxy. Keep kiosk URLs and display tokens out of shared caches.
 
 ## UI and utility endpoints
 
@@ -118,7 +125,11 @@ must not control the WebSocket origin check.
   and locale registry (`manifest.json`) served for live `/ui` and `/idle` locale
   switching. When `RELAYTV_I18N_PSEUDO=1` is enabled for testing,
   `/static/locales/x-pseudo.json` is generated dynamically.
-- `GET /idle`: idle dashboard HTML
+- `GET /idle`: idle dashboard HTML. Ordinary tabs and embedded dashboards
+  leave cursor control to the host. RelayTV launches its managed browser
+  with `?kiosk=1` while a kiosk token is active. The token is restricted to
+  document requests (`Sec-Fetch-Dest: document`) from loopback with a `Host`
+  of `127.0.0.1`, `localhost`, or `[::1]` on the configured server port.
 - `GET /idle/weather`: Open-Meteo current conditions and forecast proxy used by
   idle surfaces
 - `GET /`: redirects to `/ui`
@@ -477,6 +488,11 @@ Transport/control endpoints:
   - discards the current now-playing item and advances into the queue when non-empty, or clears the session and returns to idle/desktop
 - `POST /close`
   - close playback but retain resumable session state
+  - Returns `status`, `resume_available`, `position`, and `kept_player_shell`.
+    `closed` includes repeated requests for an already closed session and
+    preserves its resume point. `idle` means there is no retained item.
+    `superseded` means a newer playback command took priority before the
+    close could complete; the newer playback is left alone.
 - `POST /stop`
   - stop playback and return to idle visuals while retaining resume metadata
 - `POST /resume_session`
@@ -876,6 +892,18 @@ curl -X POST http://127.0.0.1:8787/notify -H 'Content-Type: application/json' \
   - compatible Server-Sent Events fallback for X11 overlay clients
 - `POST /x11/overlay/client_state`
   - body: `{"state", "reason"?, "client_event"?, "client_reason"?, "active_toasts"?}`
+- `POST /x11/overlay/dismiss` (no body): the red × on interactive displays.
+  Saves `idle_dashboard_enabled=false`, closes active playback with the
+  resume and queue behavior of `POST /close`, and returns to the desktop
+  (black screen on DRM-Qt). Re-enable the dashboard through `POST /settings`.
+  A settings save failure returns `500` before closing the display.
+  - Returns `ok`, `idle_dashboard_enabled`, `closed_playback`, `resume_available`,
+    `position`, and `status` (`idle`, `closed`, or `superseded` if newer playback won).
+  - Normal write authentication applies (Bearer token when configured,
+    trusted LAN otherwise). Managed displays can also send a per-display
+    `X-RelayTV-Dismiss-Token` from loopback for this POST only. RelayTV
+    revokes the token on teardown and rotates it on launch. The overlay
+    heartbeat token cannot authorize dismissal. Cross-site write checks still apply.
 - `GET /x11/host_urls`
 
 The embedded overlay automatically selects WebSocket, then SSE. Playback-state

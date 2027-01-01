@@ -1255,6 +1255,7 @@
   "tracks.unknown_language": "שפה לא ידועה",
   "tv.idle.connect_hint": "סרקו כדי לפתוח את השלט",
   "tv.idle.dashboard_subtitle": "לוח ההמתנה של RelayTV",
+  "tv.idle.dismiss_screen": "סגירה והשבתה של מסך ההמתנה",
   "tv.idle.no_media": "דבר אינו מתנגן",
   "tv.idle.scan_qr_alt": "קוד QR לפתיחת השלט של RelayTV",
   "tv.idle.status_ended": "הסתיים: {title}",

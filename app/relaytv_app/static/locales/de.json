@@ -1227,6 +1227,7 @@
   "tracks.unknown_language": "Unbekannte Sprache",
   "tv.idle.connect_hint": "Scannen für Fernbedienung",
   "tv.idle.dashboard_subtitle": "RelayTV Ruhebildschirm",
+  "tv.idle.dismiss_screen": "Ruhebildschirm schließen und deaktivieren",
   "tv.idle.no_media": "Keine Wiedergabe",
   "tv.idle.scan_qr_alt": "QR-Code zum Öffnen der RelayTV-Fernbedienung",
   "tv.idle.status_ended": "Beendet: {title}",

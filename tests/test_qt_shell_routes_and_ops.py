@@ -166,7 +166,7 @@ def test_idle_settings_sync_releases_desktop_even_if_overlay_unavailable(
         routes.playback_service, "stop_all", lambda **kw: stops.append(dict(kw))
     )
     routes._sync_idle_visual_surfaces_after_settings()
-    assert stops == [{"restart_splash": False}]
+    assert stops == [{"restart_splash": False, "retire_intents": False}]
     assert starts == ([True] if x11_available else [])
 
 

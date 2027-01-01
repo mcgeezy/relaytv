@@ -586,6 +586,7 @@ def test_close_route_preserves_queue_and_returns_closed_session(monkeypatch) -> 
     queue = [{"url": "https://example.com/next.mp4", "title": "Next"}]
 
     monkeypatch.setattr(routes.state, "QUEUE", queue, raising=False)
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "playing")
     monkeypatch.setattr(
         routes.state,
         "NOW_PLAYING",

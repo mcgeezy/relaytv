@@ -1227,6 +1227,7 @@
   "tracks.unknown_language": "Unknown language",
   "tv.idle.connect_hint": "Scan to open remote",
   "tv.idle.dashboard_subtitle": "RelayTV Idle Dashboard",
+  "tv.idle.dismiss_screen": "Close and disable idle screen",
   "tv.idle.no_media": "Nothing playing",
   "tv.idle.scan_qr_alt": "QR code to open RelayTV remote",
   "tv.idle.status_ended": "Ended: {title}",

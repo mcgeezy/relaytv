@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 
 from .config import runtime_config
-from .display_credentials import refresh_display_credentials
+from .display_credentials import display_child_env, refresh_display_credentials
 import subprocess
 import sys
 import threading
@@ -83,7 +83,7 @@ def start_overlay() -> None:
         if overlay_running():
             return
         try:
-            env = refresh_display_credentials(os.environ)
+            env = display_child_env(refresh_display_credentials(os.environ))
             env.setdefault("RELAYTV_OVERLAY_CLICKTHROUGH", "1")
             # The main Qt shell may run on Wayland, but this overlay relies on
             # X11/Xwayland semantics for transparent, click-through desktop use.

@@ -13,6 +13,7 @@ import os
 import platform
 import shlex
 import sys
+from . import cursor_policy
 from .config import env_choice as _env_choice
 
 from .debug import get_logger
@@ -94,9 +95,6 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
     view.page().setBackgroundColor(Qt.transparent)
     if click_through:
         view.setFocusPolicy(Qt.NoFocus)
-    else:
-        blank_cursor = QCursor(Qt.BlankCursor)
-        app.setOverrideCursor(blank_cursor)
     try:
         profile = view.page().profile()
         profile.setHttpCacheType(QWebEngineProfile.NoCache)
@@ -111,17 +109,6 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
     except Exception:
         pass
     win.setCentralWidget(view)
-
-    def _hide_cursor() -> None:
-        try:
-            if QApplication.overrideCursor() is None:
-                app.setOverrideCursor(blank_cursor)
-            else:
-                app.changeOverrideCursor(blank_cursor)
-            win.setCursor(blank_cursor)
-            view.setCursor(blank_cursor)
-        except Exception:
-            pass
 
     def _layout() -> None:
         screen = app.primaryScreen()
@@ -139,10 +126,43 @@ def _run_qt_overlay(url: str, *, click_through: bool) -> int:
     keep_above.timeout.connect(_layout)
     keep_above.start()
     if not click_through:
-        cursor_timer = QTimer()
-        cursor_timer.setInterval(1000)
-        cursor_timer.timeout.connect(_hide_cursor)
-        cursor_timer.start()
+        mode = cursor_policy.cursor_mode()
+        if mode != "visible":
+            blank = QCursor(Qt.BlankCursor)
+            hidden = False
+
+            def _hide_cursor():
+                nonlocal hidden
+                if not hidden:
+                    app.setOverrideCursor(blank)
+                    hidden = True
+                elif mode == "hidden":
+                    app.changeOverrideCursor(blank)
+
+            _hide_cursor()
+            cursor_timer = QTimer(win)
+            cursor_timer.timeout.connect(_hide_cursor)
+            if mode == "hidden":
+                cursor_timer.start(cursor_policy.cursor_hidden_refresh_ms())
+            else:
+                from .qt_cursor_filter import _CursorActivityFilter
+
+                cursor_timer.setSingleShot(True)
+                cursor_timer.setInterval(cursor_policy.cursor_autohide_timeout_ms())
+                win.setMouseTracking(True)
+                view.setMouseTracking(True)
+
+                def _motion(_reason):
+                    nonlocal hidden
+                    if hidden:
+                        app.restoreOverrideCursor()
+                        hidden = False
+                    cursor_timer.start()
+
+                activity = _CursorActivityFilter(
+                    persistent_hidden=False, on_hide=_hide_cursor, on_show=_motion, parent=win,
+                )
+                QTimer.singleShot(0, lambda: activity.watch_windows(win, view))
 
     view.load(QUrl(url))
     return int(app.exec())
@@ -246,6 +266,37 @@ def _run_gtk_overlay(url: str, *, click_through: bool) -> int:
             _eprint("GTK click-through unavailable, trying Qt:", exc)
             win.destroy()
             return _run_qt_overlay(url, click_through=True)
+    else:
+        mode = cursor_policy.cursor_mode()
+        if mode != "visible":
+            display = win.get_display()
+            blank = Gdk.Cursor.new_for_display(display, Gdk.CursorType.BLANK_CURSOR)
+            pointer = display.get_default_seat().get_pointer() if mode == "hidden" else None
+            timeout = cursor_policy.cursor_autohide_timeout_ms()
+            pending = None
+
+            def _hide_cursor(*_args):
+                nonlocal pending
+                pending = None
+                window = view.get_window()
+                window.set_cursor(blank)
+                if pointer is not None:
+                    # WebKit can replace the window cursor asynchronously after
+                    # motion. A per-device cursor on this view takes precedence.
+                    window.set_device_cursor(pointer, blank)
+                return False
+
+            def _motion(*_args):
+                nonlocal pending
+                if pending is not None:
+                    GLib.source_remove(pending)
+                view.get_window().set_cursor(None)
+                pending = GLib.timeout_add(timeout, _hide_cursor)
+                return False
+
+            view.connect("realize", _hide_cursor)
+            view.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+            view.connect("motion-notify-event", _hide_cursor if mode == "hidden" else _motion)
 
     GLib.idle_add(_go_fullscreen)
 

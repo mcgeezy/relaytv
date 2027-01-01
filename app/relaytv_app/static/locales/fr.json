@@ -1227,6 +1227,7 @@
   "tracks.unknown_language": "Langue inconnue",
   "tv.idle.connect_hint": "Scannez pour ouvrir la télécommande",
   "tv.idle.dashboard_subtitle": "Écran de veille RelayTV",
+  "tv.idle.dismiss_screen": "Fermer et désactiver l’écran de veille",
   "tv.idle.no_media": "Aucune lecture en cours",
   "tv.idle.scan_qr_alt": "Code QR pour ouvrir la télécommande RelayTV",
   "tv.idle.status_ended": "Terminé : {title}",

@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-import json  # noqa: F401
+import json
 import locale
 import os
 import platform
@@ -19,6 +19,7 @@ from .config import (
     env_bool as _env_bool,
     env_choice as _env_choice,
     normalize_rtsp_transport as _normalize_rtsp_transport,
+    server_port,
 )
 import re
 import shlex
@@ -45,11 +46,12 @@ try:
 except Exception:
     app_state = None
 
-from . import i18n
+from . import cursor_policy, i18n
 from .debug import get_logger
 from .display_inhibit import DisplayInhibitor, playing_video
 from .drm_qt import enabled as _drm_qt_mode
 from .qt_control_ipc import QtControlSocketServer, control_socket_path
+from .state_schema import StateSchemaError, decode_state_envelope
 from .qt_shell_engine import (
     LibMpvEngine,
     MPV_LOG_MAX_BYTES as _MPV_LOG_MAX_BYTES,  # noqa: F401
@@ -203,61 +205,19 @@ def _prefer_wayland_window_flags(qpa_platform: str, host_session_type: str) -> b
 
 
 def _cursor_autohide_enabled() -> bool:
-    override = _env_choice("RELAYTV_QT_CURSOR_AUTOHIDE")
-    if override is not None:
-        return bool(override)
-    return True
+    return _cursor_mode() == "autohide"
 
 
 def _cursor_mode() -> str:
-    raw = (
-        (os.getenv("RELAYTV_QT_CURSOR_MODE") or os.getenv("RELAYTV_CURSOR_MODE") or "")
-        .strip()
-        .lower()
-    )
-    if raw in ("hidden", "hide", "none", "blank", "off"):
-        return "hidden"
-    if raw in ("autohide", "auto-hide", "auto"):
-        return "autohide"
-    if raw in ("visible", "show", "on"):
-        return "visible"
-
-    # Backward compatibility for the older autohide-only switch.
-    override = _env_choice("RELAYTV_QT_CURSOR_AUTOHIDE")
-    if override is True:
-        return "autohide"
-    if override is False:
-        return "visible"
-    return "hidden"
+    return cursor_policy.cursor_mode()
 
 
-def _cursor_autohide_timeout_ms(default: int = 2000) -> int:
-    raw = (os.getenv("RELAYTV_QT_CURSOR_AUTOHIDE_MS") or "").strip()
-    if not raw:
-        raw = (os.getenv("RELAYTV_QT_CURSOR_HIDE_MS") or "").strip()
-    if not raw:
-        raw = (os.getenv("RELAYTV_QT_CURSOR_AUTOHIDE_SEC") or "").strip()
-        if raw:
-            try:
-                return max(250, min(15000, int(float(raw) * 1000.0)))
-            except Exception:
-                return int(default)
-    if not raw:
-        return int(default)
-    try:
-        return max(250, min(15000, int(float(raw))))
-    except Exception:
-        return int(default)
+def _cursor_autohide_timeout_ms(default: int = 3000) -> int:
+    return cursor_policy.cursor_autohide_timeout_ms(default=default)
 
 
 def _cursor_hidden_refresh_ms(default: int = 1000) -> int:
-    raw = (os.getenv("RELAYTV_QT_CURSOR_REFRESH_MS") or "").strip()
-    if not raw:
-        return int(default)
-    try:
-        return max(250, min(10000, int(float(raw))))
-    except Exception:
-        return int(default)
+    return cursor_policy.cursor_hidden_refresh_ms(default=default)
 
 
 # _CursorActivityFilter encodes QEvent.MouseMove as its numeric Qt event type.
@@ -1177,7 +1137,16 @@ def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
         default=os.getenv("RELAYTV_QT_OVERLAY_URL", "http://127.0.0.1:8787/x11/overlay"),
     )
     ap.add_argument("--window-title", default="RelayTV Qt Shell")
-    return ap.parse_args(argv)
+    ap.add_argument("--dismiss-url", default="")
+    ap.add_argument("--dismiss-token-file", default="")
+    args = ap.parse_args(argv)
+    # Never derive a capability destination from the configurable WebEngine URL.
+    match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/x11/overlay/dismiss", args.dismiss_url)
+    port = int(match[1]) if match else 0
+    if not 1 <= port <= 65535:
+        port = server_port()
+    args.dismiss_url = f"http://127.0.0.1:{port}/x11/overlay/dismiss"
+    return args
 
 
 def _cleanup_stale_runtime_files(*paths: str) -> None:
@@ -1221,17 +1190,32 @@ def _configure_toplevel_overlay_window(
     qt_ns,
     use_wayland_window_flags: bool,
 ) -> None:
-    flags = qt_ns.FramelessWindowHint | qt_ns.WindowStaysOnTopHint
+    flags = qt_ns.FramelessWindowHint | qt_ns.WindowStaysOnTopHint | qt_ns.WindowDoesNotAcceptFocus
     if use_wayland_window_flags:
         flags |= qt_ns.Window
     else:
         flags |= qt_ns.Tool | qt_ns.X11BypassWindowManagerHint
     widget.setWindowFlags(flags)
+    widget.setAttribute(qt_ns.WA_ShowWithoutActivating, True)
     widget.setAttribute(qt_ns.WA_TranslucentBackground, True)
     if not use_wayland_window_flags:
         widget.setAttribute(qt_ns.WA_TransparentForMouseEvents, True)
         # The widget attribute alone does not pass clicks to other X11 windows.
         widget.setWindowFlags(flags | qt_ns.WindowTransparentForInput)
+
+
+def _configure_web_overlay(overlay, *, qt_ns, child: bool, use_libmpv: bool, is_wayland: bool):
+    if child:
+        overlay.setAttribute(qt_ns.WA_AlwaysStackOnTop, True)
+        # Only subprocess mpv embeds a native child. With libmpv the view,
+        # video and dismiss button must share a single widget composition.
+        if not use_libmpv:
+            overlay.setAttribute(qt_ns.WA_NativeWindow, True)
+    overlay.setAttribute(qt_ns.WA_TranslucentBackground, True)
+    if not is_wayland:
+        overlay.setAttribute(qt_ns.WA_TransparentForMouseEvents, True)
+    overlay.setStyleSheet("background: transparent;")
+    overlay.page().setBackgroundColor(qt_ns.transparent)
 
 
 def _attach_overlay_lifecycle(
@@ -1449,6 +1433,18 @@ class _RuntimeStatusWriter:
         self.written_at = now
 
 
+def _libmpv_surface_active(snap: dict) -> bool:
+    # Paused and loading streams can report core-idle while still owning the
+    # surface. EOF or a cleared path ends that ownership.
+    if snap.get("mpv_runtime_playback_active") is True:
+        return True
+    return bool(
+        str(snap.get("mpv_runtime_path") or "").strip()
+        and snap.get("mpv_runtime_eof_reached") is not True
+        and (snap.get("mpv_runtime_stream_loaded") or snap.get("mpv_runtime_playback_started"))
+    )
+
+
 def _playback_surface_active(
     libmpv_player: _QtLibMpvPlayer | None,
     subprocess_engine: SubprocessMpvEngine | None,
@@ -1456,23 +1452,7 @@ def _playback_surface_active(
     if libmpv_player is not None:
         try:
             snap = _runtime_sample(libmpv_player)
-            if not isinstance(snap, dict):
-                return False
-            if snap.get("mpv_runtime_playback_active") is True:
-                return True
-            # YouTube and other network-backed starts can briefly flap
-            # playback_active false while a stream is already loaded.
-            # Keep the playback surface visible until the loaded path is
-            # fully cleared, otherwise the UI visibly falls back to idle
-            # and then re-enters playback a moment later.
-            path = str(snap.get("mpv_runtime_path") or "").strip()
-            if path and snap.get("mpv_runtime_eof_reached") is not True:
-                if (
-                    snap.get("mpv_runtime_stream_loaded") is True
-                    or snap.get("mpv_runtime_playback_started") is True
-                ):
-                    return True
-            return False
+            return isinstance(snap, dict) and _libmpv_surface_active(snap)
         except Exception:
             return False
     if subprocess_engine is None or not subprocess_engine.is_running():
@@ -1486,6 +1466,118 @@ def _playback_surface_active(
         return True
     path = str(snap.get("mpv_runtime_path") or "").strip()
     return bool(path) and snap.get("mpv_runtime_eof_reached") is not True
+
+
+class _DismissDisplay:
+    """Track the surfaces that can be dismissed without querying mpv on motion."""
+
+    def __init__(self, *, drm_qt: bool, stream: str):
+        self.drm_qt = drm_qt
+        self.dashboard = _env_bool("RELAYTV_IDLE_DASHBOARD_ENABLED", True)
+        self.playing = bool(stream)
+        self.button = None
+
+    def eligible(self) -> bool:
+        return not self.drm_qt or self.dashboard or self.playing
+
+    def apply_settings(self, settings) -> None:
+        enabled = settings.get("idle_dashboard_enabled", self.dashboard)
+        if enabled and not self.dashboard:
+            self.button.rearm()
+        self.dashboard = enabled
+        self.button.set_locale(_resolve_native_tv_locale(settings))
+        if not self.eligible():
+            self.button.hide()
+
+    def stream_loaded(self) -> None:
+        self.playing = True
+        if self.button is not None:
+            self.button.rearm()
+
+    def sample(self, payload) -> None:
+        if not self.drm_qt or self.button is None or "mpv_runtime_playback_active" not in payload:
+            return
+        active = _libmpv_surface_active(payload)
+        if active and not self.playing:
+            self.button.rearm()
+        self.playing = active
+        if not self.eligible() and self.button.isVisible():
+            self.button.hide()
+
+    def sync_stack(self) -> None:
+        if self.button is not None:
+            self.button.sync_stack()
+
+
+def _watch_display_settings(watcher, apply) -> None:
+    """Read the shell's local settings without modifying the server's state store."""
+    path = os.path.abspath(app_state._state_path(app_state.SETTINGS_STATE_FILE))
+    directory = os.path.dirname(path)
+
+    def refresh(*_args):
+        # Atomic replacements remove the file watch. Only watch the whole
+        # directory while waiting for the first settings file to appear.
+        if path not in watcher.files():
+            if directory not in watcher.directories():
+                watcher.addPath(directory)
+            if not watcher.addPath(path):
+                return
+        if directory in watcher.directories():
+            watcher.removePath(directory)
+        try:
+            with open(path, encoding="utf-8") as source:
+                settings = decode_state_envelope("settings", json.load(source)).payload
+        except (OSError, ValueError, StateSchemaError):
+            return
+        apply(settings)
+
+    watcher.fileChanged.connect(refresh)
+    watcher.directoryChanged.connect(refresh)
+    refresh()
+
+
+def _make_overlay_stack(
+    *, win, video_widget, overlay, overlay_win, overlay_parent_is_main_window,
+    native_idle_host, native_idle_toplevel, native_toast_host, native_toast_toplevel,
+    dismiss,
+):
+    last_rect = None
+
+    def _nudge_overlay_stack() -> None:
+        try:
+            if overlay_win is not None:
+                overlay_win.raise_()
+            elif overlay is not None:
+                overlay.raise_()
+            if native_toast_host is not None:
+                native_toast_host.raise_()
+            if native_idle_host is not None and native_idle_host.isVisible():
+                native_idle_host.raise_()
+        except RuntimeError:
+            # The renderer may be recycling during a periodic repair.
+            pass
+        finally:
+            dismiss.sync_stack()
+
+    def _layout_overlay() -> None:
+        nonlocal last_rect
+        if overlay_win is not None:
+            rect = win.frameGeometry()
+            if last_rect != rect:
+                overlay_win.setGeometry(rect)
+                last_rect = rect
+            target = overlay_win.rect()
+        else:
+            target = win.rect() if overlay_parent_is_main_window else video_widget.rect()
+            if overlay is not None:
+                overlay.setGeometry(target)
+        if native_toast_host is not None:
+            native_toast_host.setGeometry(win.frameGeometry() if native_toast_toplevel else target)
+        if native_idle_host is not None:
+            native_idle_host.setGeometry(win.frameGeometry() if native_idle_toplevel else win.rect())
+        _nudge_overlay_stack()
+
+    return _layout_overlay, _nudge_overlay_stack
 
 
 def _setup_cursor_management(
@@ -1509,14 +1601,16 @@ def _setup_cursor_management(
     qtimer_cls,
     resize_filter_cls,
     cursor_filter_cls,
+    dismiss_button=None,
+    use_libmpv: bool = True,
 ) -> dict[str, object]:
     cursor_mode = _cursor_mode()
-    cursor_management_enabled = (not headless_qpa) and cursor_mode in ("hidden", "autohide")
+    cursor_management_enabled = not headless_qpa
     cursor_persistent_hidden = cursor_management_enabled and cursor_mode == "hidden"
     cursor_autohide_enabled = cursor_management_enabled and cursor_mode == "autohide"
     cursor_autohide_timeout_ms = _cursor_autohide_timeout_ms()
     cursor_hidden_refresh_ms = _cursor_hidden_refresh_ms()
-    blank = qcursor_cls(qt_ns.BlankCursor) if cursor_management_enabled else None
+    blank = qcursor_cls(qt_ns.BlankCursor) if cursor_persistent_hidden or cursor_autohide_enabled else None
     debug = _env_bool("RELAYTV_QT_CURSOR_DEBUG", False)
     last_hide = 0.0
     cursor_hidden = False
@@ -1524,6 +1618,9 @@ def _setup_cursor_management(
     cursor_force_hide_timer = None
     cursor_sweep_timer = None
     cursor_force_hide_remaining = 0
+    pointer_timer = None
+    pointer_position = None
+    closed = False
 
     def _cursor_debug(msg: str) -> None:
         if debug:
@@ -1541,14 +1638,6 @@ def _setup_cursor_management(
             return
         try:
             widget.setMouseTracking(True)
-        except Exception:
-            pass
-
-    def _install_cursor_filter(widget, filt) -> None:
-        if widget is None or filt is None:
-            return
-        try:
-            widget.installEventFilter(filt)
         except Exception:
             pass
 
@@ -1595,91 +1684,64 @@ def _setup_cursor_management(
             _cursor_debug(f"live-window-scan-failed err={exc!r}")
         return out
 
+    def _blank_on_top() -> bool:
+        current = qapp_cls.overrideCursor()
+        return current is not None and current.shape() == qt_ns.BlankCursor
+
     def _set_app_blank_cursor() -> None:
-        try:
-            if qapp_cls.overrideCursor() is None:
-                app.setOverrideCursor(blank)
-            else:
-                app.changeOverrideCursor(blank)
-        except Exception:
-            try:
-                app.setOverrideCursor(blank)
-            except Exception:
-                pass
+        nonlocal cursor_hidden
+        if not cursor_hidden:
+            app.setOverrideCursor(blank)
+            cursor_hidden = True
+        elif _blank_on_top():
+            app.changeOverrideCursor(blank)
 
     def _restore_app_cursor() -> None:
-        try:
-            for _ in range(8):
-                if qapp_cls.overrideCursor() is None:
-                    break
-                app.restoreOverrideCursor()
-        except Exception:
-            try:
-                app.restoreOverrideCursor()
-            except Exception:
-                pass
+        nonlocal cursor_hidden
+        if cursor_hidden and _blank_on_top():
+            app.restoreOverrideCursor()
+            cursor_hidden = False
 
-    def _apply_cursor(*, hide: bool, reason: str) -> int:
+    def _sweep_persistent_cursor(reason: str) -> int:
+        # Only permanent hiding needs to overwrite individual native cursors.
+        # Autohide uses the application override so widget cursors survive intact.
         widgets = _live_cursor_widgets()
-        action = "set-blank" if hide else "unset"
         for widget in widgets:
             try:
-                if hide:
-                    widget.setCursor(blank)
-                else:
-                    widget.unsetCursor()
-                if debug:
-                    _cursor_debug(
-                        f"{action}-cursor reason={reason} class={widget.__class__.__name__} "
-                        f"name={widget.objectName() or '-'}"
-                    )
+                widget.setCursor(blank)
             except Exception as exc:
-                _cursor_debug(f"{action}-cursor-failed reason={reason} err={exc!r}")
+                _cursor_debug(f"set-blank-cursor-failed reason={reason} err={exc!r}")
         for window, owner in _live_cursor_windows(widgets):
             try:
-                if hide:
-                    window.setCursor(blank)
-                else:
-                    window.unsetCursor()
-                if debug:
-                    _cursor_debug(
-                        f"{action}-window-cursor reason={reason} class={window.__class__.__name__} "
-                        f"owner={owner}"
-                    )
+                window.setCursor(blank)
             except Exception as exc:
-                _cursor_debug(f"{action}-window-cursor-failed reason={reason} owner={owner} err={exc!r}")
+                _cursor_debug(f"set-blank-window-cursor-failed reason={reason} owner={owner} err={exc!r}")
         return len(widgets)
 
     def _show_cursor(reason: str = "activity") -> None:
-        nonlocal cursor_hidden, cursor_force_hide_remaining
-        if not cursor_management_enabled:
+        nonlocal cursor_force_hide_remaining
+        if closed or not cursor_management_enabled:
             return
         if cursor_persistent_hidden:
             _hide_cursor(reason=f"activity:{reason}")
             return
-        try:
-            if cursor_force_hide_timer is not None:
-                cursor_force_hide_timer.stop()
-            cursor_force_hide_remaining = 0
-        except Exception:
-            pass
-        if cursor_hidden:
-            _restore_app_cursor()
-            count = _apply_cursor(hide=False, reason=reason)
-            cursor_hidden = False
-            _cursor_debug(f"show reason={reason} widgets={count}")
-        try:
-            if cursor_hide_timer is not None:
-                cursor_hide_timer.start(cursor_autohide_timeout_ms)
-                _cursor_debug(
-                    f"timer-start reason={reason} timeout_ms={cursor_autohide_timeout_ms}"
-                )
-        except Exception:
-            pass
+        cursor_force_hide_remaining = 0
+        if cursor_force_hide_timer is not None:
+            cursor_force_hide_timer.stop()
+        _restore_app_cursor()
+        if dismiss_button is not None and not dismiss_button.isVisible():
+            dismiss_button.reveal()
+            if overlay is not None and dismiss_button.isWindow() and dismiss_button.isVisible():
+                cursor_filter.watch_windows(dismiss_button)
+        cursor_hide_timer.start(cursor_autohide_timeout_ms)
 
     def _hide_cursor(reason: str = "timer") -> None:
-        nonlocal cursor_hidden, cursor_force_hide_remaining, last_hide
-        if not cursor_management_enabled:
+        nonlocal cursor_force_hide_remaining, last_hide
+        if closed or not cursor_management_enabled:
+            return
+        if dismiss_button is not None:
+            dismiss_button.hide()
+        if cursor_mode == "visible":
             return
         if (
             cursor_persistent_hidden
@@ -1688,82 +1750,101 @@ def _setup_cursor_management(
             and time.monotonic() - last_hide < _CURSOR_REHIDE_COOLDOWN_SEC
         ):
             return
-        try:
-            _set_app_blank_cursor()
-            count = _apply_cursor(hide=True, reason=reason)
-            action = "rehide" if cursor_hidden else "hide"
-            _cursor_debug(f"{action} reason={reason} widgets={count}")
+        _set_app_blank_cursor()
+        if cursor_persistent_hidden:
+            count = _sweep_persistent_cursor(reason)
+            _cursor_debug(f"hide reason={reason} widgets={count}")
             last_hide = time.monotonic()
-            cursor_hidden = True
-            try:
-                if (
-                    cursor_autohide_enabled
-                    and is_wayland
-                    and cursor_force_hide_timer is not None
-                    and (reason != "refresh")
-                ):
-                    cursor_force_hide_remaining = 8
-                    cursor_force_hide_timer.start()
-                    _cursor_debug(
-                        f"force-hide-timer-start interval_ms=750 remaining={cursor_force_hide_remaining}"
-                    )
-            except Exception:
-                pass
-        except Exception:
-            _cursor_debug(f"hide-failed reason={reason}")
+        if cursor_force_hide_timer is not None and reason != "refresh":
+            cursor_force_hide_remaining = 8
+            cursor_force_hide_timer.start()
 
     def _force_hide_refresh() -> None:
         nonlocal cursor_force_hide_remaining
-        if cursor_force_hide_remaining <= 0:
-            try:
-                if cursor_force_hide_timer is not None:
-                    cursor_force_hide_timer.stop()
-            except Exception:
-                pass
-            _cursor_debug("force-hide-timer-stop")
+        if closed or cursor_force_hide_remaining <= 0:
             return
         cursor_force_hide_remaining -= 1
         _hide_cursor(reason="refresh")
         if cursor_force_hide_remaining <= 0:
-            try:
-                if cursor_force_hide_timer is not None:
-                    cursor_force_hide_timer.stop()
-            except Exception:
-                pass
-            _cursor_debug("force-hide-timer-stop")
+            cursor_force_hide_timer.stop()
 
-    resize_filter = resize_filter_cls(layout_overlay, parent=win)
+    def _foreground() -> bool:
+        return not closed and win.isVisible() and not win.isMinimized() and win.isActiveWindow()
+
+    def _reset_pointer() -> None:
+        nonlocal pointer_position
+        if pointer_timer is not None:
+            pointer_position = qcursor_cls.pos() if _foreground() else None
+
+    def _sample_pointer() -> None:
+        # Some X servers deliver motion exclusively to mpv's native child.
+        previous = pointer_position
+        _reset_pointer()
+        if pointer_position is None:
+            pointer_timer.stop()
+        elif (
+            previous is not None
+            and previous != pointer_position
+            and win.frameGeometry().contains(pointer_position)
+        ):
+            _show_cursor("x11-motion")
+
+    def _layout() -> None:
+        layout_overlay()
+        if pointer_timer is not None:
+            _reset_pointer()
+            if pointer_position is None:
+                pointer_timer.stop()
+            else:
+                pointer_timer.start()
+
+    def _shutdown() -> None:
+        nonlocal closed
+        closed = True
+        for timer in (cursor_hide_timer, cursor_force_hide_timer, cursor_sweep_timer, pointer_timer):
+            if timer is not None:
+                timer.stop()
+        if cursor_filter is not None and overlay is None:
+            app.removeEventFilter(cursor_filter)
+        _restore_app_cursor()
+
+    resize_filter = resize_filter_cls(_layout, parent=win)
     video_widget.installEventFilter(resize_filter)
     win.installEventFilter(resize_filter)
-    _set_mouse_tracking(win)
-    _set_mouse_tracking(video_widget)
-    if overlay_win is not None:
-        _set_mouse_tracking(overlay_win)
-    if native_idle_host is not None:
-        _set_mouse_tracking(native_idle_host)
-    if native_toast_host is not None:
-        _set_mouse_tracking(native_toast_host)
+    for widget in (
+        win, video_widget, overlay, overlay_win, native_idle_host, native_toast_host, dismiss_button,
+    ):
+        _set_mouse_tracking(widget)
     cursor_filter = None
     if cursor_management_enabled:
-        cursor_hide_timer = qtimer_cls(win)
-        cursor_hide_timer.setSingleShot(True)
-        cursor_hide_timer.timeout.connect(lambda: _hide_cursor(reason="timer"))
-        cursor_force_hide_timer = qtimer_cls(win)
-        cursor_force_hide_timer.setInterval(750)
-        cursor_force_hide_timer.timeout.connect(_force_hide_refresh)
+        if not cursor_persistent_hidden:
+            cursor_hide_timer = qtimer_cls(win)
+            cursor_hide_timer.setSingleShot(True)
+            cursor_hide_timer.timeout.connect(lambda: _hide_cursor(reason="timer"))
+            if not use_libmpv and not is_wayland:
+                pointer_timer = qtimer_cls(win)
+                pointer_timer.setInterval(120)
+                pointer_timer.timeout.connect(_sample_pointer)
+        if cursor_autohide_enabled and is_wayland:
+            cursor_force_hide_timer = qtimer_cls(win)
+            cursor_force_hide_timer.setInterval(750)
+            cursor_force_hide_timer.timeout.connect(_force_hide_refresh)
         cursor_filter = cursor_filter_cls(
             persistent_hidden=cursor_persistent_hidden,
             on_hide=_hide_cursor,
             on_show=_show_cursor,
+            on_synthetic_move=_reset_pointer,
             parent=win,
         )
-        _install_cursor_filter(win, cursor_filter)
-        _install_cursor_filter(video_widget, cursor_filter)
-        _install_cursor_filter(overlay_win, cursor_filter)
-        _install_cursor_filter(native_idle_host, cursor_filter)
-        _install_cursor_filter(native_toast_host, cursor_filter)
-        if overlay is not None:
-            _install_cursor_filter(overlay, cursor_filter)
+        if overlay is None:
+            app.installEventFilter(cursor_filter)
+        else:
+            # WebEngine needs the window-level equivalent (see watch_windows).
+            qtimer_cls.singleShot(
+                0, lambda: cursor_filter.watch_windows(
+                    win, video_widget, overlay_win, overlay, native_toast_host, native_idle_host,
+                ),
+            )
         if cursor_persistent_hidden:
             cursor_sweep_timer = qtimer_cls(win)
             cursor_sweep_timer.setInterval(cursor_hidden_refresh_ms)
@@ -1775,6 +1856,8 @@ def _setup_cursor_management(
         "hide_cursor": _hide_cursor,
         "resize_filter": resize_filter,
         "cursor_filter": cursor_filter,
+        "shutdown": _shutdown,
+        "pointer_timer": pointer_timer,
         "timers": (cursor_hide_timer, cursor_force_hide_timer, cursor_sweep_timer),
     }
 
@@ -1980,6 +2063,7 @@ class _DrmQtRenderWatchdog:
         self.player = player
         self.widget = widget
         self._had_video = False
+        self._had_stream = False
         self._last_frame = None
         self._since = 0.0
         self._position = 0.0
@@ -1993,11 +2077,17 @@ class _DrmQtRenderWatchdog:
             return "libmpv render context unavailable"
         # A stopped libmpv VO sends no further frames. Repaint the backing
         # framebuffer once so hiding the dashboard cannot reveal the last video.
+        repaint = False
+        if "mpv_runtime_playback_active" in snapshot:
+            loaded = _libmpv_surface_active(snapshot)
+            repaint = self._had_stream and not loaded
+            self._had_stream = loaded
         if "mpv_runtime_current_vo" in snapshot:
             active = bool(snapshot["mpv_runtime_current_vo"])
-            if self._had_video and not active:
-                self.widget.update()
+            repaint |= self._had_video and not active
             self._had_video = active
+        if repaint:
+            self.widget.update()
         snapshot["mpv_runtime_rendered_frames"] = self.player.rendered_frames
         position = _optional_float(snapshot.get("mpv_runtime_time_pos"))
         if not playing_video(snapshot) or position is None:
@@ -2068,6 +2158,7 @@ def main(argv: list[str] | None = None) -> int:
         from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
         from .qt_shell_widgets import (
             _CursorActivityFilter,
+            _DismissButton,
             _LibMpvVideoWidget,
             _NativeIdleLayer,
             _NativeToastLayer,
@@ -2210,39 +2301,7 @@ def main(argv: list[str] | None = None) -> int:
     overlay_parent_is_main_window = False
     overlay_raise_timer = None
     overlay_watchdog_timer = None
-    overlay_last_rect = None
-    overlay_load_deferred: list = []
-
-    def _layout_overlay() -> None:
-        nonlocal overlay_last_rect
-        if overlay is None and native_toast_host is None and native_idle_host is None:
-            return
-        if overlay_win is not None:
-            rect = win.frameGeometry()
-            if overlay_last_rect != rect:
-                overlay_win.setGeometry(rect)
-                overlay_last_rect = rect
-            if native_toast_host is not None:
-                native_toast_host.setGeometry(overlay_win.rect())
-                native_toast_host.raise_()
-            return
-        target_rect = win.rect() if overlay_parent_is_main_window else video_widget.rect()
-        if overlay is not None:
-            overlay.setGeometry(target_rect)
-            overlay.raise_()
-        if native_toast_host is not None:
-            if native_toast_toplevel:
-                native_toast_host.setGeometry(win.frameGeometry())
-            else:
-                native_toast_host.setGeometry(target_rect)
-            native_toast_host.raise_()
-        if native_idle_host is not None:
-            if native_idle_toplevel:
-                native_idle_host.setGeometry(win.frameGeometry())
-            else:
-                native_idle_host.setGeometry(win.rect())
-            if native_idle_host.isVisible():
-                native_idle_host.raise_()
+    dismiss = _DismissDisplay(drm_qt=drm_qt, stream=stream)
 
     if overlay_enabled:
         if debug:
@@ -2266,24 +2325,10 @@ def main(argv: list[str] | None = None) -> int:
             overlay_parent_is_main_window = bool(parent_widget is win)
             overlay = QWebEngineView(parent_widget)  # type: ignore[operator]
             overlay.setGeometry(win.rect() if overlay_parent_is_main_window else video_widget.rect())
-            try:
-                overlay.setAttribute(Qt.WA_AlwaysStackOnTop, True)
-            except Exception:
-                pass
-            try:
-                # Only subprocess mpv embeds a native child. With libmpv, keep
-                # video and overlay in Qt's shared widget composition; native
-                # siblings can cover the overlay after renderer recovery.
-                if not use_libmpv:
-                    overlay.setAttribute(Qt.WA_NativeWindow, True)
-            except Exception:
-                pass
 
-        overlay.setAttribute(Qt.WA_TranslucentBackground, True)
-        if not is_wayland:
-            overlay.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        overlay.setStyleSheet("background: transparent;")
-        overlay.page().setBackgroundColor(Qt.transparent)
+        _configure_web_overlay(
+            overlay, qt_ns=Qt, child=overlay_win is None, use_libmpv=use_libmpv, is_wayland=is_wayland,
+        )
         try:
             prof = overlay.page().profile()
             prof.setHttpCacheType(QWebEngineProfile.NoCache)  # type: ignore[union-attr]
@@ -2298,19 +2343,6 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-        load_overlay_fn, overlay_watchdog_timer = _attach_overlay_lifecycle(
-            overlay=overlay,
-            overlay_url=args.overlay_url,
-            overlay_health=overlay_health,
-            overlay_max_rss=overlay_max_rss,
-            overlay_watchdog_active=overlay_watchdog_active,
-            overlay_watchdog_ms=overlay_watchdog_ms,
-            debug=debug,
-            layout_overlay=_layout_overlay,
-            qt_timer_cls=QTimer,
-            qurl_cls=QUrl,
-        )
-        overlay_load_deferred.append(load_overlay_fn)
         if overlay_win is not None:
             overlay_win.setCentralWidget(overlay)
 
@@ -2327,7 +2359,9 @@ def main(argv: list[str] | None = None) -> int:
                 else (win if overlay_parent_is_main_window else video_widget)
             )
         )
-        native_toast_host = _NativeToastLayer(toast_parent, overlay_url=args.overlay_url)
+        native_toast_host = _NativeToastLayer(
+            toast_parent, overlay_url=args.overlay_url, on_raised=dismiss.sync_stack,
+        )
         if native_toast_toplevel:
             _configure_toplevel_overlay_window(
                 native_toast_host,
@@ -2342,6 +2376,7 @@ def main(argv: list[str] | None = None) -> int:
         native_idle_host = _NativeIdleLayer(
             idle_parent,
             overlay_url=args.overlay_url,
+            on_raised=dismiss.sync_stack,
             on_locale_changed=(
                 native_toast_host.set_locale if native_toast_host is not None else None
             ),
@@ -2354,27 +2389,39 @@ def main(argv: list[str] | None = None) -> int:
             )
         native_idle_host.hide()
 
+    if not headless_qpa and cursor_policy.dismiss_button_enabled():
+        tool_window = (
+            not drm_qt and not is_wayland
+            and (not use_libmpv or overlay_win is not None or native_idle_toplevel)
+        )
+        dismiss.button = _DismissButton(
+            win, tool_window=tool_window, use_wayland_window_flags=use_wayland_window_flags,
+            url=args.dismiss_url, token_file=args.dismiss_token_file, eligible=dismiss.eligible,
+        )
+        if app_state is not None:
+            settings_watcher = QFileSystemWatcher(win)
+            _watch_display_settings(settings_watcher, dismiss.apply_settings)
+
     _sync_idle_visibility = _make_idle_visibility_sync(
         native_idle_host,
         native_toast_host,
         lambda: _playback_surface_active(libmpv_player, subprocess_engine),
     )
 
-    def _nudge_overlay_stack() -> None:
-        try:
-            if overlay_win is not None:
-                overlay_win.raise_()
-                if native_toast_host is not None:
-                    native_toast_host.raise_()
-                return
-            if overlay is not None:
-                overlay.raise_()
-            if native_toast_host is not None:
-                native_toast_host.raise_()
-            if native_idle_host is not None and native_idle_host.isVisible():
-                native_idle_host.raise_()
-        except Exception:
-            pass
+    _layout_overlay, _nudge_overlay_stack = _make_overlay_stack(
+        win=win, video_widget=video_widget, overlay=overlay, overlay_win=overlay_win,
+        overlay_parent_is_main_window=overlay_parent_is_main_window,
+        native_idle_host=native_idle_host, native_idle_toplevel=native_idle_toplevel,
+        native_toast_host=native_toast_host, native_toast_toplevel=native_toast_toplevel,
+        dismiss=dismiss,
+    )
+    if overlay is not None:
+        load_overlay_fn, overlay_watchdog_timer = _attach_overlay_lifecycle(
+            overlay=overlay, overlay_url=args.overlay_url, overlay_health=overlay_health,
+            overlay_max_rss=overlay_max_rss, overlay_watchdog_active=overlay_watchdog_active,
+            overlay_watchdog_ms=overlay_watchdog_ms, debug=debug, layout_overlay=_layout_overlay,
+            qt_timer_cls=QTimer, qurl_cls=QUrl,
+        )
 
     cursor_state = _setup_cursor_management(
         app=app,
@@ -2396,8 +2443,12 @@ def main(argv: list[str] | None = None) -> int:
         qtimer_cls=QTimer,
         resize_filter_cls=_ResizeFilter,
         cursor_filter_cls=_CursorActivityFilter,
+        dismiss_button=dismiss.button,
+        use_libmpv=use_libmpv,
     )
 
+    if cursor_state["enabled"]:
+        cursor_state["hide_cursor"](reason="startup")
     if headless_qpa:
         win.resize(1280, 720)
         win.show()
@@ -2418,18 +2469,15 @@ def main(argv: list[str] | None = None) -> int:
             overlay_win.showFullScreen()
             try:
                 overlay_win.raise_()
-                overlay_win.activateWindow()
             except Exception:
                 pass
     if overlay is not None and overlay_win is None:
         overlay.show()
         overlay.raise_()
-    for fn in overlay_load_deferred:
-        QTimer.singleShot(0, fn)
+    if overlay is not None:
+        QTimer.singleShot(0, load_overlay_fn)
     _layout_overlay()
     _sync_idle_visibility()
-    if cursor_state["enabled"]:
-        QTimer.singleShot(0, lambda: cursor_state["hide_cursor"](reason="startup"))
     if overlay is not None and (not headless_qpa):
         try:
             overlay_raise_timer = QTimer()
@@ -2541,6 +2589,8 @@ def main(argv: list[str] | None = None) -> int:
             return
         shutting_down = True
         timer.stop()
+        if cursor_state["enabled"]:
+            cursor_state["shutdown"]()
         if inhibitor is not None:
             try:
                 inhibitor.shutdown()
@@ -2575,6 +2625,7 @@ def main(argv: list[str] | None = None) -> int:
     assert active_engine is not None
 
     def _on_stream_loaded() -> None:
+        dismiss.stream_loaded()
         _sync_idle_visibility()
         _nudge_overlay_stack()
 
@@ -2602,6 +2653,7 @@ def main(argv: list[str] | None = None) -> int:
             subprocess_engine=subprocess_engine,
         )
         payload["qt_screen_mode"] = _screen_mode(win) if drm_qt else ""
+        dismiss.sample(payload)
         if render_watchdog is not None and (error := render_watchdog.check(payload)):
             _eprint(f"qt-shell drm-qt: {error}")
             app.exit(3)

@@ -8,6 +8,13 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def display_child_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Keep the operator's API token out of display subprocesses."""
+    child = dict(env)
+    child.pop("RELAYTV_API_TOKEN", None)
+    return child
+
+
 def _readable_file(path: Path) -> bool:
     try:
         return path.is_file() and os.access(path, os.R_OK)

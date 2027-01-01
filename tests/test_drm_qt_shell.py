@@ -41,6 +41,7 @@ def qt(monkeypatch, tmp_path):
         "RELAYTV_MODE": "drm-qt",
         "RELAYTV_VIDEO_MODE": "drm",
         "QT_QPA_PLATFORM": "eglfs",
+        "RELAYTV_QT_CURSOR_MODE": "autohide",
         "RELAYTV_QT_LIBMPV": "0",
         "RELAYTV_QT_OVERLAY_ENABLED": "0",
         "RELAYTV_QT_OVERLAY_TOPLEVEL": "1",
@@ -116,6 +117,8 @@ def test_single_fullscreen_embedded_shell(qt, monkeypatch, arch):
     window.showFullScreen.assert_called_once_with()
     window.setCentralWidget.assert_called_once_with(qt.video)
     qt.video.winId.assert_not_called()
+    assert qt.widgets._DismissButton.call_args.args == (window,)
+    assert qt.widgets._DismissButton.call_args.kwargs["tool_window"] is False
     qt.web.assert_called_once_with(qt.video)
     qt.web.return_value.page.return_value.setBackgroundColor.assert_called_once_with(
         qt.core.Qt.transparent
@@ -125,6 +128,88 @@ def test_single_fullscreen_embedded_shell(qt, monkeypatch, arch):
     qt.widgets._NativeIdleLayer.assert_not_called()
     qt.widgets._NativeToastLayer.assert_not_called()
     qt.subprocess.assert_not_called()
+
+
+@pytest.mark.parametrize("platform,libmpv,toplevel,tool", [
+    ("wayland", True, False, False), ("xcb", True, False, False),
+    ("xcb", True, True, True), ("xcb", False, False, True),
+])
+def test_dismiss_placement_and_overlay_repairs(qt, monkeypatch, platform, libmpv, toplevel, tool):
+    monkeypatch.setenv("RELAYTV_MODE", "x11")
+    monkeypatch.setenv("QT_QPA_PLATFORM", platform)
+    monkeypatch.setenv("RELAYTV_HOST_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_ENABLED", "1")
+    monkeypatch.setenv("RELAYTV_QT_LIBMPV", str(int(libmpv)))
+    monkeypatch.setenv("RELAYTV_QT_OVERLAY_TOPLEVEL", str(int(toplevel)))
+    monkeypatch.setenv("RELAYTV_QT_NATIVE_TOASTS_TOPLEVEL", "0")
+    qt.subprocess.side_effect = None
+    stack = []
+    layer = qt.ui.QMainWindow.return_value if toplevel else qt.web.return_value
+    layer.raise_.side_effect = lambda: stack.append("overlay")
+    qt.widgets._NativeToastLayer.return_value.raise_.side_effect = lambda: stack.append("toast")
+    qt.widgets._DismissButton.return_value.sync_stack.side_effect = lambda: stack.append("dismiss")
+
+    def run():
+        opts = qt.widgets._DismissButton.call_args.kwargs
+        assert opts["tool_window"] is tool
+        assert opts["use_wayland_window_flags"]
+        assert opts["eligible"]()
+        layout = qt.lifecycle.call_args.kwargs["layout_overlay"]
+        timer = qt.core.QTimer.return_value
+        nudge = next(c.args[0] for c in timer.timeout.connect.call_args_list
+                     if c.args[0].__name__ == "_nudge_overlay_stack")
+        for repair in (layout, nudge):
+            stack.clear()
+            repair()
+            assert stack == ["overlay", "toast", "dismiss"]
+        return 0
+
+    qt.app.exec.side_effect = run
+    assert shell.main([]) == 0
+
+
+def test_drm_qt_blank_screen_and_rearm_after_settings_or_playback(qt, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"idle_dashboard_enabled":false}')
+    button = qt.widgets._DismissButton.return_value
+
+    def run():
+        eligible = qt.widgets._DismissButton.call_args.kwargs["eligible"]
+        assert not eligible()
+        heartbeat = qt.core.QTimer.return_value.timeout.connect.call_args.args[0]
+        qt.player.runtime_snapshot.return_value = engine.build_runtime_snapshot(
+            initialized=True, path="loading", core_idle=True,
+        )
+        heartbeat()
+        assert eligible()
+        button.rearm.assert_called_once()
+        qt.player.runtime_snapshot.return_value = engine.build_runtime_snapshot(
+            initialized=True, path="clip", paused=True, core_idle=True, current_vo="libmpv",
+        )
+        heartbeat()
+        assert eligible()
+        button.hide.reset_mock()
+        qt.player.runtime_snapshot.return_value = engine.build_runtime_snapshot(
+            initialized=True, current_vo="libmpv", core_idle=True,
+        )
+        heartbeat()
+        assert not eligible()
+        button.hide.assert_called_once()
+        qt.video.update.assert_called_once_with()
+        path.write_text('{"idle_dashboard_enabled":true}')
+        qt.core.QFileSystemWatcher.return_value.fileChanged.connect.call_args.args[0](str(path))
+        assert eligible()
+        assert button.rearm.call_count == 2
+        return 0
+
+    qt.app.exec.side_effect = run
+    assert shell.main([]) == 0
+
+
+def test_hidden_mode_creates_no_dismiss_control(qt, monkeypatch):
+    monkeypatch.setenv("RELAYTV_QT_CURSOR_MODE", "hidden")
+    assert shell.main([]) == 0
+    qt.widgets._DismissButton.assert_not_called()
 
 
 def test_classic_drm_does_not_select_qt_policy(qt, monkeypatch):
@@ -209,6 +294,7 @@ def test_paint_failure_during_playback_exits_shell(qt):
 
 def test_gl_widget_reports_missing_fbo_and_failed_render(qt, monkeypatch):
     # Exercise the real paint hook with a display-free Qt import.
+    monkeypatch.setitem(sys.modules, "relaytv_app.qt_cursor_filter", MagicMock())
     monkeypatch.setitem(sys.modules, "PySide6.QtNetwork", MagicMock())
     monkeypatch.setitem(sys.modules, "PySide6.QtOpenGLWidgets", MagicMock(QOpenGLWidget=object))
     qt.ui.QWidget = qt.core.QObject = object

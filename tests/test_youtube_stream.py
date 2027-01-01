@@ -254,8 +254,9 @@ def test_cold_start_passes_proxy_audio_to_each_backend(monkeypatch, backend):
     monkeypatch.setattr(
         player,
         "_build_mpv_args",
-        lambda stream, audio, *a, **kw: captured.append((stream, audio)) or [],
+        lambda stream, audio, *a, **kw: captured.append((stream, audio)) or ["mpv", "--", stream],
     )
+    monkeypatch.setattr(player, "_issue_dismiss_file", lambda owner: "/private/test-token")
     monkeypatch.setattr(player.subprocess, "Popen", lambda *a, **kw: None)
     monkeypatch.setattr(player, "refresh_display_credentials", lambda env: env)
     player.start_mpv(VIDEO_URL, audio_url=SOURCE_URL, start_pos=42)
