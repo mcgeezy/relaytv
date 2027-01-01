@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.17.1](https://github.com/mcgeezy/relaytv/compare/v0.17.0...v0.17.1) (2027-01-01)
+
+
+### Features
+
+* add mouse-triggered dismiss button and unified cursor auto-hide ([#250](https://github.com/mcgeezy/relaytv/issues/250)) ([682a8ec](https://github.com/mcgeezy/relaytv/commit/682a8ecaf9feaecbc1fb8287991bccf2ddcb856d))
+* add mouse-triggered Qt playback controls bar and track pickers ([#251](https://github.com/mcgeezy/relaytv/issues/251)) ([8970352](https://github.com/mcgeezy/relaytv/commit/89703529024f1406bdb5e8aa6704e60cf2816dec))
+
+
+### Bug Fixes
+
+* evict forbidden Jellyfin catalog prefixes immediately on HTTP 403 ([abbe745](https://github.com/mcgeezy/relaytv/commit/abbe745077c145c615d3401f5733cf390f68009f))
+* fence mpv socket replacements and retire stale playback work ([bd9b6b7](https://github.com/mcgeezy/relaytv/commit/bd9b6b70a187597c1af7444168143ed7b7f93380))
+* preserve IPTV favorites across duplicate playlists and cap Plex artwork references ([abbe745](https://github.com/mcgeezy/relaytv/commit/abbe745077c145c615d3401f5733cf390f68009f))
+* prevent lock-held I/O stalls and native Qt idle request storm ([bd9b6b7](https://github.com/mcgeezy/relaytv/commit/bd9b6b70a187597c1af7444168143ed7b7f93380))
+* render native Qt toast artwork on PySide6 6.7 and 6.12 ([bd9b6b7](https://github.com/mcgeezy/relaytv/commit/bd9b6b70a187597c1af7444168143ed7b7f93380))
+* validate and normalize expected playback identity before peer handoff ([206f0cf](https://github.com/mcgeezy/relaytv/commit/206f0cff3f3d39368919cf84f6d8d2a69e69c099))
+
+
+### Performance Improvements
+
+* cache Seerr configuration by runtime snapshot identity ([abbe745](https://github.com/mcgeezy/relaytv/commit/abbe745077c145c615d3401f5733cf390f68009f))
+* compress README screenshots losslessly with optipng ([f6f6f77](https://github.com/mcgeezy/relaytv/commit/f6f6f77a9072f19c8e58dd9045cbe68a84951368))
+* cut idle Pi IPC/CPU wakeups and microSD state write amplification ([bd9b6b7](https://github.com/mcgeezy/relaytv/commit/bd9b6b70a187597c1af7444168143ed7b7f93380))
+* deduplicate yt-dlp fallbacks, CEC bus probes, Qt cursor sweeps, and soak forks ([bd9b6b7](https://github.com/mcgeezy/relaytv/commit/bd9b6b70a187597c1af7444168143ed7b7f93380))
+* eliminate test mDNS timeouts and restore Docker build layer cache ([f6f6f77](https://github.com/mcgeezy/relaytv/commit/f6f6f77a9072f19c8e58dd9045cbe68a84951368))
+* eliminate web remote queue DOM churn and harden reconnect/settings refresh flows ([206f0cf](https://github.com/mcgeezy/relaytv/commit/206f0cff3f3d39368919cf84f6d8d2a69e69c099))
+* optimize IPTV SQLite WAL concurrency and Plex catalog/auth paths ([abbe745](https://github.com/mcgeezy/relaytv/commit/abbe745077c145c615d3401f5733cf390f68009f))
+* optimize TV overlay/idle surfaces, pagination appends, and GPU blur overdraw ([206f0cf](https://github.com/mcgeezy/relaytv/commit/206f0cff3f3d39368919cf84f6d8d2a69e69c099))
+* reduce Jellyfin requests and batch unified browse work ([abbe745](https://github.com/mcgeezy/relaytv/commit/abbe745077c145c615d3401f5733cf390f68009f))
+
+
+### Documentation
+
+* document TV mouse controls and trim completed migration notes ([#252](https://github.com/mcgeezy/relaytv/issues/252)) ([fb1bea1](https://github.com/mcgeezy/relaytv/commit/fb1bea14ad3d7e266a88cb2afdb126943f0207b0))
+* explain HDMI-CEC controls, stream quality and playback recovery ([#243](https://github.com/mcgeezy/relaytv/issues/243)) ([1c4e082](https://github.com/mcgeezy/relaytv/commit/1c4e0828d7f7ac542add9c30dd74e0ef9dbcd5c0))
+* simplify quick install and update instructions ([#245](https://github.com/mcgeezy/relaytv/issues/245)) ([bb82a47](https://github.com/mcgeezy/relaytv/commit/bb82a47cdaf7aec31fb10917812a0ab6ee2539f5))
+
 ## [0.17.0](https://github.com/mcgeezy/relaytv/compare/v0.16.0...v0.17.0) (2026-12-26)
 
 
