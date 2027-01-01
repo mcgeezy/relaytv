@@ -42,7 +42,7 @@ def test_catalog_token_uses_receiver_selected_identity(monkeypatch) -> None:
 @pytest.mark.parametrize("mutation", ["replace", "reorder", "retarget"])
 def test_preference_lookup_preserves_newer_queue_decisions(monkeypatch, mutation):
     old = {
-        "url": "http://jellyfin.local/Videos/old/stream",
+        "url": "http://jellyfin.example/Videos/old/stream",
         "provider": "jellyfin",
         "jellyfin_item_id": "old",
         "title": "Old",
@@ -134,7 +134,7 @@ def test_external_item_validation_requires_exact_type_and_tmdb_id(monkeypatch) -
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"enabled": True, "running": True, "server_url": "http://jf.local"},
+        lambda: {"enabled": True, "running": True, "server_url": "http://jf.example"},
     )
     monkeypatch.setattr(jellyfin_receiver, "config_generation", lambda: generation[0])
     monkeypatch.setattr(
@@ -253,14 +253,14 @@ def test_select_playback_url_direct_when_profile_is_healthy(monkeypatch) -> None
 
     selected = jellyfin_service.select_playback_url(
         item_id="item-1",
-        source_url="http://jf.local/Videos/item-1/stream?static=true",
-        server_url="http://jf.local",
+        source_url="http://jf.example/Videos/item-1/stream?static=true",
+        server_url="http://jf.example",
         api_key="tok",
         settings={"jellyfin_playback_mode": "auto"},
     )
     assert selected["mode"] == "direct"
     assert selected["reason"] == "direct_ok"
-    assert selected["url"] == "http://jf.local/Videos/item-1/stream?static=true"
+    assert selected["url"] == "http://jf.example/Videos/item-1/stream?static=true"
 
 
 def test_select_playback_url_transcodes_av1_when_not_allowed(monkeypatch) -> None:
@@ -278,7 +278,7 @@ def test_select_playback_url_transcodes_av1_when_not_allowed(monkeypatch) -> Non
     def fake_resolve(iid, **kwargs):
         resolved.update({"item_id": iid, **kwargs})
         return {
-            "url": "http://jf.local/Videos/item-1/master.m3u8?api_key=tok",
+            "url": "http://jf.example/Videos/item-1/master.m3u8?api_key=tok",
             "method": "server",
             "media_source_id": "ms-9",
         }
@@ -288,7 +288,7 @@ def test_select_playback_url_transcodes_av1_when_not_allowed(monkeypatch) -> Non
     selected = jellyfin_service.select_playback_url(
         item_id="item-1",
         source_url="",
-        server_url="http://jf.local",
+        server_url="http://jf.example",
         api_key="tok",
         settings={"jellyfin_playback_mode": "auto"},
     )
@@ -307,7 +307,7 @@ def test_select_playback_url_builds_fallback_master_url(monkeypatch) -> None:
     selected = jellyfin_service.select_playback_url(
         item_id="item-1",
         source_url="",
-        server_url="http://jf.local",
+        server_url="http://jf.example",
         api_key="tok",
         settings={"jellyfin_playback_mode": "auto"},
     )
@@ -330,7 +330,7 @@ def test_forced_transcode_mode_overrides_healthy_direct(monkeypatch) -> None:
         jellyfin_receiver,
         "resolve_playback_url",
         lambda iid, **kw: {
-            "url": "http://jf.local/t.m3u8",
+            "url": "http://jf.example/t.m3u8",
             "method": "server",
             "media_source_id": "",
         },
@@ -338,8 +338,8 @@ def test_forced_transcode_mode_overrides_healthy_direct(monkeypatch) -> None:
 
     selected = jellyfin_service.select_playback_url(
         item_id="item-1",
-        source_url="http://jf.local/Videos/item-1/stream?static=true",
-        server_url="http://jf.local",
+        source_url="http://jf.example/Videos/item-1/stream?static=true",
+        server_url="http://jf.example",
         api_key="tok",
         settings={"jellyfin_playback_mode": "transcode"},
     )
@@ -406,7 +406,7 @@ def test_stopped_snapshot_from_now_snaps_near_complete_to_runtime() -> None:
     now = {
         "jellyfin_item_id": "item-1",
         "jellyfin_media_source_id": "ms-1",
-        "url": "http://jf.local/Videos/item-1/stream",
+        "url": "http://jf.example/Videos/item-1/stream",
     }
     payload = jellyfin_service.stopped_snapshot_from_now(
         now, position_sec=995.0, duration_sec=1000.0
@@ -422,7 +422,7 @@ def test_progress_snapshot_reads_player_props(monkeypatch) -> None:
     monkeypatch.setattr(
         state,
         "NOW_PLAYING",
-        {"jellyfin_item_id": "item-1", "url": "http://jf.local/v"},
+        {"jellyfin_item_id": "item-1", "url": "http://jf.example/v"},
         raising=False,
     )
     monkeypatch.setattr(player, "is_playing", lambda: True)
@@ -489,7 +489,7 @@ def test_handle_command_suppresses_duplicate_command_ids(monkeypatch) -> None:
 def test_handle_command_play_uses_playback_service(monkeypatch) -> None:
     jellyfin_service.reset_command_state()
     monkeypatch.setattr(
-        jellyfin_receiver, "status", lambda: {"enabled": True, "server_url": "http://jf.local"}
+        jellyfin_receiver, "status", lambda: {"enabled": True, "server_url": "http://jf.example"}
     )
     monkeypatch.setattr(jellyfin_receiver, "mark_command", lambda action: None)
     monkeypatch.setattr(jellyfin_receiver, "mark_heartbeat", lambda: None)
@@ -551,7 +551,7 @@ def test_handle_command_play_uses_playback_service(monkeypatch) -> None:
 def test_handle_command_playlist_enriches_queue_metadata(monkeypatch) -> None:
     jellyfin_service.reset_command_state()
     monkeypatch.setattr(
-        jellyfin_receiver, "status", lambda: {"enabled": True, "server_url": "http://jf.local"}
+        jellyfin_receiver, "status", lambda: {"enabled": True, "server_url": "http://jf.example"}
     )
     monkeypatch.setattr(jellyfin_receiver, "mark_command", lambda action: None)
     monkeypatch.setattr(jellyfin_receiver, "mark_heartbeat", lambda: None)
@@ -566,7 +566,7 @@ def test_handle_command_playlist_enriches_queue_metadata(monkeypatch) -> None:
         return {
             "title": f"Episode {iid}",
             "channel": "Series · S01",
-            "thumbnail": f"http://jf.local/Items/{iid}/Images/Primary",
+            "thumbnail": f"http://jf.example/Items/{iid}/Images/Primary",
         }
 
     monkeypatch.setattr(jellyfin_receiver, "get_item_metadata", fake_metadata)
@@ -632,7 +632,7 @@ def test_handle_command_playlist_enriches_queue_metadata(monkeypatch) -> None:
     assert [q["jellyfin_controlling_user_id"] for q in state.QUEUE] == [gavin_uid, gavin_uid]
     assert [q["title"] for q in state.QUEUE] == ["Episode ep-2", "Episode ep-3"]
     assert state.QUEUE[0]["channel"] == "Series · S01"
-    assert state.QUEUE[0]["thumbnail"] == "http://jf.local/Items/ep-2/Images/Primary"
+    assert state.QUEUE[0]["thumbnail"] == "http://jf.example/Items/ep-2/Images/Primary"
     jellyfin_service.reset_command_state()
 
 
@@ -676,7 +676,7 @@ def _fake_system_info(monkeypatch, payload) -> None:
 def test_detect_server_type_classifies_products(monkeypatch, payload, expected) -> None:
     _fake_system_info(monkeypatch, payload)
 
-    result = jellyfin_receiver.detect_server_type("http://media.local:8096/")
+    result = jellyfin_receiver.detect_server_type("http://media.example:8096/")
 
     assert result["ok"] is True
     assert result["server_type"] == expected
@@ -684,11 +684,11 @@ def test_detect_server_type_classifies_products(monkeypatch, payload, expected) 
 
 def test_detect_server_type_rejects_unrecognizable_and_unreachable(monkeypatch) -> None:
     _fake_system_info(monkeypatch, {"hello": "world"})
-    result = jellyfin_receiver.detect_server_type("http://media.local:8096")
+    result = jellyfin_receiver.detect_server_type("http://media.example:8096")
     assert result["ok"] is False and result["server_type"] == ""
 
     _fake_system_info(monkeypatch, OSError("connection refused"))
-    result = jellyfin_receiver.detect_server_type("http://media.local:8096")
+    result = jellyfin_receiver.detect_server_type("http://media.example:8096")
     assert result["ok"] is False and result["server_type"] == ""
     assert result["error"]
 
@@ -708,7 +708,7 @@ def test_run_detection_persists_detected_server_type(monkeypatch) -> None:
     )
     _fake_system_info(monkeypatch, {"ProductName": "Emby Server", "Version": "4.8.0", "Id": "e1"})
 
-    result = jellyfin_receiver._run_detection("http://emby.local:8096")
+    result = jellyfin_receiver._run_detection("http://emby.example:8096")
 
     assert result["ok"] is True
     status = jellyfin_receiver.status()
@@ -729,7 +729,7 @@ def test_run_detection_failure_keeps_existing_server_type(monkeypatch) -> None:
     )
     _fake_system_info(monkeypatch, OSError("connection refused"))
 
-    result = jellyfin_receiver._run_detection("http://emby.local:8096")
+    result = jellyfin_receiver._run_detection("http://emby.example:8096")
 
     assert result["ok"] is False
     status = jellyfin_receiver.status()
@@ -753,7 +753,7 @@ def test_home_rows_match_server_capabilities(monkeypatch, server_type, expected_
     monkeypatch.setattr(
         jellyfin_receiver,
         "_catalog_request_inputs",
-        lambda: ("http://media.local", "token", "user-1", jellyfin_receiver.config_generation()),
+        lambda: ("http://media.example", "token", "user-1", jellyfin_receiver.config_generation()),
     )
 
     def fake_get_json(url, *, timeout, token, generation):
@@ -796,14 +796,14 @@ def test_normalize_catalog_item_exposes_image_roles_and_progress(monkeypatch) ->
                 "IsFavorite": True,
             },
         },
-        base="http://media.local",
+        base="http://media.example",
         token="secret token",
     )
 
     assert item["poster"] == item["thumbnail"]
     assert item["poster_local"] == "/thumbs/cached.jpg"
     assert item["backdrop"] == (
-        "http://media.local/Items/movie%201/Images/Backdrop/0?tag=backdrop-tag&api_key=secret+token"
+        "http://media.example/Items/movie%201/Images/Backdrop/0?tag=backdrop-tag&api_key=secret+token"
     )
     assert item["progress_percent"] == 25.0
     assert item["is_played"] is False
@@ -823,7 +823,7 @@ def test_normalize_catalog_item_derives_library_hint_from_path(monkeypatch) -> N
             "ProductionYear": 2023,
             "Path": "/mnt/media/TV Shows 4K/Silo",
         },
-        base="http://media.local",
+        base="http://media.example",
         token="",
     )
 
@@ -859,7 +859,7 @@ def test_item_detail_requests_tmdb_provider_identity(monkeypatch) -> None:
     monkeypatch.setattr(
         jellyfin_receiver,
         "_catalog_request_inputs",
-        lambda: ("http://media.local", "token", "user-1", jellyfin_receiver.config_generation()),
+        lambda: ("http://media.example", "token", "user-1", jellyfin_receiver.config_generation()),
     )
     monkeypatch.setattr(jellyfin_receiver, "_catalog_cache_get", lambda key: None)
     monkeypatch.setattr(jellyfin_receiver, "_catalog_cache_set", lambda *args, **kwargs: None)
@@ -907,10 +907,10 @@ def test_set_server_type_updates_live_status_and_clears_stale_product(monkeypatc
 
 
 def test_looks_like_media_url_accepts_emby_hosts() -> None:
-    assert jellyfin_service.looks_like_media_url("http://emby.home.lan:8096/web/index.html") is True
-    assert jellyfin_service.looks_like_media_url("http://jellyfin.home.lan:8096/web/") is True
+    assert jellyfin_service.looks_like_media_url("http://emby.home.test:8096/web/index.html") is True
+    assert jellyfin_service.looks_like_media_url("http://jellyfin.home.test:8096/web/") is True
     assert (
-        jellyfin_service.looks_like_media_url("http://media.local/Items/abc/PlaybackInfo") is True
+        jellyfin_service.looks_like_media_url("http://media.example/Items/abc/PlaybackInfo") is True
     )
     assert jellyfin_service.looks_like_media_url("https://example.com/watch?v=abc") is False
 
@@ -1005,7 +1005,7 @@ def test_register_posts_the_unwrapped_body_and_verifies_it(monkeypatch) -> None:
     posts: list[tuple[str, dict]] = []
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.lan:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.test:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "device_id", "relaytv-den")
     monkeypatch.setattr(
         jellyfin_receiver,
@@ -1029,7 +1029,7 @@ def test_register_posts_the_unwrapped_body_and_verifies_it(monkeypatch) -> None:
     assert out["verified"] is True
     assert len(posts) == 1
     url, body = posts[0]
-    assert url == "http://jf.lan:8096/Sessions/Capabilities/Full"
+    assert url == "http://jf.test:8096/Sessions/Capabilities/Full"
     assert body == jellyfin_receiver.capabilities_payload()
     assert jellyfin_receiver._STATUS["media_control_verified"] is True
 
@@ -1038,7 +1038,7 @@ def test_register_fails_when_the_server_did_not_record_media_control(monkeypatch
     """The exact live failure: 204 accepted, capabilities silently empty."""
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.lan:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.test:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "device_id", "relaytv-den")
     monkeypatch.setattr(
         jellyfin_receiver,
@@ -1070,7 +1070,7 @@ def test_register_accepts_a_server_that_hides_its_session_list(monkeypatch) -> N
     """A proxy or an Emby build may not answer the readback; that is not a failure."""
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.lan:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.test:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "device_id", "relaytv-den")
     monkeypatch.setattr(
         jellyfin_receiver,
@@ -1093,7 +1093,7 @@ def test_register_falls_back_to_the_query_form_for_emby(monkeypatch) -> None:
     attempts: list[str] = []
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://emby.lan:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://emby.test:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "device_id", "relaytv-den")
 
     def _reject_body(context, path, payload, timeout=3.0):
@@ -1621,7 +1621,7 @@ def test_apply_startup_stream_tracks_enriches_queue_item_metadata_and_url_indice
     now_initial = {
         "provider": "jellyfin",
         "jellyfin_item_id": "fd21d371452f90b5e2ef6ef16b77801c",
-        "url": "http://jf.local/Videos/fd21d371452f90b5e2ef6ef16b77801c/stream?static=true&subtitleStreamIndex=-1",
+        "url": "http://jf.example/Videos/fd21d371452f90b5e2ef6ef16b77801c/stream?static=true&subtitleStreamIndex=-1",
         "mode": "auto_next_queue",
     }
     monkeypatch.setattr(state, "NOW_PLAYING", dict(now_initial))

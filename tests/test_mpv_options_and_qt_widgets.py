@@ -722,8 +722,11 @@ except _StopAfterWidgetsImport:
 
 print(json.dumps(captured))
 """
+    # Keep the module name out of /proc/<pid>/cmdline. Concurrent player
+    # cleanup would otherwise identify this import probe as an orphaned shell.
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-"],
+        input=script,
         cwd=repo_root,
         env=env,
         capture_output=True,

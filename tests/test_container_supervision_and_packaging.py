@@ -745,6 +745,14 @@ def test_pyproject_and_dockerfile_dependency_specifiers_match_one_to_one() -> No
     assert "pip install ." not in dockerfile_text
 
 
+def test_image_metadata_does_not_invalidate_build_layers() -> None:
+    dockerfile = (ROOT_DIR / "app" / "Dockerfile").read_text(encoding="utf-8")
+    before_last_run, metadata = dockerfile.rsplit("\nRUN ", 1)
+    assert "RELAYTV_IMAGE_" not in before_last_run
+    for name in ("SOURCE", "REVISION", "VERSION", "CREATED"):
+        assert f"ARG RELAYTV_IMAGE_{name}=" in metadata
+
+
 def test_dockerfile_headless_branch_installs_x11_utils_for_xdpyinfo() -> None:
     """OPS-1: container_entrypoint._display_alive() calls xdpyinfo (from x11-utils)."""
     dockerfile_text = (ROOT_DIR / "app" / "Dockerfile").read_text(encoding="utf-8")

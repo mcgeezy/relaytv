@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 
 from relaytv_app import playback_service, player, resolver, state, youtube_playlist as playlists
 from relaytv_app.config import runtime_config
-from relaytv_app.main import create_app
 from test_playback_intent import harness as harness
 
 queue_routes = importlib.import_module("relaytv_app.routes.queue")
@@ -136,7 +135,7 @@ def test_extraction_errors_are_bounded_and_do_not_leak_secrets(monkeypatch, fail
 
 
 @pytest.fixture
-def imports(monkeypatch):
+def imports(monkeypatch, route_app):
     service = playlists.PlaylistImports()
     monkeypatch.setattr(playlists, "imports", service)
     monkeypatch.delenv("RELAYTV_API_TOKEN", raising=False)
@@ -156,7 +155,9 @@ def imports(monkeypatch):
     monkeypatch.setattr(queue_routes, "_ui_event_push_queue", lambda *a, **kw: events.append(kw))
     monkeypatch.setattr(queue_routes, "_push_overlay_toast", lambda **kw: None)
     monkeypatch.setattr(playlists, "extract_playlist", lambda url, cancelled=None: playlists.playlist_from_metadata(metadata()))
-    yield service, TestClient(create_app(testing=True)), persisted, warmed, events
+    client = TestClient(route_app)
+    yield service, client, persisted, warmed, events
+    client.close()
     service.stop()
     for worker in list(service._workers):
         worker.join(timeout=3)
@@ -355,8 +356,8 @@ def test_shared_playlist_detection_canonicalizes_phone_inputs(raw):
     "https://youtube.com\uff0f.evil.test/playlist?list=PLreview123",
 ])
 def test_malformed_shared_links_return_400_without_side_effects(imports, monkeypatch, path, mode, url):
-    service, _, persisted, warmed, events = imports
-    client = TestClient(create_app(testing=True), raise_server_exceptions=False)
+    service, default_client, persisted, warmed, events = imports
+    client = TestClient(default_client.app, raise_server_exceptions=False)
     current = {"url": "https://example.com/current.mp4", "title": "Current"}
     queued = {"url": "https://example.com/queued.mp4"}
     monkeypatch.setattr(state, "NOW_PLAYING", current)

@@ -12,8 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from relaytv_app import player, youtube_stream as media
-from relaytv_app.main import create_app
+from relaytv_app import player, url_boundary, youtube_stream as media
 
 
 SOURCE_URL = "https://rr1.googlevideo.com/videoplayback?mime=audio%2Fwebm&clen=800000&sig=secret"
@@ -22,11 +21,27 @@ VIDEO_URL = SOURCE_URL.replace("audio%2Fwebm", "video%2Fmp4")
 
 @pytest.fixture(autouse=True)
 def isolated_sources(monkeypatch):
+    url_boundary.clear_connection_pool()
     monkeypatch.setattr(media, "_SOURCES", OrderedDict())
+    yield
+    url_boundary.clear_connection_pool()
+
+
+@pytest.fixture(scope="module")
+def stream_server():
+    # Only the listener survives between cases. Each handler closes over its
+    # own request log, response mode and synchronization events.
+    with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        yield server
+        server.shutdown()
+        thread.join(2)
+        assert not thread.is_alive()
 
 
 @pytest.fixture(params=["audio%2Fwebm", "video%2Fmp4"])
-def upstream(monkeypatch, request):
+def upstream(monkeypatch, request, stream_server):
     state = SimpleNamespace(
         data=bytes(range(251)) * 11000 + b"end",
         requests=[],
@@ -73,9 +88,7 @@ def upstream(monkeypatch, request):
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    monkeypatch.setattr(stream_server, "RequestHandlerClass", Handler)
     # Mint through the production boundary, then point the registered source
     # at a real local HTTP server. The route and downloader remain unmocked.
     source_url = SOURCE_URL.replace("audio%2Fwebm", request.param)
@@ -83,18 +96,15 @@ def upstream(monkeypatch, request):
     state.path = urlsplit(local).path
     token = state.path.rsplit("/", 1)[-1]
     media._SOURCES[token] = replace(
-        media.get_source(token), url=f"http://127.0.0.1:{server.server_port}/audio"
+        media.get_source(token), url=f"http://127.0.0.1:{stream_server.server_port}/audio"
     )
     yield state
     state.release.set()
-    server.shutdown()
-    server.server_close()
-    thread.join(2)
 
 
-def request(path, *, method="GET", headers=None, host="127.0.0.1"):
+def request(app, path, *, method="GET", headers=None, host="127.0.0.1"):
     async def run():
-        transport = httpx.ASGITransport(app=create_app(testing=True), client=(host, 1234))
+        transport = httpx.ASGITransport(app=app, client=(host, 1234))
         async with httpx.AsyncClient(transport=transport, base_url="http://relaytv") as client:
             return await client.request(method, path, headers=headers)
 
@@ -102,9 +112,9 @@ def request(path, *, method="GET", headers=None, host="127.0.0.1"):
 
 
 @pytest.mark.parametrize("range_header", [None, "bytes=0-", "bytes=262140-524300", "bytes=-19"])
-def test_stream_download_and_seeks_use_bounded_upstream_requests(upstream, range_header):
+def test_stream_download_and_seeks_use_bounded_upstream_requests(route_app, upstream, range_header):
     headers = {"Range": range_header} if range_header else None
-    response = request(upstream.path, headers=headers)
+    response = request(route_app, upstream.path, headers=headers)
     start, end = media.byte_range(range_header, len(upstream.data))
     assert response.status_code == (206 if range_header else 200)
     assert response.content == upstream.data[start : end + 1]
@@ -121,37 +131,37 @@ def test_stream_download_and_seeks_use_bounded_upstream_requests(upstream, range
 @pytest.mark.parametrize(
     "header", ["bytes=999999999-", "bytes=5-4", "bytes=-0", "bytes=-", "bytes=0-1,4-5"]
 )
-def test_invalid_range_does_not_contact_upstream(upstream, header):
-    response = request(upstream.path, headers={"Range": header})
+def test_invalid_range_does_not_contact_upstream(route_app, upstream, header):
+    response = request(route_app, upstream.path, headers={"Range": header})
     assert response.status_code == 416
     assert response.headers["content-range"] == f"bytes */{len(upstream.data)}"
     assert upstream.requests == []
 
 
-def test_head_and_capability_boundary(upstream):
-    response = request(upstream.path, method="HEAD")
+def test_head_and_capability_boundary(route_app, upstream):
+    response = request(route_app, upstream.path, method="HEAD")
     assert response.status_code == 200
     assert response.content == b""
     assert int(response.headers["content-length"]) == len(upstream.data)
-    assert request(upstream.path, host="192.0.2.1").status_code == 404
-    assert request("/youtube-stream/unknown").status_code == 404
+    assert request(route_app, upstream.path, host="192.0.2.1").status_code == 404
+    assert request(route_app, "/youtube-stream/unknown").status_code == 404
     assert upstream.requests == []
 
 
 @pytest.mark.parametrize("mode", ["ignored", "wrong-range", "short", "redirect"])
-def test_bad_upstream_response_is_not_served_or_redirected(upstream, mode):
+def test_bad_upstream_response_is_not_served_or_redirected(route_app, upstream, mode):
     upstream.mode = mode
-    response = request(upstream.path)
+    response = request(route_app, upstream.path)
     assert response.status_code == 502
     assert response.json() == {"detail": "upstream media unavailable"}
     assert len(upstream.requests) == 1
 
 
-def test_slow_stream_request_does_not_block_health(upstream):
+def test_slow_stream_request_does_not_block_health(route_app, upstream):
     upstream.block = True
 
     async def run():
-        transport = httpx.ASGITransport(app=create_app(testing=True), client=("127.0.0.1", 1234))
+        transport = httpx.ASGITransport(app=route_app, client=("127.0.0.1", 1234))
         async with httpx.AsyncClient(transport=transport, base_url="http://relaytv") as client:
             pending = asyncio.create_task(client.get(upstream.path, headers={"Range": "bytes=0-9"}))
             try:

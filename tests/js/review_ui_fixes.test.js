@@ -8,14 +8,18 @@ const vm = require('node:vm');
 
 const UI_DIR = path.join(__dirname, '../../app/relaytv_app/static/ui');
 const APP_JS = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
-const PLEX_JS = fs.readFileSync(path.join(UI_DIR, 'plex.js'), 'utf8');
-const JELLYFIN_JS = fs.readFileSync(path.join(UI_DIR, 'jellyfin.js'), 'utf8');
-const IPTV_JS = fs.readFileSync(path.join(UI_DIR, 'iptv.js'), 'utf8');
+const plexScript = compileUiScript('plex.js');
+const jellyfinScript = compileUiScript('jellyfin.js');
+const iptvScript = compileUiScript('iptv.js');
 const SEERR_JS = fs.readFileSync(path.join(UI_DIR, 'seerr.js'), 'utf8');
 const OVERLAY_JS = fs.readFileSync(
   path.join(__dirname, '../../app/relaytv_app/static/overlay/x11_overlay.js'),
   'utf8',
 );
+
+function compileUiScript(filename) {
+  return new vm.Script(fs.readFileSync(path.join(UI_DIR, filename), 'utf8'), { filename });
+}
 
 function extractFunction(source, name) {
   for (const prefix of [`async function ${name}(`, `function ${name}(`]) {
@@ -35,6 +39,14 @@ function extractFunction(source, name) {
     }
   }
   throw new Error(`${name} not found`);
+}
+
+const appScripts = new Map();
+function loadAppFunction(name, ctx) {
+  if (!appScripts.has(name)) {
+    appScripts.set(name, new vm.Script(extractFunction(APP_JS, name), { filename: 'app.js' }));
+  }
+  appScripts.get(name).runInContext(ctx);
 }
 
 function makeEl(id = '', initialClasses = []) {
@@ -122,9 +134,9 @@ test('subLangBackdrop activates interaction lock and closes on first nav back', 
       subLangBd.classList.add('hidden');
     },
   });
-  vm.runInContext(extractFunction(APP_JS, '_isHiddenEl'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_uiRefreshInteractionLockActive'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_uiCloseTopLayerFromNav'), ctx);
+  loadAppFunction('_isHiddenEl', ctx);
+  loadAppFunction('_uiRefreshInteractionLockActive', ctx);
+  loadAppFunction('_uiCloseTopLayerFromNav', ctx);
 
   assert.equal(ctx._uiRefreshInteractionLockActive(), true);
   assert.equal(ctx._uiCloseTopLayerFromNav(), true);
@@ -181,7 +193,7 @@ test('Plex openPlexDetail pushes layer only when opening from hidden and play_no
       ctx.__uiNavDepth += 1;
     },
   });
-  vm.runInContext(PLEX_JS, ctx, { filename: 'plex.js' });
+  plexScript.runInContext(ctx);
   vm.runInContext('__plexReady = true; refreshPlexStatus = async () => {}; loadPlexHome = async () => {}; bindPlexUi();', ctx);
 
   await ctx.openPlexShell();
@@ -272,7 +284,7 @@ test('Jellyfin detail Escape stops propagation and shell Back honors mobile vs d
     fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
   });
 
-  vm.runInContext(JELLYFIN_JS, ctx, { filename: 'jellyfin.js' });
+  jellyfinScript.runInContext(ctx);
   ctx.bindJellyfinUi();
   vm.runInContext('_jfSetShellVisible(true); _uiPushLayer(); _jfOpenDetailPanel();', ctx);
   assert.equal(ctx._jfIsDetailOpen(), true);
@@ -365,7 +377,7 @@ test('loadJellyfinTvSeriesDetail ignores stale out-of-order responses via _jfBeg
       pending.set(String(url), { resolve, reject, signal: opts && opts.signal });
     }),
   });
-  vm.runInContext(JELLYFIN_JS, ctx, { filename: 'jellyfin.js' });
+  jellyfinScript.runInContext(ctx);
   vm.runInContext("__jfActiveTab = 'tv';", ctx);
 
   const pA = ctx.loadJellyfinTvSeriesDetail('series-a', { title: 'Series A' });
@@ -457,7 +469,7 @@ test('IPTV shell pushes nav layer, exposes window.relaytvIptv, and queues pendin
     },
   });
 
-  vm.runInContext(IPTV_JS, ctx, { filename: 'iptv.js' });
+  iptvScript.runInContext(ctx);
   await new Promise((r) => setImmediate(r));
 
   assert.equal(typeof ctx.window.relaytvIptv.isOpen, 'function');
@@ -532,11 +544,11 @@ test('_ensureUiEventStream preserves backoff timer and in-flight connects; poll 
     connectUiEventStream() { connectCalls += 1; },
   });
 
-  vm.runInContext(extractFunction(APP_JS, '_uiEventHealthy'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_closeUiEventStream'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_ensureUiEventStream'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_openUiWebSocketTransport'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_connectUiRealtimeGeneration'), ctx);
+  loadAppFunction('_uiEventHealthy', ctx);
+  loadAppFunction('_closeUiEventStream', ctx);
+  loadAppFunction('_ensureUiEventStream', ctx);
+  loadAppFunction('_openUiWebSocketTransport', ctx);
+  loadAppFunction('_connectUiRealtimeGeneration', ctx);
 
   // Backoff timer active -> _ensureUiEventStream must NOT abort backoff
   ctx._ensureUiEventStream();
@@ -581,8 +593,8 @@ test('_populateAudioDeviceSelect normalizes auto (case-insensitive) to Auto (Sys
     String,
     document: { createElement: () => makeEl('option') },
   });
-  vm.runInContext(extractFunction(APP_JS, '_normalizeAudioSelectionKey'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_populateAudioDeviceSelect'), ctx);
+  loadAppFunction('_normalizeAudioSelectionKey', ctx);
+  loadAppFunction('_populateAudioDeviceSelect', ctx);
 
   const selectEl = makeEl('select');
   ctx._populateAudioDeviceSelect(selectEl, { audio_devices: [{ id: 'alsa/hdmi:0', label: 'HDMI 1' }] }, 'AUTO');
@@ -660,7 +672,8 @@ test('loadSettingsUi survives /devices failure and aborts DOM overwrite if __set
     },
     __settingsDirty: false,
   });
-  vm.runInContext('var __settingsLoadSeq = 0;\n' + extractFunction(APP_JS, 'loadSettingsUi'), ctx);
+  ctx.__settingsLoadSeq = 0;
+  loadAppFunction('loadSettingsUi', ctx);
 
   const loadPromise = ctx.loadSettingsUi();
   assert.equal(save.disabled, true);
@@ -707,7 +720,7 @@ test('_applyUiJellyfinEvent deduplicates 700ms deferred timer without marking st
     _jfIsDetailOpen: () => false,
     refresh: async () => {},
   });
-  vm.runInContext(extractFunction(APP_JS, '_applyUiJellyfinEvent'), ctx);
+  loadAppFunction('_applyUiJellyfinEvent', ctx);
 
   ctx._applyUiJellyfinEvent({ refresh_settings: true, refresh_active_tab: true });
   ctx._applyUiJellyfinEvent({ refresh_settings: true, refresh_active_tab: true });
@@ -742,8 +755,8 @@ test('URL hygiene: _aboutSetHref rejects javascript:, seerr backdrop escapes CSS
     _seerrRequestControls: () => makeEl(),
     closeSeerrDetail: () => {},
   });
-  vm.runInContext(extractFunction(APP_JS, '_aboutSetHref'), ctx);
-  vm.runInContext(extractFunction(APP_JS, '_letterFaviconDataUri'), ctx);
+  loadAppFunction('_aboutSetHref', ctx);
+  loadAppFunction('_letterFaviconDataUri', ctx);
   vm.runInContext(extractFunction(SEERR_JS, '_seerrRenderDetail'), ctx);
 
   ctx._aboutSetHref('aboutGithubLink', 'javascript:alert(1)');
@@ -809,7 +822,7 @@ function jellyfinFixture(historyCalls = []) {
       });
     }),
   });
-  vm.runInContext(JELLYFIN_JS, ctx, { filename: 'jellyfin.js' });
+  jellyfinScript.runInContext(ctx);
   return { ctx, signals, elements };
 }
 
@@ -860,7 +873,7 @@ test('closing the Plex shell by force marks the popstate as already handled', ()
     },
     window: { addEventListener() {} },
   });
-  vm.runInContext(PLEX_JS, ctx, { filename: 'plex.js' });
+  plexScript.runInContext(ctx);
   vm.runInContext('__plexVisible = true;', ctx);
 
   ctx.closePlexShell({ force: true });
@@ -891,7 +904,8 @@ test('loadSettingsUi keeps the form and disables Save when /settings fails', asy
     __settingsBaseline: null,
     _showSettingsError: (message) => errors.push(message),
   });
-  vm.runInContext('var __settingsLoadSeq = 0;\n' + extractFunction(APP_JS, 'loadSettingsUi'), ctx);
+  ctx.__settingsLoadSeq = 0;
+  loadAppFunction('loadSettingsUi', ctx);
 
   await ctx.loadSettingsUi();
 

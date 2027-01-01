@@ -9,7 +9,7 @@ from relaytv_app.main import create_app
 READY_STATUS = {
     "enabled": True,
     "running": True,
-    "server_url": "http://jellyfin.local",
+    "server_url": "http://jellyfin.example",
     "connected": True,
     "last_error": "",
     "device_name": "RelayTV",
@@ -225,7 +225,7 @@ def test_jellyfin_audio_options_reports_runtime_selection(monkeypatch) -> None:
         {
             "provider": "jellyfin",
             "jellyfin_item_id": "item-1",
-            "url": "http://jellyfin.local/Videos/item-1/stream?audioStreamIndex=0",
+            "url": "http://jellyfin.example/Videos/item-1/stream?audioStreamIndex=0",
         },
     )
     monkeypatch.setattr(
@@ -281,7 +281,7 @@ def test_jellyfin_audio_select_switches_runtime_track_in_place(monkeypatch) -> N
             "title": "Movie",
             "jellyfin_item_id": "item-1",
             "jellyfin_audio_stream_index": "0",
-            "url": "http://jellyfin.local/Videos/item-1/stream?audioStreamIndex=0",
+            "url": "http://jellyfin.example/Videos/item-1/stream?audioStreamIndex=0",
         },
     )
     monkeypatch.setattr(
@@ -334,7 +334,7 @@ def test_jellyfin_subtitle_select_rejects_unavailable_index(monkeypatch) -> None
         {
             "provider": "jellyfin",
             "jellyfin_item_id": "item-1",
-            "url": "http://jellyfin.local/Videos/item-1/stream",
+            "url": "http://jellyfin.example/Videos/item-1/stream",
         },
     )
     monkeypatch.setattr(
@@ -491,7 +491,7 @@ def test_jellyfin_resume_command_preserves_existing_queue(monkeypatch) -> None:
     monkeypatch.setattr(
         routes.jellyfin_receiver,
         "status",
-        lambda: {"enabled": True, "server_url": "http://jellyfin.local"},
+        lambda: {"enabled": True, "server_url": "http://jellyfin.example"},
     )
     monkeypatch.setattr(routes.jellyfin_receiver, "mark_command", lambda action: None)
     monkeypatch.setattr(routes.jellyfin_receiver, "mark_heartbeat", lambda: None)
@@ -517,7 +517,7 @@ def test_jellyfin_resume_command_preserves_existing_queue(monkeypatch) -> None:
     out = routes._jellyfin_integration_command_impl(
         routes.JellyfinCommandReq(
             action="Play",
-            url="http://jellyfin.local/Videos/item-1/master.m3u8",
+            url="http://jellyfin.example/Videos/item-1/master.m3u8",
             payload={"PlayCommand": "Resume"},
             start_pos=37.5,
         )
@@ -591,7 +591,7 @@ def test_jellyfin_connect_uses_settings_device_name_and_registers(monkeypatch) -
     response = client.post(
         "/integrations/jellyfin/connect",
         json={
-            "server_url": " http://jellyfin.local/ ",
+            "server_url": " http://jellyfin.example/ ",
             "api_key": "secret",
             "heartbeat_sec": 15,
             "register_now": True,
@@ -606,7 +606,7 @@ def test_jellyfin_connect_uses_settings_device_name_and_registers(monkeypatch) -
     }
     assert calls == [
         {
-            "server_url": "http://jellyfin.local/",
+            "server_url": "http://jellyfin.example/",
             "api_key": "secret",
             "device_name": "Living Room TV",
             "heartbeat_sec": 15,
@@ -862,7 +862,7 @@ def test_status_route_exposes_jellyfin_server_type(monkeypatch) -> None:
             "enabled": True,
             "running": True,
             "server_type": "emby",
-            "server_url": "http://emby.local:8096",
+            "server_url": "http://emby.example:8096",
             "control_auth_source": "api_key",
             "cast_target_scope": "shared",
             "cast_target_ready": True,

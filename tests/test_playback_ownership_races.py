@@ -15,7 +15,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from relaytv_app import player, playback_service, routes, state
-from relaytv_app.main import create_app
 
 A_URL = "https://example.com/a.mp4"
 B_URL = "https://example.com/b.mp4"
@@ -101,6 +100,13 @@ class FakeRuntime:
 
 
 @pytest.fixture
+def client(route_app):
+    client = TestClient(route_app)
+    yield client
+    client.close()
+
+
+@pytest.fixture
 def rt(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
     monkeypatch.setattr(state, "NOW_PLAYING", None, raising=False)
@@ -150,7 +156,7 @@ def _queue(*urls: str) -> None:
 
 
 @pytest.fixture
-def status_client(tmp_path, monkeypatch):
+def status_client(tmp_path, monkeypatch, client):
     monkeypatch.setattr(state, "STATE_DIR", str(tmp_path), raising=False)
     monkeypatch.setattr(state, "QUEUE", [{"url": B_URL, "title": "B"}], raising=False)
     monkeypatch.setattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
@@ -162,7 +168,7 @@ def status_client(tmp_path, monkeypatch):
         pause_reason=None,
         session_position=None,
     )
-    return TestClient(create_app(testing=True))
+    return client
 
 
 def test_status_read_in_flight_across_close_keeps_resumable_session(
@@ -253,8 +259,7 @@ def test_status_sample_taken_before_pause_does_not_overwrite_pause(monkeypatch) 
 # Temporary playback must not overwrite newer work
 
 
-def test_cancel_restores_interrupted_media_and_keeps_queue_edits(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_cancel_restores_interrupted_media_and_keeps_queue_edits(rt, client) -> None:
     _start_playing_a(client, rt, pos=12.0)
     _queue("x", "y")
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
@@ -274,8 +279,7 @@ def test_cancel_restores_interrupted_media_and_keeps_queue_edits(rt) -> None:
     assert _queue_urls() == ["z", "y"]
 
 
-def test_direct_play_during_temporary_clip_is_not_reverted_by_timeout(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_direct_play_during_temporary_clip_is_not_reverted_by_timeout(rt, client) -> None:
     _start_playing_a(client, rt)
     assert (
         client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0.3}).status_code == 200
@@ -291,8 +295,7 @@ def test_direct_play_during_temporary_clip_is_not_reverted_by_timeout(rt) -> Non
     assert client.post("/play_temporary/cancel").status_code == 400
 
 
-def test_restore_superseded_after_load_does_not_publish_stale_media(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_restore_superseded_after_load_does_not_publish_stale_media(rt, client) -> None:
     _start_playing_a(client, rt)
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
     rt.paused = True  # restore will try to re-establish A's pause state
@@ -321,9 +324,8 @@ def test_restore_superseded_after_load_does_not_publish_stale_media(rt) -> None:
     assert state.SESSION_STATE == "playing"
 
 
-def test_temporary_capture_does_not_claim_over_command_arriving_mid_capture(rt) -> None:
+def test_temporary_capture_does_not_claim_over_command_arriving_mid_capture(rt, client) -> None:
     """A slow snapshot read must not let the clip take playback from a newer Play."""
-    client = TestClient(create_app(testing=True))
     _start_playing_a(client, rt)
     in_capture, release = threading.Event(), threading.Event()
 
@@ -351,10 +353,9 @@ def test_temporary_capture_does_not_claim_over_command_arriving_mid_capture(rt) 
     assert not playback_service._TEMP_PLAYBACK_STACK
 
 
-def test_superseded_expired_parent_cannot_restore_under_new_temporary(rt, monkeypatch) -> None:
+def test_superseded_expired_parent_cannot_restore_under_new_temporary(rt, monkeypatch, client) -> None:
     """/play then a quick second temporary, before the parent watchdog prunes."""
     monkeypatch.setattr(routes, "_temporary_watchdog", lambda *a, **k: None)
-    client = TestClient(create_app(testing=True))
     _start_playing_a(client, rt)
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
     playback_service._TEMP_PLAYBACK_STACK[-1]["deadline"] = time.time() - 1.0  # lapsed
@@ -367,8 +368,7 @@ def test_superseded_expired_parent_cannot_restore_under_new_temporary(rt, monkey
     assert A_URL not in [load[1] for load in rt.loads if load[0] == "temporary_resume"]
 
 
-def test_pending_frame_is_not_cancellable(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_pending_frame_is_not_cancellable(rt, client) -> None:
     with playback_service._TEMP_PLAYBACK_LOCK:
         playback_service._TEMP_PLAYBACK_STACK.append(
             {"id": "pending-1", "resume": True, "snapshot": None, "intent": None, "pending": True}
@@ -384,8 +384,7 @@ def test_pending_frame_is_not_cancellable(rt) -> None:
 # Temporary clips started from idle or nested inside another clip
 
 
-def test_timeout_from_idle_stops_temporary_clip(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_timeout_from_idle_stops_temporary_clip(rt, client) -> None:
     _queue("x")
     assert (
         client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0.2}).status_code == 200
@@ -401,8 +400,7 @@ def test_timeout_from_idle_stops_temporary_clip(rt) -> None:
     assert state.AUTO_NEXT_SUPPRESS_UNTIL > time.time() + 60.0
 
 
-def test_cancel_from_idle_stops_temporary_clip(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_cancel_from_idle_stops_temporary_clip(rt, client) -> None:
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
 
     body = client.post("/play_temporary/cancel").json()
@@ -414,8 +412,7 @@ def test_cancel_from_idle_stops_temporary_clip(rt) -> None:
     assert state.NOW_PLAYING is None
 
 
-def test_nested_clip_hands_ownership_back_to_outer_clip(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_nested_clip_hands_ownership_back_to_outer_clip(rt, client) -> None:
     _start_playing_a(client, rt, pos=12.0)
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
     rt.pos = 3.0
@@ -431,8 +428,7 @@ def test_nested_clip_hands_ownership_back_to_outer_clip(rt) -> None:
     assert rt.loads[-1] == ("temporary_resume", A_URL, 12.0)
 
 
-def test_outer_timeout_lapsing_under_nested_clip_unwinds_to_original(rt) -> None:
-    client = TestClient(create_app(testing=True))
+def test_outer_timeout_lapsing_under_nested_clip_unwinds_to_original(rt, client) -> None:
     _start_playing_a(client, rt, pos=12.0)
     assert (
         client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0.3}).status_code == 200
@@ -446,9 +442,8 @@ def test_outer_timeout_lapsing_under_nested_clip_unwinds_to_original(rt) -> None
     assert [load[1] for load in rt.loads if load[0] == "temporary_resume"] == [A_URL]
 
 
-def test_nested_claim_cannot_retire_parent_before_push(rt, monkeypatch) -> None:
+def test_nested_claim_cannot_retire_parent_before_push(rt, monkeypatch, client) -> None:
     """The parent watchdog runs a full prune pass between the nested claim and push."""
-    client = TestClient(create_app(testing=True))
     _start_playing_a(client, rt)
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
     parent = playback_service._TEMP_PLAYBACK_STACK[-1]
@@ -489,11 +484,10 @@ def test_nested_claim_cannot_retire_parent_before_push(rt, monkeypatch) -> None:
 # --- natural end of an owned temporary clip -----------------------------------
 
 
-def test_natural_end_restores_interrupted_media_instead_of_advancing(rt, monkeypatch) -> None:
+def test_natural_end_restores_interrupted_media_instead_of_advancing(rt, monkeypatch, client) -> None:
     """natural_end runs on worker threads holding no lock; the restore takes
     the non-reentrant MPV_LOCK itself and must not self-deadlock."""
     monkeypatch.setattr(routes, "_temporary_watchdog", lambda *a, **k: None)
-    client = TestClient(create_app(testing=True))
     _start_playing_a(client, rt, pos=12.0)
     _queue("x")
     assert client.post("/play_temporary", json={"url": T_URL, "timeout_sec": 0}).status_code == 200
@@ -513,9 +507,8 @@ def test_natural_end_restores_interrupted_media_instead_of_advancing(rt, monkeyp
     player.MPV_LOCK.release()
 
 
-def test_temporary_restore_prevents_native_mpv_queue_handoff(rt, monkeypatch, tmp_path):
+def test_temporary_restore_prevents_native_mpv_queue_handoff(rt, monkeypatch, tmp_path, client):
     """mpv can begin its next file before RelayTV gets to handle EOF."""
-    client = TestClient(create_app(testing=True))
     _start_playing_a(client, rt)
     monkeypatch.setattr(player, "_is_playing", lambda: True)
     monkeypatch.setattr(player, "IPC_PATH", str(tmp_path))

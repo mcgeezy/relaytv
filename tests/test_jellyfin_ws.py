@@ -35,35 +35,33 @@ def _clean_socket_state(monkeypatch):
     jellyfin_receiver.register_command_sink(sink)
 
 
-class FakeSocket:
-    """Minimal stand-in for websockets' sync ClientConnection."""
+class KeepaliveSocket:
+    """Advance only the reader's clock by each requested recv timeout."""
 
-    def __init__(self, inbound=()):
-        self._inbound = list(inbound)
-        self.sent: list[str] = []
-        self.closed = False
-        self._lock = threading.Lock()
+    def __init__(self, session, *, command_started=None):
+        self.session = session
+        self.command_started = command_started
+        self.now = 0.0
+        self.sent = []
+        self.inbound = [json.dumps({"MessageType": "ForceKeepAlive", "Data": 2})]
+        if command_started is not None:
+            self.inbound.append(json.dumps({"MessageType": "Play", "Data": {"ItemIds": ["x"]}}))
 
-    def recv(self, timeout=None):
-        with self._lock:
-            if self._inbound:
-                return self._inbound.pop(0)
+    def monotonic(self):
+        return self.now
+
+    def recv(self, timeout):
+        if self.inbound:
+            return self.inbound.pop(0)
+        if self.command_started is not None:
+            assert self.command_started.wait(5), "command never reached the worker"
+        self.now += timeout
+        assert self.now <= 2, "missed the server's keepalive deadline"
         raise TimeoutError
 
     def send(self, message):
-        with self._lock:
-            self.sent.append(message)
-
-    def push(self, message):
-        with self._lock:
-            self._inbound.append(message)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.closed = True
-        return False
+        self.sent.append(message)
+        self.session.stop.set()
 
 
 # --- message routing -------------------------------------------------------
@@ -177,18 +175,17 @@ def test_keepalive_interval_is_half_the_server_timeout() -> None:
     assert jellyfin_ws._keepalive_interval("nonsense") == pytest.approx(30.0)
 
 
-def _session(deadline_sec=3.0):
-    """A session whose stop flag trips after a short deadline."""
-    s = jellyfin_ws._Session(("http://jf.lan:8096", "relaytv-den", "fp"))
-    stop_at = time.monotonic() + deadline_sec
-    s.stop.is_set = lambda: time.monotonic() > stop_at  # type: ignore[method-assign]
-    return s
+def _session():
+    return jellyfin_ws._Session(("http://jf.test:8096", "relaytv-den", "fp"))
 
 
-def test_read_loop_answers_force_keepalive() -> None:
-    ws = FakeSocket([json.dumps({"MessageType": "ForceKeepAlive", "Data": 2})])
-    jellyfin_ws._read_loop(ws, _session())
+def test_read_loop_answers_force_keepalive(monkeypatch) -> None:
+    session = _session()
+    ws = KeepaliveSocket(session)
+    monkeypatch.setattr(jellyfin_ws, "time", ws)
+    jellyfin_ws._read_loop(ws, session)
 
+    assert ws.now == pytest.approx(1.0)
     assert ws.sent, "no KeepAlive was ever sent"
     assert all(json.loads(m)["MessageType"] == "KeepAlive" for m in ws.sent)
     assert jellyfin_ws.status()["keepalive_sec"] == pytest.approx(1.0)
@@ -220,32 +217,32 @@ def test_a_slow_command_does_not_stall_keepalives(monkeypatch) -> None:
     """
     started = threading.Event()
     release = threading.Event()
+    finished = threading.Event()
 
     def _slow_sink(action, payload, **kw):
         started.set()
-        release.wait(5.0)
+        release.wait(5)
+        finished.set()
         return {"ok": True}
 
     jellyfin_receiver.register_command_sink(_slow_sink)
     session = _session()
     monkeypatch.setattr(jellyfin_ws, "_CURRENT", session)
+    ws = KeepaliveSocket(session, command_started=started)
+    monkeypatch.setattr(jellyfin_ws, "time", ws)
+    worker = threading.Thread(target=jellyfin_ws._command_worker, args=(session,), daemon=True)
+    worker.start()
     try:
-        worker = threading.Thread(target=jellyfin_ws._command_worker, args=(session,), daemon=True)
-        worker.start()
-
-        ws = FakeSocket(
-            [
-                json.dumps({"MessageType": "ForceKeepAlive", "Data": 2}),
-                json.dumps({"MessageType": "Play", "Data": {"ItemIds": ["x"]}}),
-            ]
-        )
         jellyfin_ws._read_loop(ws, session)
-
         assert started.is_set(), "command never reached the worker"
         assert ws.sent, "keepalive was starved by the in-flight command"
+        assert json.loads(ws.sent[0])["MessageType"] == "KeepAlive"
+        assert not finished.is_set(), "command ran inline with the reader"
     finally:
+        session.stop.set()
         release.set()
-        jellyfin_receiver.register_command_sink(None)
+        worker.join(5)
+        assert not worker.is_alive()
 
 
 def test_command_backlog_is_bounded(monkeypatch) -> None:
@@ -263,14 +260,14 @@ def test_command_backlog_is_bounded(monkeypatch) -> None:
 
 def test_socket_url_carries_the_token_and_device() -> None:
     url = jellyfin_ws.socket_url(
-        server_url="http://jf.lan:8096", token="tok-123", device_id="relaytv-den"
+        server_url="http://jf.test:8096", token="tok-123", device_id="relaytv-den"
     )
-    assert url == "ws://jf.lan:8096/socket?api_key=tok-123&deviceId=relaytv-den"
+    assert url == "ws://jf.test:8096/socket?api_key=tok-123&deviceId=relaytv-den"
     assert jellyfin_ws.socket_url(
         server_url="https://jf.example/emby", token="t", device_id="d"
     ).startswith("wss://jf.example/emby/socket?")
     # Nothing to dial without a session.
-    assert jellyfin_ws.socket_url(server_url="http://jf.lan:8096", token="", device_id="d") == ""
+    assert jellyfin_ws.socket_url(server_url="http://jf.test:8096", token="", device_id="d") == ""
 
 
 def test_socket_handshake_identifies_device_and_sends_shared_key_header(monkeypatch) -> None:
@@ -297,7 +294,7 @@ def test_socket_handshake_identifies_device_and_sends_shared_key_header(monkeypa
         jellyfin_receiver,
         "status",
         lambda: {
-            "server_url": "http://jf.lan:8096",
+            "server_url": "http://jf.test:8096",
             "device_id": "relaytv-stable",
             "device_name": "Living Room",
             "client_name": "RelayTV",
@@ -309,7 +306,8 @@ def test_socket_handshake_identifies_device_and_sends_shared_key_header(monkeypa
     monkeypatch.setattr(jellyfin_receiver, "control_token", lambda: "shared-api-key")
     monkeypatch.setattr(jellyfin_receiver, "invalidate_registration", lambda reason="": None)
 
-    session = _session(deadline_sec=0.0)
+    session = _session()
+    session.stop.set()
     jellyfin_ws._CURRENT = session
     try:
         jellyfin_ws._connect_once(session)
@@ -330,7 +328,7 @@ def test_the_access_token_never_reaches_status_or_logs(caplog) -> None:
     """A failed handshake reports the URL it tried, and that URL holds the token."""
     token = "super-secret-token"
     url = jellyfin_ws.socket_url(
-        server_url="http://jf.lan:8096", token=token, device_id="relaytv-den"
+        server_url="http://jf.test:8096", token=token, device_id="relaytv-den"
     )
     with caplog.at_level(logging.WARNING):
         jellyfin_ws._mark_error(f"failed to connect to {url}")
@@ -353,7 +351,7 @@ def test_receiver_status_reports_shared_control_and_catalog_sources(monkeypatch)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "auth_mode", "shared_api_key")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.local:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.example:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "api_key_configured", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "authenticated", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "last_register_ok", True)
@@ -376,7 +374,7 @@ def test_receiver_status_reports_shared_control_and_catalog_sources(monkeypatch)
 def test_receiver_status_reports_legacy_login_as_user_scoped(monkeypatch) -> None:
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.local:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.example:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "api_key_configured", False)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "authenticated", True)
 
@@ -444,7 +442,7 @@ def test_ensure_registration_reregisters_after_invalidation(monkeypatch) -> None
     calls: list[int] = []
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.lan:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.test:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "authenticated", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "connected", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "last_register_ok", True)
@@ -505,12 +503,13 @@ def test_connect_omits_proxy_on_an_older_websockets(monkeypatch) -> None:
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"server_url": "http://jf.lan:8096", "device_id": "relaytv-den"},
+        lambda: {"server_url": "http://jf.test:8096", "device_id": "relaytv-den"},
     )
     monkeypatch.setattr(jellyfin_receiver, "control_token", lambda: "tok")
     monkeypatch.setattr(jellyfin_receiver, "invalidate_registration", lambda reason="": None)
 
-    session = _session(deadline_sec=0.0)
+    session = _session()
+    session.stop.set()
     jellyfin_ws._connect_once(session)
 
     assert "proxy" not in seen
@@ -546,7 +545,7 @@ def test_stop_closes_the_live_connection() -> None:
 
     jellyfin_ws.stop()
 
-    assert closed.is_set()
+    assert closed.wait(5)
     assert session.stop.is_set()
     assert jellyfin_ws._CURRENT is None
 
@@ -572,7 +571,7 @@ def test_identity_change_restarts_the_socket(monkeypatch) -> None:
     Jellyfin server kept a live command channel to this device while the new
     session had nothing listening.
     """
-    identity = {"value": ("http://old.lan:8096", "relaytv-den", "fp-old")}
+    identity = {"value": ("http://old.test:8096", "relaytv-den", "fp-old")}
     started: list[tuple[str, str, str]] = []
     stopped: list[int] = []
 
@@ -581,24 +580,23 @@ def test_identity_change_restarts_the_socket(monkeypatch) -> None:
     monkeypatch.setattr(jellyfin_ws, "stop", lambda: stopped.append(1))
 
     jellyfin_ws.ensure_running()
-    assert started == [("http://old.lan:8096", "relaytv-den", "fp-old")]
+    assert started == [("http://old.test:8096", "relaytv-den", "fp-old")]
 
     # Pretend that session is now live.
-    live = jellyfin_ws._Session(identity["value"])
-    live.reader = threading.Thread(target=lambda: time.sleep(2.0), daemon=True)
-    live.worker = threading.Thread(target=lambda: time.sleep(2.0), daemon=True)
-    live.reader.start()
-    live.worker.start()
+    live = _parked_session(identity["value"])
     jellyfin_ws._CURRENT = live
     try:
         jellyfin_ws.ensure_running()
         assert stopped == [] and len(started) == 1, "restarted an unchanged session"
 
-        identity["value"] = ("http://new.lan:8096", "relaytv-den", "fp-new")
+        identity["value"] = ("http://new.test:8096", "relaytv-den", "fp-new")
         jellyfin_ws.ensure_running()
         assert stopped == [1], "old socket was left attached to the old server"
-        assert started[-1] == ("http://new.lan:8096", "relaytv-den", "fp-new")
+        assert started[-1] == ("http://new.test:8096", "relaytv-den", "fp-new")
     finally:
+        live.stop.set()
+        live.reader.join(5)
+        live.worker.join(5)
         jellyfin_ws._CURRENT = None
 
 
@@ -610,7 +608,7 @@ def test_identity_fingerprints_the_token() -> None:
         return {
             "enabled": True,
             "running": True,
-            "server_url": "http://jf.lan:8096",
+            "server_url": "http://jf.test:8096",
             "device_id": "relaytv-den",
         }
 
@@ -696,7 +694,7 @@ def test_a_late_handshake_cannot_hijack_the_live_session(monkeypatch) -> None:
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"server_url": "http://jf.lan:8096", "device_id": "relaytv-den"},
+        lambda: {"server_url": "http://jf.test:8096", "device_id": "relaytv-den"},
     )
     monkeypatch.setattr(jellyfin_receiver, "control_token", lambda: "tok")
     monkeypatch.setattr(
@@ -723,6 +721,7 @@ def test_the_live_session_still_publishes_and_reasserts(monkeypatch) -> None:
 
     class _Conn:
         def recv(self, timeout=None):
+            session.stop.set()
             raise TimeoutError
 
         def send(self, message):
@@ -735,14 +734,14 @@ def test_the_live_session_still_publishes_and_reasserts(monkeypatch) -> None:
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"server_url": "http://jf.lan:8096", "device_id": "relaytv-den"},
+        lambda: {"server_url": "http://jf.test:8096", "device_id": "relaytv-den"},
     )
     monkeypatch.setattr(jellyfin_receiver, "control_token", lambda: "tok")
     monkeypatch.setattr(
         jellyfin_receiver, "invalidate_registration", lambda reason="": invalidated.append(reason)
     )
 
-    session = _session(deadline_sec=0.5)
+    session = _session()
     jellyfin_ws._CURRENT = session
     try:
         jellyfin_ws._connect_once(session)
@@ -774,12 +773,13 @@ def test_connect_bounds_the_closing_handshake(monkeypatch) -> None:
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"server_url": "http://jf.lan:8096", "device_id": "relaytv-den"},
+        lambda: {"server_url": "http://jf.test:8096", "device_id": "relaytv-den"},
     )
     monkeypatch.setattr(jellyfin_receiver, "control_token", lambda: "tok")
     monkeypatch.setattr(jellyfin_receiver, "invalidate_registration", lambda reason="": None)
 
-    session = _session(deadline_sec=0.0)
+    session = _session()
+    session.stop.set()
     jellyfin_ws._CURRENT = session
     try:
         jellyfin_ws._connect_once(session)
@@ -793,17 +793,29 @@ def test_connect_bounds_the_closing_handshake(monkeypatch) -> None:
 def test_stop_does_not_wait_on_the_closing_handshake() -> None:
     """A server that has gone away must not stall a settings save."""
 
+    closing = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
     class _SlowConn:
         def close(self):
-            time.sleep(5.0)
+            closing.set()
+            release.wait(5)
+            closed.set()
 
     session = jellyfin_ws._Session(("u", "d", "f"))
     session.ws = _SlowConn()
     jellyfin_ws._CURRENT = session
 
-    t0 = time.monotonic()
-    jellyfin_ws.stop()
-    elapsed = time.monotonic() - t0
+    try:
+        t0 = time.monotonic()
+        jellyfin_ws.stop()
+        elapsed = time.monotonic() - t0
+        assert closing.wait(5)
+        assert not closed.is_set()
+    finally:
+        release.set()
+        assert closed.wait(5)
 
     assert elapsed < 1.0, f"stop() blocked {elapsed:.1f}s on the close handshake"
     assert session.stop.is_set()
@@ -812,11 +824,28 @@ def test_stop_does_not_wait_on_the_closing_handshake() -> None:
 # --- review round three ----------------------------------------------------
 
 
-def _parked_session(bound=("http://old.lan:8096", "relaytv-abc", "fp-old")):
-    """A session whose threads outlive stop()'s join budget."""
+class ObservedLock:
+    """Signal actual contention before blocking on the production RLock."""
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.contended = threading.Event()
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+def _parked_session(bound):
+    """Keep both halves live until the session is retired."""
     s = jellyfin_ws._Session(bound)
-    s.reader = threading.Thread(target=lambda: time.sleep(10), daemon=True)
-    s.worker = threading.Thread(target=lambda: time.sleep(10), daemon=True)
+    s.reader = threading.Thread(target=s.stop.wait, daemon=True)
+    s.worker = threading.Thread(target=s.stop.wait, daemon=True)
     s.reader.start()
     s.worker.start()
     return s
@@ -828,29 +857,44 @@ def test_stop_and_start_are_serialized(monkeypatch) -> None:
     The heartbeat used to walk into that gap, start a replacement, and have its
     shared state reset by the stop() still in flight.
     """
-    old = ("http://old.lan:8096", "relaytv-abc", "fp-old")
+    old = ("http://old.test:8096", "relaytv-abc", "fp-old")
     monkeypatch.setattr(jellyfin_ws, "enabled", lambda: True)
     monkeypatch.setattr(jellyfin_ws, "_ws_connect", object())
     monkeypatch.setattr(jellyfin_ws, "_identity", lambda: old)
 
-    victim = _parked_session(old)
+    lifecycle = ObservedLock(jellyfin_ws._LIFECYCLE)
+    monkeypatch.setattr(jellyfin_ws, "_LIFECYCLE", lifecycle)
+    order = []
+    monkeypatch.setattr(jellyfin_ws, "_start", lambda ident: order.append("ensure_running"))
+    victim = jellyfin_ws._Session(old)
     jellyfin_ws._CURRENT = victim
-    order: list[str] = []
+
+    def _reader():
+        assert victim.stop.wait(5)
+        assert lifecycle.contended.wait(5)
+
+    # Record completion inside the lifecycle lock, before the scheduler
+    # can resume the waiting heartbeat on another core.
+    reset = jellyfin_ws._reset_state
+
+    def _record_reset():
+        reset()
+        order.append("stop")
+
+    monkeypatch.setattr(jellyfin_ws, "_reset_state", _record_reset)
+    victim.reader = threading.Thread(target=_reader, daemon=True)
+    victim.reader.start()
 
     def _heartbeat():
-        time.sleep(0.3)
+        assert victim.stop.wait(5)
         jellyfin_ws.ensure_running()
-        order.append("ensure_running")
 
     t = threading.Thread(target=_heartbeat, daemon=True)
     t.start()
-    try:
-        jellyfin_ws.stop()
-        order.append("stop")
-        t.join(timeout=10)
-    finally:
-        jellyfin_ws._CURRENT = None
-
+    jellyfin_ws.stop()
+    t.join(timeout=5)
+    assert not t.is_alive() and not victim.reader.is_alive()
+    assert lifecycle.contended.is_set()
     assert order == ["stop", "ensure_running"], f"interleaved: {order}"
 
 
@@ -860,7 +904,7 @@ def test_no_socket_opens_while_configuration_is_changing(monkeypatch) -> None:
     A heartbeat firing between the two opened a socket to the server being
     replaced, which then kept taking commands until a later heartbeat noticed.
     """
-    old = ("http://old.lan:8096", "relaytv-abc", "fp-old")
+    old = ("http://old.test:8096", "relaytv-abc", "fp-old")
     started: list[tuple[str, str, str]] = []
     monkeypatch.setattr(jellyfin_ws, "enabled", lambda: True)
     monkeypatch.setattr(jellyfin_ws, "_ws_connect", object())
@@ -894,19 +938,19 @@ def test_a_retired_dial_failure_does_not_report_on_the_live_session(monkeypatch)
     A handshake that fails after its generation was retired would pin the
     replacement's ws_last_error to an address nobody is talking to.
     """
-    live = jellyfin_ws._Session(("http://new.lan:8096", "relaytv-abc", "fp-new"))
+    live = jellyfin_ws._Session(("http://new.test:8096", "relaytv-abc", "fp-new"))
     jellyfin_ws._CURRENT = live
     with jellyfin_ws._LOCK:
         jellyfin_ws._STATE["last_error"] = None
         jellyfin_ws._STATE["reconnects"] = 0
 
-    retired = jellyfin_ws._Session(("http://old.lan:8096", "relaytv-abc", "fp-old"))
+    retired = jellyfin_ws._Session(("http://old.test:8096", "relaytv-abc", "fp-old"))
 
     def _dial(session):
         # stop() lands while this handshake is in flight, as it does when
         # settings are saved mid-dial.
         session.stop.set()
-        raise RuntimeError("old server refused the handshake at http://old.lan:8096")
+        raise RuntimeError("old server refused the handshake at http://old.test:8096")
 
     monkeypatch.setattr(jellyfin_ws, "_connect_once", _dial)
     monkeypatch.setattr(jellyfin_ws, "_ready", lambda: True)
@@ -920,7 +964,7 @@ def test_a_retired_dial_failure_does_not_report_on_the_live_session(monkeypatch)
 
 def test_the_live_session_still_reports_its_own_failures(monkeypatch) -> None:
     """The guard must not silence the generation that actually owns the state."""
-    live = jellyfin_ws._Session(("http://jf.lan:8096", "relaytv-abc", "fp"))
+    live = jellyfin_ws._Session(("http://jf.test:8096", "relaytv-abc", "fp"))
     jellyfin_ws._CURRENT = live
     with jellyfin_ws._LOCK:
         jellyfin_ws._STATE["last_error"] = None
@@ -961,26 +1005,33 @@ def test_disconnect_cannot_leave_a_socket_behind(monkeypatch) -> None:
     for key, value in (
         ("enabled", True),
         ("running", True),
-        ("server_url", "http://jf.lan:8096"),
+        ("server_url", "http://jf.test:8096"),
         ("device_id", "relaytv-abc"),
     ):
         monkeypatch.setitem(jellyfin_receiver._STATUS, key, value)
     monkeypatch.setattr(jellyfin_receiver, "control_token", lambda: "tok")
     monkeypatch.setattr(jellyfin_receiver, "command_sink_registered", lambda: True)
-    # The real join waits a second for a parked heartbeat and then gives up.
-    monkeypatch.setattr(jellyfin_receiver, "_stop_worker", lambda: time.sleep(1.0))
+    stopping = threading.Event()
+    heartbeat_done = threading.Event()
 
-    jellyfin_ws._CURRENT = _parked_session(("http://jf.lan:8096", "relaytv-abc", "fp"))
+    def _stop_worker():
+        stopping.set()
+        assert heartbeat_done.wait(5)
+
+    monkeypatch.setattr(jellyfin_receiver, "_stop_worker", _stop_worker)
+    jellyfin_ws._CURRENT = _parked_session(("http://jf.test:8096", "relaytv-abc", "fp"))
 
     def _late_heartbeat():
-        time.sleep(0.2)  # blocks on the lifecycle lock the teardown is holding
+        assert stopping.wait(5)
         jellyfin_receiver._ensure_control_socket()
+        heartbeat_done.set()
 
     hb = threading.Thread(target=_late_heartbeat, daemon=True)
     hb.start()
     try:
         jellyfin_receiver.disconnect()
         hb.join(timeout=10)
+        assert not hb.is_alive()
         assert jellyfin_receiver._STATUS["running"] is False
         assert started == [], "a late heartbeat opened a socket nothing will retire"
     finally:
@@ -1000,9 +1051,15 @@ def test_concurrent_server_switches_do_not_interleave(monkeypatch) -> None:
     monkeypatch.setattr(jellyfin_receiver, "authenticate_once", lambda **kwargs: {"ok": False})
     monkeypatch.setattr(jellyfin_receiver, "_catalog_cache_clear", lambda: None)
 
+    transaction = ObservedLock(jellyfin_receiver._TRANSACTION)
+    monkeypatch.setattr(jellyfin_receiver, "_TRANSACTION", transaction)
+    probing = threading.Event()
+    release = threading.Event()
+
     def _detect(server_url, timeout_sec=3.0):
-        if "a.local" in server_url:
-            time.sleep(1.0)  # the distant or struggling server
+        if "a.example" in server_url:
+            probing.set()
+            assert release.wait(10)
             return {"ok": True, "server_type": "jellyfin", "product_name": "Server A"}
         return {"ok": True, "server_type": "emby", "product_name": "Server B"}
 
@@ -1018,25 +1075,31 @@ def test_concurrent_server_switches_do_not_interleave(monkeypatch) -> None:
     threads = [
         threading.Thread(
             target=jellyfin_receiver.connect,
-            kwargs={"server_url": "http://a.local:8096"},
+            kwargs={"server_url": "http://a.example:8096"},
             daemon=True,
         ),
         threading.Thread(
             target=jellyfin_receiver.connect,
-            kwargs={"server_url": "http://b.local:8096"},
+            kwargs={"server_url": "http://b.example:8096"},
             daemon=True,
         ),
     ]
     threads[0].start()
-    time.sleep(0.2)  # B arrives while A is still probing
-    threads[1].start()
-    for t in threads:
-        t.join(timeout=20)
+    try:
+        assert probing.wait(5)
+        threads[1].start()
+        assert transaction.contended.wait(5), "B did not wait for A's transaction"
+    finally:
+        release.set()
+        for t in threads:
+            if t.ident is not None:
+                t.join(timeout=5)
+                assert not t.is_alive()
 
     url = str(jellyfin_receiver._STATUS["server_url"])
     product = str(jellyfin_receiver._STATUS["server_product_name"])
-    expected = "Server B" if "b.local" in url else "Server A"
-    assert product == expected, f"torn state: {url} reported as {product}"
+    assert url == "http://b.example:8096"
+    assert product == "Server B", f"torn state: {url} reported as {product}"
 
 
 def test_rapid_api_key_rotation_leaves_one_current_shared_socket(monkeypatch) -> None:
@@ -1059,7 +1122,7 @@ def test_rapid_api_key_rotation_leaves_one_current_shared_socket(monkeypatch) ->
     try:
         for key in ("shared-key-1", "shared-key-2", "shared-key-3"):
             jellyfin_receiver.connect(
-                server_url="http://jf.local:8096",
+                server_url="http://jf.example:8096",
                 api_key=key,
                 device_name="Living Room",
             )
@@ -1087,14 +1150,14 @@ def test_a_retired_heartbeat_generation_stays_retired(monkeypatch) -> None:
     generations then authenticated, registered, posted progress, and probed
     server identity in parallel.
     """
-    seen: dict[int, bool] = {}
-    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    seen = {}
 
     def _probe(stop):
-        me = threading.get_ident()
-        time.sleep(1.2)  # parked in a network call
-        with lock:
-            seen[me] = not stop.is_set()
+        entered.set()
+        assert release.wait(10)
+        seen[threading.get_ident()] = not stop.is_set()
 
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
@@ -1102,17 +1165,20 @@ def test_a_retired_heartbeat_generation_stays_retired(monkeypatch) -> None:
 
     jellyfin_receiver._start_worker()
     first = jellyfin_receiver._THREAD
-    time.sleep(0.1)
-    jellyfin_receiver._stop_worker()  # join times out; `first` is still sleeping
-    jellyfin_receiver._start_worker()  # rapid reconnect
-    second = jellyfin_receiver._THREAD
     try:
+        assert entered.wait(5)
+        jellyfin_receiver._stop_worker()  # first outlives the real bounded join
+        assert first.is_alive()
+        jellyfin_receiver._start_worker()
+        second = jellyfin_receiver._THREAD
         assert first is not second
-        time.sleep(2.0)
-        running = sum(1 for v in seen.values() if v)
-        assert len(seen) == 2, "both generations should have reported"
-        assert running == 1, f"{running} generations think they are live"
+        release.set()
+        first.join(5)
+        second.join(5)
+        assert not first.is_alive() and not second.is_alive()
+        assert seen == {first.ident: False, second.ident: True}
     finally:
+        release.set()
         jellyfin_receiver._stop_worker()
 
 
@@ -1131,7 +1197,7 @@ def test_an_in_flight_probe_cannot_publish_over_new_settings(monkeypatch) -> Non
         ("enabled", True),
         ("running", True),
         ("authenticated", True),
-        ("server_url", "http://old.local:8096"),
+        ("server_url", "http://old.example:8096"),
         ("server_type", "emby"),
         ("server_product_name", "Old Server"),
         ("last_detect_ok", False),
@@ -1139,9 +1205,13 @@ def test_an_in_flight_probe_cannot_publish_over_new_settings(monkeypatch) -> Non
     ):
         monkeypatch.setitem(jellyfin_receiver._STATUS, key, value)
 
+    probing = threading.Event()
+    release = threading.Event()
+
     def _detect(server_url, timeout_sec=3.0):
-        if "old.local" in server_url:
-            time.sleep(1.2)
+        if "old.example" in server_url:
+            probing.set()
+            assert release.wait(10)
             return {"ok": True, "server_type": "emby", "product_name": "Old Server"}
         return {"ok": True, "server_type": "jellyfin", "product_name": "New Server"}
 
@@ -1156,11 +1226,15 @@ def test_an_in_flight_probe_cannot_publish_over_new_settings(monkeypatch) -> Non
 
     probe = threading.Thread(target=jellyfin_receiver._maybe_retry_detection, daemon=True)
     probe.start()
-    time.sleep(0.3)  # the probe is in flight when settings change
-    jellyfin_receiver.connect(server_url="http://new.local:8096")
-    probe.join(timeout=15)
+    try:
+        assert probing.wait(5)
+        jellyfin_receiver.connect(server_url="http://new.example:8096")
+    finally:
+        release.set()
+        probe.join(timeout=5)
+    assert not probe.is_alive()
 
-    assert "new.local" in str(jellyfin_receiver._STATUS["server_url"])
+    assert "new.example" in str(jellyfin_receiver._STATUS["server_url"])
     assert jellyfin_receiver._STATUS["server_product_name"] == "New Server"
 
 
@@ -1211,7 +1285,7 @@ def test_work_started_mid_transaction_is_also_invalidated(monkeypatch) -> None:
     with jellyfin_receiver._control_socket_suspended():
         captured = jellyfin_receiver.config_generation()
 
-    result = jellyfin_receiver._run_detection("http://old.local:8096", generation=captured)
+    result = jellyfin_receiver._run_detection("http://old.example:8096", generation=captured)
 
     assert result == {"ok": False, "reason": "config_changed"}
     assert jellyfin_receiver._STATUS["server_product_name"] == "Old Server"
@@ -1231,26 +1305,32 @@ def test_an_in_flight_progress_post_cannot_land_after_disconnect(monkeypatch) ->
         ("enabled", True),
         ("running", True),
         ("connected", False),
-        ("server_url", "http://jf.lan:8096"),
+        ("server_url", "http://jf.test:8096"),
     ):
         monkeypatch.setitem(jellyfin_receiver._STATUS, key, value)
-    monkeypatch.setattr(
-        jellyfin_receiver,
-        "_post_json_for",
-        lambda context, path, payload, timeout=3.0: time.sleep(1.0),
-    )
+    posting = threading.Event()
+    release = threading.Event()
+    results = []
 
-    done = threading.Event()
+    def _blocked_post(context, path, payload, timeout=3.0):
+        posting.set()
+        assert release.wait(10)
+
+    monkeypatch.setattr(jellyfin_receiver, "_post_json_for", _blocked_post)
 
     def _post():
-        jellyfin_receiver.send_progress_payload_once({"ItemId": "x"})
-        done.set()
+        results.append(jellyfin_receiver.send_progress_payload_once({"ItemId": "x"}))
 
     t = threading.Thread(target=_post, daemon=True)
     t.start()
-    time.sleep(0.2)  # the post is in flight
-    jellyfin_receiver.disconnect()
-    assert done.wait(10)
+    try:
+        assert posting.wait(5)
+        jellyfin_receiver.disconnect()
+    finally:
+        release.set()
+        t.join(timeout=5)
+    assert not t.is_alive()
+    assert results == [{"ok": False, "reason": "config_changed"}]
 
     assert jellyfin_receiver._STATUS["running"] is False
     assert jellyfin_receiver._STATUS["connected"] is False, (
@@ -1303,7 +1383,7 @@ def test_user_login_mode_uses_only_session_even_when_api_key_is_stored(monkeypat
 def test_shared_metadata_uses_the_controlling_user_context(monkeypatch) -> None:
     requested: list[str] = []
     jellyfin_receiver._catalog_cache_clear()
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.local:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://jf.example:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "device_id", "relaytv-device")
     monkeypatch.setattr(jellyfin_receiver, "_AUTH_MODE", "shared_api_key")
     monkeypatch.setattr(jellyfin_receiver, "_API_KEY", "shared-api-key")
@@ -1327,7 +1407,7 @@ def test_shared_metadata_uses_the_controlling_user_context(monkeypatch) -> None:
     metadata = jellyfin_receiver.get_item_metadata("movie-id", user_id_override="gavin-user-id")
 
     assert metadata["title"] == "Visible Movie"
-    assert requested == ["http://jf.local:8096/Users/gavin-user-id/Items/movie-id"]
+    assert requested == ["http://jf.example:8096/Users/gavin-user-id/Items/movie-id"]
 
 
 def test_catalog_login_does_not_change_shared_socket_identity(monkeypatch) -> None:
@@ -1337,7 +1417,7 @@ def test_catalog_login_does_not_change_shared_socket_identity(monkeypatch) -> No
         lambda: {
             "enabled": True,
             "running": True,
-            "server_url": "http://jf.local:8096",
+            "server_url": "http://jf.example:8096",
             "device_id": "relaytv-device",
         },
     )
@@ -1371,7 +1451,7 @@ def test_authentication_cannot_publish_after_its_snapshot_is_disconnected(monkey
         ("enabled", True),
         ("running", True),
         ("authenticated", False),
-        ("server_url", "http://old.local:8096"),
+        ("server_url", "http://old.example:8096"),
         ("auth_user_configured", True),
     ):
         monkeypatch.setitem(jellyfin_receiver._STATUS, key, value)
@@ -1421,7 +1501,7 @@ def test_catalog_auth_failure_does_not_degrade_shared_control(monkeypatch) -> No
         ("enabled", True),
         ("running", True),
         ("connected", True),
-        ("server_url", "http://jf.local:8096"),
+        ("server_url", "http://jf.example:8096"),
         ("api_key_configured", True),
         ("authenticated", False),
         ("last_register_ok", True),
@@ -1463,7 +1543,7 @@ def test_context_http_request_never_reloads_a_new_servers_token(monkeypatch) -> 
             {
                 "enabled": True,
                 "running": True,
-                "server_url": "http://old.local:8096",
+                "server_url": "http://old.example:8096",
                 "device_id": "old-device",
             }
         )
@@ -1471,7 +1551,7 @@ def test_context_http_request_never_reloads_a_new_servers_token(monkeypatch) -> 
 
     with jellyfin_receiver._control_socket_suspended():
         with jellyfin_receiver._LOCK:
-            jellyfin_receiver._STATUS["server_url"] = "http://new.local:8096"
+            jellyfin_receiver._STATUS["server_url"] = "http://new.example:8096"
             jellyfin_receiver._STATUS["device_id"] = "new-device"
             jellyfin_receiver._API_KEY = "new-control-token"
             jellyfin_receiver._ACCESS_TOKEN = "new-catalog-token"
@@ -1492,7 +1572,7 @@ def test_context_http_request_never_reloads_a_new_servers_token(monkeypatch) -> 
     monkeypatch.setattr(jellyfin_receiver._urlrequest, "urlopen", _capture)
     jellyfin_receiver._post_json_for(context, "/Sessions/Playing/Progress", {"ItemId": "x"})
 
-    assert requests == [("http://old.local:8096/Sessions/Playing/Progress", "old-control-token")]
+    assert requests == [("http://old.example:8096/Sessions/Playing/Progress", "old-control-token")]
 
 
 def test_control_http_authorization_keeps_the_cast_device_identity(monkeypatch) -> None:
@@ -1525,7 +1605,7 @@ def test_registration_post_and_readback_share_one_context(monkeypatch) -> None:
     for key, value in (
         ("enabled", True),
         ("running", True),
-        ("server_url", "http://jf.local:8096"),
+        ("server_url", "http://jf.example:8096"),
         ("device_id", "relaytv-device"),
     ):
         monkeypatch.setitem(jellyfin_receiver._STATUS, key, value)
@@ -1547,8 +1627,8 @@ def test_registration_post_and_readback_share_one_context(monkeypatch) -> None:
 
     assert result["ok"] is True
     assert seen == [
-        ("post", seen[0][1], "http://jf.local:8096", "shared-api-key"),
-        ("readback", seen[0][1], "http://jf.local:8096", "shared-api-key"),
+        ("post", seen[0][1], "http://jf.example:8096", "shared-api-key"),
+        ("readback", seen[0][1], "http://jf.example:8096", "shared-api-key"),
     ]
 
 
@@ -1559,7 +1639,7 @@ def test_registration_switch_discards_the_old_context_result(monkeypatch) -> Non
         ("enabled", True),
         ("running", True),
         ("connected", False),
-        ("server_url", "http://old.local:8096"),
+        ("server_url", "http://old.example:8096"),
         ("device_id", "old-device"),
         ("media_control_verified", None),
     ):
@@ -1572,7 +1652,7 @@ def test_registration_switch_discards_the_old_context_result(monkeypatch) -> Non
         posted.append((_context_url(context, path), context.device_id, context.control_token))
         with jellyfin_receiver._control_socket_suspended():
             with jellyfin_receiver._LOCK:
-                jellyfin_receiver._STATUS["server_url"] = "http://new.local:8096"
+                jellyfin_receiver._STATUS["server_url"] = "http://new.example:8096"
                 jellyfin_receiver._STATUS["device_id"] = "new-device"
                 jellyfin_receiver._ACCESS_TOKEN = "new-token"
 
@@ -1593,9 +1673,9 @@ def test_registration_switch_discards_the_old_context_result(monkeypatch) -> Non
 
     assert result == {"ok": False, "reason": "config_changed"}
     assert posted == [
-        ("http://old.local:8096/Sessions/Capabilities/Full", "old-device", "old-token")
+        ("http://old.example:8096/Sessions/Capabilities/Full", "old-device", "old-token")
     ]
-    assert jellyfin_receiver._STATUS["server_url"] == "http://new.local:8096"
+    assert jellyfin_receiver._STATUS["server_url"] == "http://new.example:8096"
     assert jellyfin_receiver._STATUS["connected"] is False
     assert jellyfin_receiver._STATUS["media_control_verified"] is None
 
@@ -1616,7 +1696,7 @@ def test_manual_server_type_change_invalidates_an_in_flight_detection(monkeypatc
     monkeypatch.setattr(jellyfin_receiver, "detect_server_type", _detect)
     result: list[dict[str, object]] = []
     probe = threading.Thread(
-        target=lambda: result.append(jellyfin_receiver._run_detection("http://jf.local:8096")),
+        target=lambda: result.append(jellyfin_receiver._run_detection("http://jf.example:8096")),
         daemon=True,
     )
     probe.start()
@@ -1643,7 +1723,7 @@ def test_configuration_transaction_advances_generation_when_body_raises() -> Non
 def test_retired_registration_does_not_schedule_retry_state(monkeypatch) -> None:
     monkeypatch.setitem(jellyfin_receiver._STATUS, "enabled", True)
     monkeypatch.setitem(jellyfin_receiver._STATUS, "running", True)
-    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://old.local:8096")
+    monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", "http://old.example:8096")
     monkeypatch.setitem(jellyfin_receiver._STATUS, "connected", False)
     monkeypatch.setattr(jellyfin_receiver, "_ACCESS_TOKEN", "old-token")
     monkeypatch.setattr(jellyfin_receiver, "_REGISTER_RETRY_FAILURES", 0)
@@ -1702,7 +1782,7 @@ def test_teardown_does_not_hang_on_a_heartbeat_blocked_in_a_publish(monkeypatch)
         ("enabled", True),
         ("running", True),
         ("authenticated", True),
-        ("server_url", "http://jf.lan:8096"),
+        ("server_url", "http://jf.test:8096"),
         ("server_type", "emby"),
         ("server_product_name", "Old Server"),
         ("last_detect_ok", False),
@@ -1710,6 +1790,8 @@ def test_teardown_does_not_hang_on_a_heartbeat_blocked_in_a_publish(monkeypatch)
     ):
         monkeypatch.setitem(jellyfin_receiver._STATUS, key, value)
 
+    transaction = ObservedLock(jellyfin_receiver._TRANSACTION)
+    monkeypatch.setattr(jellyfin_receiver, "_TRANSACTION", transaction)
     teardown_holds_lock = threading.Event()
     heartbeat_started = threading.Event()
     outcome: dict = {}
@@ -1717,7 +1799,7 @@ def test_teardown_does_not_hang_on_a_heartbeat_blocked_in_a_publish(monkeypatch)
     def _detect(url, timeout_sec=3.0):
         # Finish the probe only once teardown owns the transaction, so the
         # publish that follows is guaranteed to block on it.
-        teardown_holds_lock.wait(10)
+        assert teardown_holds_lock.wait(10)
         return {"ok": True, "server_type": "emby", "product_name": "Old Server"}
 
     monkeypatch.setattr(jellyfin_receiver, "detect_server_type", _detect)
@@ -1733,25 +1815,37 @@ def test_teardown_does_not_hang_on_a_heartbeat_blocked_in_a_publish(monkeypatch)
         gen = jellyfin_receiver.config_generation()
         heartbeat_started.set()
         outcome["detection"] = jellyfin_receiver._run_detection(
-            "http://jf.lan:8096", generation=gen
+            "http://jf.test:8096", generation=gen
         )
 
     hb = threading.Thread(target=_heartbeat, daemon=True)
     hb.start()
     assert heartbeat_started.wait(5)
 
-    def _stop_worker():
-        teardown_holds_lock.set()
-        time.sleep(0.2)  # let the heartbeat reach the blocked publish
-        hb.join(timeout=1.0)
+    # Exercise the real bounded join. Setting its stop event releases the
+    # detection probe while disconnect still owns the transaction.
+    monkeypatch.setattr(jellyfin_receiver, "_THREAD", hb)
+    monkeypatch.setattr(jellyfin_receiver, "_STOP_EVENT", teardown_holds_lock)
 
-    monkeypatch.setattr(jellyfin_receiver, "_stop_worker", _stop_worker)
+    # Reject an unbounded join before it can deadlock pytest. Wait for the
+    # actual failed lock acquisition, then let Thread.join use the real budget.
+    real_join = hb.join
 
+    def _checked_join(timeout=None):
+        assert transaction.contended.wait(5), "heartbeat never blocked on the transaction"
+        assert timeout is not None and 0 < timeout < 6, f"unsafe heartbeat join: {timeout=}"
+        real_join(timeout=timeout)
+
+    monkeypatch.setattr(hb, "join", _checked_join)
     started = time.monotonic()
-    jellyfin_receiver.disconnect()
-    elapsed = time.monotonic() - started
-    hb.join(timeout=10)
+    try:
+        jellyfin_receiver.disconnect()
+        elapsed = time.monotonic() - started
+    finally:
+        teardown_holds_lock.set()
+        real_join(timeout=10)
 
+    assert transaction.contended.is_set()
     assert elapsed < 6.0, f"teardown took {elapsed:.1f}s — the join is no longer bounded"
     assert hb.is_alive() is False
     assert jellyfin_receiver._STATUS["running"] is False
@@ -1769,17 +1863,20 @@ def test_a_retired_session_cannot_start_playback(monkeypatch) -> None:
     """
     effects: list[str] = []
     started = threading.Event()
+    release = threading.Event()
+    resumed = threading.Event()
 
     def _slow_ingress(action, payload, *, guard=None):
         started.set()
-        time.sleep(1.5)  # resolution + mpv startup, uncancellable
+        assert release.wait(10)
+        resumed.set()
         if guard is not None and not guard():
             return {"ok": False, "reason": "session_retired"}
         effects.append(str(payload.get("server")))
         return {"ok": True}
 
     jellyfin_receiver.register_command_sink(_slow_ingress)
-    session = jellyfin_ws._Session(("http://old.lan:8096", "relaytv-abc", "fp-old"))
+    session = jellyfin_ws._Session(("http://old.test:8096", "relaytv-abc", "fp-old"))
     jellyfin_ws._CURRENT = session
     session.worker = threading.Thread(
         target=jellyfin_ws._command_worker, args=(session,), daemon=True
@@ -1789,11 +1886,15 @@ def test_a_retired_session_cannot_start_playback(monkeypatch) -> None:
     session.reader.start()
 
     session.commands.put_nowait(("play", {"server": "OLD"}))
-    assert started.wait(5), "command never reached the worker"
-
-    jellyfin_ws.stop()  # server switch lands mid-Play
-    time.sleep(2.5)
-
+    try:
+        assert started.wait(5), "command never reached the worker"
+        jellyfin_ws.stop()  # server switch lands mid-Play
+        assert session.worker.is_alive()
+    finally:
+        release.set()
+        session.worker.join(5)
+    assert resumed.is_set()
+    assert not session.worker.is_alive()
     assert effects == [], "a retired session drove the player"
 
 
@@ -1807,11 +1908,12 @@ def test_the_live_session_still_starts_playback() -> None:
             done.set()
             return {"ok": False, "reason": "session_retired"}
         effects.append(str(payload.get("server")))
+        session.stop.set()
         done.set()
         return {"ok": True}
 
     jellyfin_receiver.register_command_sink(_ingress)
-    session = jellyfin_ws._Session(("http://jf.lan:8096", "relaytv-abc", "fp"))
+    session = jellyfin_ws._Session(("http://jf.test:8096", "relaytv-abc", "fp"))
     jellyfin_ws._CURRENT = session
     session.worker = threading.Thread(
         target=jellyfin_ws._command_worker, args=(session,), daemon=True
@@ -1823,6 +1925,8 @@ def test_the_live_session_still_starts_playback() -> None:
         assert effects == ["LIVE"]
     finally:
         session.stop.set()
+        session.worker.join(5)
+        assert not session.worker.is_alive()
         jellyfin_ws._CURRENT = None
 
 

@@ -69,17 +69,17 @@ def test_extract_first_url_finds_rtsp_and_rtsps(raw: str, expected: str) -> None
     "raw,expected",
     [
         ("rtsp://192.168.1.50:554/stream1", "rtsp://192.168.1.50:554/stream1"),
-        ("rtsps://nvr.lan:7441/front_door?enableSrtp", "rtsps://nvr.lan:7441/front_door?enableSrtp"),
+        ("rtsps://nvr.test:7441/front_door?enableSrtp", "rtsps://nvr.test:7441/front_door?enableSrtp"),
         (
             "rtsp://admin:secret@192.168.1.50:554/front_door",
             "rtsp://admin:secret@192.168.1.50:554/front_door",
         ),
         ("rtsp://[fd00::10]:554/live", "rtsp://[fd00::10]:554/live"),
         (
-            "RTSP://Admin:Secret@Cam.Local:554/Live?Token=AbC",
-            "rtsp://Admin:Secret@Cam.Local:554/Live?Token=AbC",
+            "RTSP://Admin:Secret@Cam.Test:554/Live?Token=AbC",
+            "rtsp://Admin:Secret@Cam.Test:554/Live?Token=AbC",
         ),
-        ("RTSPS://NVR.Local:7441/StreamOne", "rtsps://NVR.Local:7441/StreamOne"),
+        ("RTSPS://NVR.Test:7441/StreamOne", "rtsps://NVR.Test:7441/StreamOne"),
     ],
 )
 def test_validate_user_url_accepts_and_normalizes_rtsp_and_rtsps_scheme_case(
@@ -700,7 +700,7 @@ def test_jellyfin_url_detection_never_hijacks_rtsp_streams(monkeypatch) -> None:
         "rtsp://admin:secret@192.168.1.50:554/videos/front_door",
         "rtsp://admin:secret@192.168.1.50:554/items/cam1",
         "rtsp://admin:secret@192.168.1.50:554/stream?id=1",
-        "rtsps://admin:secret@jellyfin.lan:7441/live",
+        "rtsps://admin:secret@jellyfin.test:7441/live",
         "Check cam: rtsp://admin:secret@192.168.1.50:554/videos/front_door",
     ]
     for raw in rtsp_urls:
@@ -788,7 +788,7 @@ def test_prose_and_angle_wrapped_rtsp_urls_never_leak_credentials_across_routes(
 
     client = TestClient(create_app(testing=True))
     prose_url = "Front door: rtsp://admin:supersecret@192.168.1.50:554/front_door?password=qsec"
-    angle_url = "<rtsps://admin:supersecret@nvr.lan:7441/porch?pwd=qsec>"
+    angle_url = "<rtsps://admin:supersecret@nvr.test:7441/porch?pwd=qsec>"
 
     r_play_now = client.post("/play_now", json={"url": prose_url, "preserve_current": False})
     assert r_play_now.status_code == 200
@@ -818,7 +818,7 @@ def test_prose_and_angle_wrapped_rtsp_urls_never_leak_credentials_across_routes(
             json={"url": angle_url, "start_at": playback_routes.time.time() + 3600.0},
         )
         assert r_play_at.status_code == 200
-        assert r_play_at.json()["url"] == "rtsps://nvr.lan:7441/porch"
+        assert r_play_at.json()["url"] == "rtsps://nvr.test:7441/porch"
         assert "supersecret" not in r_play_at.text
         assert "qsec" not in r_play_at.text
     finally:

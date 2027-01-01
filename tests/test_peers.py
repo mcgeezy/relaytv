@@ -10,7 +10,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from relaytv_app import device_identity, discovery_mdns, peers, state
+from relaytv_app import device_identity, discovery_mdns, peers, state, url_boundary
 from relaytv_app.config import runtime_config
 from relaytv_app.main import create_app
 
@@ -51,8 +51,10 @@ def stub_identity(monkeypatch):
     return calls
 
 
-def test_base_url_normalization_rejects_unsafe_addresses() -> None:
+def test_base_url_normalization_rejects_unsafe_addresses(monkeypatch) -> None:
     assert peers.normalize_base_url("192.168.1.42:8787") == "http://192.168.1.42:8787"
+    # Exercise .local parsing without asking the host resolver to browse mDNS.
+    monkeypatch.setattr(url_boundary, "has_forbidden_resolved_address", lambda host: False)
     assert peers.normalize_base_url("http://tv.local:8787/") == "http://tv.local:8787"
     assert peers.normalize_base_url("https://tv.local/relay/") == "https://tv.local/relay"
 
@@ -73,7 +75,7 @@ def test_base_url_normalization_rejects_unsafe_addresses() -> None:
 
 
 def test_peer_token_is_persisted_but_never_returned(peers_file, stub_identity) -> None:
-    created = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom", token="s3cret")
+    created = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom", token="s3cret")
 
     assert created["has_token"] is True
     assert "token" not in created
@@ -104,13 +106,13 @@ def test_adding_self_or_duplicate_is_rejected(peers_file, monkeypatch) -> None:
 
 
 def test_duplicate_peer_is_rejected(peers_file, stub_identity) -> None:
-    peers.add_peer(base_url="http://tv.local:8787")
+    peers.add_peer(base_url="http://tv.test:8787")
     with pytest.raises(peers.PeerError, match="already added"):
-        peers.add_peer(base_url="http://tv.local:8787")
+        peers.add_peer(base_url="http://tv.test:8787")
 
 
 def test_update_and_remove_peer(peers_file, stub_identity) -> None:
-    created = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom", token="s3cret")
+    created = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom", token="s3cret")
 
     renamed = peers.update_peer(created["id"], name="Bedroom TV")
     assert renamed["name"] == "Bedroom TV"
@@ -288,7 +290,7 @@ def test_refresh_keeps_live_services_and_drops_vanished(peers_file) -> None:
 
 def test_discovery_candidates_hide_saved_devices(peers_file, stub_identity) -> None:
     discovery_mdns.reset_browse_for_tests()
-    saved = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    saved = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     discovery_mdns._remember_service(
         {
             "service_name": "saved._relaytv._tcp.local.",
@@ -350,7 +352,7 @@ def test_identity_endpoint_advertises_stable_id(client) -> None:
 
 
 def test_peers_endpoint_reports_registry_and_discovery_shape(client, stub_identity) -> None:
-    added = client.post("/peers", json={"base_url": "http://tv.local:8787", "name": "Bedroom"})
+    added = client.post("/peers", json={"base_url": "http://tv.test:8787", "name": "Bedroom"})
     assert added.status_code == 200
 
     listing = client.get("/peers").json()
@@ -364,7 +366,7 @@ def test_add_peer_surfaces_probe_failure_without_persisting(client, monkeypatch)
         raise peers.PeerError("device is unreachable", status_code=502)
 
     monkeypatch.setattr(peers, "probe_identity", _fail)
-    response = client.post("/peers", json={"base_url": "http://tv.local:8787"})
+    response = client.post("/peers", json={"base_url": "http://tv.test:8787"})
     assert response.status_code == 502
     assert response.json()["detail"] == "device is unreachable"
     assert client.get("/peers").json()["peers"] == []
@@ -465,7 +467,7 @@ def test_queue_import_replace_clears_existing_queue(client) -> None:
 def test_send_queue_posts_wire_items_and_summarizes_result(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom", token="s3cret")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom", token="s3cret")
     sent: dict[str, object] = {}
 
     def _request(base_url, path, *, token="", payload=None, timeout=0.0):
@@ -513,7 +515,7 @@ def test_send_queue_posts_wire_items_and_summarizes_result(
 def test_move_clears_local_queue_only_after_confirmed_receipt(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
 
     def _fail(*args, **kwargs):
         raise peers.PeerError("device is unreachable", status_code=502)
@@ -547,7 +549,7 @@ def test_move_clears_local_queue_only_after_confirmed_receipt(
 def test_move_of_one_item_removes_just_that_item(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(
         peers,
         "_request",
@@ -570,7 +572,7 @@ def test_move_of_one_item_removes_just_that_item(
 def test_handoff_requires_playback_and_stops_locally_after_success(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
 
     from relaytv_app import playback_service
     from relaytv_app.routes import peers as peers_routes
@@ -647,7 +649,7 @@ def test_handoff_requires_playback_and_stops_locally_after_success(
 def test_handoff_failure_leaves_local_playback_alone(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     from relaytv_app import playback_service
     from relaytv_app.routes import peers as peers_routes
 
@@ -728,7 +730,7 @@ def test_queue_handoff_receiver_plays_with_resume_position(client, monkeypatch) 
 def test_send_single_index_and_unreachable_peer(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     captured: dict[str, object] = {}
 
     def _request(base_url, path, *, token="", payload=None, timeout=0.0):
@@ -768,7 +770,7 @@ def test_send_single_index_and_unreachable_peer(
 def test_send_single_queue_id_survives_index_shift(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     captured: dict[str, object] = {}
 
     def _request(base_url, path, *, token="", payload=None, timeout=0.0):
@@ -810,7 +812,7 @@ def test_transfer_cleanup_preserves_unsent_instances(
 ):
     from relaytv_app import routes, player
 
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(state, "QUEUE", state._RevisionedQueue())
     monkeypatch.setattr(state, "persist_queue", lambda: None)
     monkeypatch.setattr(state, "persist_queue_payload", lambda payload: None)
@@ -864,7 +866,7 @@ def test_handoff_completion_owns_only_the_captured_playback(
     from relaytv_app import playback_service, player
     from relaytv_app.routes import playback as playback_routes
 
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(
         state,
         "QUEUE",
@@ -940,7 +942,7 @@ def test_handoff_completion_owns_only_the_captured_playback(
 def test_move_of_a_selection_removes_only_the_sent_items(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     captured: dict[str, object] = {}
 
     def _request(base_url, path, *, token="", payload=None, timeout=0.0):
@@ -966,7 +968,7 @@ def test_move_of_a_selection_removes_only_the_sent_items(
 def test_send_rejects_an_empty_or_out_of_range_selection(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     calls: list[str] = []
     monkeypatch.setattr(peers, "_request", lambda *a, **k: calls.append("sent") or {"accepted": 0})
     _seed_queue("First", "Second")
@@ -989,7 +991,7 @@ def test_send_rejects_an_empty_or_out_of_range_selection(
 def test_copy_sends_the_session_but_keeps_playing_here(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
 
     from relaytv_app import playback_service
     from relaytv_app.routes import peers as peers_routes
@@ -1050,7 +1052,7 @@ def test_copy_sends_the_session_but_keeps_playing_here(
 
 
 def test_move_keeps_items_the_peer_rejected(client, peers_file, stub_identity, monkeypatch) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(
         peers,
         "_request",
@@ -1086,7 +1088,7 @@ def test_move_keeps_items_the_peer_rejected(client, peers_file, stub_identity, m
 def test_move_keeps_items_that_could_not_travel_at_all(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(
         peers, "_request", lambda *a, **k: {"accepted": 1, "queue_length": 1, "results": []}
     )
@@ -1112,7 +1114,7 @@ def test_move_keeps_items_that_could_not_travel_at_all(
 def test_move_drops_the_sent_item_even_if_the_queue_shifted(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
 
     def _request_while_the_queue_moves(*args, **kwargs):
         # A send can take tens of seconds; auto-next consuming the head in that
@@ -1138,7 +1140,7 @@ def test_move_drops_the_sent_item_even_if_the_queue_shifted(
 def test_move_keeps_everything_when_the_peer_reports_nothing(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     # No per-item results and a count that does not cover what was sent: there
     # is no evidence of what landed, so nothing is given up.
     monkeypatch.setattr(peers, "_request", lambda *a, **k: {"accepted": 0, "queue_length": 0})
@@ -1156,7 +1158,7 @@ def test_move_keeps_everything_when_the_peer_reports_nothing(
 def test_move_keeps_items_missing_from_a_partial_result_list(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(
         peers,
         "_request",
@@ -1182,7 +1184,7 @@ def test_move_keeps_items_missing_from_a_partial_result_list(
 def test_move_correlates_duplicate_urls_by_result_position(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
     monkeypatch.setattr(
         peers,
         "_request",
@@ -1217,7 +1219,7 @@ def test_move_correlates_duplicate_urls_by_result_position(
 def test_handoff_of_a_selection_leaves_the_unselected_items_here(
     client, peers_file, stub_identity, monkeypatch
 ) -> None:
-    peer = peers.add_peer(base_url="http://tv.local:8787", name="Bedroom")
+    peer = peers.add_peer(base_url="http://tv.test:8787", name="Bedroom")
 
     from relaytv_app import playback_service
 

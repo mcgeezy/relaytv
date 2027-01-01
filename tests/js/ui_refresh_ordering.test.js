@@ -31,6 +31,60 @@ function extractFunction(source, name) {
   throw new Error(`${name} not found`);
 }
 
+const refreshFunctions = [
+  '_isHiddenEl',
+  '_uiRefreshInteractionLockActive',
+  '_hasNowPlayingItem',
+  '_mergePlaybackStateIntoStatus',
+  '_shouldRefreshFullStatus',
+  '_fetchFastPlaybackState',
+  '_fetchFullStatus',
+  '_applyQueueSnapshot',
+  '_uiRealtimeEpoch',
+  '_uiPlaybackEpoch',
+  '_uiStatusEpoch',
+  '_uiQueueEpoch',
+  '_executeRefresh',
+  '_startRefreshRun',
+  'refresh',
+  '_applyUiPlaybackEvent',
+  '_applyUiStatusEvent',
+  '_applyUiQueueEvent',
+  '_flushDeferredStatusRender',
+  'closePeersModal',
+  'bindPeersCloseFlush',
+  'closeSettings',
+  'closeHistory',
+  'closeAddUrl',
+  'closeNotifyModal',
+  'closeAbout',
+  'closeNowLanguageModal',
+  'closeNowSubtitleModal',
+  'closeHeaderMenu',
+  '_uiCloseTopLayerFromNav',
+];
+const refreshScript = new vm.Script(
+  refreshFunctions.map((name) => extractFunction(APP_JS, name)).join('\n'),
+  { filename: 'app.js' },
+);
+
+// Wrap renderStatus faithfully around the real interaction-lock/deferred guard
+// from app.js so we test the real guard behavior while capturing rendered snapshots.
+const realRenderStart = extractFunction(APP_JS, 'renderStatus');
+assert.match(realRenderStart, /if \(_uiRefreshInteractionLockActive\(\)\)/);
+assert.match(realRenderStart, /__statusRenderDeferred\s*=\s*true/);
+const renderScript = new vm.Script(`
+  function renderStatus(st) {
+    if (!st) return;
+    if (_uiRefreshInteractionLockActive()) {
+      if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = true;
+      return;
+    }
+    if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = false;
+    __renderedSnapshots.push(JSON.parse(JSON.stringify(st)));
+  }
+`);
+
 function makeFakeElement(id, initialClasses = []) {
   const classes = new Set(initialClasses);
   const attrs = new Map();
@@ -159,61 +213,8 @@ function createRefreshHarness(fetchImpl) {
     _stopPlexAutoPoll: () => {},
   });
 
-  const functions = [
-    '_isHiddenEl',
-    '_uiRefreshInteractionLockActive',
-    '_hasNowPlayingItem',
-    '_mergePlaybackStateIntoStatus',
-    '_shouldRefreshFullStatus',
-    '_fetchFastPlaybackState',
-    '_fetchFullStatus',
-    '_applyQueueSnapshot',
-    '_uiRealtimeEpoch',
-    '_uiPlaybackEpoch',
-    '_uiStatusEpoch',
-    '_uiQueueEpoch',
-    '_executeRefresh',
-    '_startRefreshRun',
-    'refresh',
-    '_applyUiPlaybackEvent',
-    '_applyUiStatusEvent',
-    '_applyUiQueueEvent',
-    '_flushDeferredStatusRender',
-    'closePeersModal',
-    'bindPeersCloseFlush',
-    'closeSettings',
-    'closeHistory',
-    'closeAddUrl',
-    'closeNotifyModal',
-    'closeAbout',
-    'closeNowLanguageModal',
-    'closeNowSubtitleModal',
-    'closeHeaderMenu',
-    '_uiCloseTopLayerFromNav',
-  ];
-  for (const fn of functions) {
-    vm.runInContext(extractFunction(APP_JS, fn), context, { filename: 'app.js' });
-  }
-
-  // Wrap renderStatus faithfully around the real interaction-lock/deferred guard
-  // from app.js so we test the real guard behavior while capturing rendered snapshots.
-  const realRenderStart = extractFunction(APP_JS, 'renderStatus');
-  assert.match(realRenderStart, /if \(_uiRefreshInteractionLockActive\(\)\)/);
-  assert.match(realRenderStart, /__statusRenderDeferred\s*=\s*true/);
-  vm.runInContext(
-    `
-    function renderStatus(st) {
-      if (!st) return;
-      if (_uiRefreshInteractionLockActive()) {
-        if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = true;
-        return;
-      }
-      if (typeof __statusRenderDeferred !== 'undefined') __statusRenderDeferred = false;
-      __renderedSnapshots.push(JSON.parse(JSON.stringify(st)));
-    }
-    `,
-    Object.assign(context, { __renderedSnapshots: rendered }),
-  );
+  refreshScript.runInContext(context);
+  renderScript.runInContext(Object.assign(context, { __renderedSnapshots: rendered }));
 
   return { context, elements, rendered, connSignals, peersCloseCalls, mutationObservers };
 }

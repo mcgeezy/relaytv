@@ -75,7 +75,7 @@ def test_state_persists_jellyfin_sentinels_strips_secrets_and_fsyncs_settings(
     _isolate_state(monkeypatch, tmp_path)
 
     primary_live_url = (
-        "http://jf.local:8096/Videos/ep-1/master.m3u8"
+        "http://jf.example:8096/Videos/ep-1/master.m3u8"
         "?MediaSourceId=ms-1&PlaySessionId=ps-live-1&api_key=TOPSECRET"
     )
     now_item = {
@@ -88,7 +88,7 @@ def test_state_persists_jellyfin_sentinels_strips_secrets_and_fsyncs_settings(
         "jellyfin_controlling_user_id": ALICE_UID,
         "jellyfin_audio_stream_index": "2",
         "jellyfin_subtitle_stream_index": "-1",
-        "thumbnail": "http://jf.local:8096/Items/ep-1/Images/Primary?tag=t1&api_key=TOPSECRET",
+        "thumbnail": "http://jf.example:8096/Items/ep-1/Images/Primary?tag=t1&api_key=TOPSECRET",
         "_resolved_source_url": primary_live_url,
         "_resolved_stream": primary_live_url,
         "closed": True,
@@ -96,7 +96,7 @@ def test_state_persists_jellyfin_sentinels_strips_secrets_and_fsyncs_settings(
         "resume_pos": 42.5,
     }
     custom_queue_item = {
-        "url": "http://custom-emby.lan:8096/Videos/em-9/stream?static=true&api_key=FRIENDSECRET",
+        "url": "http://custom-emby.test:8096/Videos/em-9/stream?static=true&api_key=FRIENDSECRET",
         "title": "Custom Emby Movie",
         "provider": "emby",
         "jellyfin_item_id": "em-9",
@@ -105,7 +105,7 @@ def test_state_persists_jellyfin_sentinels_strips_secrets_and_fsyncs_settings(
         "jellyfin_play_session_id": "ps-custom-1",
     }
     legacy_direct_item = {
-        "url": "http://jf.local:8096/Videos/legacy/stream?Static=true",
+        "url": "http://jf.example:8096/Videos/legacy/stream?Static=true",
         "title": "Legacy Direct HTTP",
         "provider": "jellyfin",
         "jellyfin_play_session_id": "ps-legacy",
@@ -151,7 +151,7 @@ def test_state_persists_jellyfin_sentinels_strips_secrets_and_fsyncs_settings(
 
     q_payload = json.loads(queue_text)["queue"]
     assert q_payload[0]["url"] == "https://jellyfin.invalid/item/ep-1?mediaSourceId=ms-1"
-    assert q_payload[0]["thumbnail"] == "http://jf.local:8096/Items/ep-1/Images/Primary?tag=t1"
+    assert q_payload[0]["thumbnail"] == "http://jf.example:8096/Items/ep-1/Images/Primary?tag=t1"
     assert q_payload[1]["url"] == "https://jellyfin.invalid/srv_emby/em-9"
     # Legacy direct HTTP item without jellyfin_item_id is preserved as direct HTTP.
     assert q_payload[2]["url"] == legacy_direct_item["url"]
@@ -228,13 +228,13 @@ def test_player_jit_resolves_primary_and_custom_sentinels_only(
         jellyfin_service,
         "resolve_playback_item",
         lambda item, start_pos=None: primary_calls.append(dict(item))
-        or {**item, "url": "http://jf.local:8096/Videos/ep-77/stream?PlaySessionId=fresh-1"},
+        or {**item, "url": "http://jf.example:8096/Videos/ep-77/stream?PlaySessionId=fresh-1"},
     )
     monkeypatch.setattr(
         browse_service,
         "resolve_playback_item",
         lambda item, start_pos=None: custom_calls.append(dict(item))
-        or {**item, "url": "http://custom-jf.lan:8096/Videos/mov-99/stream?PlaySessionId=fresh-2"},
+        or {**item, "url": "http://custom-jf.test:8096/Videos/mov-99/stream?PlaySessionId=fresh-2"},
     )
 
     for entry in (
@@ -260,7 +260,7 @@ def test_player_jit_resolves_primary_and_custom_sentinels_only(
             "_jellyfin_deferred_resolve": True,
         },
         {
-            "url": "http://jf.local:8096/Videos/direct-1/stream?Static=true",
+            "url": "http://jf.example:8096/Videos/direct-1/stream?Static=true",
             "provider": "jellyfin",
             "title": "Direct HTTP",
             "_jellyfin_deferred_resolve": True,
@@ -280,10 +280,10 @@ def test_player_jit_resolves_primary_and_custom_sentinels_only(
     assert len(primary_calls) == 1
     assert len(custom_calls) == 1
     assert started_urls == [
-        "http://jf.local:8096/Videos/ep-77/stream?PlaySessionId=fresh-1",
-        "http://custom-jf.lan:8096/Videos/mov-99/stream?PlaySessionId=fresh-2",
+        "http://jf.example:8096/Videos/ep-77/stream?PlaySessionId=fresh-1",
+        "http://custom-jf.test:8096/Videos/mov-99/stream?PlaySessionId=fresh-2",
         "https://jellyfin.invalid/external/ext-1",
-        "http://jf.local:8096/Videos/direct-1/stream?Static=true",
+        "http://jf.example:8096/Videos/direct-1/stream?Static=true",
     ]
 
 
@@ -297,7 +297,7 @@ def test_jellyfin_playlist_eliminates_n_plus_1_playback_info_and_dedupes(
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"enabled": True, "running": True, "server_url": "http://jf.local:8096"},
+        lambda: {"enabled": True, "running": True, "server_url": "http://jf.example:8096"},
     )
     monkeypatch.setattr(jellyfin_service, "catalog_token", lambda: "secret-tok")
     monkeypatch.setattr(player, "is_playing", lambda: False)
@@ -886,7 +886,7 @@ def test_jellyfin_playlist_batch_hydrates_metadata_with_single_get(
     monkeypatch.setattr(
         jellyfin_receiver,
         "status",
-        lambda: {"enabled": True, "running": True, "server_url": "http://jf.local:8096"},
+        lambda: {"enabled": True, "running": True, "server_url": "http://jf.example:8096"},
     )
     monkeypatch.setattr(jellyfin_service, "catalog_token", lambda: "secret-tok")
     monkeypatch.setattr(jellyfin_service, "preferred_stream_indices", lambda *a, **kw: ("", ""))

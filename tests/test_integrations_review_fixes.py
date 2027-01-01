@@ -1618,7 +1618,7 @@ class _ResilientLinkFactory:
                     "accessToken": "srv-secret-tok",
                     "connections": [
                         {
-                            "uri": "https://192-168-1-10.example.plex.direct:32400",
+                            "uri": "https://192-168-1-10.plex.test:32400",
                             "local": True,
                             "relay": False,
                         }

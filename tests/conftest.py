@@ -11,6 +11,23 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 
+@pytest.fixture(scope="module")
+def _module_route_app():
+    from relaytv_app.main import create_app
+
+    return create_app(testing=True)
+
+
+@pytest.fixture
+def route_app(_module_route_app, monkeypatch):
+    """Reuse route registration only. These tests never enter the app lifespan."""
+    from starlette.datastructures import State
+
+    monkeypatch.setattr(_module_route_app, "state", State({"testing": True}))
+    monkeypatch.setattr(_module_route_app, "dependency_overrides", {})
+    return _module_route_app
+
+
 @pytest.fixture(autouse=True)
 def _runtime_config_env_lockstep():
     """Keep the global RuntimeConfig snapshot in lockstep with the test env.
