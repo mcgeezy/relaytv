@@ -42,6 +42,7 @@
     deselected: new Set(),
     scopedSelection: null,
     pickSignature: '',
+    nowPlayingMeta: null,
     lastFocus: null,
   };
 
@@ -55,7 +56,7 @@
     if (!res.ok) {
       const detail = (payload && (payload.detail || payload.error))
         || _t('peers.request_failed', {status: res.status}, `request failed (${res.status})`);
-      throw new Error(String(detail));
+      throw Object.assign(new Error(String(detail)), {status:res.status});
     }
     return payload || {};
   }
@@ -98,14 +99,16 @@
     const source = (item && typeof item === 'object') ? item : {};
     const url = String(source.url || '');
     const provider = String(source.provider || '').trim().toLowerCase();
+    const queueId = String(source.queue_id || '').trim();
+    const missingQueueId = kind === 'queue' && !queueId;
     // Mirror the server's rule (see peers.wire_items): a live channel's stream
     // URL can carry credentials anywhere in its path, so it never travels.
-    // Saying so up front beats reporting it as a skip after the send.
-    const sendable = !!url && provider !== 'iptv' && provider !== 'plex';
+    // Queue indexes can point to a different item by the time a send arrives.
+    const sendable = !!url && !missingQueueId && provider !== 'iptv' && provider !== 'plex';
     return {
       kind,
       index,
-      queueId: String(source.queue_id || ''),
+      queueId,
       url,
       provider,
       title: String(source.title || source.name || url || tt('peers.untitled', null, 'Untitled')),
@@ -116,7 +119,8 @@
         ? tt('peers.reason_iptv', null, 'Live TV stays here')
         : (provider === 'plex'
           ? tt('peers.reason_plex', null, 'Plex stays here')
-          : tt('peers.reason_no_link', null, 'No shareable link'))),
+          : (url && missingQueueId ? 'This queue item has no stable ID.'
+            : tt('peers.reason_no_link', null, 'No shareable link')))),
     };
   }
 
@@ -130,8 +134,7 @@
     (Array.isArray(st.queue) ? st.queue : []).forEach((item, idx) => rows.push(itemRow(item, 'queue', idx)));
 
     // Queue instance ids survive reordering and distinguish duplicate URLs.
-    // The URL fallback keeps compatibility with an older server during a
-    // rolling upgrade.
+    // Keep a display key for rows that cannot be sent.
     const seen = Object.create(null);
     rows.forEach((row) => {
       const base = row.queueId ? `${row.kind}:id:${row.queueId}` : `${row.kind}:${row.url}`;
@@ -162,10 +165,6 @@
 
   function selectedQueueIndexes(){
     return state.items.filter((row) => row.kind === 'queue' && isSelected(row)).map((row) => row.index);
-  }
-
-  function selectedQueueIds(){
-    return state.items.filter((row) => row.kind === 'queue' && isSelected(row) && row.queueId).map((row) => row.queueId);
   }
 
   function syncSubtitle(){
@@ -394,10 +393,7 @@
     const meta = document.createElement('span');
     meta.className = 'pmMeta';
     if (row.kind === 'now'){
-      const at = nowPlayingPosition();
-      meta.textContent = at
-        ? _t('peers.now_playing_at', {time: at}, `Now playing · at ${at}`)
-        : _t('peers.now_playing', null, 'Now playing');
+      state.nowPlayingMeta = meta;
     } else {
       meta.textContent = row.reason || row.channel || '';
     }
@@ -453,26 +449,34 @@
     const wrap = $('peersPickWrap');
     const list = $('peersPick');
     if (!wrap || !list) return;
-    wrap.classList.toggle('hidden', state.items.length === 0);
+    const signature = JSON.stringify([currentLocaleKey(), state.mode, state.items.map((row) => [
+      row.key, row.title, row.channel, row.thumbnail, row.sendable, row.reason, isSelected(row),
+    ])]);
+    if (signature !== state.pickSignature) {
+      state.pickSignature = signature;
+      wrap.classList.toggle('hidden', state.items.length === 0);
+      const note = $('peersPickNote');
+      if (note) note.textContent = state.items.length ? modeNote() : '';
+      $('peersPickBulk')?.classList.toggle('hidden', state.items.length < 2);
+      syncSubtitle();
 
-    const note = $('peersPickNote');
-    if (note) note.textContent = state.items.length ? modeNote() : '';
+      state.nowPlayingMeta = null;
+      list.innerHTML = '';
+      state.items.forEach((row) => list.appendChild(pickRow(row)));
+    }
 
-    const bulk = $('peersPickBulk');
-    if (bulk) bulk.classList.toggle('hidden', state.items.length < 2);
-
-    // Status pushes re-render about once a second; rebuilding the list every
-    // time would fight the user's scroll and drop keyboard focus mid-toggle.
-    const signature = `${currentLocaleKey()}|${state.items.map((row) => `${row.key}:${isSelected(row) ? 1 : 0}`).join('|')}|${nowPlayingPosition()}`;
-    if (signature === state.pickSignature) return;
-    state.pickSignature = signature;
-
-    list.innerHTML = '';
-    state.items.forEach((row) => list.appendChild(pickRow(row)));
+    // Position changes while the sheet is open. Keep the focused rows mounted.
+    const meta = state.nowPlayingMeta;
+    if (meta) {
+      const at = nowPlayingPosition();
+      const text = at
+        ? _t('peers.now_playing_at', {time: at}, `Now playing · at ${at}`)
+        : _t('peers.now_playing', null, 'Now playing');
+      if (meta.textContent !== text) meta.textContent = text;
+    }
   }
 
-  function render(){
-    buildItems();
+  function renderDevices(){
     const candidates = state.discovered.filter((c) => !state.peers.some((p) => p.device_id && p.device_id === c.device_id));
 
     const list = $('peersList');
@@ -513,8 +517,11 @@
       candidates.forEach((candidate) => nearby.appendChild(nearbyRow(candidate)));
       if (note) note.textContent = discoveryNote(candidates.length);
     }
+  }
 
-    syncSubtitle();
+  function render(){
+    buildItems();
+    renderDevices();
     syncModes();
     renderPicker();
   }
@@ -595,18 +602,33 @@
   function sendRequest(peer){
     const id = encodeURIComponent(peer.id);
     const keepLocal = state.mode === 'copy';
-    const indexes = selectedQueueIndexes();
-    const queueIds = selectedQueueIds();
-    // Submit the displayed selection even when it currently covers every
-    // item. Items arriving after this click were never selected for transfer.
-    const scoped = queueIds.length === indexes.length ? {queue_ids: queueIds} : {indexes};
-    if (selectedNow()){
+    const status = lastStatus();
+    const queue = new Map((Array.isArray(status.queue) ? status.queue : [])
+      .map(item => [String(item?.queue_id || '').trim(), item]));
+    const queueIds = [];
+    for (const row of state.items) {
+      if (row.kind !== 'queue' || !isSelected(row)) continue;
+      const current = itemRow(queue.get(row.queueId), 'queue', null);
+      if (!current.sendable || current.url !== row.url || current.provider !== row.provider) return null;
+      queueIds.push(row.queueId);
+    }
+
+    const now = selectedNow();
+    if (now){
+      const current = itemRow(status.now_playing, 'now', null);
+      if (!playbackActive() || !current.sendable || current.url !== now.url ||
+          current.provider !== now.provider || current.queueId !== now.queueId) return null;
       // A session is in play, so this is the handoff payload either way; the
       // mode only decides whether this device tears down afterwards.
-      return {path: `/peers/${id}/handoff`, body: Object.assign({keep_local: keepLocal}, scoped)};
+      const body = {
+        keep_local:keepLocal, queue_ids:queueIds,
+        expected_url:now.url, expected_provider:now.provider,
+      };
+      if (now.queueId) body.expected_queue_id = now.queueId;
+      return {path: `/peers/${id}/handoff`, body};
     }
-    // Nothing playing, or the user left it out: this is a plain queue transfer.
-    return {path: `/peers/${id}/send`, body: Object.assign({mode: keepLocal ? 'append' : 'move'}, scoped)};
+    if (!queueIds.length) return null;
+    return {path: `/peers/${id}/send`, body: {mode:keepLocal ? 'append' : 'move', queue_ids:queueIds}};
   }
 
   async function sendToPeer(peer){
@@ -615,13 +637,20 @@
       setStatus(_t('peers.nothing_selected_error', null, 'Nothing selected to send.'), 'err');
       return;
     }
+    // Status can advance while the main remote defers drawing the picker.
+    // Freeze the displayed picks and check them before a render rebuilds them.
+    const request = sendRequest(peer);
+    if (!request){
+      render();
+      setStatus('The selection changed. Review the items and try again.', 'err');
+      return;
+    }
     state.sending = peer.id;
     setStatus(state.mode === 'copy'
       ? _t('peers.copying_to_named', {name: peer.name}, `Copying to ${peer.name}…`)
       : _t('peers.sending_to_named', {name: peer.name}, `Sending to ${peer.name}…`));
     render();
     try {
-      const request = sendRequest(peer);
       const result = await postJson(request.path, request.body);
       const summary = sendSummary(result);
       peer.online = true;
@@ -635,6 +664,16 @@
         if (typeof window.refresh === 'function') window.refresh().catch(() => null);
       }
     } catch (e) {
+      if (e.status === 409) {
+        setStatus(e.message, 'err');
+        // A same-length replacement is invisible to /playback/state.
+        // Retire any in-flight refresh before invalidating the full-status age.
+        if (typeof __uiRealtimeMutationEpoch === 'number') ++__uiRealtimeMutationEpoch;
+        if (typeof __uiRealtimeStatusEpoch === 'number') ++__uiRealtimeStatusEpoch;
+        if (typeof __lastStatusFullFetchTs === 'number') __lastStatusFullFetchTs = 0;
+        if (typeof window.refresh === 'function') await window.refresh().catch(() => null);
+        return;
+      }
       peer.online = false;
       peer.last_error = e.message || _t('peers.send_failed', null, 'send failed');
       setStatus(_t('peers.peer_error', {name: peer.name, error: peer.last_error}, `${peer.name}: ${peer.last_error}`), 'err');
@@ -875,10 +914,11 @@
   }
 
   function syncPlayback(){
-    // Playback and the queue can both move while the sheet is open, so the
-    // item list is rebuilt from the pushed status rather than frozen at open.
     if (!isOpen()) return;
-    render();
+    const wasNothingToSend = nothingToSend();
+    buildItems();
+    if (nothingToSend() !== wasNothingToSend) renderDevices();
+    renderPicker();
   }
 
   window.relaytvPeers = {open, close, isOpen, refresh: load, syncPlayback};

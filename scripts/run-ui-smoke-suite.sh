@@ -143,7 +143,7 @@ shared_browser_alive() {
 # hermetic servers for a real media server). Otherwise they are reported as
 # skipped rather than silently dropped.
 LIVE_ONLY=" jellyfin-ui-smoke plex-ui-smoke "
-SCRIPTS=(${SMOKE_ONLY:-core-ui-smoke tv-surfaces-smoke jellyfin-ui-smoke plex-ui-smoke iptv-ui-smoke seerr-ui-smoke playlist-ui-smoke peers-ui-smoke})
+SCRIPTS=(${SMOKE_ONLY:-core-ui-smoke tv-surfaces-smoke jellyfin-ui-smoke plex-ui-smoke iptv-ui-smoke catalog-pagination-smoke seerr-ui-smoke playlist-ui-smoke peers-ui-smoke})
 FAILED=()
 SKIPPED=()
 START=$(date +%s)

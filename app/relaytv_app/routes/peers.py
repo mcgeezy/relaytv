@@ -43,6 +43,9 @@ class PeerHandoffReq(BaseModel):
     # starts playing, this device carries on. Defaulting to False keeps the
     # original meaning of the endpoint for callers that send no body.
     keep_local: bool = False
+    expected_url: str | None = None
+    expected_provider: str | None = None
+    expected_queue_id: str | None = None
 
 
 def _peer_error(exc: peers.PeerError) -> HTTPException:
@@ -230,6 +233,21 @@ def peers_handoff(peer_id: str, req: PeerHandoffReq | None = None) -> dict[str, 
     snapshot = playback_service.handoff_snapshot()
     if snapshot is None:
         raise HTTPException(status_code=409, detail="nothing is playing to hand off")
+
+    item = snapshot.get("item") or snapshot
+    if (
+        (request.expected_url is not None and request.expected_url != item.get("url"))
+        or (
+            request.expected_provider is not None
+            and request.expected_provider.strip().lower()
+            != str(item.get("provider") or "").strip().lower()
+        )
+        or (
+            request.expected_queue_id is not None
+            and request.expected_queue_id.strip() != str(item.get("queue_id") or "").strip()
+        )
+    ):
+        raise HTTPException(status_code=409, detail="playback changed before handoff; review and retry")
 
     with state.QUEUE_LOCK:
         state.ensure_queue_item_ids(state.QUEUE)

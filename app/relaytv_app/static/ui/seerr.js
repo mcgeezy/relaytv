@@ -128,13 +128,60 @@ function _seerrSetLaunchVisible(visible){
   if (!visible && __seerrVisible) closeSeerrShell({force:true});
 }
 
-function updateSeerrStatus(status){
+// Settings and standalone refreshes share one publication order. A locale
+// repaint uses the existing snapshot without superseding a pending read.
+let __seerrStatusSeq = 0;
+function _seerrBeginStatusRead(){
+  const seq = ++__seerrStatusSeq;
+  return () => seq === __seerrStatusSeq;
+}
+
+function _seerrAccessKey(value){
+  return JSON.stringify([value.enabled, value.configured, value.server_url,
+    value.request_mode, value.request_user_id, value.writes_allowed,
+    value.caller_connected, value.caller_identity]);
+}
+
+function updateSeerrStatus(status, current = _seerrBeginStatusRead()){
+  if (!current()) return null;
   const value = status && typeof status === 'object' ? status : {};
+  const changed = __seerrLastStatus && _seerrAccessKey(value) !== _seerrAccessKey(__seerrLastStatus);
   __seerrLastStatus = value;
   __seerrEnabled = !!value.enabled;
   __seerrConfigured = !!value.configured;
-  __seerrRequestMode = ['disabled','shared_admin','caller_session'].includes(value.request_mode) ? value.request_mode : 'disabled';
-  __seerrCallerConnected = !!value.caller_connected;
+  __seerrRequestMode = __seerrEnabled && ['shared_admin','caller_session'].includes(value.request_mode)
+    ? value.request_mode : 'disabled';
+  __seerrCallerConnected = __seerrRequestMode === 'caller_session' && !!value.caller_connected;
+  if (changed) {
+    _seerrCancelPendingSearch();
+    _seerrInvalidateCachedCatalog();
+    // On disable the shell owns both history entries. Otherwise retire
+    // only the invalid detail and keep the current shell open.
+    if (!__seerrEnabled && __seerrVisible) {
+      closeSeerrShell({force:true});
+    } else {
+      const hadDetail = __seerrVisible && window.relaytvSeerr.isDetailOpen();
+      _seerrCloseDetailNow();
+      if (hadDetail) _seerrPopLayers(1);
+      closeSeerrQuickConnect();
+    }
+    _seerrRender();
+    _seerrSetStatus('', false);
+    if (__seerrVisible && _seerrCanBrowse()) loadSeerrBrowse({append:false});
+    else if (__seerrVisible && __seerrRequestMode === 'caller_session') {
+      _seerrSetStatus(_t('browse.seerr.connect_to_browse', null, 'Connect your Seerr account to browse.'), false);
+    }
+  }
+  _seerrPaintStatus(value);
+  return value;
+}
+
+function _seerrCanBrowse(){
+  return __seerrEnabled && __seerrConfigured
+    && (__seerrRequestMode !== 'caller_session' || __seerrCallerConnected);
+}
+
+function _seerrPaintStatus(value){
   _seerrSetLaunchVisible(__seerrEnabled);
   const connection = document.getElementById('seerrConnection');
   const title = document.getElementById('seerrTitle');
@@ -160,19 +207,20 @@ function updateSeerrStatus(status){
       connection.title = '';
     }
   }
-  return value;
 }
 
 async function refreshSeerrStatus(){
+  const current = _seerrBeginStatusRead();
   try {
     const controller = new AbortController();
-    return updateSeerrStatus(await _seerrFetchJson('/integrations/seerr/status', controller));
+    return updateSeerrStatus(await _seerrFetchJson('/integrations/seerr/status', controller), current);
   } catch (_e) {
-    return updateSeerrStatus({enabled:__seerrEnabled, configured:__seerrConfigured, reachable:false});
+    return updateSeerrStatus({enabled:__seerrEnabled, configured:false, reachable:false}, current);
   }
 }
 
 function _seerrAbortBrowse(){
+  ++__seerrRequestSerial;
   if (__seerrBrowseController) __seerrBrowseController.abort();
   __seerrBrowseController = null;
 }
@@ -247,7 +295,7 @@ function _seerrCard(item){
   body.append(title, meta, state);
   button.appendChild(body);
   if (mediaId > 0 && (mediaType === 'movie' || mediaType === 'tv')) {
-    button.onclick = () => openSeerrDetail(mediaType, mediaId, title.textContent);
+    button.onclick = () => { if (__seerrItems.includes(item)) openSeerrDetail(mediaType, mediaId, title.textContent); };
   } else {
     button.disabled = true;
   }
@@ -326,12 +374,13 @@ function _seerrBrowseCountText(total){
 }
 
 async function loadSeerrBrowse(options){
+  if (!__seerrVisible || !_seerrCanBrowse()) return;
   const append = !!(options && options.append);
   const page = append ? __seerrPage + 1 : 1;
   _seerrAbortBrowse();
   const controller = new AbortController();
   __seerrBrowseController = controller;
-  const serial = ++__seerrRequestSerial;
+  const serial = __seerrRequestSerial;
   _seerrSetStatus(append ? _t('browse.seerr.loading_more', null, 'Loading more…') : _t('common.loading', null, 'Loading…'), false);
   const more = document.getElementById('seerrMoreBtn');
   if (more) more.disabled = true;
@@ -360,7 +409,7 @@ async function loadSeerrBrowse(options){
     _seerrSetStatus(error && error.message ? error.message : _t('browse.seerr.unavailable', null, 'Seerr is unavailable.'), true);
   } finally {
     if (__seerrBrowseController === controller) __seerrBrowseController = null;
-    if (more) more.disabled = false;
+    if (more && serial === __seerrRequestSerial) more.disabled = false;
   }
 }
 
@@ -486,7 +535,7 @@ function _seerrRequestControls(item){
     const queue = document.createElement('button'); queue.type = 'button'; queue.className = 'seerrRequestBtn secondary'; queue.textContent = _t('queue.add_url', null, 'Add to queue'); queue.onclick = () => _seerrSubmitPlayback(item, 'play_last', queue, status);
     playback.append(play, queue); controls.appendChild(playback);
   }
-  if (__seerrRequestMode === 'disabled') {
+  if (__seerrRequestMode === 'disabled' || (__seerrLastStatus?.writes_allowed === false && _seerrCanBrowse())) {
     const disabled = document.createElement('span'); disabled.className = 'seerrDisabledAction'; disabled.textContent = _t('browse.seerr.requests_disabled_operator', null, 'Requests are disabled by the operator'); controls.append(disabled, status); return controls;
   }
   if (__seerrRequestMode === 'caller_session' && !__seerrCallerConnected) {
@@ -521,6 +570,7 @@ function _seerrRequestControls(item){
 }
 
 async function _seerrSubmitPlayback(item, command, button, status){
+  if (!__seerrVisible || !_seerrCanBrowse() || item !== __seerrDetailItem || !item.playback_available) return;
   button.disabled = true;
   status.classList.remove('err','ok');
   status.textContent = command === 'play_now'
@@ -549,10 +599,13 @@ async function _seerrSubmitPlayback(item, command, button, status){
 }
 
 async function _seerrSubmitRequest(item, seasons, button, status){
+  if (!__seerrVisible || !_seerrCanBrowse() || item !== __seerrDetailItem
+      || __seerrRequestMode === 'disabled' || !__seerrLastStatus.writes_allowed) return;
   button.disabled = true; status.classList.remove('err','ok'); status.textContent = _t('browse.seerr.sending_request', null, 'Sending request…');
   try {
     const response = await _seerrFetch('/seerr/requests', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({media_type:item.media_type, media_id:item.media_id, seasons, is_4k:false})});
     const body = await response.json().catch(() => ({}));
+    if (item !== __seerrDetailItem) return;
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
     status.classList.add('ok');
     status.textContent = body.created === false
@@ -584,7 +637,8 @@ function closeSeerrQuickConnect(){
 }
 
 async function startSeerrQuickConnect(){
-  if (__seerrRequestMode !== 'caller_session') return;
+  if (!__seerrVisible || !__seerrConfigured || __seerrRequestMode !== 'caller_session') return;
+  if (__seerrCallerConnected) return;
   _seerrStopQuickPoll(); __seerrQuickFlowId = '';
   const serial = __seerrQuickSerial;
   const code = document.getElementById('seerrConnectCode');
@@ -605,6 +659,7 @@ async function startSeerrQuickConnect(){
     if (status) status.textContent = _t('browse.seerr.waiting_for_jellyfin_approval', null, 'Waiting for approval in Jellyfin…');
     __seerrQuickPollTimer = setTimeout(_seerrPollQuickConnect, 1200);
   } catch (error) {
+    if (serial !== __seerrQuickSerial || !__seerrVisible) return;
     if (status) { status.classList.add('err'); status.textContent = error && error.message ? error.message : _t('browse.seerr.quick_connect_failed', null, 'Quick Connect failed.'); }
     if (retry) retry.classList.remove('hidden');
   }
@@ -613,6 +668,7 @@ async function startSeerrQuickConnect(){
 async function _seerrPollQuickConnect(){
   if (!__seerrQuickFlowId || __seerrQuickBusy || !__seerrVisible) return;
   const flowId = __seerrQuickFlowId;
+  const serial = __seerrQuickSerial;
   __seerrQuickBusy = true;
   const status = document.getElementById('seerrConnectStatus');
   const retry = document.getElementById('seerrConnectRetry');
@@ -620,7 +676,7 @@ async function _seerrPollQuickConnect(){
     const response = await _seerrFetch('/integrations/seerr/session/quick-connect/complete', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({flow_id:flowId})});
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(_seerrErrorMessage(body, response.status));
-    if (flowId !== __seerrQuickFlowId || !__seerrVisible) return;
+    if (serial !== __seerrQuickSerial || flowId !== __seerrQuickFlowId || !__seerrVisible) return;
     if (!body.connected) {
       __seerrQuickBusy = false;
       __seerrQuickPollTimer = setTimeout(_seerrPollQuickConnect, 2000);
@@ -628,27 +684,28 @@ async function _seerrPollQuickConnect(){
     }
     if (status) { status.classList.add('ok'); status.textContent = _t('browse.seerr.connected_loading', null, 'Connected. Loading Seerr…'); }
     __seerrQuickFlowId = '';
+    // The changed caller status retires this flow and reloads the catalog.
     await refreshSeerrStatus();
-    setTimeout(() => { _seerrShowConnect(false); _seerrCloseDetailNow(); loadSeerrBrowse({append:false}); }, 450);
   } catch (error) {
+    if (serial !== __seerrQuickSerial || !__seerrVisible) return;
     __seerrQuickFlowId = '';
     if (status) { status.classList.add('err'); status.textContent = error && error.message ? error.message : _t('browse.seerr.quick_connect_failed', null, 'Quick Connect failed.'); }
     if (retry) retry.classList.remove('hidden');
   } finally {
-    __seerrQuickBusy = false;
+    if (serial === __seerrQuickSerial) __seerrQuickBusy = false;
   }
 }
 
 async function _seerrAccountAction(){
-  if (__seerrRequestMode !== 'caller_session') return;
+  if (!__seerrVisible || !__seerrConfigured || __seerrRequestMode !== 'caller_session') return;
   if (!__seerrCallerConnected) { startSeerrQuickConnect(); return; }
   if (!window.confirm(_t('browse.seerr.confirm_sign_out', null, 'Sign out of Seerr on this browser?'))) return;
   try { await _seerrFetch('/integrations/seerr/session/logout', {method:'POST'}); } catch (_e) {}
   await refreshSeerrStatus();
-  __seerrItems = []; _seerrRender(); _seerrSetStatus(_t('browse.seerr.connect_to_browse', null, 'Connect your Seerr account to browse.'), false);
 }
 
 async function openSeerrDetail(mediaType, mediaId, fallbackTitle){
+  if (!__seerrVisible || !_seerrCanBrowse()) return;
   const detail = document.getElementById('seerrDetail');
   const backdrop = document.getElementById('seerrDetailBackdrop');
   if (!detail || !backdrop) return;
@@ -687,12 +744,26 @@ async function openSeerrShell(){
   document.body.classList.add('seerrNoScroll');
   _uiPushLayer();
   await refreshSeerrStatus();
-  if (!__seerrVisible) return;
+  if (!__seerrVisible || !__seerrEnabled) return;
   if (__seerrRequestMode === 'caller_session' && !__seerrCallerConnected) {
     startSeerrQuickConnect();
   } else {
     _seerrSelectSection(__seerrSection);
     document.getElementById('seerrBackBtn')?.focus();
+  }
+}
+
+function _seerrPopLayers(count){
+  if (typeof __uiNavDepth !== 'number' || __uiNavDepth < 1) return;
+  const layersToPop = Math.min(__uiNavDepth, count);
+  __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
+  const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
+  if (hasForcePopCounter) __uiNavPendingForcePops += 1;
+  try {
+    if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
+    else history.back();
+  } catch (_e) {
+    if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
   }
 }
 
@@ -713,18 +784,7 @@ function closeSeerrShell(options){
   const shell = document.getElementById('seerrShell');
   if (shell) { shell.classList.add('hidden'); shell.setAttribute('aria-hidden', 'true'); }
   document.body.classList.remove('seerrNoScroll');
-  if (!fromNav && force && wasVisible && typeof __uiNavDepth === 'number' && __uiNavDepth > 0) {
-    const layersToPop = Math.min(__uiNavDepth, wasDetailOpen ? 2 : 1);
-    __uiNavDepth = Math.max(0, __uiNavDepth - layersToPop);
-    const hasForcePopCounter = typeof __uiNavPendingForcePops === 'number';
-    if (hasForcePopCounter) __uiNavPendingForcePops += 1;
-    try {
-      if (layersToPop > 1 && typeof history.go === 'function') history.go(-layersToPop);
-      else history.back();
-    } catch (_e) {
-      if (hasForcePopCounter) __uiNavPendingForcePops = Math.max(0, __uiNavPendingForcePops - 1);
-    }
-  }
+  if (!fromNav && force && wasVisible) _seerrPopLayers(wasDetailOpen ? 2 : 1);
   const focus = __seerrLastFocus && typeof __seerrLastFocus.focus === 'function' ? __seerrLastFocus : document.getElementById('seerrOpenBtn');
   if (focus) requestAnimationFrame(() => focus.focus());
   __seerrLastFocus = null;
@@ -764,7 +824,7 @@ async function _seerrRefreshOpenDetailOnLocaleChange(mediaType, mediaId){
 }
 
 function _seerrRerenderOnLocaleChange(){
-  if (__seerrLastStatus) updateSeerrStatus(__seerrLastStatus);
+  if (__seerrLastStatus) _seerrPaintStatus(__seerrLastStatus);
   if (!__seerrVisible) {
     _seerrInvalidateCachedCatalog();
     __seerrDetailItem = null;
@@ -841,5 +901,7 @@ window.relaytvSeerr = {
   closeDetail: closeSeerrDetail,
   refreshStatus: refreshSeerrStatus,
   updateStatus: updateSeerrStatus,
+  beginStatusRead: _seerrBeginStatusRead,
+  get status(){ return __seerrLastStatus; },
   startQuickConnect: startSeerrQuickConnect,
 };

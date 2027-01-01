@@ -151,6 +151,9 @@ function matchesSelector(el, selector) {
   const parts = String(selector || '').split(',').map((s) => s.trim()).filter(Boolean);
   if (parts.length > 1) return parts.some((p) => matchesSelector(el, p));
   const s = parts[0] || '';
+  if (s === '.jfUnavailable' || s === '.jfSeriesPlayAllBtn') return el.classList.contains(s.slice(1));
+  if (s === '.jfSeasonChooseBtn') return el.classList.contains('jfSeasonChooseBtn');
+  if (s.endsWith('.jfSeasonModalRow')) return el.classList.contains('jfSeasonModalRow');
   if (s === '.jfItem') return el.classList.contains('jfItem');
   if (s === '.jfItem.selected') return el.classList.contains('jfItem') && el.classList.contains('selected');
   if (s === '.jfRow') return el.classList.contains('jfRow');
@@ -422,4 +425,184 @@ test('clicking a TV series selects the last season that was browsed for that ser
   );
   assert.equal(vm.runInContext('__jfTvSeasonNumber', reloaded.context), 2);
   assert.ok(reloaded.requestedUrls.includes('/browse/tv/series/series-b/episodes?season_number=2'));
+});
+
+test('season chooser reuses only the current series, preserving episodes and refreshing on selection', async () => {
+  const {context, ensureElement, requestedUrls} = createFixture();
+  const rows = ensureElement('jfRows');
+  const shell = ensureElement('jellyfinShell');
+  await context.loadJellyfinTvSeriesDetail('series-a', {title:'Severance'});
+  const button = rows.querySelector('.jfSeasonChooseBtn');
+  const episode = rows.querySelector('.jfItem');
+  assert.ok(episode);
+  context._jfToggleTvSeasonChooser();
+  assert.equal(rows.querySelectorAll('.jfSeasonOption').length, 3);
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  assert.equal(shell.classList.contains('jfSeasonChooserOpen'), true);
+  context._jfToggleTvSeasonChooser();
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  assert.equal(rows.querySelectorAll('.jfSeasonOption').length, 0);
+  assert.equal(rows.querySelector('.jfItem'), episode);
+  assert.equal(requestedUrls.length, 2);
+
+  await context._jfOpenSeriesDetailFromRich({type:'season', series_id:'series-a', season_number:2});
+  assert.match(requestedUrls.at(-1), /episodes\?season_number=2$/);
+  context._jfToggleTvSeasonChooser();
+  assert.equal(rows.querySelector('.jfSeasonOption.active').dataset.seasonNumber, '2');
+  await context.loadJellyfinTvSeriesDetail('series-b', {title:'The Bear'});
+  context._jfToggleTvSeasonChooser();
+  assert.deepEqual(rows.querySelectorAll('.jfSeasonOption').map(el => el.dataset.seriesId), ['series-b', 'series-b']);
+  assert.equal(requestedUrls.length, 6);
+  await context.loadJellyfinTvSeriesDetail('series-b', {refresh:true});
+  assert.match(requestedUrls.at(-1), /refresh=1/);
+  context.closeJellyfinShell({fromNav:true});
+  context._jfToggleTvSeasonChooser();
+  assert.equal(rows.querySelectorAll('.jfSeasonOption').length, 0);
+  assert.equal(requestedUrls.length, 8);
+});
+
+test('a superseded catalog failure cannot replace a newer series or resurrect old seasons', async () => {
+  const {context, ensureElement} = createFixture();
+  const fetch = context.fetch;
+  let rejectPage;
+  context.fetch = url => url.startsWith('/browse/tv/series?')
+    ? new Promise((_, reject) => { rejectPage = reject; })
+    : fetch(url);
+  const old = context.loadJellyfinTvSeries(false);
+  assert.equal(typeof rejectPage, 'function');
+  await context.loadJellyfinTvSeriesDetail('series-b', {title:'The Bear'});
+  rejectPage(new Error('late response from prior server'));
+  await old;
+  const rows = ensureElement('jfRows');
+  assert.ok(rows.querySelector('.jfSeasonChooseBtn'));
+  context.fetch = async () => ({ok:false, status:403, json:async () => ({})});
+  await context.loadJellyfinTvSeriesDetail('series-b', {refresh:true});
+  context._jfToggleTvSeasonChooser();
+  assert.equal(rows.querySelectorAll('.jfSeasonOption').length, 0);
+  assert.ok(!rows.querySelector('.jfItem'), 'failed refresh must remove stale episode actions');
+});
+
+test('an old page cannot append into a refreshed catalog at the same offset', async () => {
+  const {context} = createFixture();
+  let release;
+  let server = 'first';
+  context.fetch = async url => {
+    if (url.includes('start=48')) return new Promise(resolve => { release = resolve; });
+    return {ok:true, json:async () => ({connected:true, items:[{item_id:server}], next_start_index:48})};
+  };
+  await context.loadJellyfinTvSeries(false);
+  const page = context._jfLoadNextCatalogPage('tv');
+  assert.equal(typeof release, 'function');
+  server = 'second';
+  await context.loadJellyfinTvSeries(true);
+  release({ok:true, json:async () => ({items:[{item_id:'first-page-2'}]})});
+  await page;
+  const catalog = vm.runInContext('__jfCatalogState.tv', context);
+  assert.deepEqual(Array.from(catalog.itemIds), ['second']);
+  assert.equal(catalog.nextStart, 48);
+});
+
+test('a reconnect probe completing after navigation leaves the newer series intact', async () => {
+  const {context, ensureElement} = createFixture();
+  const fetch = context.fetch;
+  let release, started;
+  const probing = new Promise(resolve => { started = resolve; });
+  context.fetch = url => url === '/browse/servers/probe'
+    ? new Promise(resolve => { release = resolve; started(); }) : fetch(url);
+  const reconnect = context.reconnectJellyfin();
+  await probing;
+  await context.loadJellyfinTvSeriesDetail('series-b', {title:'The Bear'});
+  release({ok:false, status:403, json:async () => ({})});
+  await reconnect;
+  assert.ok(ensureElement('jfRows').querySelector('.jfSeasonChooseBtn'));
+});
+
+test('a series refresh does not displace the open episode while its detail is loading', async () => {
+  const {context, ensureElement} = createFixture();
+  await context.loadJellyfinTvSeriesDetail('series-a', {title:'Severance'});
+  const fetch = context.fetch;
+  let release;
+  context.fetch = url => url.startsWith('/browse/item/')
+    ? new Promise(resolve => { release = resolve; }) : fetch(url);
+  const detail = context.loadJellyfinDetail('series-a-s1e1');
+  assert.equal(typeof release, 'function');
+  await context.loadJellyfinTvSeriesDetail('series-a', {refresh:true});
+  release({ok:true, json:async () => ({item:{item_id:'series-a-s1e1', title:'Pilot'}})});
+  await detail;
+  assert.equal(ensureElement('jfDetailTitle').textContent, 'Pilot');
+});
+
+function bindWake(context){
+  const app = fs.readFileSync(path.join(__dirname, '../../app/relaytv_app/static/ui/app.js'), 'utf8');
+  vm.runInContext(app.slice(app.indexOf('function _applyUiJellyfinEvent('),
+    app.indexOf('async function _loadUiRealtimeCapabilities(')), context);
+  vm.runInContext('__jfUiVisible = true', context);
+  return () => context._applyUiJellyfinEvent({refresh_active_tab:true}, {deferred:true, reconnect:true});
+}
+
+test('wake refreshes the selected TV season opened through search instead of replacing it with search hits', async () => {
+  const {context, ensureElement, requestedUrls} = createFixture();
+  const wake = bindWake(context);
+  ensureElement('jfSearchInput').value = 'The Bear';
+  await context.runJellyfinSearch(false);
+  assert.equal(vm.runInContext('__jfLastMode', context), 'search');
+  await context.loadJellyfinTvSeriesDetail('series-b', {seasonNumber:2});
+  requestedUrls.length = 0;
+  wake();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requestedUrls, [
+    '/browse/tv/series/series-b/seasons?refresh=1',
+    '/browse/tv/series/series-b/episodes?season_number=2&refresh=1',
+  ]);
+  assert.equal(ensureElement('jfRows').querySelector('.jfItem').dataset.itemId, 'series-b-s2e1');
+});
+
+test('wake supersedes a pending season immediately and a disconnected episode list retires Play All', async () => {
+  const {context, ensureElement} = createFixture();
+  const wake = bindWake(context);
+  const fetch = context.fetch;
+  const pending = [];
+  context.fetch = url => url.includes('/episodes?')
+    ? new Promise(resolve => pending.push(resolve)) : fetch(url);
+  const old = context.loadJellyfinTvSeriesDetail('series-b', {seasonNumber:2});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 1);
+  wake();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 2);
+  pending[0]({ok:true, json:async () => ({connected:true, episodes:[{item_id:'stale', type:'episode'}]})});
+  await old;
+  const rows = ensureElement('jfRows');
+  assert.ok(!rows.querySelector('.jfItem'));
+  pending[1]({ok:true, json:async () => ({connected:false, episodes:[]})});
+  await new Promise(resolve => setImmediate(resolve));
+  context._jfToggleTvSeasonChooser();
+  assert.ok(rows.querySelector('.jfUnavailable'));
+  assert.ok(!rows.querySelector('.jfSeriesPlayAllBtn'));
+  assert.ok(!rows.querySelector('.jfSeasonOption'));
+});
+
+test('disconnected seasons clear an existing series and cancel its pending detail actions', async () => {
+  const {context, ensureElement} = createFixture();
+  const rows = ensureElement('jfRows');
+  vm.runInContext('__jfUiVisible = true', context);
+  await context.loadJellyfinTvSeriesDetail('series-a');
+  assert.ok(rows.querySelector('.jfSeriesPlayAllBtn'));
+  const calls = [];
+  let release;
+  context.fetch = async url => {
+    calls.push(url);
+    if (url.startsWith('/browse/item/')) return new Promise(resolve => { release = resolve; });
+    return {ok:true, json:async () => ({connected:false})};
+  };
+  const detail = context.loadJellyfinDetail('series-a-s1e1');
+  assert.equal(typeof release, 'function');
+  await context.loadJellyfinTvSeriesDetail('series-a', {refresh:true});
+  assert.ok(rows.querySelector('.jfUnavailable'));
+  assert.ok(!rows.querySelector('.jfSeriesPlayAllBtn'));
+  release({ok:true, json:async () => ({item:{item_id:'series-a-s1e1', title:'Old'}})});
+  await detail;
+  assert.equal(vm.runInContext('__jfSelectedItem', context), null);
+  await context._jfPlayAllSeries('series-a');
+  assert.deepEqual(calls, ['/browse/item/series-a-s1e1','/browse/tv/series/series-a/seasons?refresh=1']);
 });

@@ -277,21 +277,21 @@
       }
     }
 
-    function _serverClockDate(){
-      return new Date(Date.now() + CLOCK_SKEW_MS + (CLOCK_OFFSET_MINUTES * 60000));
-    }
+    let lastClockMinute;
+    let lastClockRevision;
+    let clockTimeFormatter;
+    let clockDateFormatter;
+
     function _fmtClockTime(date){
-      const deviceLocale = _idleIntlLocale();
       const fmt = __i18nState.clockFormat;
-      const opts = {
-        timeZone: 'UTC',
-        hour: fmt === '24h' ? '2-digit' : 'numeric',
-        minute: '2-digit',
-      };
-      if (fmt === '12h') opts.hour12 = true;
-      else if (fmt === '24h') opts.hour12 = false;
       try {
-        return new Intl.DateTimeFormat(deviceLocale, opts).format(date);
+        clockTimeFormatter ||= new Intl.DateTimeFormat(_idleIntlLocale(), {
+          timeZone: 'UTC',
+          hour: fmt === '24h' ? '2-digit' : 'numeric',
+          minute: '2-digit',
+          hour12: fmt === 'auto' ? undefined : fmt === '12h',
+        });
+        return clockTimeFormatter.format(date);
       } catch (_e) {
         const h24 = date.getUTCHours();
         const min = String(date.getUTCMinutes()).padStart(2, '0');
@@ -301,20 +301,29 @@
       }
     }
     function _fmtClockDate(date){
-      const deviceLocale = _idleIntlLocale();
       try {
-        return new Intl.DateTimeFormat(deviceLocale, {
+        clockDateFormatter ||= new Intl.DateTimeFormat(_idleIntlLocale(), {
           timeZone: 'UTC',
           weekday: 'long',
           month: 'long',
           day: 'numeric',
-        }).format(date);
+        });
+        return clockDateFormatter.format(date);
       } catch (_e) {
         return date.toISOString().slice(0, 10);
       }
     }
     function tick(){
-      const d=_serverClockDate();
+      const clockMs = Date.now() + CLOCK_SKEW_MS + CLOCK_OFFSET_MINUTES * 60000;
+      const minute = Math.floor(clockMs / 60000);
+      const revision = __i18nState.rev;
+      if (minute === lastClockMinute && revision === lastClockRevision) return;
+      if (revision !== lastClockRevision) {
+        clockTimeFormatter = clockDateFormatter = null;
+        lastClockRevision = revision;
+      }
+      lastClockMinute = minute;
+      const d = new Date(clockMs);
       const clockEl = document.getElementById('clock');
       const timeStr = _fmtClockTime(d);
       if (clockEl && clockEl.textContent !== timeStr) {
@@ -624,17 +633,12 @@
     }
 
     let __cachedSettings = null;
-    let __cachedSettingsAt = 0;
 
     async function getSettings(){
-      const now = Date.now();
-      if (__cachedSettings && (now - __cachedSettingsAt) < 4000) {
-        return __cachedSettings;
-      }
+      // The open dashboard picks up remote changes on the next refresh.
       try {
         const setRes = await fetch('/settings', {cache:'no-store'});
-        __cachedSettings = await setRes.json();
-        __cachedSettingsAt = now;
+        if (setRes.ok) __cachedSettings = await setRes.json();
       } catch (_e) {}
       return __cachedSettings || {};
     }

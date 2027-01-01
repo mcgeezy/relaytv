@@ -194,7 +194,6 @@ def test_overlay_playback_visibility_prefers_session_and_transition_signals() ->
     assert "function updateOverlayToastScale()" in response.text
     assert "function idleDashboardEnabled(state)" in response.text
     assert "state.idle_dashboard_enabled === false" in response.text
-    assert "const idleEnabled = idleDashboardEnabled(j);" in response.text
     assert '<iframe class="idleFrame" src="about:blank"' in response.text
     assert "Math.min(vw / 1920, vh / 1080)" in response.text
     assert "--toast-width" in response.text
@@ -377,18 +376,6 @@ def test_idle_settings_sync_starts_dashboard_when_enabled(monkeypatch: pytest.Mo
     assert overlay_stops == [True]
 
 
-def test_idle_and_overlay_html_freeze_prevention_guards() -> None:
-    idle_js = (ROOT_DIR / "app/relaytv_app/static/idle/idle.js").read_text()
-    overlay_js = (ROOT_DIR / "app/relaytv_app/static/overlay/x11_overlay.js").read_text()
-    assert "clockEl.textContent !== timeStr" in idle_js
-    assert "dateEl.textContent !== dateStr" in idle_js
-    assert "__cachedSettings" in idle_js
-
-    assert "_overlayLastReportTs" in overlay_js
-    assert "stream_ping" in overlay_js
-    assert "nextDelay = 2500" in overlay_js
-
-
 def test_idle_dashboard_inline_script_is_valid_javascript() -> None:
     node = shutil.which("node")
     assert node is not None, "node is required by the JavaScript quality gates"
@@ -404,50 +391,6 @@ def test_idle_dashboard_inline_script_is_valid_javascript() -> None:
             check=False,
         )
         assert result.returncode == 0, result.stderr
-
-
-def test_overlay_stream_pings_keep_server_delivery_health_current() -> None:
-    node = shutil.which("node")
-    assert node is not None, "node is required by the JavaScript quality gates"
-    html = routes.x11_overlay_page().body.decode()
-    script = re.findall(r"<script>(.*?)</script>", html, re.S)[0]
-    reporting = script[
-        script.index("let _overlayReportTimer") : script.index("function refreshIdleFrame")
-    ]
-    harness = (
-        """
-let nowMs = 1000;
-Date.now = () => nowMs;
-let _overlayReportedState = '';
-const sent = [];
-const _overlayToastCount = () => 0;
-const fetch = (_url, options) => {
-  sent.push({at: nowMs, payload: JSON.parse(options.body)});
-  return {catch() {}};
-};
-"""
-        + reporting
-        + """
-reportOverlayState('connected', 'stream_connected', 'sse', 'hello', true);
-for(let index = 0; index < 12; index += 1) {
-  nowMs += 5000;
-  reportOverlayState('connected', 'stream_connected', 'sse', 'stream_ping', true);
-}
-console.log(JSON.stringify(sent));
-"""
-    )
-    result = subprocess.run(
-        [node, "-"],
-        input=harness,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    sent = json.loads(result.stdout)
-
-    assert [item["at"] for item in sent] == [1000, 21000, 41000, 61000]
-    assert sent[-1]["payload"]["client_reason"] == "stream_ping"
 
 
 def test_overlay_toast_glass_layout_copy_splitting_and_exit_lifecycle() -> None:

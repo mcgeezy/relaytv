@@ -102,7 +102,7 @@ def test_ui_smoke() -> None:
     assert 'id="setTvTakeoverEnabled"' in response.text
     assert 'id="setTvPauseOnInputChange"' in response.text
     assert 'id="setTvAutoResumeOnReturn"' in response.text
-    assert "fetch('/tv/status')" in js
+    assert "read('/tv/status')" in js
     assert "SETTINGS_TV_CONTROL_BASELINE" in js
     assert "Object.entries(tvControl).forEach" in js
     assert 'id="aboutGithubLink"' in response.text

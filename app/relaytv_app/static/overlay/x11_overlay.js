@@ -29,7 +29,6 @@
       return `<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false">${defs}${base}${glyph}</svg>`;
     }
     const overlayAllowToastImages = __OVERLAY_ALLOW_IMAGES__;
-    let _refreshOnIdle = true;
     let _overlayRealtimeTransport = null;
     let _overlayRealtimeGeneration = 0;
     let _overlayRealtimeConnecting = false;
@@ -157,14 +156,7 @@
         const nextReason = String(reason || '').trim().toLowerCase();
         const evt = String(clientEvent || 'client').trim().toLowerCase();
         const creason = String(clientReason || nextReason).trim().toLowerCase();
-        const isPing = (creason === 'stream_ping' || evt === 'stream_ping');
         const now = Date.now();
-        // Keep server-side delivery health current without reporting every stream ping.
-        if(
-          isPing &&
-          nextState === _overlayReportedState &&
-          (now - _overlayLastReportTs) < _overlayClientHeartbeatMs
-        ) return;
 
         if(!force && nextState === _overlayReportedState && nextReason === _overlayReportedReason) return;
         _overlayReportedState = nextState;
@@ -201,10 +193,10 @@
       }catch(_e){}
     }
 
+    const idleFrame = document.querySelector('.idleFrame');
     // The same-origin dashboard sizes and positions the code, including RTL.
     // Track it across iframe reloads, settings changes and screen resizes.
     if (typeof ResizeObserver === 'function') {
-      const frame = document.querySelector('.idleFrame');
       const style = document.documentElement.style;
       const observer = new ResizeObserver(([entry])=>{
         const rect = entry.target.getBoundingClientRect();
@@ -213,20 +205,18 @@
         style.setProperty('--qr-clearance-right', right ? gap + 'px' : '0px');
         style.setProperty('--qr-clearance-left', right ? '0px' : gap + 'px');
       });
-      frame?.addEventListener('load', ()=>{
+      idleFrame?.addEventListener('load', ()=>{
         observer.disconnect();
         style.removeProperty('--qr-clearance-right');
         style.removeProperty('--qr-clearance-left');
-        const card = frame.contentDocument?.getElementById('idleQrWrap');
+        const card = idleFrame.contentDocument?.getElementById('idleQrWrap');
         if (card) observer.observe(card);
       });
     }
 
-    function refreshIdleFrame(force=false){
-      const frame = document.querySelector('.idleFrame');
-      if (!frame) return;
-      if (!force && !document.body.classList.contains('idle')) return;
-      frame.src = `/idle?ts=${Date.now()}`;
+    function syncIdleFrame(show){
+      if (!idleFrame || show === (idleFrame.src !== 'about:blank')) return;
+      idleFrame.src = show ? `/idle?ts=${Date.now()}` : 'about:blank';
     }
 
     function idleDashboardEnabled(state){
@@ -236,6 +226,7 @@
     let _statusPollTimer = null;
     let _statusPollInFlight = false;
     let _overlayWsPlaybackActive = false;
+    let _overlayPlaybackRevision = 0;
 
     function stopNowPlayingPoll(){
       if (_statusPollTimer) {
@@ -256,30 +247,17 @@
         ? raw.state
         : (raw || {});
       const isPlaying = overlayPlaybackVisible(j);
-      const idleEnabled = idleDashboardEnabled(j);
-      if (isPlaying){
-        document.body.classList.add('playing');
-        document.body.classList.remove('idle');
-        _refreshOnIdle = true;
-        return 450;
-      }
-      if (idleEnabled) {
-        document.body.classList.remove('playing');
-        document.body.classList.add('idle');
-        if (_refreshOnIdle) refreshIdleFrame(true);
-        _refreshOnIdle = false;
-        const nextDelay = 2500;
-        return nextDelay;
-      }
-      document.body.classList.remove('playing');
-      document.body.classList.remove('idle');
-      _refreshOnIdle = true;
-      return 2500;
+      const showIdle = !isPlaying && idleDashboardEnabled(j);
+      document.body.classList.toggle('playing', isPlaying);
+      document.body.classList.toggle('idle', showIdle);
+      syncIdleFrame(showIdle);
+      return isPlaying ? 450 : 2500;
     }
 
     async function refreshNowPlaying(){
       if (_statusPollInFlight) return;
       _statusPollInFlight = true;
+      const playbackRevision = _overlayPlaybackRevision;
       let timeoutId = null;
       let nextDelay = 900;
       try{
@@ -294,7 +272,10 @@
           const r = await fetch('/status', {cache:'no-store', signal: ctrl.signal});
           j = await r.json();
         }
-        nextDelay = applyOverlayPlaybackState(j);
+        // A poll already in flight can finish after a newer playback push.
+        if (playbackRevision === _overlayPlaybackRevision) {
+          nextDelay = applyOverlayPlaybackState(j);
+        }
       }catch(_e){
         nextDelay = 1200;
       }finally{
@@ -517,19 +498,28 @@
       _overlayLastEventTs = Date.now();
       _overlayRealtimeFailures = 0;
       const event = String(msg.type || '').trim();
-      reportOverlayState(
-        'connected',
-        'stream_connected',
-        kind,
-        event === 'ping' ? 'stream_ping' : (event || 'stream_event'),
-        true
-      );
-      if(kind === 'websocket' && event === 'playback_state'){
-        _overlayWsPlaybackActive = true;
-        stopNowPlayingPoll();
+      const wasConnecting = ['retrying', 'stale'].includes(_overlayReportedState) || !_overlayReportedState;
+      // Pings keep delivery health current even when the server only sends
+      // playback snapshots on visibility changes. Keep toast state during a pulse.
+      if(wasConnecting || Date.now() - _overlayLastReportTs >= _overlayClientHeartbeatMs){
+        const showingToast = ['displaying', 'draining'].includes(_overlayReportedState);
+        reportOverlayState(
+          showingToast ? _overlayReportedState : 'connected',
+          showingToast ? _overlayReportedReason : 'stream_connected',
+          kind,
+          event === 'ping' ? 'stream_ping' : (event || 'stream_event'),
+          true
+        );
+      }
+      if(event === 'playback_state'){
+        _overlayPlaybackRevision += 1;
+        if(kind === 'websocket'){
+          _overlayWsPlaybackActive = true;
+          stopNowPlayingPoll();
+        }
+        applyOverlayPlaybackState(msg);
       }
       if(event === 'toast') addToast(msg);
-      else if(event === 'playback_state') applyOverlayPlaybackState(msg);
     }
 
     function scheduleOverlayRealtimeRetry(){

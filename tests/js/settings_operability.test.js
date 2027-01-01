@@ -563,7 +563,7 @@ test('Save all & close computes smart apply_now and avoids polluting empty Jelly
 
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].clock_format, '24h');
-  assert.equal(h.posts[0].jellyfin_server_url, '');
+  assert.ok(!Object.hasOwn(h.posts[0], 'jellyfin_server_url'), 'untouched URL must not reset remote changes');
   assert.equal(h.posts[0].apply_now, false);
   assert.equal(h.el('settingsBackdrop').classList.contains('hidden'), true);
   assert.equal(h.context.__settingsDirty, false);
@@ -803,4 +803,540 @@ test('CEC diagnostics and playback mode reflect device state and save only edits
   h.context.openSettings();
   await h.context.loadSettingsUi();
   assert.equal(mode.value, 'switch_only');
+});
+
+test('Settings gates dependent reads on the fresh snapshot and clears prior results without losing attribution', async () => {
+  const h = createSettingsHarness({iptv_enabled:false, seerr_enabled:false, seerr_request_user_id:7});
+  vm.runInContext(fs.readFileSync(path.join(UI_DIR, 'seerr.js'), 'utf8'), h.context);
+  const calls = [];
+  const fetch = h.context.fetch;
+  h.context.fetch = async (url, options) => {
+    if (url === '/iptv/sources' || url === '/integrations/seerr/users') calls.push(url);
+    if (url === '/integrations/seerr/users') {
+      return {ok:true, json:async () => ({users:[{id:7, username:'old-account'}]})};
+    }
+    return fetch(url, options);
+  };
+  const user = h.el('setSeerrRequestUser');
+  const summary = h.el('setIptvSummary');
+  await h.context.loadSettingsUi();
+  assert.deepEqual(calls, []);
+  assert.equal(user.value, '7');
+  assert.equal(summary.textContent, '');
+
+  const settings = h.getServerSettings();
+  Object.assign(settings, {iptv_enabled:true, seerr_enabled:true, seerr_request_mode:'shared_admin'});
+  await h.context.loadSettingsUi();
+  assert.deepEqual(calls.sort(), ['/integrations/seerr/users', '/iptv/sources']);
+  assert.match(user.textContent, /old-account/);
+  assert.match(summary.textContent, /42 channels/);
+
+  calls.length = 0;
+  Object.assign(settings, {iptv_enabled:false, seerr_server_url:'https://another.example', seerr_request_mode:'caller_session'});
+  await h.context.loadSettingsUi();
+  assert.deepEqual(calls, []);
+  assert.doesNotMatch(user.textContent, /old-account/);
+  assert.equal(user.value, '7');
+  assert.equal(summary.textContent, '');
+});
+
+test('a delayed settings snapshot cannot publish old permissions, boot settings or dependent lists', async () => {
+  const h = createSettingsHarness({device_name:'New', iptv_enabled:false});
+  const fetch = h.context.fetch;
+  const published = [], permissions = [], dependent = [];
+  h.win.RelayTvApi = {setBootSettings:s => published.push(s.device_name)};
+  h.win.relaytvSeerr.updateStatus = status => permissions.push(status.writes_allowed);
+  let release, started;
+  const reading = new Promise(resolve => { started = resolve; });
+  const slow = new Promise(resolve => { release = resolve; });
+  let first = true;
+  h.context.fetch = async (url, options) => {
+    if (url === '/settings' && first) {
+      first = false;
+      return {ok:true, json:async () => { started(); return slow; }};
+    }
+    if (url === '/integrations/seerr/status') return {ok:true, json:async () => ({writes_allowed:false})};
+    if (url === '/iptv/sources' || url === '/integrations/seerr/users') dependent.push(url);
+    return fetch(url, options);
+  };
+  const old = h.context.loadSettingsUi();
+  await reading;
+  await h.context.loadSettingsUi();
+  release({device_name:'Old', seerr_enabled:true, iptv_enabled:true});
+  await old;
+  assert.deepEqual(published, ['New']);
+  assert.deepEqual(permissions, [false]);
+  assert.deepEqual(dependent, []);
+  assert.equal(h.el('setDeviceName').value, 'New');
+});
+
+test('late server list and token probe cannot replace newer settings results', async () => {
+  const h = createSettingsHarness();
+  let releaseServers, releaseProbe;
+  h.context.fetch = () => new Promise(resolve => { releaseServers = resolve; });
+  h.win.RelayTVClientAuth.probeStatus = () => new Promise(resolve => { releaseProbe = resolve; });
+  const servers = h.context._refreshBrowseServersSettings();
+  const probe = h.context._refreshApiTokenSettingsUi();
+  h.context.fetch = async () => ({ok:true, json:async () => ({servers:[{name:'Current server'}]})});
+  h.win.RelayTVClientAuth.probeStatus = async () => ({hasStored:false, authorized:false, tokenRequired:true});
+  await h.context._refreshBrowseServersSettings();
+  await h.context._refreshApiTokenSettingsUi();
+  releaseServers({ok:true, json:async () => ({servers:[{name:'Stale server'}]})});
+  releaseProbe({hasStored:true, authorized:true, tokenRequired:true});
+  await Promise.all([servers, probe]);
+  assert.match(h.el('setBrowseServerList').textContent, /Current server/);
+  assert.ok(h.el('setApiTokenStatus').classList.contains('err'));
+  assert.ok(h.el('setApiTokenClearBtn').classList.contains('hidden'));
+});
+
+test('closing Settings retires an in-flight request before it can grant old provider access', async () => {
+  const h = createSettingsHarness();
+  const fetch = h.context.fetch;
+  let release;
+  const published = [];
+  h.win.relaytvSeerr.updateStatus = status => published.push(status);
+  h.context.fetch = url => url === '/settings'
+    ? new Promise(resolve => { release = resolve; }) : fetch(url);
+  h.el('settingsBackdrop').classList.remove('hidden');
+  const loading = h.context.loadSettingsUi();
+  h.context.closeSettings({fromNav:true});
+  release({ok:true, json:async () => ({device_name:'Gone'})});
+  await loading;
+  assert.deepEqual(published, []);
+});
+
+test('a provider status from the prior server cannot authorize or populate the new server', async () => {
+  const h = createSettingsHarness({
+    seerr_enabled:true, seerr_server_url:'https://new.example', seerr_request_mode:'shared_admin',
+  });
+  const fetch = h.context.fetch;
+  let access, users;
+  h.win.relaytvSeerr.updateStatus = status => { access = status; };
+  h.context._seerrPopulateRequestUsers = (_el, body) => { users = body; };
+  h.context.fetch = async (url, options) => {
+    if (url === '/integrations/seerr/status') return {ok:true, json:async () => ({
+      enabled:true, server_url:'https://old.example', request_mode:'shared_admin', writes_allowed:true,
+    })};
+    if (url === '/integrations/seerr/users') return {ok:true, json:async () => ({users:[{id:1}]})};
+    return fetch(url, options);
+  };
+  await h.context.loadSettingsUi();
+  assert.equal(access.enabled, true);
+  assert.ok(!access.writes_allowed && !access.request_mode);
+  assert.equal(users, null);
+});
+
+test('return from playlist manager refreshes only the source summary, newest visit wins', async () => {
+  const h = createSettingsHarness();
+  await h.context.loadSettingsUi();
+  h.el('settingsBackdrop').classList.remove('hidden');
+  const fetch = h.context.fetch;
+  let release;
+  h.context.fetch = (url, opts) => url === '/settings'
+    ? new Promise(resolve => { release = resolve; }) : fetch(url, opts);
+  const background = h.context.loadSettingsUi();
+  h.el('setDeviceName').value = 'Draft room';
+  const trigger = h.el('setIptvManageSourcesBtn');
+  const reads = [];
+  h.context.fetch = url => new Promise(resolve => {
+    reads.push({url, finish:n => resolve({ok:true, json:async () => ({items:[{channel_count:n}]})})});
+  });
+  for (let i = 0; i < 2; i++) {
+    h.context.suspendSettings(trigger);
+    h.context.resumeSettings(trigger);
+  }
+  assert.deepEqual(reads.map(r => r.url), ['/iptv/sources', '/iptv/sources']);
+  reads[1].finish(83);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.el('setIptvSummary').textContent, /83 channels/);
+  reads[0].finish(9);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.el('setIptvSummary').textContent, /83 channels/);
+  h.context.fetch = fetch;
+  release({ok:true, json:async () => ({iptv_enabled:false})});
+  await background;
+  assert.match(h.el('setIptvSummary').textContent, /83 channels/);
+  assert.equal(h.el('setDeviceName').value, 'Draft room');
+});
+
+function providerHarness(){
+  const h = createSettingsHarness({
+    jellyfin_enabled:false, plex_enabled:true, seerr_enabled:true, seerr_api_key_configured:true,
+    seerr_server_url:'https://a.example', seerr_request_mode:'shared_admin', seerr_request_user_id:7,
+  });
+  h.context.AbortController = AbortController;
+  for (const file of ['seerr.js', 'plex.js']) {
+    vm.runInContext(fs.readFileSync(path.join(UI_DIR, file), 'utf8'), h.context, {filename:file});
+  }
+  const api = {
+    '/integrations/seerr/status':{enabled:true, configured:true, server_url:'https://a.example', request_mode:'shared_admin', writes_allowed:true},
+    '/integrations/plex/status':{enabled:true, linked:true, server_selected:true, account:{id:'a', username:'Alice'}, server:{machine_id:'old', name:'Old'}},
+    '/integrations/seerr/users':{users:[{id:7, username:'Alice'}]},
+    '/plex/servers':{servers:[{machine_id:'old', name:'Old'}]},
+  };
+  const fetch = h.context.fetch;
+  const holds = new Map();
+  h.context.fetch = async (url, options) => {
+    const data = api[url] ? structuredClone(api[url]) : null;
+    const res = data ? {ok:true, json:async () => data} : await fetch(url, options);
+    if (holds.has(url)) {
+      const hold = holds.get(url);
+      holds.delete(url);
+      const body = await res.json();
+      hold.started();
+      await hold.pending;
+      return {ok:true, json:async () => body};
+    }
+    return res;
+  };
+  const hold = url => {
+    const gate = {};
+    gate.ready = new Promise(resolve => { gate.started = resolve; });
+    gate.pending = new Promise(resolve => { gate.release = resolve; });
+    holds.set(url, gate);
+    return gate;
+  };
+  const revoke = () => {
+    Object.assign(h.getServerSettings(), {seerr_enabled:false, plex_enabled:false, seerr_request_mode:'disabled'});
+    Object.assign(api['/integrations/seerr/status'], {enabled:false, writes_allowed:false, request_mode:'disabled'});
+    api['/integrations/plex/status'].enabled = false;
+  };
+  const access = () => [h.win.relaytvSeerr.status.enabled, h.win.relaytvPlex.status.enabled];
+  const refresh = () => Promise.all([h.win.relaytvSeerr.refreshStatus(), h.win.relaytvPlex.refreshStatus()]);
+  return {...h, api, hold, revoke, access, refresh};
+}
+
+for (const [first, second] of [['refresh','refresh'], ['refresh','settings'], ['settings','refresh']]) {
+  test('revocation wins across delayed provider reads from ' + first + ' then ' + second, async () => {
+    const h = providerHarness();
+    const read = {refresh:h.refresh, settings:h.context.loadSettingsUi};
+    const gates = ['/integrations/plex/status', '/integrations/seerr/status'].map(h.hold);
+    const old = read[first]();
+    await Promise.all(gates.map(g => g.ready));
+    h.revoke();
+    await read[second]();
+    assert.deepEqual(h.access(), [false,false]);
+    gates.forEach(g => g.release());
+    await old;
+    assert.deepEqual(h.access(), [false,false]);
+  });
+}
+
+test('Settings applies revocations before a slow unrelated read without losing a draft or cookies file', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  assert.deepEqual(h.access(), [true,true]);
+  h.el('setYtCookiesFile').value = 'local.txt';
+  const gate = h.hold('/devices');
+  h.revoke();
+  const load = h.context.loadSettingsUi({preserveDirty:true});
+  await gate.ready;
+  h.el('setDeviceName').value = 'Local edit';
+  h.el('settingsBackdrop').dispatchEvent('input', {target:h.el('setDeviceName')});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.access(), [false,false]);
+  gate.release();
+  await load;
+  assert.equal(h.el('setYtCookiesFile').value, 'local.txt');
+  assert.equal(h.el('setDeviceName').value, 'Local edit');
+  assert.equal(h.el('setSeerrRequestMode').value, 'disabled');
+  assert.equal(h.context.__settingsDirty, true);
+});
+
+test('Save and scoped Apply omit unchanged provider grants even before a wake read returns', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  h.revoke();
+  h.el('setSeerrServerUrl').value = 'https://b.example';
+  await h.el('setSeerrApplyBtn').onclick();
+  assert.equal(h.posts[0].seerr_server_url, 'https://b.example');
+  assert.ok(!Object.hasOwn(h.posts[0], 'seerr_request_mode'));
+  h.el('setDeviceName').value = 'New name';
+  await h.el('settingsSaveBtn').onclick();
+  assert.equal(h.posts[1].device_name, 'New name');
+  assert.deepEqual(Object.keys(h.posts[1]).filter(k => /^(plex|seerr|jellyfin|iptv)_/.test(k)), []);
+  assert.equal(h.getServerSettings().seerr_request_mode, 'disabled');
+  assert.equal(h.getServerSettings().plex_enabled, false);
+});
+
+test('Apply resets only submitted values and preserves a later change back to the old baseline', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  const gate = h.hold('/integrations/seerr/status');
+  h.el('setSeerrRequestMode').value = 'disabled';
+  const apply = h.el('setSeerrApplyBtn').onclick();
+  await gate.ready;
+  assert.equal(h.posts[0].seerr_request_mode, 'disabled');
+  h.el('setSeerrRequestMode').value = 'shared_admin';
+  h.el('setSeerrApiKey').value = 'new-draft';
+  h.el('setDeviceName').value = 'Local';
+  gate.release();
+  await apply;
+  assert.equal(h.el('setSeerrRequestMode').value, 'shared_admin');
+  assert.equal(h.el('setSeerrApiKey').value, 'new-draft');
+  assert.equal(h.el('setDeviceName').value, 'Local');
+  assert.equal(h.context.__settingsBaseline.setSeerrRequestMode, 'disabled');
+  assert.ok(h.context.__settingsDirty);
+});
+
+test('a server change during a user lookup cannot mix the URL and users of different servers', async () => {
+  const h = providerHarness();
+  const gate = h.hold('/settings');
+  const load = h.context.loadSettingsUi();
+  await gate.ready;
+  h.getServerSettings().seerr_server_url = 'https://b.example';
+  h.api['/integrations/seerr/status'].server_url = 'https://b.example';
+  h.api['/integrations/seerr/users'].users[0].username = 'Bob';
+  gate.release();
+  await load;
+  assert.equal(h.el('setSeerrServerUrl').value, 'https://b.example');
+  assert.match(h.el('setSeerrRequestUser').textContent, /Bob/);
+  assert.equal(h.win.relaytvSeerr.status.server_url, 'https://b.example');
+});
+
+test('a Plex account change during server discovery cannot mix the account and server list', async () => {
+  const h = providerHarness();
+  const gate = h.hold('/integrations/plex/status');
+  const load = h.context.loadSettingsUi();
+  await gate.ready;
+  const status = h.api['/integrations/plex/status'];
+  status.account = {id:'b', username:'Bob'};
+  status.server = {machine_id:'new', name:'New server'};
+  h.api['/plex/servers'].servers = [status.server];
+  gate.release();
+  await load;
+  assert.match(h.el('setPlexAccountStatus').textContent, /Bob/);
+  assert.match(h.el('setPlexServer').textContent, /New server/);
+  assert.equal(h.el('setPlexServer').value, 'new');
+});
+
+test('an in-flight probe list survives the IPTV manager suspending Settings', async () => {
+  const h = providerHarness();
+  h.api['/browse/servers'] = {servers:[{name:'Retired'}]};
+  await h.context.loadSettingsUi();
+  await new Promise(resolve => setImmediate(resolve));
+  const list = h.el('setBrowseServerList');
+  assert.match(list.textContent, /Retired/);
+  h.el('settingsBackdrop').classList.remove('hidden');
+  h.api['/browse/servers'].servers = [{name:'New server'}];
+  const gate = h.hold('/browse/servers');
+  const probe = h.el('setBrowseProbeBtn').onclick();
+  await gate.ready;
+  const trigger = h.el('setIptvManageSourcesBtn');
+  h.context.suspendSettings(trigger);
+  gate.release();
+  await probe;
+  h.context.resumeSettings(trigger);
+  assert.match(list.textContent, /New server/);
+  assert.doesNotMatch(list.textContent, /Retired/);
+});
+
+test('rotating a Jellyfin key retains personal login instead of implicitly granting shared casting', async () => {
+  const h = createSettingsHarness({jellyfin_enabled:true, jellyfin_server_url:'https://jf.example',
+    jellyfin_username:'Viewer', jellyfin_password_configured:true, jellyfin_auth_mode:'user_login'});
+  await h.context.loadSettingsUi();
+  h.el('setJfApiKey').value = 'replacement';
+  await h.el('setJfApplyBtn').onclick();
+  assert.equal(h.posts[0].jellyfin_auth_mode, 'user_login');
+  assert.equal(h.posts[0].jellyfin_api_key, 'replacement');
+});
+
+test('cookie upload completion leaves a newer file selection intact', async () => {
+  const h = createSettingsHarness();
+  await h.context.loadSettingsUi();
+  const file = h.el('setYtCookiesFile');
+  let release;
+  file.files = [{name:'first.txt', text:() => new Promise(resolve => { release = resolve; })}];
+  const uploaded = h.el('setYtCookiesUploadBtn').onclick();
+  assert.equal(typeof release, 'function');
+  file.files = [{name:'second.txt'}];
+  file.value = 'second.txt';
+  release('sample');
+  await uploaded;
+  assert.equal(file.value, 'second.txt');
+});
+
+test('a locale repaint cannot retire a pending revocation', async () => {
+  const h = providerHarness();
+  await h.refresh();
+  h.revoke();
+  const gates = ['/integrations/plex/status','/integrations/seerr/status'].map(h.hold);
+  const refresh = h.refresh();
+  await Promise.all(gates.map(g => g.ready));
+  h.context._plexRerenderOnLocaleChange();
+  h.context._seerrRerenderOnLocaleChange();
+  gates.forEach(g => g.release());
+  await refresh;
+  assert.deepEqual(h.access(), [false,false]);
+});
+
+test('a denied settings refresh still checks the current browser credential without clearing edits', async () => {
+  const h = createSettingsHarness();
+  await h.context.loadSettingsUi();
+  h.el('setDeviceName').value = 'Draft';
+  h.win.RelayTVClientAuth.probeStatus = async () => ({hasStored:true, authorized:false, tokenRequired:true});
+  h.context.fetch = async () => ({ok:false, status:401});
+  await h.context.loadSettingsUi({preserveDirty:true});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.el('setDeviceName').value, 'Draft');
+  assert.ok(h.el('setApiTokenStatus').classList.contains('err'));
+});
+
+for (const action of ['close', 'suspend']) {
+  test('provider revocations survive Settings ' + action + ' and supersede a pending wake', async () => {
+    const h = providerHarness();
+    await h.context.loadSettingsUi();
+    assert.deepEqual(h.access(), [true, true]);
+    const holdStatus = () => ['/integrations/plex/status','/integrations/seerr/status'].map(h.hold);
+    const wakeGates = holdStatus();
+    const wake = h.refresh();
+    await Promise.all(wakeGates.map(g => g.ready));
+    h.revoke();
+    const devices = h.hold('/devices');
+    const settingsGates = holdStatus();
+    h.el('settingsBackdrop').classList.remove('hidden');
+    const load = h.context.loadSettingsUi();
+    await Promise.all([devices.ready, ...settingsGates.map(g => g.ready)]);
+    if (action === 'close') h.context.closeSettings({fromNav:true});
+    else h.context.suspendSettings(h.el('setIptvManageSourcesBtn'));
+    h.el('setDeviceName').value = 'Untouched';
+    settingsGates.forEach(g => g.release());
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.access(), [false, false]);
+    devices.release();
+    await load;
+    wakeGates.forEach(g => g.release());
+    await wake;
+    assert.deepEqual(h.access(), [false, false]);
+    assert.equal(h.el('setDeviceName').value, 'Untouched');
+  });
+}
+
+test('closing Settings during Plex server discovery preserves readiness', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  assert.equal(vm.runInContext('__plexReady', h.context), true);
+  const list = h.hold('/plex/servers');
+  const load = h.context.loadSettingsUi();
+  await list.ready;
+  h.context.closeSettings({fromNav:true});
+  list.release();
+  await load;
+  assert.equal(vm.runInContext('__plexReady', h.context), true);
+  assert.equal(h.win.relaytvPlex.status.server.machine_id, 'old');
+});
+
+test('Plex revocation from the list verification read still applies after Settings closes', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  const list = h.hold('/plex/servers');
+  const load = h.context.loadSettingsUi();
+  await list.ready;
+  h.api['/integrations/plex/status'].linked = false;
+  const verify = h.hold('/integrations/plex/status');
+  list.release();
+  await verify.ready;
+  h.context.closeSettings({fromNav:true});
+  verify.release();
+  await load;
+  assert.equal(h.win.relaytvPlex.status.linked, false);
+});
+
+const savedLogin = {
+  jellyfin_enabled:true, jellyfin_server_url:'https://old.example', jellyfin_auth_mode:'user_login',
+  jellyfin_username:'viewer', jellyfin_user_id:'viewer-id', jellyfin_password_configured:true,
+};
+
+for (const button of ['settingsSaveBtn','setJfApplyBtn']) {
+  test(button + ' includes the visible Jellyfin identity on a server repoint', async () => {
+    const h = createSettingsHarness(savedLogin);
+    await h.context.loadSettingsUi();
+    h.el('setJfServerUrl').value = 'https://new.example';
+    h.el('setJfPassword').value = 'new-password';
+    await h.el(button).onclick();
+    const [patch] = h.posts;
+    assert.equal(patch.jellyfin_server_url, 'https://new.example');
+    assert.equal(patch.jellyfin_password, 'new-password');
+    assert.equal(patch.jellyfin_username, 'viewer');
+    assert.equal(patch.jellyfin_user_id, 'viewer-id');
+    assert.equal(patch.jellyfin_auth_mode, 'user_login');
+    assert.ok(!Object.hasOwn(patch, 'jellyfin_api_key'));
+  });
+}
+
+for (const button of ['settingsSaveBtn','setSeerrApplyBtn']) {
+  test(button + ' enables Seerr with the displayed URL without restoring request privileges', async () => {
+    const h = createSettingsHarness({
+      jellyfin_enabled:false, seerr_enabled:false, seerr_server_url:'https://seerr.example',
+      seerr_request_mode:'shared_admin', seerr_api_key_configured:true,
+    });
+    await h.context.loadSettingsUi();
+    Object.assign(h.getServerSettings(), {seerr_server_url:'', seerr_request_mode:'disabled'});
+    h.el('setSeerrEnabled').checked = true;
+    await h.el(button).onclick();
+    const [patch] = h.posts;
+    assert.equal(patch.seerr_enabled, true);
+    assert.equal(patch.seerr_server_url, 'https://seerr.example');
+    assert.ok(!Object.hasOwn(patch, 'seerr_request_mode'));
+    assert.equal(h.getServerSettings().seerr_request_mode, 'disabled');
+  });
+}
+
+test('explicit Jellyfin Apply reconnects with saved credentials even without field edits', async () => {
+  const h = createSettingsHarness(savedLogin);
+  await h.context.loadSettingsUi();
+  await h.el('setJfApplyBtn').onclick();
+  const [patch] = h.posts;
+  assert.equal(patch.apply_now, true);
+  assert.equal(patch.jellyfin_enabled, true);
+  assert.equal(patch.jellyfin_playback_mode, 'auto');
+  assert.equal(patch.jellyfin_username, 'viewer');
+  assert.ok(!Object.hasOwn(patch, 'jellyfin_password'));
+  assert.ok(!Object.hasOwn(patch, 'jellyfin_api_key'));
+  assert.ok(Object.keys(patch).every(k => k === 'apply_now' || k.startsWith('jellyfin_')));
+});
+
+test('explicit Plex Apply re-applies playback settings even without field edits', async () => {
+  const h = createSettingsHarness({plex_enabled:true, plex_playback_mode:'direct', plex_max_bitrate:8000});
+  await h.context.loadSettingsUi();
+  await h.el('setPlexApplyBtn').onclick();
+  assert.deepEqual(h.posts, [{plex_enabled:true, plex_playback_mode:'direct', plex_max_bitrate:8000, apply_now:true}]);
+});
+
+for (const field of ['setJfServerUrl', 'setJfPassword', 'setJfApiKey', 'setJfEnabled']) {
+  test('full Save keeps the login together when only ' + field + ' changes', async () => {
+    const h = createSettingsHarness({...savedLogin, jellyfin_enabled:field !== 'setJfEnabled'});
+    await h.context.loadSettingsUi();
+    if (field === 'setJfEnabled') h.el(field).checked = true;
+    else h.el(field).value = field === 'setJfServerUrl' ? 'https://new.example' : 'replacement';
+    await h.el('settingsSaveBtn').onclick();
+    const [patch] = h.posts;
+    assert.equal(patch.jellyfin_server_url, field === 'setJfServerUrl' ? 'https://new.example' : savedLogin.jellyfin_server_url);
+    assert.equal(patch.jellyfin_username, 'viewer');
+    assert.equal(patch.jellyfin_user_id, 'viewer-id');
+    assert.equal(patch.jellyfin_auth_mode, 'user_login');
+    assert.ok(!Object.hasOwn(patch, 'jellyfin_cast_watch_attribution'));
+  });
+}
+
+test('rotating the Seerr key includes the displayed server without replaying grants', async () => {
+  const h = providerHarness();
+  await h.context.loadSettingsUi();
+  h.el('setSeerrApiKey').value = 'replacement';
+  await h.el('settingsSaveBtn').onclick();
+  const [patch] = h.posts;
+  assert.equal(patch.seerr_server_url, 'https://a.example');
+  assert.equal(patch.seerr_api_key, 'replacement');
+  assert.ok(!Object.hasOwn(patch, 'seerr_request_mode'));
+  assert.ok(!Object.hasOwn(patch, 'seerr_enabled'));
+});
+
+test('a cancelled Settings read tolerates missing provider scripts', async () => {
+  const h = createSettingsHarness();
+  delete h.win.relaytvPlex;
+  delete h.win.relaytvSeerr;
+  h.el('settingsBackdrop').classList.remove('hidden');
+  const load = h.context.loadSettingsUi();
+  h.context.closeSettings({fromNav:true});
+  await load;
 });

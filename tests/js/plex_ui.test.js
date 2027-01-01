@@ -97,6 +97,33 @@ test('Plex launch appears only for an enabled linked account with a server', () 
   assert.match(state.elements.get('plexConnection').textContent, /Living Room/);
 });
 
+test('a rejected older library page cannot redraw or enable pagination for its replacement', async () => {
+  const state = fixture();
+  const status = fakeElement();
+  state.elements.set('plexBrowseStatus', status);
+  state.evaluate('bindPlexUi()');
+  await new Promise(resolve => setImmediate(resolve));
+  const more = state.elements.get('plexMoreBtn');
+  const requests = [];
+  state.context.fetch = url => new Promise((resolve, reject) => requests.push({url, resolve, reject}));
+  const oldPage = state.evaluate("__plexVisible = true; _plexOpenLibrary({id:'old', title:'Old'})");
+  const newPage = state.evaluate("_plexOpenLibrary({id:'new', title:'New'})");
+  assert.equal(requests.length, 2);
+  requests[0].reject(new Error('Old transport failed'));
+  await oldPage;
+  assert.match(status.textContent, /Loading New/);
+  assert.equal(more.disabled, true);
+
+  requests[1].resolve({ok:true, json:async () => ({items:[], count:0, next_start:null})});
+  await newPage;
+  assert.match(status.textContent, /New.*0 of 0/);
+  assert.equal(more.disabled, false);
+  assert.equal(more.classList.contains('hidden'), true);
+  const exhausted = more.listeners.get('click')();
+  assert.equal(requests.length, 2, 'a library with no cursor must not request page zero again');
+  await exhausted;
+});
+
 test('Plex cards render metadata and partial progress without HTML injection', () => {
   const state = fixture();
   const result = state.evaluate(`(() => {
@@ -271,8 +298,10 @@ test('Plex track choices follow the selected version and reach playback actions'
       globalThis.__plexActionBody = JSON.parse(options.body);
       return {ok:true, status:200, json:async() => ({ok:true})};
     };
+    __plexReady = __plexVisible = true;
+    __plexDetailItem = {id:'opaque-item'};
     return _plexRunAction(
-      {id:'opaque-item'}, 'play_next', null,
+      __plexDetailItem, 'play_next', null,
       'part-two', 'audio-three', 'subtitle-two'
     );
   })()`);
@@ -283,4 +312,52 @@ test('Plex track choices follow the selected version and reach playback actions'
       audio_id:'audio-three', subtitle_id:'subtitle-two',
     },
   );
+});
+
+test('Plex account changes clear the active catalog and reject actions from the old detail', async () => {
+  const state = fixture();
+  const access = {enabled:true, linked:true, server_selected:true, server:{machine_id:'m'}};
+  state.context.updatePlexStatus({...access, account:{id:'a'}});
+  state.evaluate('__plexVisible = true');
+  let release;
+  const posts = [];
+  state.context.fetch = async (url, options) => {
+    if (url.startsWith('/plex/home')) return new Promise(resolve => { release = resolve; });
+    if (options.method === 'POST') posts.push(url);
+    return {ok:true, json:async () => ({item:{id:'old', title:'Film'}})};
+  };
+  const home = state.context.loadPlexHome();
+  assert.equal(typeof release, 'function');
+  await state.context.openPlexDetail('old');
+  const item = state.evaluate('__plexDetailItem');
+  assert.equal(item.id, 'old');
+  await state.context._plexRunAction(item, 'play_next');
+  assert.deepEqual(posts, ['/plex/items/action']);
+  state.context.updatePlexStatus({...access, account:{id:'b'}});
+  release({ok:true, json:async () => ({rows:[{title:'Old'}]})});
+  await home;
+  assert.equal(state.evaluate('__plexHomeRows.length'), 0);
+  assert.equal(state.context.window.relaytvPlex.isDetailOpen(), false);
+  state.evaluate('__plexVisible = true');
+  await state.context._plexRunAction(item, 'play_next');
+  assert.equal(posts.length, 1);
+});
+
+test('a late Play response cannot close the replacement Plex session', async () => {
+  const state = fixture();
+  const access = {enabled:true, linked:true, server_selected:true};
+  state.context.updatePlexStatus({...access, server:{machine_id:'a'}});
+  state.evaluate('__plexVisible = true');
+  state.context.fetch = async () => ({ok:true, json:async () => ({item:{id:'same'}})});
+  await state.context.openPlexDetail('same');
+  let release;
+  state.context.fetch = () => new Promise(resolve => { release = resolve; });
+  const old = state.context._plexRunAction(state.evaluate('__plexDetailItem'), 'play_now');
+  assert.equal(typeof release, 'function');
+  state.context.updatePlexStatus({...access, server:{machine_id:'b'}});
+  assert.equal(state.context.window.relaytvPlex.isOpen(), false);
+  state.evaluate('__plexVisible = true');
+  release({ok:true, json:async () => ({ok:true})});
+  await old;
+  assert.ok(state.context.window.relaytvPlex.isOpen());
 });
