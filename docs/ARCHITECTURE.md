@@ -9,10 +9,11 @@ checks, and open product work.
   helpers, and thin router aggregation. `routes/__init__.py` stays a thin
   (`<255`-line) aggregation and legacy re-export shim with zero direct
   `@router.*` endpoints; domain modules (`ui.py`, `idle.py`, `overlay.py`,
-  `status.py`, `capabilities.py`, `realtime.py`, `playback.py`, `queue.py`,
-  `settings.py`, `uploads.py`, `assets.py`, `app_info.py`, `health.py`,
-  `devices.py`, `snapshots.py`, `postlive.py`, `youtube_stream.py`,
-  `browse.py`, `iptv.py`, `jellyfin.py`, `plex.py`, `seerr.py`, `peers.py`)
+  `status.py`, `capabilities.py`, `realtime.py`, `playback.py`,
+  `playback_controls.py`, `dismiss.py`, `queue.py`, `settings.py`,
+  `uploads.py`, `assets.py`, `app_info.py`, `health.py`, `devices.py`,
+  `snapshots.py`, `postlive.py`, `youtube_stream.py`, `browse.py`, `iptv.py`,
+  `jellyfin.py`, `plex.py`, `seerr.py`, `peers.py`)
   own public endpoint registration and import shared route helpers downwards
   from `routes/_shared.py`.
 - `app/relaytv_app/static/ui/`, `static/idle/`, `static/overlay/`, and
@@ -110,21 +111,25 @@ checks, and open product work.
   A missing mapped device can prevent Docker from starting the container.
 - The Qt shell shows `_PlaybackControlsBar` in `qt_shell_widgets.py` only for
   loaded, playing or paused video. It shares the × placement and stack repair
-  path. The inline track drawer keeps EGLFS on one window. Native and WebEngine
-  toasts reserve space above the dock. WebEngine pointer tracking stays on
-  mapped windows to avoid wrapping private Chromium objects. Hover and drawer
-  inactivity expire after at least five and ten seconds respectively. A drag
-  freezes the seek range until release or cancellation.
+  path; `_DismissButton` uses a child `_DismissGLSurface` (`QOpenGLWidget`,
+  `WA_AlwaysStackOnTop`) with a styled fallback so the red × composites cleanly
+  above child `QWebEngineView` layers on opaque idle screens. The inline track
+  drawer keeps EGLFS on one window. Native and WebEngine toasts reserve space
+  above the dock. WebEngine pointer tracking stays on mapped windows to avoid
+  wrapping private Chromium objects. Hover and drawer inactivity expire after
+  at least five and ten seconds respectively. A drag freezes the seek range
+  until release or cancellation.
 - `qt_playback_client.py` serializes asynchronous commands and visible-only
   snapshot reads against `routes/playback_controls.py`. The 300 ms engine
   heartbeat drives local time and DVR bounds. A 1.5 second refresh supplies
   capabilities, projected Plex clocks, track IDs and the playback generation.
-  Missing catalog metadata triggers one automatic discovery attempt per
-  generation and can be requested again on drawer open. Hiding the dock
-  retires outstanding replies. The scoped loopback token is separate from
-  dismissal and never enters WebEngine. `playback_service.py` fences commands
-  against replacement and `playback_tracks.py` routes item-specific track
-  choices to mpv or the originating Jellyfin or Emby server.
+  Missing catalog metadata triggers bounded discovery retries (up to two
+  attempts per reveal, reset on hide) and can be requested again on drawer
+  open. Hiding the dock retires outstanding replies. The scoped loopback token
+  is separate from dismissal and never enters WebEngine. `playback_service.py`
+  fences commands against replacement and `playback_tracks.py` routes
+  item-specific track choices to mpv or the originating Jellyfin or Emby
+  server.
 - `app/relaytv_app/host_topology.py`, `app/relaytv_app/video_profile.py`,
   `app/relaytv_app/ytdlp_format_policy.py`, and `app/relaytv_app/ytdlp_update.py`:
   pure-stdlib sysfs host/Pi/GPU/V4L2 topology and hotplug fingerprinting shared

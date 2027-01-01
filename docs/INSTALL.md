@@ -200,7 +200,6 @@ Published image:
 - `ghcr.io/mcgeezy/relaytv:latest` is the default public image tag offered by the installer.
 - Immutable release tags are also published by the release workflow; see
   [RELEASE.md](RELEASE.md) for tag shapes and image traceability.
-- The deleted `dev` branch is not an install target and no `dev` image tag is offered.
 - Use `main` for published-image installs; use a source checkout plus `docker compose up -d --build` for local development or testing.
 - Local developers can still use build-time bundle flags with `docker compose up -d --build` when testing optional runtime paths.
 
@@ -286,12 +285,6 @@ RELAYTV_IMAGE_REF=ghcr.io/mcgeezy/relaytv:vX.Y.Z \
 docker compose pull relaytv
 docker compose up -d relaytv
 ```
-
-Decommission note:
-
-- active product direction is native-only
-- retired compat installer flags have been removed
-- host/runtime operations now live in `docs/NATIVE_RUNTIME_OPERATIONS.md`
 
 You can also set the default profile with env:
 
@@ -402,6 +395,12 @@ you disable those separately.
 - Output changes take effect on the next play or when applying settings
   immediately during playback. An operator-provided
   `QT_QPA_EGLFS_KMS_CONFIG` file takes precedence over generated settings.
+- When a mouse or touchpad is connected, the installer maps udev-identified
+  pointer devices (via stable `/dev/input/by-id` links, falling back to
+  `/dev/input/by-path`, excluding keyboard-capable nodes) and adds the host
+  `input` group so pointer motion reveals the red × and playback bar. Rerun
+  the installer after attaching, unplugging or swapping a pointer device so
+  the generated device mappings stay valid.
 
 See [Qt on DRM checks](NATIVE_RUNTIME_OPERATIONS.md#qt-on-drm-checks).
 
@@ -448,9 +447,9 @@ initial remote setting.
 ## Idle dashboard
 
 - On Raspberry Pi desktops the Qt shell normally uses a separate mpv process. The `drm-qt` mode embeds libmpv on both Pi and x86 hosts.
-- Raspberry Pi class hosts now default to the browser-backed idle screen through the Qt web overlay.
-- The older native Qt idle layer is deprecated and retained only as an explicit override via `RELAYTV_QT_NATIVE_IDLE=1`.
-- Native Qt toast delivery is also deprecated as a compatibility override via `RELAYTV_QT_NATIVE_TOASTS=1`.
+- Raspberry Pi class hosts default to the browser-backed idle screen through the Qt web overlay.
+- The older native Qt idle layer (`RELAYTV_QT_NATIVE_IDLE=1`) and native Qt toast delivery (`RELAYTV_QT_NATIVE_TOASTS=1`) are deprecated compatibility overrides.
+- Cursor handling defaults to `RELAYTV_QT_CURSOR_MODE=autohide` (`RELAYTV_QT_CURSOR_AUTOHIDE_MS=3000`): the cursor stays hidden at idle and during playback, reveals on mouse movement alongside the top-right red × (and the bottom playback bar during video), and hides again after inactivity. Set `RELAYTV_QT_CURSOR_MODE=hidden` to restore persistent cursor hiding and disable both on-screen mouse controls.
 
 ## Runtime Detection
 

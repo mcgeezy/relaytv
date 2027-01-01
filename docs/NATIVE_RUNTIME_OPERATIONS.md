@@ -33,7 +33,12 @@ Check the video track dimensions separately to see the stream resolution.
 3. Watch `native_qt_fd_count` during sustained playback. A steady rise with
    every frame indicates an incorrect libmpv build. Check the image for
    `/opt/relaytv/libmpv-drm-qt/libmpv.so.2`.
-4. If the shell cannot start, verify connector status, device mappings,
+4. If a mouse is attached, move it over the idle dashboard and over active
+   video to confirm the cursor and red × appear (plus the bottom playback bar
+   during video), auto-hide after inactivity, and dismiss cleanly when clicked.
+   Set `RELAYTV_QT_CURSOR_MODE=hidden` to keep the cursor permanently hidden
+   and suppress both controls.
+5. If the shell cannot start, verify connector status, device mappings,
    permissions on the card and render nodes, and exclusive display access.
    The supervisor throttles restart attempts. Check its last reason in
    `/runtime/capabilities`. Use `./scripts/install.sh --mode drm` for rollback.
@@ -158,6 +163,11 @@ Settings apply checks:
   `auto`, `12h`, or `24h`) changes in `/settings`, the idle clock, date,
   forecast weekday labels, weather summary, and `ltr`/`rtl` layout direction
   update live without restarting `mpv` or the container
+- with default `RELAYTV_QT_CURSOR_MODE=autohide`, moving the mouse over the
+  idle dashboard reveals the cursor and top-right red × (and moving over active
+  video also reveals the bottom playback bar); clicking × disables the idle
+  dashboard and closes playback resumably, and both controls auto-hide after
+  inactivity
 
 TV fonts and missing-glyph (`□□□`) checks:
 
@@ -488,8 +498,6 @@ RELAYTV_IMAGE_REF=ghcr.io/mcgeezy/relaytv:vX.Y.Z \
 docker compose pull relaytv
 docker compose up -d relaytv
 ```
-
-No live compat runtime, sidecar wrapper, or compat validation wrapper remains in the active operator surface.
 
 ## Useful Knobs
 

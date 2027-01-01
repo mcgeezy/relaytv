@@ -607,8 +607,6 @@ Use one of these paths instead:
 
 ## Validation Checklists
 
-Use this section instead of a separate Jellyfin checklist document.
-
 ### Browser Validation
 
 ```bash
