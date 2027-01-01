@@ -538,7 +538,10 @@ def test_iptv_probe_result_is_discarded_after_worker_stop(monkeypatch) -> None:
             }
 
         @staticmethod
-        def mark_channel_check(source_id, channel_id, *, available, publish_guard=None):
+        def mark_channel_check(
+            source_id, channel_id, *, available, expected_stream, publish_guard=None
+        ):
+            assert expected_stream == ("https://media.example.test/live", "", "")
             if publish_guard is not None and not publish_guard():
                 raise iptv_service.CatalogPublishRetired(source_id)
             published.append(available)

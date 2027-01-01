@@ -613,7 +613,7 @@ def test_jellyfin_deduped_track_and_stream_options_preserve_contracts(
     monkeypatch.setattr(
         player,
         "mpv_get_many",
-        lambda _props: {"track-list": tracks, "sid": 3, "sub-visibility": True},
+        lambda _props, **kw: {"track-list": tracks, "sid": 3, "sub-visibility": True},
     )
 
     assert jellyfin_service.try_set_mpv_audio_track(
@@ -1094,3 +1094,50 @@ def test_outbound_pool_does_not_retry_non_idempotent_post_after_request_sent() -
         ) as resp3:
             assert resp3.read() == b"retried"
         assert seen_methods_and_paths.count("GET /retry-ok") == 2
+
+
+def test_receiver_posts_drain_and_validate_only_new_connections(monkeypatch):
+    lookups = []
+    address = "127.0.0.1"
+
+    def resolve(host, port, *args, **kwargs):
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port or 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(_KeepAliveHandler, "do_POST", _KeepAliveHandler.do_GET, raising=False)
+    with _running_keepalive_server() as server:
+        base = f"http://receiver.pooltest.lan:{server.server_port}"
+        monkeypatch.setitem(jellyfin_receiver._STATUS, "server_url", base)
+        context = jellyfin_receiver._request_context()
+        jellyfin_receiver._post_json_for(context, "/UserData", {"Played": True})
+        jellyfin_receiver._post_no_body_for(context, "/PlayedItems")
+        assert jellyfin_receiver._get_json(base + "/ping")["ok"]
+        assert server.request_paths == ["/UserData", "/PlayedItems", "/ping"]
+        assert len(set(server.client_ports)) == 1
+        assert lookups == ["receiver.pooltest.lan"]
+
+        url_boundary.clear_connection_pool()
+        address = "169.254.169.254"
+        connected = []
+        monkeypatch.setattr(socket.socket, "connect", lambda sock, addr: connected.append(addr))
+        with pytest.raises(urllib.error.URLError):
+            jellyfin_receiver._get_json(base + "/forbidden")
+        assert connected == []
+        # An alternate transport has no safe connection handler of its own.
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unsafe open"))
+        with pytest.raises(urllib.error.URLError):
+            jellyfin_receiver._get_json(base + "/forbidden")
+
+
+def test_receiver_post_drain_is_bounded_and_read_failure_does_not_retry(monkeypatch):
+    response = MagicMock(status=200)
+    response.__enter__.return_value = response
+    response.read.side_effect = TimeoutError
+    opened = MagicMock(return_value=response)
+    monkeypatch.setattr(jellyfin_receiver, "_open_http", opened)
+    jellyfin_receiver._post_json_for(
+        jellyfin_receiver._request_context(), "http://receiver.test/UserData", {}
+    )
+    response.read.assert_called_once_with(64 * 1024)
+    opened.assert_called_once()

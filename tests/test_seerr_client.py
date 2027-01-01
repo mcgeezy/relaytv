@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from concurrent.futures import ThreadPoolExecutor
 import email.message
+import gc
 import io
 import json
+import threading
 import urllib.error
 import urllib.request
+import weakref
 
 import pytest
 
@@ -71,6 +75,168 @@ def test_config_snapshot_is_immutable_and_normalized() -> None:
     assert config.request_user_id == 9
     assert config.request_mode == "caller_session"
     assert config.configured is True
+
+
+def test_current_reuses_only_the_same_runtime_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = app_config.RuntimeConfig()
+    monkeypatch.setattr(seerr_client, "runtime_config", runtime)
+    lookups = []
+
+    def resolve(host: str) -> bool:
+        lookups.append(host)
+        return False
+
+    monkeypatch.setattr(seerr_client.url_boundary, "has_forbidden_resolved_address", resolve)
+    settings = {"RELAYTV_SEERR_SERVER_URL": "https://seerr.example/api/v1"}
+    original = runtime.update_values(settings)
+    first = seerr_client.SeerrConfig.current()
+    assert seerr_client.SeerrConfig.current() is first
+    assert lookups == ["seerr.example"]
+
+    replacement = runtime.update_values(settings)
+    assert replacement == original and replacement is not original
+    second = seerr_client.SeerrConfig.current()
+    assert second is not first
+    assert seerr_client.SeerrConfig.current() is second
+    assert lookups == ["seerr.example", "seerr.example"]
+
+    for url in ("file:///invalid", "http://169.254.169.254"):
+        runtime.set_value("RELAYTV_SEERR_SERVER_URL", url)
+        invalid = seerr_client.SeerrConfig.current()
+        assert invalid.server_url == ""
+        assert invalid.configuration_error
+        assert seerr_client.SeerrConfig.current() is invalid
+    assert lookups == ["seerr.example", "seerr.example"]
+
+
+def test_current_requires_exact_config_class(monkeypatch) -> None:
+    monkeypatch.setattr(seerr_client, "runtime_config", app_config.RuntimeConfig())
+
+    class CustomConfig(seerr_client.SeerrConfig):
+        pass
+
+    assert type(seerr_client.SeerrConfig.current()) is seerr_client.SeerrConfig
+    custom = CustomConfig.current()
+    assert type(custom) is CustomConfig
+    assert CustomConfig.current() is custom
+    assert type(seerr_client.SeerrConfig.current()) is seerr_client.SeerrConfig
+
+
+def test_current_releases_snapshot_and_credentials_without_another_read(monkeypatch) -> None:
+    # A subclass makes the slotted config weak-referenceable.
+    class TrackedConfig(seerr_client.SeerrConfig):
+        pass
+
+    runtime = app_config.RuntimeConfig()
+    monkeypatch.setattr(seerr_client, "runtime_config", runtime)
+    runtime.set_value("RELAYTV_SEERR_API_KEY", " old-secret ")
+    snapshot = weakref.ref(runtime.snapshot())
+    config = weakref.ref(TrackedConfig.current())
+    assert config().api_key == "old-secret"
+
+    # Replacement can finalize the snapshot under the settings lock while a
+    # reader holds the cache lock. Cleanup must not need either lock.
+    with seerr_client._config_lock:
+        worker = threading.Thread(
+            target=runtime.set_value, args=("RELAYTV_SEERR_API_KEY", "new-secret"), daemon=True
+        )
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    gc.collect()
+    assert snapshot() is None
+    assert config() is None
+
+
+def test_current_serializes_competing_publications(monkeypatch) -> None:
+    runtime = app_config.RuntimeConfig()
+    runtime.set_value("RELAYTV_SEERR_SERVER_URL", "https://seerr.example")
+    monkeypatch.setattr(seerr_client, "runtime_config", runtime)
+    lock = seerr_client._config_lock
+    snapshot = runtime.snapshot
+    publishing = threading.Event()
+    checking = threading.Event()
+    resume = threading.Event()
+    both_resolving = threading.Barrier(2, action=publishing.set, timeout=5)
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                if checking.is_set():
+                    resume.set()
+                assert lock.acquire(timeout=5)
+
+        def __exit__(self, *args):
+            lock.release()
+
+    def resolve(host):
+        if both_resolving.wait() == 0:
+            assert checking.wait(timeout=5)
+        return False
+
+    def read_snapshot():
+        current = snapshot()
+        # Pause the first publisher after its cache check. The other reader
+        # will contend for the lock, or finish publishing if the lock is gone.
+        if publishing.is_set() and not checking.is_set():
+            checking.set()
+            assert resume.wait(timeout=5)
+        return current
+
+    monkeypatch.setattr(seerr_client, "_config_lock", ObservedLock())
+    monkeypatch.setattr(runtime, "snapshot", read_snapshot)
+    monkeypatch.setattr(seerr_client.url_boundary, "has_forbidden_resolved_address", resolve)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(seerr_client.SeerrConfig.current)
+        second = pool.submit(seerr_client.SeerrConfig.current)
+        for reader in (first, second):
+            reader.add_done_callback(lambda _: resume.set())
+        assert first.result(timeout=10) is second.result(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("replacement", "competing_reader"),
+    [("new", False), ("new", True), (None, True), ("equal", False)],
+)
+def test_current_rechecks_snapshot_and_cache_after_slow_lookup(
+    monkeypatch: pytest.MonkeyPatch, replacement: str | None, competing_reader: bool
+) -> None:
+    runtime = app_config.RuntimeConfig()
+    monkeypatch.setattr(seerr_client, "runtime_config", runtime)
+    resolving = threading.Event()
+    release = threading.Event()
+    lookups = []
+
+    def resolve(host: str) -> bool:
+        lookups.append(host)
+        if not resolving.is_set():
+            resolving.set()
+            assert release.wait(timeout=5)
+        return False
+
+    monkeypatch.setattr(seerr_client.url_boundary, "has_forbidden_resolved_address", resolve)
+    settings = {"RELAYTV_SEERR_SERVER_URL": "https://old.example"}
+    original = runtime.update_values(settings)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(seerr_client.SeerrConfig.current)
+        try:
+            assert resolving.wait(timeout=5)
+            if replacement == "equal":
+                updated = runtime.update_values(settings)
+                assert updated == original and updated is not original
+            elif replacement == "new":
+                runtime.set_value("RELAYTV_SEERR_SERVER_URL", "https://new.example")
+            winner = seerr_client.SeerrConfig.current() if competing_reader else None
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+
+    expected_host = "new.example" if replacement == "new" else "old.example"
+    assert lookups == ["old.example", expected_host]
+    assert result.server_url == f"https://{expected_host}"
+    assert seerr_client.SeerrConfig.current() is result
+    if winner is not None:
+        assert result is winner
 
 
 @pytest.mark.parametrize(

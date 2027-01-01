@@ -1214,3 +1214,109 @@ def test_refresh_reschedules_after_worker_lock_contention_during_url_edit(
     assert row["location"] == new_url
     assert row["etag"] == "new-etag"
     assert [c["name"] for c in iptv_service.list_channels(source_id=sid)["items"]] == ["New Busy"]
+
+
+def test_parse_m3u_caches_only_within_playlist_and_keeps_url_checks(iptv_tmp, monkeypatch):
+    forbidden = set()
+    monkeypatch.setattr(iptv_service.url_boundary, "has_forbidden_resolved_address", forbidden.__contains__)
+    literal = iptv_service.url_boundary.is_forbidden_ip_literal
+    checked = []
+
+    def check(host):
+        checked.append(host)
+        return literal(host)
+
+    monkeypatch.setattr(iptv_service.url_boundary, "is_forbidden_ip_literal", check)
+    text = (
+        '\ufeff#EXTM3U\r\n#EXTINF:-1 tvg-logo="https://img.test/a?token=private" group-title="A,B",One'
+        '\rhttps://media.test/one\u2028#EXTINF:-1 tvg-logo="https://img.test/a?token=private",Two'
+        '\nhttps://media.test/two\n#EXTINF:-1,Invalid port\nhttps://media.test:99999/three'
+        '\n#EXTINF:-1,Forbidden\nhttp://169.254.169.254/\n'
+        '#EXTINF:-1 tvg-logo="https://user:secret@img.test/a",Local\nhttp://127.0.0.1/live'
+    )
+    rows = iptv_service.parse_m3u(text)
+    assert [row["name"] for row in rows] == ["One", "Two", "Local"]
+    assert rows[0]["group_title"] == "A,B"
+    assert [row["logo_url"] for row in rows] == ["https://img.test/a", "https://img.test/a", ""]
+    assert checked.count("media.test") == checked.count("img.test") == 1
+    forbidden.add("img.test")
+    assert iptv_service.parse_m3u(text)[0]["logo_url"] == ""
+    forbidden.add("media.test")
+    assert [row["name"] for row in iptv_service.parse_m3u(text)] == ["Local"]
+
+
+@pytest.mark.parametrize("tvg,identity", [("News", "tvg:news"), ("", "name:station one|local")])
+def test_exact_duplicates_use_single_entry_identity(tvg, identity):
+    first = {"name": "Station One", "group_title": "Local", "tvg_id": tvg,
+             "stream_url": "https://stream.example/live", "upstream_index": 1}
+    duplicate = dict(first, name="STATION  one", group_title=" local ", tvg_id=tvg.upper(),
+                     stream_url=first["stream_url"] + " ", upstream_index=2)
+    single, = iptv_service._assign_channel_ids("s", [first])
+    combined, = iptv_service._assign_channel_ids("s", [first, duplicate])
+    assert combined == single
+    assert combined["identity_key"] == identity
+    other = dict(duplicate, stream_url="https://stream.example/other")
+    assert len(iptv_service._assign_channel_ids("s", [first, duplicate, other])) == 2
+
+
+def test_legacy_url_identity_survives_duplicate_collapse(iptv_tmp):
+    import hashlib
+
+    content = '#EXTM3U\n#EXTINF:-1 tvg-id="news",Station\nhttps://stream.example/live\n'
+    sid = str(iptv_service.create_source(name="News", content=content)["id"])
+    entry, = iptv_service.parse_m3u(content)
+    # Previous versions assigned url: keys when exact duplicates inflated both counts.
+    key = "url:station||https://stream.example/live"
+    cid = hashlib.sha256(f"{sid}|{key}".encode()).hexdigest()[:24]
+    store = iptv_service.store()
+    store.replace_catalog(sid, [dict(entry, channel_id=cid, identity_key=key)])
+    store.update_channel(sid, cid, {"added": True, "favorite": True})
+    iptv_service.refresh_source(sid)
+    row = store.get_channel(sid, cid)
+    assert row["active"] and row["added"] and row["favorite"]
+    assert store.get_source(sid)["channel_count"] == 1
+
+
+@pytest.mark.parametrize("tvg", ["news", ""], ids=["tvg", "name"])
+def test_inactive_url_cannot_displace_active_favorite(iptv_tmp, tvg):
+    import hashlib
+
+    content = (
+        f'#EXTM3U\n#EXTINF:-1 tvg-id="{tvg}" group-title="Local",Station\n'
+        "https://stream.example/live\n"
+    )
+    sid = str(iptv_service.create_source(name="Local", content=content)["id"])
+    entry, = iptv_service.parse_m3u(content)
+    store = iptv_service.store()
+
+    # Before the upgrade, duplicate lines produced a url: row. Removing the
+    # duplicate created a new tvg: or name: row that the user then favorited.
+    url_key = "url:station|local|https://stream.example/live"
+    url_id = hashlib.sha256(f"{sid}|{url_key}".encode()).hexdigest()[:24]
+    store.replace_catalog(sid, [dict(entry, channel_id=url_id, identity_key=url_key)])
+    current, = iptv_service._assign_channel_ids(sid, [entry])
+    assert current["identity_key"] == ("tvg:news" if tvg else "name:station|local")
+    store.replace_catalog(sid, [current])
+    cid = current["channel_id"]
+    store.update_channel(sid, cid, {"added": True, "favorite": True})
+
+    iptv_service.refresh_source(sid)
+    row = store.get_channel(sid, cid)
+    assert row["active"] and row["added"] and row["favorite"]
+    assert not store.get_channel(sid, url_id)["active"]
+
+
+def test_legacy_url_without_active_flag_is_treated_as_active():
+    entry = {"tvg_id": "news", "name": "Station", "stream_url": "https://stream.example/live"}
+    url_key = "url:station||https://stream.example/live"
+    existing = [{"identity_key": "tvg:news", "active": True}, {"identity_key": url_key}]
+    channel, = iptv_service._assign_channel_ids("s", [entry], existing)
+    assert channel["identity_key"] == url_key
+
+
+def test_inactive_url_is_reused_when_channel_returns_without_an_active_match():
+    entry = {"tvg_id": "news", "name": "Station", "stream_url": "https://stream.example/live"}
+    url_key = "url:station||https://stream.example/live"
+    existing = [{"identity_key": url_key, "active": False}]
+    channel, = iptv_service._assign_channel_ids("s", [entry], existing)
+    assert channel["identity_key"] == url_key

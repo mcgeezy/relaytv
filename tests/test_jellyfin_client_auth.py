@@ -378,3 +378,190 @@ def test_binding_carries_the_cast_scope_onto_another_thread() -> None:
 
     assert unbound == [False]
     assert bound == [True]
+
+
+def test_request_context_allows_reconfigure_during_settings_read(monkeypatch):
+    import threading
+
+    entered, release, switched = threading.Event(), threading.Event(), threading.Event()
+    results = []
+    monkeypatch.setattr(receiver, "_CONFIG_GENERATION", 10)
+    monkeypatch.setattr(receiver, "_STATUS", {"server_url": "http://old.test"})
+
+    def settings():
+        if not entered.is_set():
+            entered.set()
+            release.wait(5)
+            return {"jellyfin_user_id": "a" * 32}
+        return {"jellyfin_user_id": "b" * 32}
+
+    def switch():
+        with receiver._LOCK:
+            receiver._CONFIG_GENERATION += 1
+            receiver._STATUS["server_url"] = "http://new.test"
+        switched.set()
+
+    monkeypatch.setattr(state, "get_settings", settings)
+    reader = threading.Thread(target=lambda: results.append(receiver._request_context()))
+    writer = threading.Thread(target=switch)
+    reader.start()
+    try:
+        assert entered.wait(2)
+        writer.start()
+        assert switched.wait(2), "settings read held the receiver lock"
+    finally:
+        release.set()
+        reader.join(5)
+        if writer.ident:
+            writer.join(5)
+    assert len(results) == 1
+    context = results[0]
+    assert (context.server_url, context.generation, context.catalog_user_id) == (
+        "http://new.test", 11, "b" * 32,
+    )
+
+
+@pytest.mark.parametrize("fallback", [
+    "", "wrong", "truncated", "missing_count", "unnumbered", "mismatched",
+])
+def test_adjacent_normalizes_only_neighbors_and_stops_on_valid_listing(monkeypatch, fallback):
+    calls, thumbs = [], []
+    monkeypatch.setattr(receiver, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(receiver, "_STATUS", {})
+    monkeypatch.setattr(receiver, "_catalog_request_inputs", lambda: ("http://jf.test", "tok", "u", 1))
+    monkeypatch.setattr(receiver, "get_item_detail", lambda *a, **kw: {
+        "item_id": "2500", "type": "episode", "series_id": "s", "series_name": "Show",
+        "season_number": 1, "episode_number": 2500,
+    })
+    monkeypatch.setattr(receiver, "attach_local_thumbnail", lambda item: thumbs.append(item["item_id"]))
+
+    def get(url, **kw):
+        calls.append(url)
+        if fallback in {"truncated", "missing_count", "unnumbered", "mismatched"} and len(calls) == 1:
+            rows = [
+                {"Id": str(i), "Type": "Episode", "SeriesId": "s",
+                 "ParentIndexNumber": 1, "IndexNumber": i}
+                for i in (2499, 2500)
+            ]
+            if fallback == "missing_count":
+                return {"Items": rows}
+            if fallback == "unnumbered":
+                rows.append({"Id": "2501", "Type": "Episode", "SeriesId": "s"})
+            if fallback == "mismatched":
+                rows.append({"Id": "other", "Type": "Episode", "SeriesId": "other",
+                             "SeriesName": "Show", "ParentIndexNumber": 1, "IndexNumber": 2501})
+            return {"TotalRecordCount": 5000 if fallback == "truncated" else len(rows), "Items": rows}
+        if fallback == "wrong" and len(calls) == 1:
+            return {"Items": [
+                {"Id": "2500", "Type": "Movie"},
+                {"Id": "2501", "Type": "Episode", "SeriesId": "wrong",
+                 "IndexNumber": 2501, "ParentIndexNumber": 1},
+            ]}
+        if fallback and len(calls) == 2:
+            return {"Items": []}
+        return {"TotalRecordCount": 5000, "Items": [
+            {"Id": str(i), "Type": "Episode", "SeriesId": "s", "SeriesName": "Show",
+             "ParentIndexNumber": 1, "IndexNumber": i, "Name": f"Part {i}"}
+            for i in range(5000, 0, -1)
+        ]}
+
+    monkeypatch.setattr(receiver, "_get_json", get)
+    pair = receiver.get_adjacent_episodes("2500", refresh=True)
+    assert pair["prev"]["item_id"] == "2499"
+    assert pair["next"]["subtitle"] == "S01E2501 · Part 2501"
+    assert thumbs == ["2499", "2501"]
+    assert len(calls) == (3 if fallback else 1)
+    assert ("/Users/u/Items?" if fallback else "/Shows/s/Episodes?UserId=u") in calls[-1]
+
+
+def test_adjacent_finds_next_season_from_partial_listing(monkeypatch):
+    monkeypatch.setattr(receiver, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(receiver, "_STATUS", {})
+    monkeypatch.setattr(receiver, "_catalog_request_inputs", lambda: ("http://jf.test", "tok", "u", 1))
+    monkeypatch.setattr(receiver, "get_item_detail", lambda *a, **kw: {
+        "item_id": "e2", "type": "episode", "series_id": "s", "season_number": 1, "episode_number": 2,
+    })
+    thumbs = []
+    monkeypatch.setattr(receiver, "attach_local_thumbnail", lambda item: thumbs.append(item["item_id"]))
+
+    def get(url, **kw):
+        if "/Seasons?" in url:
+            return {"Items": [{"Id": "next", "IndexNumber": 2, "Type": "Season"}]}
+        episodes = [(2, 1, "e3")] if "SeasonId=next" in url else [(1, 2, "e2"), (1, 1, "e1")]
+        return {"Items": [
+            {"Id": iid, "Type": "Episode", "SeriesId": "s",
+             "ParentIndexNumber": season, "IndexNumber": episode}
+            for season, episode, iid in episodes
+        ]}
+
+    monkeypatch.setattr(receiver, "_get_json", get)
+    pair = receiver.get_adjacent_episodes("e2", refresh=True)
+    assert pair["next"]["item_id"] == "e3"
+    assert thumbs == ["e1", "e3"]
+
+
+def test_detail_cache_scopes_resume_and_thumbnail_to_token(shared_client, monkeypatch):
+    receiver._ensure_authentication()
+    calls = []
+
+    def get(url, *, token, **kw):
+        calls.append(token)
+        return {"Id": "film", "Type": "Movie", "Name": "Film",
+                "UserData": {"PlaybackPositionTicks": len(calls) * 10_000_000}}
+
+    monkeypatch.setattr(receiver, "_get_json", get)
+    assert receiver.get_item_detail("film")["resume_pos"] == 1
+    monkeypatch.setattr(receiver, "_ACCESS_TOKEN", "replacement")
+    detail = receiver.get_item_detail("film")
+    assert detail["resume_pos"] == 2 and "api_key=replacement" in detail["thumbnail"]
+    assert receiver.get_item_detail("film") == detail
+    assert calls == ["client-token", "replacement"]
+
+
+def test_current_401_retires_catalog_before_reauth(shared_client):
+    receiver._ensure_authentication()
+    assert receiver.get_item_detail("movie")
+    epoch = receiver.catalog_epoch()
+    receiver._invalidate_session_auth_on_401(token_used="older")
+    assert receiver.catalog_epoch() == epoch and receiver._CATALOG_CACHE
+    receiver._invalidate_session_auth_on_401(token_used="client-token")
+    assert receiver.catalog_epoch() > epoch
+    assert not receiver._CATALOG_CACHE
+
+
+@pytest.mark.parametrize("listing", ["get_item_detail", "list_movies", "list_series"])
+def test_inflight_catalog_read_cannot_overwrite_refresh(shared_client, monkeypatch, listing):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    receiver._ensure_authentication()
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def get(url, **kw):
+        calls.append(url)
+        stale = len(calls) == 1
+        if stale:
+            entered.set()
+            assert release.wait(5)
+        row = {"Id": "item", "Name": "old" if stale else "new",
+               "Type": "Series" if listing == "list_series" else "Movie"}
+        return row if listing == "get_item_detail" else {"Items": [row], "TotalRecordCount": 1}
+
+    def read(refresh=False):
+        if listing == "get_item_detail":
+            return receiver.get_item_detail("item", refresh=refresh)["title"]
+        return getattr(receiver, listing)(refresh=refresh)["items"][0]["title"]
+
+    monkeypatch.setattr(receiver, "_get_json", get)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(read)
+        try:
+            assert entered.wait(2)
+            receiver._catalog_cache_clear()
+            assert read(refresh=True) == "new"
+        finally:
+            release.set()
+        assert future.result(timeout=5) == "old"
+    assert read() == "new"
+    assert len(calls) == 2

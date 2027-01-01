@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+from concurrent.futures import ThreadPoolExecutor
 import os
 import socket
 import threading
@@ -531,70 +532,48 @@ def test_an_unlinked_account_reports_no_unresolved_credential(tmp_path) -> None:
     assert plex_auth.PlexAuthManager(store=store).status()["server_token_unresolved"] is False
 
 
-def test_an_impossible_server_token_upgrade_is_attempted_once(tmp_path, monkeypatch) -> None:
-    """A shared server is never in /api/v2/devices, so retrying is pure cost.
-
-    Without the latch this ran a plex.tv round trip per catalog and per artwork
-    request, for an upgrade that cannot succeed.
-    """
-    store = plex_auth.PlexAuthStore(str(tmp_path / "plex_auth.json"))
-    store.save(
-        {
-            "device": {},
-            "account": {"auth_token": "account-token", "id": "acct"},
-            "server": {"machine_id": "m1", "access_token": "header.payload.signature"},
-        }
-    )
-    manager = plex_auth.PlexAuthManager(store=store)
-    lookups: list[str] = []
+def test_an_impossible_server_token_upgrade_is_attempted_once(selected, monkeypatch) -> None:
+    """A shared server is absent from the account's device list."""
+    manager, _ = selected
+    payload = manager.store.load()
+    payload["server"]["access_token"] = _jwt_like()
+    manager.store.save(payload)
+    lookups = []
     monkeypatch.setattr(
         manager,
         "_server_device_token",
         lambda account_token, machine_id: lookups.append(machine_id) or "",
     )
-
     for _ in range(5):
-        token, _gen = manager._upgrade_selected_server_token(
-            generation=manager._generation,
-            account_id="acct",
-            account_token="account-token",
-            machine_id="m1",
-            server_token="header.payload.signature",
-        )
-        assert token == "header.payload.signature"
-
-    assert lookups == ["m1"]
+        assert manager.selected_server_session().client.token == _jwt_like()
+    assert lookups == ["server-123"]
+    assert _jwt_like() not in repr(manager._unupgradable_server)
 
 
-def test_a_different_server_is_still_attempted(tmp_path, monkeypatch) -> None:
-    store = plex_auth.PlexAuthStore(str(tmp_path / "plex_auth.json"))
-    store.save({"device": {}, "account": {}, "server": {}})
-    manager = plex_auth.PlexAuthManager(store=store)
-    lookups: list[str] = []
+def test_a_different_server_is_still_attempted(selected, monkeypatch) -> None:
+    manager, _ = selected
+    payload = manager.store.load()
+    payload["server"]["access_token"] = _jwt_like()
+    lookups = []
     monkeypatch.setattr(
         manager,
         "_server_device_token",
         lambda account_token, machine_id: lookups.append(machine_id) or "",
     )
-    args = dict(
-        generation=manager._generation,
-        account_id="acct",
-        account_token="account-token",
-        server_token="header.payload.signature",
-    )
-
-    manager._upgrade_selected_server_token(machine_id="m1", **args)
-    manager._upgrade_selected_server_token(machine_id="m2", **args)
-
+    for machine_id in ("m1", "m2"):
+        payload["server"]["machine_id"] = machine_id
+        manager.store.save(payload)
+        manager.selected_server_session()
     assert lookups == ["m1", "m2"]
 
 
-def test_an_unreadable_devices_response_is_retried(tmp_path, monkeypatch) -> None:
+def test_an_unreadable_devices_response_is_retried(selected, monkeypatch) -> None:
     """That failure is transient, unlike a server that cannot be in the list."""
-    store = plex_auth.PlexAuthStore(str(tmp_path / "plex_auth.json"))
-    store.save({"device": {}, "account": {}, "server": {}})
-    manager = plex_auth.PlexAuthManager(store=store)
-    attempts: list[str] = []
+    manager, _ = selected
+    payload = manager.store.load()
+    payload["server"]["access_token"] = _jwt_like()
+    manager.store.save(payload)
+    attempts = []
 
     def _boom(account_token, machine_id):
         attempts.append(machine_id)
@@ -602,12 +581,157 @@ def test_an_unreadable_devices_response_is_retried(tmp_path, monkeypatch) -> Non
 
     monkeypatch.setattr(manager, "_server_device_token", _boom)
     for _ in range(3):
-        manager._upgrade_selected_server_token(
-            generation=manager._generation,
-            account_id="acct",
-            account_token="account-token",
-            machine_id="m1",
-            server_token="header.payload.signature",
-        )
+        manager.selected_server_session()
+    assert attempts == ["server-123"] * 3
 
-    assert attempts == ["m1", "m1", "m1"]
+
+def test_plex_auth_cache_copies_and_observes_external_changes(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    store = plex_auth.PlexAuthStore(str(path))
+    store.save({"account": {"id": "one"}})
+    reads = []
+    load = plex_auth.state._load_json
+
+    def counted(*args):
+        reads.append(args[0])
+        return load(*args)
+
+    monkeypatch.setattr(plex_auth.state, "_load_json", counted)
+    store.load()["account"]["id"] = "mutated"
+    assert store.load()["account"]["id"] == "one"
+    store.load()["account"]["id"] = "mutated cache hit"
+    assert store.load()["account"]["id"] == "one"
+    assert reads == [str(path)]
+    # An external atomic save may preserve both mtime and size.
+    original = path.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_text(path.read_text().replace("one", "two"))
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(path)
+    assert store.load()["account"]["id"] == "two"
+    path.write_text('{"version":999}')
+    with pytest.raises(plex_auth.PlexAuthError, match="could not be read"):
+        store.load()
+    store.save({"account": {"id": "new"}})
+    assert store.load()["account"]["id"] == "new"
+    path.unlink()
+    assert store.load()["account"] == {}
+
+
+def test_plex_auth_replacement_during_read_fails_closed(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    store = plex_auth.PlexAuthStore(str(path))
+    store.save({"account": {"id": "old"}})
+    entered, release = threading.Event(), threading.Event()
+    load = plex_auth.state._load_json
+
+    def paused(*args):
+        result = load(*args)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(plex_auth.state, "_load_json", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        read = pool.submit(store.load)
+        try:
+            assert entered.wait(3)
+            plex_auth.PlexAuthStore(str(path)).save({"account": {}})
+        finally:
+            release.set()
+        with pytest.raises(plex_auth.PlexAuthError) as exc:
+            read.result()
+        assert exc.value.code == "plex_auth_state_invalid"
+    assert store.load()["account"] == {}
+
+
+@pytest.fixture
+def selected(manager):
+    auth, factory = manager
+    payload = auth.store.ensure_device()
+    payload["account"] = {
+        "auth_token": factory.account_token,
+        "expires_at": time.time() + 7 * 86400,
+        "id": "7",
+    }
+    payload["server"] = {
+        "machine_id": "server-123",
+        "server_url": "http://127.0.0.1:32400",
+        "access_token": "server-secret",
+    }
+    auth.store.save(payload)
+    return auth, factory
+
+
+def test_plex_current_session_reads_once_and_revalidates_server(selected, monkeypatch):
+    auth, factory = selected
+    load = auth.store.load
+    reads = []
+
+    def counted():
+        reads.append(True)
+        return load()
+
+    monkeypatch.setattr(auth.store, "load", counted)
+    assert auth.selected_server_session().client.token == "server-secret"
+    assert len(reads) == 1
+    assert not factory.calls
+    payload = load()
+    payload["server"]["server_url"] = "http://169.254.169.254"
+    auth.store.save(payload)
+    with pytest.raises(plex_auth.PlexAuthError) as error:
+        auth.selected_server_session()
+    assert error.value.code == "plex_server_invalid"
+    payload["account"]["auth_token"] = ""
+    auth.store.save(payload)
+    with pytest.raises(plex_auth.PlexAuthError) as error:
+        auth.selected_server_session()
+    assert error.value.code == "plex_not_authenticated"
+
+
+@pytest.mark.parametrize("during_refresh", [False, True])
+def test_plex_session_rejects_disconnect_during_setup(selected, monkeypatch, during_refresh):
+    auth, factory = selected
+    entered, release = threading.Event(), threading.Event()
+    if during_refresh:
+        payload = auth.store.load()
+        payload["account"]["expires_at"] = time.time() + 60
+        auth.store.save(payload)
+        response = factory.response
+
+        def rotate(method, base_url, path, payload, token):
+            if path == "/api/v2/auth/nonce":
+                return {"nonce": "nonce"}
+            if path == "/api/v2/auth/token":
+                return {"auth_token": factory.account_token}
+            return response(method, base_url, path, payload, token)
+
+        monkeypatch.setattr(factory, "response", rotate)
+        refresh = auth.refresh_token
+
+        def paused_refresh(*, force):
+            assert refresh(force=force)
+            entered.set()
+            assert release.wait(5)
+            return True
+
+        monkeypatch.setattr(auth, "refresh_token", paused_refresh)
+    else:
+        def paused_factory(url, token):
+            entered.set()
+            assert release.wait(5)
+            return factory(url, token)
+
+        monkeypatch.setattr(auth, "_client_factory", paused_factory)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        session = pool.submit(auth.selected_server_session)
+        try:
+            assert entered.wait(3)
+            auth.disconnect()
+        finally:
+            release.set()
+        with pytest.raises(plex_auth.PlexAuthError) as error:
+            session.result()
+        assert error.value.code == "plex_credentials_changed"
+    assert not auth.status()["linked"]

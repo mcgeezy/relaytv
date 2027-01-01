@@ -6,10 +6,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import socket
+import threading
 from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 
 from .. import url_boundary
 from ..config import (
@@ -59,6 +61,10 @@ class SeerrJsonResponse:
     set_cookies: tuple[str, ...] = ()
 
 
+class _ForbiddenDNSAnswer(ValueError):
+    """The same configured hostname may resolve safely on the next read."""
+
+
 def normalize_server_url(value: object) -> str:
     """Return a canonical Seerr base URL without an accidental API suffix."""
     raw = str(value or "").strip()
@@ -83,10 +89,10 @@ def normalize_server_url(value: object) -> str:
     if path.lower().endswith("/api/v1"):
         path = path[: -len("/api/v1")].rstrip("/")
     hostname = parsed.hostname.lower()
-    if url_boundary.is_forbidden_ip_literal(
-        hostname
-    ) or url_boundary.has_forbidden_resolved_address(hostname):
+    if url_boundary.is_forbidden_ip_literal(hostname):
         raise ValueError("Seerr server URL targets a forbidden address")
+    if url_boundary.has_forbidden_resolved_address(hostname):
+        raise _ForbiddenDNSAnswer("Seerr server URL targets a forbidden address")
     if ":" in hostname and not hostname.startswith("["):
         hostname = f"[{hostname}]"
     netloc = hostname
@@ -107,18 +113,25 @@ class SeerrConfig:
 
     @classmethod
     def from_snapshot(cls, snapshot: SettingsSnapshot) -> "SeerrConfig":
+        config, _ = cls._build(snapshot)
+        return config
+
+    @classmethod
+    def _build(cls, snapshot: SettingsSnapshot) -> tuple[SeerrConfig, bool]:
         raw_url = snapshot.text("RELAYTV_SEERR_SERVER_URL")
+        cacheable = True
         try:
             server_url = normalize_server_url(raw_url)
             configuration_error = ""
         except ValueError as exc:
             server_url = ""
             configuration_error = str(exc)
+            cacheable = not isinstance(exc, _ForbiddenDNSAnswer)
         request_mode = normalize_seerr_request_mode(
             snapshot.raw("RELAYTV_SEERR_REQUEST_MODE"),
             shared_requests_enabled=snapshot.flag("RELAYTV_SEERR_SHARED_REQUESTS_ENABLED", False),
         )
-        return cls(
+        config = cls(
             enabled=snapshot.flag("RELAYTV_SEERR_ENABLED", False),
             server_url=server_url,
             api_key=snapshot.text("RELAYTV_SEERR_API_KEY"),
@@ -129,10 +142,31 @@ class SeerrConfig:
             request_mode=request_mode,
             configuration_error=configuration_error,
         )
+        return config, cacheable
 
     @classmethod
     def current(cls) -> "SeerrConfig":
-        return cls.from_snapshot(runtime_config.snapshot())
+        global _current_config
+        while True:
+            with _config_lock:
+                snapshot = runtime_config.snapshot()
+                cached = _current_config
+                if (
+                    cached is not None
+                    and cached.snapshot() is snapshot
+                    and type(cached.config) is cls
+                ):
+                    return cached.config
+
+            # URL normalization may block on DNS. Let readers of a newer
+            # snapshot proceed, and discard this result if another reader won.
+            config, cacheable = cls._build(snapshot)
+            with _config_lock:
+                if _current_config is not cached or runtime_config.snapshot() is not snapshot:
+                    continue
+                if cacheable:
+                    _current_config = _CachedConfig(snapshot, config)
+                return config
 
     @property
     def configured(self) -> bool:
@@ -143,6 +177,24 @@ class SeerrConfig:
     @property
     def api_base_url(self) -> str:
         return f"{self.server_url}/api/v1"
+
+
+class _CachedConfig:
+    def __init__(self, snapshot: SettingsSnapshot, config: SeerrConfig) -> None:
+        self.config: SeerrConfig | None = config
+        entry = weakref.ref(self)
+
+        def expire(_: weakref.ReferenceType[SettingsSnapshot]) -> None:
+            # Finalization can run under either lock. Clear only this entry,
+            # without taking a lock or keeping the entry alive in a cycle.
+            if (cached := entry()) is not None:
+                cached.config = None
+
+        self.snapshot = weakref.ref(snapshot, expire)
+
+
+_config_lock = threading.Lock()
+_current_config: _CachedConfig | None = None
 
 
 def _origin(url: str) -> tuple[str, str, int] | None:

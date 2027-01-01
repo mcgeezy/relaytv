@@ -1768,6 +1768,7 @@ def select_playback_url(
     subtitle_stream_index: str = "",
     settings: dict | None = None,
     user_id_override: str = "",
+    item_detail: dict[str, object] | None = None,
 ) -> dict[str, str]:
     iid = str(item_id or "").strip()
     src = str(source_url or "").strip()
@@ -1780,13 +1781,15 @@ def select_playback_url(
     if not iid:
         return {"url": src, "mode": "direct", "reason": "no_item_id", "media_source_id": mid}
 
-    detail: dict[str, object] = {}
-    try:
-        detail = _get_item_detail_for_source(
-            iid, media_source_id=mid, user_id_override=user_id_override
-        )
-    except Exception:
-        detail = {}
+    if item_detail:
+        detail = _project_detail_media_source(item_detail, mid)
+    else:
+        try:
+            detail = _get_item_detail_for_source(
+                iid, media_source_id=mid, user_id_override=user_id_override
+            )
+        except Exception:
+            detail = {}
     profile = {}
     try:
         profile = video_profile.get_profile() or {}
@@ -2509,6 +2512,12 @@ def preferred_stream_indices(
         )
     except Exception:
         detail = {}
+    return _indices_from_detail(detail, audio_tags, sub_tags, sub_off)
+
+
+def _indices_from_detail(
+    detail: dict, audio_tags: list[str], sub_tags: list[str], sub_off: bool
+) -> tuple[str, str]:
     audio_streams = detail.get("audio_streams") if isinstance(detail, dict) else []
     subtitle_streams = detail.get("subtitle_streams") if isinstance(detail, dict) else []
     audio_idx = _select_preferred_stream_index(audio_streams, audio_tags)
@@ -3017,7 +3026,7 @@ def _try_set_mpv_track(
 
     # Confirm selection if possible.
     try:
-        updated = player.mpv_get("track-list")
+        updated = player.mpv_get_many(["track-list"], fresh=True).get("track-list")
     except Exception:
         updated = None
     if isinstance(updated, list):
@@ -4649,6 +4658,7 @@ def smart_item_from_url(
     lightweight: bool = False,
     user_id_override: str = "",
     preselected_stream: dict[str, object] | None = None,
+    item_detail: dict[str, object] | None = None,
 ) -> dict:
     """
     Build a playback item for smart/jellyfin paths.
@@ -4683,6 +4693,7 @@ def smart_item_from_url(
                 media_source_id=shared_media_source_id,
             )
             if same_configured_origin
+            and not (isinstance(preselected_stream, dict) and preselected_stream.get("url"))
             else ("", "")
         )
         effective_audio_idx = (
@@ -4788,16 +4799,24 @@ def smart_item_from_url(
             "jellyfin_stream_mode": str(selected.get("mode") or "direct"),
             "jellyfin_stream_reason": str(selected.get("reason") or ""),
         }
-        meta = (
-            jellyfin_receiver.get_item_metadata(
+        # A cast already fetched the user-scoped catalog record. Only use it
+        # for that item on the configured server, never for a foreign share.
+        if (
+            same_configured_origin and item_detail
+            and item_detail.get("item_id") == item_id
+            and item_detail.get("type") in {"movie", "episode"}
+            and item_detail.get("title")
+        ):
+            meta = {**item_detail, "channel": item_detail.get("subtitle")}
+        elif same_configured_origin or link_api_key:
+            meta = jellyfin_receiver.get_item_metadata(
                 item_id,
                 token_override=token,
                 server_url_override=server_url,
                 user_id_override=effective_user_id,
             )
-            if (same_configured_origin or bool(link_api_key))
-            else {}
-        )
+        else:
+            meta = {}
         if isinstance(meta, dict):
             title = str(meta.get("title") or "").strip()
             channel = str(meta.get("channel") or "").strip()
@@ -5267,25 +5286,26 @@ def handle_command(
                             or str(playlist_items[0].get("media_source_id") or "").strip(),
                         }
                 if not is_queue_only_cmd:
-                    pref_audio_idx, pref_sub_idx = _preferred_indices_for_item(
-                        item_id,
-                        user_id_override=command_user_id,
-                        media_source_id=media_source_id,
-                    )
+                    if resolved_detail:
+                        sub_tags, sub_off = _effective_sub_lang_pref(settings_snapshot)
+                        pref_audio_idx, pref_sub_idx = _indices_from_detail(
+                            _project_detail_media_source(resolved_detail, media_source_id),
+                            _effective_audio_lang_list(settings_snapshot), sub_tags, sub_off,
+                        )
+                    else:
+                        pref_audio_idx, pref_sub_idx = _preferred_indices_for_item(
+                            item_id, user_id_override=command_user_id, media_source_id=media_source_id
+                        )
                     if not media_source_id:
-                        detail = resolved_detail if isinstance(resolved_detail, dict) else {}
-                        if not detail:
+                        if not resolved_detail:
                             try:
-                                detail = _get_item_detail_for_source(
+                                resolved_detail = _get_item_detail_for_source(
                                     item_id, user_id_override=command_user_id
                                 )
                             except Exception:
-                                detail = {}
+                                resolved_detail = {}
                         media_source_id = _first_nonempty_str(
-                            [
-                                detail.get("media_source_id") if isinstance(detail, dict) else "",
-                                detail.get("MediaSourceId") if isinstance(detail, dict) else "",
-                            ]
+                            [resolved_detail.get("media_source_id"), resolved_detail.get("MediaSourceId")]
                         )
 
             # If a play command explicitly asks to queue and we are already playing,
@@ -5479,6 +5499,7 @@ def handle_command(
                     audio_stream_index=audio_stream_index,
                     subtitle_stream_index=subtitle_stream_index,
                     settings=settings_snapshot,
+                    item_detail=resolved_detail,
                     user_id_override=command_user_id,
                 )
                 source_url = normalize_source_url(
@@ -5581,6 +5602,8 @@ def handle_command(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                     ):
                         smart_kwargs["preselected_stream"] = preselected_for_smart
+                    if resolved_detail and "item_detail" in sig.parameters:
+                        smart_kwargs["item_detail"] = resolved_detail
                 except (TypeError, ValueError):
                     pass
             play_item_payload = smart_item_from_url(source_url, **smart_kwargs)
@@ -5622,7 +5645,7 @@ def handle_command(
             # Claimed here rather than read back afterwards: a Stop landing
             # between play_now returning and a read would hand us its own
             # generation, and everything below would then overwrite it.
-            play_intent = player.claim_playback_intent()
+            play_intent = playback_service.claim_playback_intent()
             player.clear_last_play_superseded()
             now = playback_service.play_now(
                 play_target,

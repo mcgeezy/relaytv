@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import ipaddress
 import re
@@ -45,8 +46,11 @@ _WORKER_WAKE: threading.Event | None = None
 _WORKER_THREAD: threading.Thread | None = None
 _PENDING_REFRESH_SOURCES: set[str] = set()
 
+# Match nonempty lines using the same boundaries as str.splitlines(), without
+# materializing a second copy of the playlist.
+_M3U_LINE_RE = re.compile(r"[^\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+")
 _ATTR_RE = re.compile(r"([A-Za-z0-9_-]+)=(?:\"([^\"]*)\"|'([^']*)'|([^\s,]*))")
-_SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']|\"[^\"]*\"|'[^']*')*),(.*)$")
+_SPLIT_EXTINF_RE = re.compile(r"^((?:[^,\"']++|\"[^\"]*\"|'[^']*')*),(.*)$")
 _MAX_CHANNEL_HEADER_CHARS = 512
 _HLS_SOURCE_TAGS = ("#EXT-X-TARGETDURATION", "#EXT-X-STREAM-INF", "#EXT-X-MEDIA-SEQUENCE")
 # Cap synchronous parse-time DNS lookups so large playlists with thousands of
@@ -203,7 +207,7 @@ def _unschedule_source_refresh(source_id: str) -> None:
 
 
 def status() -> dict[str, object]:
-    sources = store().list_sources()
+    sources = store().status_sources()
     return {
         "enabled": enabled(),
         "source_count": len(sources),
@@ -374,12 +378,9 @@ def _split_extinf(text: str) -> tuple[str, str]:
 
 def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
     body = str(text or "").lstrip("\ufeff")
-    if not body.strip().startswith("#EXTM3U"):
+    if not re.match(r"\s*#EXTM3U", body):
         raise ValueError("playlist is not extended M3U")
-    lines = body.splitlines()
-    has_catalog_entries = any(line.strip().startswith("#EXTINF") for line in lines)
-    if not has_catalog_entries and any(tag in body for tag in _HLS_SOURCE_TAGS):
-        raise ValueError("HLS media/master manifest cannot be used as an IPTV source")
+    has_catalog_entries = False
 
     max_entries = env_int("RELAYTV_IPTV_MAX_CHANNELS", 100000, minimum=1, maximum=500000)
     entries: list[dict[str, object]] = []
@@ -393,8 +394,13 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
     dns_max_lookups = max(0, int(_PARSE_DNS_MAX_LOOKUPS))
     dns_time_budget = max(0.0, float(_PARSE_DNS_TIME_BUDGET_SEC))
 
-    def _has_forbidden_resolved(hostname: str) -> bool:
+    # Keep decisions local to this playlist. Playback and probes must still
+    # revalidate against fresh DNS, even for previously accepted channels.
+    @lru_cache(maxsize=512)
+    def _forbidden_host(hostname: str) -> bool:
         nonlocal dns_lookups, dns_elapsed_sec, dns_budget_exhausted
+        if url_boundary.is_forbidden_ip_literal(hostname):
+            return True
         key = hostname.strip().lower().rstrip(".")
         cached = resolved_forbidden_cache.get(key)
         if cached is not None:
@@ -404,7 +410,6 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         ip_candidate = key[1:-1] if key.startswith("[") and key.endswith("]") else key
         try:
             ipaddress.ip_address(ip_candidate.split("%", 1)[0])
-            resolved_forbidden_cache[key] = False
             return False
         except ValueError:
             pass
@@ -424,37 +429,44 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         resolved_forbidden_cache[key] = verdict
         return verdict
 
-    for raw_line in lines:
-        line = raw_line.strip()
+    @lru_cache(maxsize=256)
+    def _safe_logo(raw: str) -> str:
+        parsed = url_boundary.parse_url(raw)
+        if (
+            parsed is None
+            or parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or _forbidden_host(parsed.hostname)
+        ):
+            return ""
+        return _public_logo_url(raw)
+
+    # Share repeated strings without retaining unbounded, provider-supplied names.
+    @lru_cache(maxsize=512)
+    def _shared_group(group: str) -> str:
+        return group
+
+    for match in _M3U_LINE_RE.finditer(body):
+        line = match.group().strip()
         if not line:
             continue
         if line.startswith("#EXTINF"):
-            info = line.split(":", 1)[1] if ":" in line else ""
+            has_catalog_entries = True
+            info = line.partition(":")[2]
             attrs_text, title = _split_extinf(info)
             attrs = {
                 k.lower(): (v1 or v2 or v3).strip() for k, v1, v2, v3 in attr_re_findall(attrs_text)
             }
             raw_logo = attrs.get("tvg-logo", "")
-            logo_parsed = url_boundary.parse_url(raw_logo) if raw_logo else None
-            if (
-                logo_parsed is None
-                or logo_parsed.scheme not in {"http", "https"}
-                or not logo_parsed.hostname
-                or logo_parsed.username
-                or logo_parsed.password
-                or url_boundary.is_forbidden_ip_literal(logo_parsed.hostname)
-                or _has_forbidden_resolved(logo_parsed.hostname)
-            ):
-                safe_logo = ""
-            else:
-                # Logos are handed to every browser, so drop signing tokens too.
-                safe_logo = _public_logo_url(raw_logo)
+            group = attrs.get("group-title", "")
             pending = {
                 "name": title or attrs.get("tvg-name") or "Untitled channel",
                 "tvg_id": attrs.get("tvg-id", ""),
                 "tvg_name": attrs.get("tvg-name", ""),
-                "logo_url": safe_logo,
-                "group_title": attrs.get("group-title", ""),
+                "logo_url": _safe_logo(raw_logo) if raw_logo else "",
+                "group_title": _shared_group(group),
                 "user_agent": "",
                 "referrer": "",
             }
@@ -462,7 +474,7 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         if pending is None:
             continue
         if line.startswith("#EXTGRP:"):
-            pending["group_title"] = line.split(":", 1)[1].strip()
+            pending["group_title"] = _shared_group(line.split(":", 1)[1].strip())
             continue
         if line.startswith("#EXTVLCOPT:") or line.startswith("#KODIPROP:"):
             option = line.split(":", 1)[1]
@@ -481,8 +493,7 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
             parsed is None
             or parsed.scheme not in {"http", "https"}
             or not parsed.hostname
-            or url_boundary.is_forbidden_ip_literal(parsed.hostname)
-            or _has_forbidden_resolved(parsed.hostname)
+            or _forbidden_host(parsed.hostname)
         ):
             pending = None
             continue
@@ -492,6 +503,8 @@ def parse_m3u(text: str, *, base_url: str = "") -> list[dict[str, object]]:
         pending = None
         if len(entries) > max_entries:
             raise ValueError("playlist exceeds configured channel limit")
+    if not has_catalog_entries and any(tag in body for tag in _HLS_SOURCE_TAGS):
+        raise ValueError("HLS media/master manifest cannot be used as an IPTV source")
     if not entries:
         raise ValueError("playlist contains no playable HTTP channels")
     return entries
@@ -506,46 +519,59 @@ def _assign_channel_ids(
     entries: list[dict[str, object]],
     existing: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
-    tvg_counts = Counter(_normalize_identity(entry.get("tvg_id")) for entry in entries)
-    name_keys = [
-        f"{_normalize_identity(entry.get('tvg_name') or entry.get('name'))}|"
-        f"{_normalize_identity(entry.get('group_title'))}"
-        for entry in entries
-    ]
-    name_counts = Counter(name_keys)
+    # Repeating a line must not demote an otherwise unique tvg: or name: key.
+    unique: dict[tuple[str, str, str], dict[str, object]] = {}
+    for entry in entries:
+        tvg = _normalize_identity(entry.get("tvg_id"))
+        name_key = (
+            f"{_normalize_identity(entry.get('tvg_name') or entry.get('name'))}|"
+            f"{_normalize_identity(entry.get('group_title'))}"
+        )
+        url = str(entry.get("stream_url") or "").strip()
+        unique.setdefault((tvg, name_key, url), entry)
+    tvg_counts = Counter(tvg for tvg, _, _ in unique)
+    name_counts = Counter(name for _, name, _ in unique)
     # Reconcile against stored identities so a tvg-id duplicate appearing or
     # disappearing across refreshes does not detach a channel's user state.
-    # incumbent_tvg: name_key that currently owns each tvg: identity.
-    # incumbent_name: name_keys that currently own a name: identity.
+    active: set[str] = set()
+    inactive: set[str] = set()
     incumbent_tvg: dict[str, str] = {}
-    incumbent_name: set[str] = set()
     for row in existing or []:
-        ik = str(row.get("identity_key") or "")
-        if ik.startswith("tvg:"):
-            nk = (
+        key = str(row.get("identity_key") or "")
+        incumbents = active if row.get("active", True) else inactive
+        incumbents.add(key)
+        if key.startswith("tvg:"):
+            incumbent_tvg[key] = (
                 f"{_normalize_identity(row.get('tvg_name') or row.get('name'))}|"
                 f"{_normalize_identity(row.get('group_title'))}"
             )
-            incumbent_tvg.setdefault(ik[len("tvg:") :], nk)
-        elif ik.startswith("name:"):
-            incumbent_name.add(ik[len("name:") :])
     out: list[dict[str, object]] = []
-    for entry, name_key in zip(entries, name_keys):
-        tvg = _normalize_identity(entry.get("tvg_id"))
-        if tvg and tvg_counts[tvg] == 1:
-            if name_key in incumbent_name and name_counts[name_key] == 1:
-                # Unique tvg-id now, but a stored channel with the same name
-                # already holds a name: identity (its tvg duplicate was removed);
-                # keep that identity so membership/favorite/rank are not detached.
-                identity_key = f"name:{name_key}"
+    for (tvg, name_key, url), entry in unique.items():
+        url_key = f"url:{name_key}|{url}"
+        tvg_key = f"tvg:{tvg}"
+        named_key = f"name:{name_key}"
+        unique_tvg = bool(tvg) and tvg_counts[tvg] == 1
+        owns_duplicate = (
+            bool(tvg) and tvg_counts[tvg] > 1 and incumbent_tvg.get(tvg_key) == name_key
+        )
+        unique_name = bool(name_key.strip("|")) and name_counts[name_key] == 1
+
+        # A past duplicate can leave a url: row behind. Reuse historical
+        # identities only if no active channel owns a matching key.
+        for incumbents in (active, inactive):
+            if url_key in incumbents:
+                identity_key = url_key
+            elif owns_duplicate and tvg_key in incumbents:
+                identity_key = tvg_key
+            elif unique_name and named_key in incumbents:
+                identity_key = named_key
+            elif unique_tvg and tvg_key in incumbents:
+                identity_key = tvg_key
             else:
-                identity_key = f"tvg:{tvg}"
-        elif tvg and tvg_counts[tvg] > 1 and incumbent_tvg.get(tvg) == name_key:
-            identity_key = f"tvg:{tvg}"
-        elif name_key.strip("|") and name_counts[name_key] == 1:
-            identity_key = f"name:{name_key}"
+                continue
+            break
         else:
-            identity_key = f"url:{name_key}|{str(entry.get('stream_url') or '').strip()}"
+            identity_key = tvg_key if unique_tvg else (named_key if unique_name else url_key)
         digest = hashlib.sha256(f"{source_id}|{identity_key}".encode("utf-8")).hexdigest()[:24]
         item = dict(entry)
         item["identity_key"] = identity_key
@@ -984,7 +1010,8 @@ def check_channel(
     *,
     publish_guard: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
-    channel = store().get_channel(source_id, channel_id)
+    catalog = store()
+    channel = catalog.get_channel(source_id, channel_id)
     if channel is None:
         raise HTTPException(status_code=404, detail="IPTV channel not found")
     url = str(channel.get("stream_url") or "")
@@ -1003,10 +1030,11 @@ def check_channel(
     except Exception:
         available = False
     try:
-        updated = store().mark_channel_check(
+        updated = catalog.mark_channel_check(
             source_id,
             channel_id,
             available=available,
+            expected_stream=(url, channel.get("user_agent", ""), channel.get("referrer", "")),
             publish_guard=publish_guard,
         )
     except CatalogPublishRetired:

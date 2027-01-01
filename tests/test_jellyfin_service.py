@@ -393,6 +393,7 @@ def test_try_set_mpv_audio_track_picks_language_match(monkeypatch) -> None:
     ]
     sets: list[tuple[str, object]] = []
     monkeypatch.setattr(player, "mpv_get", lambda prop: list(track_list))
+    monkeypatch.setattr(player, "mpv_get_many", lambda keys, *, fresh: {"track-list": track_list})
     monkeypatch.setattr(player, "mpv_set", lambda prop, val: sets.append((prop, val)))
 
     assert jellyfin_service.try_set_mpv_audio_track(language="jpn") is True
@@ -1368,6 +1369,7 @@ def test_apply_startup_stream_tracks_selects_language(monkeypatch) -> None:
                     t["selected"] = t.get("id") == val
 
     monkeypatch.setattr(player, "mpv_get", fake_mpv_get)
+    monkeypatch.setattr(player, "mpv_get_many", lambda keys, **kw: {"track-list": track_list})
     monkeypatch.setattr(player, "mpv_set", fake_mpv_set)
     monkeypatch.setattr(
         state, "NOW_PLAYING", {"jellyfin_item_id": "item1", "url": "http://jf/stream"}
@@ -1681,7 +1683,7 @@ def test_startup_metadata_fetch_preserves_in_place_track_switch(monkeypatch, tra
                     row["selected"] = row["id"] == value
 
     monkeypatch.setattr(player, "mpv_get", lambda key: props.get(key))
-    monkeypatch.setattr(player, "mpv_get_many", lambda keys: {key: props.get(key) for key in keys})
+    monkeypatch.setattr(player, "mpv_get_many", lambda keys, **kw: {key: props.get(key) for key in keys})
     monkeypatch.setattr(player, "mpv_set", set_property)
     monkeypatch.setattr(state, "get_settings", lambda: {})
     monkeypatch.setattr(state, "update_settings", lambda *args: None)
@@ -2988,3 +2990,103 @@ def test_startup_restore_handles_malformed_resume_pos_without_crashing(
 
     assert player._restore_session_on_startup_if_needed() is True
     assert seen_start_pos == [None]
+
+
+@pytest.mark.parametrize("kind", ["audio", "sub"])
+def test_track_verification_bypasses_real_poll_cache(monkeypatch, kind):
+    tracks = [{"id": 2, "type": kind, "lang": "eng", "selected": False}]
+    monkeypatch.setattr(player, "_qt_mpv_sample", lambda props: (None, False))
+    monkeypatch.setattr(player, "_mpv_poll_cache_ttl_sec", lambda: 1.0)
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE", {})
+    monkeypatch.setattr(player, "_MPV_PROP_KEY_TS", {})
+    monkeypatch.setattr(player, "_MPV_PROP_CACHE_TS", 0)
+    player._mpv_cache_update({"track-list": tracks})
+    commands = []
+    monkeypatch.setattr(player, "mpv_set", lambda prop, val: commands.append((prop, val)))
+
+    def ipc(payloads, timeout):
+        commands.append(payloads)
+        return [{"error": "success", "data": [dict(tracks[0], selected=True)]}]
+
+    monkeypatch.setattr(player, "_mpv_ipc_request_many", ipc)
+    audio = kind == "audio"
+    switch = jellyfin_service.try_set_mpv_audio_track if audio else jellyfin_service.try_set_mpv_subtitle_track
+    assert switch(language="eng")
+    assert commands[0] == ("aid" if audio else "sid", 2)
+    assert commands[-1] == [{"command": ["get_property", "track-list"]}]
+
+
+def test_transcode_command_reuses_scoped_detail_and_playback_info(monkeypatch):
+    import io
+    import json
+
+    base = "http://receiver.test"
+    uid = "a" * 32
+    requests = []
+    monkeypatch.setattr(jellyfin_receiver, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(jellyfin_receiver, "_catalog_ttl_sec", lambda kind: 0)
+    monkeypatch.setattr(jellyfin_receiver, "_STATUS", {"server_url": base, "enabled": True})
+    monkeypatch.setattr(jellyfin_receiver, "_preferred_catalog_user_id", lambda: uid)
+    monkeypatch.setattr(jellyfin_receiver, "_ACCESS_TOKEN", "test-token")
+    monkeypatch.setattr(jellyfin_receiver, "_attach_thumb", lambda item: item)
+    monkeypatch.setattr(jellyfin_service, "attach_local_thumbnail", lambda item: item)
+    monkeypatch.setattr(jellyfin_service, "emit_playback_start_hint", lambda: None)
+    monkeypatch.setattr(jellyfin_service, "should_suppress_duplicate_play", lambda *a: False)
+    monkeypatch.setattr(player, "recent_jellyfin_stop_matches", lambda **kw: False)
+    monkeypatch.setattr(player, "is_playing", lambda: False)
+    monkeypatch.setattr(player, "mpv_get", lambda prop: None)
+    monkeypatch.setattr(player, "mpv_get_many", lambda *a, **kw: {})
+    monkeypatch.setattr(state, "NOW_PLAYING", {})
+    monkeypatch.setattr(state, "get_settings", lambda: {
+        "jellyfin_playback_mode": "transcode", "audio_lang": "jpn", "sub_lang": "off",
+    })
+    monkeypatch.setattr(video_profile, "get_profile", lambda: {"max_height": 1080})
+    monkeypatch.setattr(playback_service, "play_now", lambda item, **kw: dict(item))
+    monkeypatch.setattr(playback_service, "update_now_playing", lambda item: None)
+
+    def open_http(req, **kw):
+        requests.append((req.method, req.full_url, req.data))
+        if req.method == "GET":
+            data = {
+                "Id": "film", "Type": "Movie", "Name": "Movie", "ProductionYear": 2000,
+                "UserData": {"PlaybackPositionTicks": 120000000},
+                "MediaSources": [{"Id": "source", "MediaStreams": [
+                    {"Type": "Audio", "Language": "jpn", "Index": 4},
+                ]}],
+            }
+        else:
+            data = {"PlaySessionId": "encoding", "MediaSources": [{
+                "Id": "source", "TranscodingUrl": "/Videos/film/master.m3u8",
+            }]}
+        return io.BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr(jellyfin_receiver, "_open_http", open_http)
+    result = jellyfin_service.handle_command(
+        FakeCommandReq(action="play", use_ytdlp=False, payload={"ItemIds": ["film"]}),
+        controls={}, ui=_noop_ui(),
+    )
+    assert [method for method, _, _ in requests] == ["GET", "POST"]
+    assert f"/Users/{uid}/Items/film?" in requests[0][1]
+    assert "/Items/film/PlaybackInfo?" in requests[1][1]
+    body = json.loads(requests[1][2])
+    assert body["UserId"] == uid and body["MediaSourceId"] == "source"
+    assert (body["AudioStreamIndex"], body["SubtitleStreamIndex"]) == (4, -1)
+    now = result["now_playing"]
+    assert now["jellyfin_play_session_id"] == "encoding"
+    assert (now["title"], now["channel"], now["resume_pos"]) == ("Movie", "Movie · 2000", 12)
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_smart_item_does_not_reuse_detail_for_different_origin_or_item(monkeypatch, foreign):
+    base = "http://receiver.test"
+    url = ("http://other.test" if foreign else base) + "/Videos/film/stream"
+    monkeypatch.setattr(jellyfin_receiver, "status", lambda: {"server_url": base})
+    monkeypatch.setattr(jellyfin_receiver, "get_item_metadata", lambda *a, **kw: {"title": "Correct"})
+    monkeypatch.setattr(jellyfin_service, "attach_local_thumbnail", lambda item: item)
+    item = jellyfin_service.smart_item_from_url(
+        url, preselected_stream={"url": url},
+        item_detail={"item_id": "film" if foreign else "other", "type": "movie",
+                     "title": "Private", "thumbnail": "http://receiver.test/image?api_key=secret"},
+    )
+    assert item["title"] == ("Jellyfin item film" if foreign else "Correct")
+    assert "thumbnail" not in item

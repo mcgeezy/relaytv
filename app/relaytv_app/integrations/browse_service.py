@@ -8,7 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import base64
 import copy
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import hmac
 import json
@@ -29,6 +29,7 @@ from .. import (
     device_identity,
     media_identity,
     playback_service,
+    player,
     public_media,
     state,
     url_boundary,
@@ -57,6 +58,7 @@ _CUSTOM_PLEX_ARTWORK_PATH_RE = re.compile(
 )
 
 _STORE_LOCK = threading.RLock()
+_STORE_CACHE: tuple[tuple, dict[str, Any]] | None = None
 _LATENCY_LOCK = threading.RLock()
 _SERIES_GROUP_LOCK = threading.RLock()
 _CUSTOM_AUTH_LOCK = threading.RLock()
@@ -91,10 +93,18 @@ def _empty_store() -> dict[str, Any]:
 
 
 def load_servers_store() -> dict[str, Any]:
+    global _STORE_CACHE
     with _STORE_LOCK:
         path = _servers_path()
-        if not os.path.exists(path):
+        try:
+            stat = os.stat(path)
+        except OSError:
+            _STORE_CACHE = None
             return _empty_store()
+        stamp = (path, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        if _STORE_CACHE is not None and _STORE_CACHE[0] == stamp:
+            return copy.deepcopy(_STORE_CACHE[1])
+        _STORE_CACHE = None
         raw = state._load_json(path, None)
         if not isinstance(raw, dict):
             return _empty_store()
@@ -104,16 +114,19 @@ def load_servers_store() -> dict[str, Any]:
             if isinstance(raw.get("enabled_plex_machine_ids"), list)
             else []
         )
-        return {
+        doc = {
             "version": MEDIA_SERVERS_VERSION,
-            "servers": [ copy.deepcopy(s) for s in servers if isinstance(s, dict) ],
+            "servers": [s for s in servers if isinstance(s, dict)],
             "enabled_plex_machine_ids": [
                 str(x).strip() for x in plex_ids if str(x or "").strip()
             ],
         }
+        _STORE_CACHE = stamp, doc
+        return copy.deepcopy(doc)
 
 
 def save_servers_store(payload: dict[str, Any]) -> None:
+    global _STORE_CACHE
     with _STORE_LOCK:
         path = _servers_path()
         doc = {
@@ -130,6 +143,7 @@ def save_servers_store(payload: dict[str, Any]) -> None:
             ],
         }
         state._atomic_write_json(path, doc)
+        _STORE_CACHE = None
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -332,6 +346,10 @@ def _collect_configured_servers(*, include_disabled: bool = True) -> list[dict[s
         product_name = str(jf_st.get("server_product_name") or "").strip()
         entry = {
             "id": "jf_primary",
+            "_browse_ready": bool(
+                jf_st.get("enabled") and jf_st.get("running")
+                and str(jf_st.get("server_url") or "").strip()
+            ),
             "name": product_name or f"{brand} (Primary)",
             "type": jf_type,
             "origin": "primary",
@@ -363,6 +381,7 @@ def _collect_configured_servers(*, include_disabled: bool = True) -> list[dict[s
                 _SERVER_METRICS.pop("plex_primary", None)
         entry = {
             "id": "plex_primary",
+            "_browse_ready": bool(plex_st.get("enabled") and plex_st.get("server_selected")),
             "name": f"{selected_server.get('name') or 'Plex'} (Primary)",
             "type": "plex",
             "origin": "primary",
@@ -408,8 +427,7 @@ def _collect_configured_servers(*, include_disabled: bool = True) -> list[dict[s
     return out
 
 
-def list_servers_public() -> dict[str, Any]:
-    servers = [_public_server_entry(s) for s in _collect_configured_servers(include_disabled=True)]
+def _sort_public_servers(servers: list[dict[str, Any]]) -> None:
     servers.sort(
         key=lambda s: (
             not bool(s.get("enabled")),
@@ -418,6 +436,11 @@ def list_servers_public() -> dict[str, Any]:
             str(s.get("name") or ""),
         )
     )
+
+
+def list_servers_public() -> dict[str, Any]:
+    servers = [_public_server_entry(s) for s in _collect_configured_servers(include_disabled=True)]
+    _sort_public_servers(servers)
     return {
         "ok": True,
         "servers": servers,
@@ -427,6 +450,8 @@ def list_servers_public() -> dict[str, Any]:
 
 
 def _clear_dedupe_caches() -> None:
+    with _PREFIX_LOCK:
+        _PREFIXES.clear()
     with _SERIES_GROUP_LOCK:
         _SERIES_GROUPS.clear()
         _DEDUPED_ITEMS.clear()
@@ -976,27 +1001,20 @@ def probe_all_servers(server_id: str = "") -> dict[str, Any]:
     }
 
 
+def _browse_ready(server: dict[str, Any]) -> bool:
+    if not server.get("enabled", True):
+        return False
+    return bool(server.get("_browse_ready", str(server.get("server_url") or "").strip()))
+
+
 def _active_servers() -> list[dict[str, Any]]:
     """Return enabled servers that are configured for browsing, ordered by lowest latency."""
     servers = _collect_configured_servers(include_disabled=False)
     ready: list[dict[str, Any]] = []
     for s in servers:
         sid = str(s.get("id") or "")
-        if sid == "jf_primary":
-            st = jellyfin_receiver.status()
-            if not (
-                bool(st.get("enabled"))
-                and bool(st.get("running"))
-                and bool(str(st.get("server_url") or "").strip())
-            ):
-                continue
-        elif sid == "plex_primary":
-            st = plex_auth.auth_manager.status()
-            if not (bool(st.get("enabled")) and bool(st.get("linked")) and bool(st.get("server_selected"))):
-                continue
-        else:
-            if not str(s.get("server_url") or "").strip():
-                continue
+        if not _browse_ready(s):
+            continue
         metrics = get_server_metrics(sid)
         s_copy = dict(s)
         s_copy["latency_ms"] = metrics.get("latency_ms")
@@ -1014,20 +1032,25 @@ def _active_servers() -> list[dict[str, Any]]:
 
 
 def status_summary() -> dict[str, Any]:
-    all_info = list_servers_public()
-    active = _active_servers()
+    servers = []
+    active = 0
     best_latency = None
-    for s in active:
-        lat = s.get("latency_ms")
-        if isinstance(lat, (int, float)):
-            best_latency = lat if best_latency is None else min(best_latency, lat)
+    for server in _collect_configured_servers(include_disabled=True):
+        entry = _public_server_entry(server)
+        servers.append(entry)
+        if _browse_ready(server):
+            active += 1
+            lat = entry["latency_ms"]
+            if lat is not None:
+                best_latency = lat if best_latency is None else min(best_latency, lat)
+    _sort_public_servers(servers)
     return {
         "ok": True,
-        "enabled": len(active) > 0,
-        "connected": len(active) > 0,
-        "active_server_count": len(active),
+        "enabled": active > 0,
+        "connected": active > 0,
+        "active_server_count": active,
         "best_latency_ms": best_latency,
-        "servers": all_info["servers"],
+        "servers": servers,
     }
 
 
@@ -1525,7 +1548,7 @@ def _fetch_server_home_buckets(
     *,
     limit: int,
     refresh: bool,
-) -> dict[str, list[dict[str, Any]]]:
+) -> dict[str, list[dict[str, Any]]] | None:
     buckets: dict[str, list[dict[str, Any]]] = {
         "continue_watching_movies": [],
         "continue_watching_tv": [],
@@ -1633,16 +1656,21 @@ def _fetch_server_home_buckets(
             q_fields = _urlparse.quote(fields)
 
             def _fetch_buckets(base: str, token: str, uid: str):
+                res_rows = []
                 if uid:
                     res_url = (
                         f"{base}/Users/{_urlparse.quote(uid)}/Items/Resume"
                         f"?Limit={limit}&Fields={q_fields}"
                     )
-                    res_rows = jellyfin_receiver._extract_items(
-                        _custom_jf_get_json(res_url, token=token, timeout=4.0)
-                    )
-                else:
-                    res_rows = []
+                    try:
+                        res_rows = jellyfin_receiver._extract_items(
+                            _custom_jf_get_json(res_url, token=token, timeout=4.0)
+                        )
+                    except _urlerror.HTTPError as exc:
+                        # Resume is optional. Let the server-level retry handle expired auth.
+                        if exc.code == 401:
+                            raise
+                        exc.close()
                 mov_url = (
                     f"{base}/Items?IncludeItemTypes=Movie&Recursive=true"
                     f"&SortBy=DateCreated&SortOrder=Descending&Limit={limit}&Fields={q_fields}"
@@ -1661,7 +1689,7 @@ def _fetch_server_home_buckets(
 
             fetched, base, token, _uid = _call_custom_jf_with_reauth(server, _fetch_buckets)
             if not base or fetched is None:
-                return buckets
+                return None
             raw_res, raw_mov, raw_tv = fetched
             dt = (time.perf_counter() - t0) * 1000.0
             _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
@@ -1687,7 +1715,7 @@ def _fetch_server_home_buckets(
     except Exception as exc:
         _record_latency(sid, None, connected=False, error=str(exc))
         logger.warning("browse_home_server_failed server=%s err=%s", sid, _safe_error(exc))
-    return buckets
+    return None
 
 
 def _custom_plex_client(server: dict[str, Any]) -> PlexClient:
@@ -1880,33 +1908,30 @@ def get_unified_home(*, limit: int = 24, refresh: bool = False) -> dict[str, Any
         "recently_added_movies": [],
         "recently_added_tv": [],
     }
-    for res in _fan_out(
-        [
-            (
-                str(s.get("id") or ""),
-                partial(_fetch_server_home_buckets, s, limit=lim, refresh=refresh),
-            )
-            for s in servers
-        ],
-        operation="home",
+    def fetch(server):
+        return server["id"], _fetch_server_home_buckets(server, limit=lim, refresh=refresh)
+
+    responsive = set()
+    for sid, res in _fan_out(
+        [(s["id"], partial(fetch, s)) for s in servers], operation="home"
     ):
+        if res is None:
+            continue
+        responsive.add(sid)
         for key in merged:
             merged[key].extend(res.get(key) or [])
 
-    # If a server didn't populate recently_added_movies or recently_added_tv from home hubs,
-    # backfill from unified movies / series when empty.
-    if servers and not merged["recently_added_movies"]:
-        try:
-            mov = list_unified_movies(sort="added", limit=lim, start=0, refresh=refresh)
-            merged["recently_added_movies"] = list(mov.get("items") or [])[:lim]
-        except Exception:
-            pass
-    if servers and not merged["recently_added_tv"]:
-        try:
-            tv = list_unified_series(sort="added", limit=lim, start=0, refresh=refresh)
-            merged["recently_added_tv"] = list(tv.get("items") or [])[:lim]
-        except Exception:
-            pass
+    # Never spend a second or third timeout on a server that missed home.
+    for kind, key in (("movie", "recently_added_movies"), ("series", "recently_added_tv")):
+        if responsive and not merged[key]:
+            try:
+                page = _list_unified_catalog(
+                    kind=kind, sort="added", limit=lim, start=0, starts_with="",
+                    refresh=refresh, server_ids=responsive,
+                )
+                merged[key] = page["items"]
+            except Exception:
+                pass
 
     row_defs = [
         ("recently_added_movies", "Recently Added Movies"),
@@ -1968,6 +1993,65 @@ def _plex_sort_for_unified(sort_key: str) -> str:
     return "title"
 
 
+@dataclass
+class _CatalogPrefix:
+    expires: float
+    items: list[dict] = field(default_factory=list)
+    total: int = 0
+    offset: int | None = 0
+
+
+_PREFIX_LOCK = threading.Lock()
+_PREFIXES: dict[tuple, _CatalogPrefix] = {}
+_PREFIX_TTL_SEC = 12.0
+_MAX_PREFIX_ROWS = 12_000
+
+
+def _catalog_prefix(
+    key: tuple, *, restart: bool, target: int, page_size: int, ttl: float, fetch: Callable,
+) -> _CatalogPrefix:
+    """Extend a single source/library cursor. Never hold the lock across I/O."""
+    now = time.monotonic()
+    with _PREFIX_LOCK:
+        for old in list(_PREFIXES):
+            if _PREFIXES[old].expires <= now:
+                del _PREFIXES[old]
+        if restart or key not in _PREFIXES:
+            _PREFIXES[key] = _CatalogPrefix(now + ttl)
+        base = _PREFIXES[key]
+        while len(_PREFIXES) > 32:
+            del _PREFIXES[next(iter(_PREFIXES))]
+    if base.offset is None or base.offset >= target:
+        return base
+    result = _CatalogPrefix(base.expires, list(base.items), base.total, base.offset)
+    while result.offset is not None and result.offset < target:
+        offset = result.offset
+        try:
+            rows, total, cursor = fetch(offset, min(page_size, target - offset))
+        except (_urlerror.HTTPError, PlexError) as exc:
+            status = exc.code if isinstance(exc, _urlerror.HTTPError) else (
+                exc.upstream_status or exc.status_code
+            )
+            if status in (401, 403):
+                with _PREFIX_LOCK:
+                    if base is _PREFIXES.get(key):
+                        del _PREFIXES[key]
+            raise
+        result.items.extend(rows)
+        result.total = total
+        result.offset = int(cursor) if cursor is not None and int(cursor) > offset else None
+
+    with _PREFIX_LOCK:
+        # A concurrent refresh/clear or eviction retires this writer.
+        if _PREFIXES.get(key) is base:
+            _PREFIXES.pop(key)
+            if ttl > 0 and len(result.items) <= _MAX_PREFIX_ROWS and result.items:
+                _PREFIXES[key] = result
+                while sum(len(v.items) for v in _PREFIXES.values()) > _MAX_PREFIX_ROWS:
+                    del _PREFIXES[next(iter(_PREFIXES))]
+    return result
+
+
 def _fetch_server_catalog_items(
     server: dict[str, Any],
     *,
@@ -1983,28 +2067,48 @@ def _fetch_server_catalog_items(
     t0 = time.perf_counter()
     fetch_count = max(limit + start + 1, 120)
 
+    def prefix(scope, fetch, page_size=5000, ttl=_PREFIX_TTL_SEC):
+        # Keys never contain literal credentials. User, generation and library
+        # all matter, even when the visible server name and URL are unchanged.
+        identity = hashlib.sha256(repr((server.get("server_url"), scope)).encode()).digest()
+        return _catalog_prefix(
+            (sid, kind, sort, starts_with, identity), restart=refresh or start == 0,
+            target=fetch_count, page_size=page_size, fetch=fetch, ttl=ttl,
+        )
+
     try:
         if sid == "jf_primary":
             fetch_page = (
                 jellyfin_receiver.list_movies if kind == "movie" else jellyfin_receiver.list_series
             )
-            raw_items: list[dict[str, Any]] = []
-            total = 0
-            while len(raw_items) < fetch_count:
+
+            def catalog_identity():
+                return jellyfin_receiver.catalog_epoch(), jellyfin_receiver._catalog_request_inputs()
+
+            scope = catalog_identity()
+            fetched = False
+
+            def _primary_page(offset, size):
+                nonlocal fetched
+                fetched = True
                 payload = fetch_page(
-                    sort=sort,
-                    limit=min(5000, fetch_count - len(raw_items)),
-                    start_index=len(raw_items),
-                    starts_with=starts_with,
-                    refresh=refresh,
+                    sort=sort, limit=size, start_index=offset, starts_with=starts_with, refresh=refresh,
                 )
+                if scope != catalog_identity():
+                    raise ValueError("Jellyfin catalog profile changed")
                 page = payload.get("items") or []
-                total = int(payload.get("count") or len(raw_items) + len(page))
-                raw_items.extend(page)
-                if not page or len(raw_items) >= total:
-                    break
-            dt = (time.perf_counter() - t0) * 1000.0
-            _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
+                end = offset + len(page)
+                total = int(payload.get("count") or end)
+                return page, total, end if page and end < total else None
+
+            ttl = min(_PREFIX_TTL_SEC, jellyfin_receiver._catalog_ttl_sec("search"))
+            cached = prefix(scope, _primary_page, ttl=ttl)
+            raw_items, total = cached.items, cached.total
+            if fetched:
+                dt = (time.perf_counter() - t0) * 1000.0
+                _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
+            else:
+                dt = get_server_metrics(sid).get("latency_ms")
             tagged = [
                 _tag_item_source(it, server, latency_ms=dt)
                 for it in (raw_items if isinstance(raw_items, list) else [])
@@ -2022,6 +2126,8 @@ def _fetch_server_catalog_items(
             letter = starts_with[:1].upper() if starts_with else ""
             items_out: list[dict[str, Any]] = []
             total_count = 0
+            catalog = plex_service.catalog_service
+            session = catalog.auth_manager.selected_server_session()
             for lib in libs if isinstance(libs, list) else []:
                 if not isinstance(lib, dict):
                     continue
@@ -2030,21 +2136,13 @@ def _fetch_server_catalog_items(
                 lib_id = str(lib.get("id") or "").strip()
                 if not lib_id:
                     continue
-                offset = 0
-                while offset < fetch_count:
-                    sec_res = plex_service.catalog_service.library_items(
-                        lib_id,
-                        start=offset,
-                        limit=min(100, int(fetch_count - offset)),
-                        sort=plex_sort,
-                    )
+
+                def _library_page(offset, size):
+                    sec_res = catalog.library_items(lib_id, start=offset, limit=size, sort=plex_sort)
                     sec_items = [
                         pit for pit in (sec_res.get("items") or []) if isinstance(pit, dict)
                     ]
-                    items_out.extend(sec_items)
                     next_offset = sec_res.get("next_start")
-                    if offset == 0:
-                        total_count += int(sec_res.get("count") or len(sec_items))
                     if (
                         letter
                         and letter.isalpha()
@@ -2058,10 +2156,19 @@ def _fetch_server_catalog_items(
                         )
                         and any(_clean_plex_sort_title(pit)[:1].isalpha() for pit in sec_items)
                     ):
-                        break
-                    if next_offset is None or int(next_offset) <= offset:
-                        break
-                    offset = int(next_offset)
+                        next_offset = None
+                    return sec_items, int(sec_res.get("count") or len(sec_items)), next_offset
+
+                # Section references may be minted anew on each request.
+                path = catalog._resolve(session, lib_id, expected_kind="section")["path"]
+                scope = (
+                    session.account_id, session.machine_id, session.generation,
+                    session.reference_key, path, lib.get("updated_at"),
+                )
+                cached = prefix(scope, _library_page, 100)
+                items_out.extend(cached.items)
+                total_count += cached.total
+            catalog.auth_manager.assert_server_session_current(session)
             dt = (time.perf_counter() - t0) * 1000.0
             _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
             adapted = [_adapt_plex_item(it, server, latency_ms=dt) for it in items_out]
@@ -2088,17 +2195,19 @@ def _fetch_server_catalog_items(
                 "RunTimeTicks,UserData,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ProviderIds"
             )
 
+            fetched = False
+
             def _fetch_catalog_pages(base: str, token: str, uid: str):
-                collected: list[dict[str, Any]] = []
-                total_found = 0
-                while len(collected) < fetch_count:
+                def _custom_page(offset, size):
+                    nonlocal fetched
+                    fetched = True
                     params: dict[str, str] = {
                         "IncludeItemTypes": "Movie" if kind == "movie" else "Series",
                         "Recursive": "true",
                         "SortBy": sort_by,
                         "SortOrder": sort_order,
-                        "StartIndex": str(len(collected)),
-                        "Limit": str(min(5000, fetch_count - len(collected))),
+                        "StartIndex": str(offset),
+                        "Limit": str(size),
                         "Fields": fields,
                     }
                     if starts_with:
@@ -2111,13 +2220,16 @@ def _fetch_server_catalog_items(
                     )
                     payload = _custom_jf_get_json(url, token=token, timeout=5.0)
                     page_rows = jellyfin_receiver._extract_items(payload)
-                    total_found = jellyfin_receiver._extract_total_count(
-                        payload, len(collected) + len(page_rows)
-                    )
-                    collected.extend(page_rows)
-                    if not page_rows or len(collected) >= total_found:
-                        break
-                return collected, total_found
+                    end = offset + len(page_rows)
+                    total = jellyfin_receiver._extract_total_count(payload, end)
+                    normalized = [
+                        jellyfin_receiver._normalize_catalog_item(r, base=base, token=token)
+                        for r in page_rows
+                    ]
+                    return normalized, total, end if page_rows and end < total else None
+
+                cached = prefix((base, token, uid, server.get("username")), _custom_page)
+                return cached.items, cached.total
 
             res_pages, base, token, _uid = _call_custom_jf_with_reauth(
                 server, _fetch_catalog_pages
@@ -2125,16 +2237,12 @@ def _fetch_server_catalog_items(
             if not base or res_pages is None:
                 return [], 0
             rows, total = res_pages
-            dt = (time.perf_counter() - t0) * 1000.0
-            _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
-            items = [
-                _tag_item_source(
-                    jellyfin_receiver._normalize_catalog_item(r, base=base, token=token),
-                    server,
-                    latency_ms=dt,
-                )
-                for r in rows
-            ]
+            if fetched:
+                dt = (time.perf_counter() - t0) * 1000.0
+                _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
+            else:
+                dt = get_server_metrics(sid).get("latency_ms")
+            items = [_tag_item_source(r, server, latency_ms=dt) for r in rows]
             return items, total
 
         if stype == "plex":
@@ -2159,13 +2267,13 @@ def _fetch_server_catalog_items(
                 skey = str(d.get("key") or "").strip()
                 if not skey:
                     continue
-                offset = 0
-                while offset < fetch_count:
+
+                def _section_page(offset, size):
                     sec_query: dict[str, object] = {
                         "sort": plex_sort,
                         "includeGuids": 1,
                         "X-Plex-Container-Start": offset,
-                        "X-Plex-Container-Size": min(100, int(fetch_count - offset)),
+                        "X-Plex-Container-Size": size,
                     }
                     if letter and letter.isalpha():
                         sec_query["firstCharacter"] = letter
@@ -2176,16 +2284,13 @@ def _fetch_server_catalog_items(
                     c = p.get("MediaContainer") or {}
                     recs = c.get("Metadata") or []
                     section_total = int(c.get("totalSize") or len(recs))
-                    if offset == 0:
-                        total_count += section_total
                     page_converted: list[dict[str, Any]] = []
                     for r in recs:
                         if isinstance(r, dict):
                             conv = _custom_plex_raw_to_dict(server, r)
                             if conv:
                                 page_converted.append(conv)
-                                raw_list.append(conv)
-                    offset += len(recs)
+                    end = offset + len(recs)
                     if (
                         letter
                         and letter.isalpha()
@@ -2199,9 +2304,13 @@ def _fetch_server_catalog_items(
                         )
                         and any(_clean_plex_sort_title(conv)[:1].isalpha() for conv in page_converted)
                     ):
-                        break
-                    if not recs or offset >= section_total:
-                        break
+                        end = section_total
+                    return page_converted, section_total, end if recs and end < section_total else None
+
+                cached = prefix((server.get("token"), server.get("api_key"), skey, d.get("updatedAt")),
+                                _section_page, 100)
+                raw_list.extend(cached.items)
+                total_count += cached.total
             dt = (time.perf_counter() - t0) * 1000.0
             _record_latency(sid, dt, connected=True, server_name=str(server.get("name") or ""))
             adapted = [_adapt_plex_item(it, server, latency_ms=dt) for it in raw_list]
@@ -2290,12 +2399,15 @@ def _list_unified_catalog(
     start: int,
     starts_with: str,
     refresh: bool,
+    server_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     lim = max(1, min(5000, int(limit)))
     start_idx = max(0, int(start))
     sort_key = str(sort or ("added" if kind == "movie" else "title_asc")).strip().lower()
     letter = str(starts_with or "").strip()[:1].upper()
     servers = sorted(_active_servers(), key=lambda server: str(server.get("id") or ""))
+    if server_ids is not None:
+        servers = [s for s in servers if s["id"] in server_ids]
     per_server_items: list[list[dict[str, Any]]] = []
     unseen_count = 0
 
@@ -2336,7 +2448,7 @@ def _list_unified_catalog(
     # Until every source is exhausted, count is an upper bound: unseen
     # records may still duplicate another server's copy. Keep paging enabled.
     total = len(sorted_items) + unseen_count
-    sliced = sorted_items[start_idx : start_idx + lim]
+    sliced = copy.deepcopy(sorted_items[start_idx : start_idx + lim])
     next_start = (start_idx + len(sliced)) if (start_idx + len(sliced)) < total else None
     st = status_summary()
     return {
@@ -2604,6 +2716,8 @@ def list_unified_series_episodes(
                         if isinstance(ep, dict) and str(ep.get("type") or "").lower() == "episode":
                             adapted = _adapt_plex_item(ep, server, latency_ms=lat)
                             adapted["series_id"] = series_id
+                            adapted["_plex_title"] = ep.get("title")
+                            adapted["_plex_subtitle"] = ep.get("subtitle")
                             if adapted.get("season_number") is None:
                                 adapted["season_number"] = s_num
                             all_episodes.append(adapted)
@@ -2990,6 +3104,7 @@ def perform_unified_action(
             "ok": True,
             "action": "play",
             "now_playing": res.get("now_playing"),
+            **({"superseded": True} if player.last_play_superseded() else {}),
         }
 
     # Custom Jellyfin/Emby or custom Plex server
@@ -3152,12 +3267,63 @@ def perform_unified_action(
         "action": "play",
         "now_playing": now,
         "resolved_resume_pos": start_pos,
+        **({"superseded": True} if player.last_play_superseded() else {}),
     }
 
 
 def play_all_unified_series(series_id: str, *, refresh: bool = False) -> dict[str, Any]:
     with playback_service.queue_import():
         return _play_all_unified_series(series_id, refresh=refresh)
+
+
+def _deferred_episode(ep: dict, server: dict, raw_id: str, plex_session) -> dict:
+    """Use the episode listing for display. Resolve streams and tracks at playback."""
+    sid = server["id"]
+    stype = server["type"]
+    title = str(ep.get("title") or "Episode").strip()
+    sub = str(ep.get("subtitle") or "").strip()
+    thumb = str(ep.get("poster") or ep.get("thumbnail") or "").strip()
+    item = {"title": title, "provider": stype, "thumbnail": thumb}
+    if sid not in {"jf_primary", "plex_primary"}:
+        item.update(browse_server_id=sid, browse_server_type=stype)
+        if sub:
+            item["title"] = f"{title} — {sub}"
+
+    if stype in {"jellyfin", "emby"}:
+        primary = sid == "jf_primary"
+        mid = str(ep.get("media_source_id") or "").strip()
+        item.update(
+            url=media_identity.build_jellyfin_sentinel_url(
+                raw_id, server_id="" if primary else sid, media_source_id=mid,
+            ),
+            jellyfin_item_id=raw_id,
+            _jellyfin_deferred_resolve=True,
+        )
+        if primary:
+            item["provider"] = "jellyfin"
+            if sub:
+                item["channel"] = sub
+        if mid:
+            item["jellyfin_media_source_id"] = mid
+    elif stype == "plex":
+        item.update(url="https://plex.invalid/item", **plex_service.display_metadata(ep, {}))
+        if sid == "plex_primary":
+            plex_service.catalog_service._resolve(plex_session, raw_id, expected_kind="item")
+            item.update(plex_item_id=raw_id, plex_server_machine_id=plex_session.machine_id)
+            item["title"] = ep.get("_plex_title") or title
+            if ep.get("_plex_subtitle"):
+                item["subtitle"] = ep["_plex_subtitle"]
+            if ep.get("resume_pos"):
+                item["resume_pos"] = ep["resume_pos"]
+        else:
+            if not re.fullmatch(r"/library/metadata/[^/?]+", plex_service._safe_upstream_path(raw_id)):
+                raise ValueError("Invalid Plex episode path")
+            item["plex_item_id"] = encode_item_id(sid, raw_id)
+        if ep.get("runtime_sec"):
+            item["duration_sec"] = ep["runtime_sec"]
+    else:
+        raise ValueError("Unknown episode source")
+    return item
 
 
 def _play_all_unified_series(series_id: str, *, refresh: bool = False) -> dict[str, Any]:
@@ -3171,21 +3337,45 @@ def _play_all_unified_series(series_id: str, *, refresh: bool = False) -> dict[s
         pass
     play_res = perform_unified_action(first_id, "play_now")
     queued = 0
-    cancelled = False
-    for ep in episodes[1:]:
-        ep_id = str(ep.get("item_id") or "").strip()
-        if not ep_id:
+    # A suppressed first play neither replaced the active queue nor started a
+    # new session. Leave any existing tail (or stopped queue) untouched.
+    cancelled = play_res.get("ok") is False or any(play_res.get(flag) for flag in (
+        "superseded", "suppressed_duplicate_ui_action", "suppressed_recent_stop_replay",
+        "suppressed_duplicate", "suppressed_duplicate_command",
+    ))
+    entries = []
+    sources = {}
+    plex_session = None
+    remaining = [] if cancelled else episodes[1:]
+    for ep in remaining:
+        sid, raw_id = decode_item_id(ep.get("item_id"))
+        if not raw_id or ep.get("source_id", sid) != sid or ep.get("type", "episode") != "episode":
             continue
         try:
-            with playback_service.queue_commit():
-                pass
-            perform_unified_action(ep_id, "play_last")
-            queued += 1
+            if sid not in sources:
+                sources[sid] = _find_server_by_id(sid)
+                if sid == "plex_primary":
+                    plex_session = plex_service.catalog_service.auth_manager.selected_server_session()
+            server = sources[sid]
+            if not server or not server.get("enabled", True):
+                continue
+            if sid == "plex_primary" and plex_session is None:
+                continue
+            entries.append(_deferred_episode(ep, server, raw_id, plex_session))
+        except (ValueError, PlexError):
+            continue
+    if entries and plex_session is not None:
+        try:
+            plex_service.catalog_service.auth_manager.assert_server_session_current(plex_session)
+        except PlexError:
+            entries = [item for item in entries if "plex_server_machine_id" not in item]
+            cancelled = not entries
+    if entries:
+        try:
+            playback_service.queue_items(entries)
+            queued = len(entries)
         except playback_service.QueueImportCancelled:
             cancelled = True
-            break
-        except Exception:
-            continue
     return {
         "ok": True,
         "series_id": series_id,
@@ -4054,32 +4244,60 @@ _ARTWORK_FIELDS = {"thumbnail", "poster", "backdrop", "image", "art"}
 
 def public_browse_payload(payload: Any) -> Any:
     """Keep credentials internal while preserving browser access to artwork."""
-    servers = _collect_configured_servers(include_disabled=True)
+    artwork_servers = {}
+    for server in _collect_configured_servers(include_disabled=True):
+        base = str(server.get("server_url") or "").rstrip("/")
+        if base and server.get("type") in {"jellyfin", "emby"}:
+            artwork_servers.setdefault(base, _urlparse.quote(str(server["id"]), safe=""))
 
+    # Posters, thumbnails and alternate sources often repeat an image.
+    @lru_cache(maxsize=128)
     def artwork_url(raw: str) -> str:
-        for server in servers:
-            if server.get("type") not in {"jellyfin", "emby"}:
-                continue
-            base = str(server.get("server_url") or "").rstrip("/")
-            if not base or not raw.startswith(base + "/Items/"):
-                continue
+        base, marker, tail = raw.partition("?")[0].partition("#")[0].rpartition("/Items/")
+        if marker and base in artwork_servers and _JF_IMAGE_PATH.fullmatch(marker + tail):
             parts = _urlparse.urlsplit(raw[len(base):])
-            if not _JF_IMAGE_PATH.fullmatch(parts.path):
-                break
             query = [(key, value) for key, value in _urlparse.parse_qsl(parts.query) if key == "tag"]
             path = parts.path + ("?" + _urlparse.urlencode(query) if query else "")
-            return f"/browse/artwork/{_urlparse.quote(str(server['id']), safe='')}?path={_urlparse.quote(path, safe='')}"
+            return f"/browse/artwork/{artwork_servers[base]}?path={_urlparse.quote(path, safe='')}"
         return public_media.sanitize_public_url(raw)
 
-    def visit(value):
+    def visit(value, depth=0, *, nested=False):
+        if depth > public_media._MAX_PUBLIC_SANITIZE_DEPTH:
+            return None
         if isinstance(value, list):
-            return [visit(entry) for entry in value]
+            out = []
+            for entry in value:
+                if isinstance(entry, str):
+                    out.extend(public_media._sanitize_nested_value([entry]))
+                else:
+                    out.append(visit(entry, depth + 1, nested=nested))
+            return out
         if not isinstance(value, dict):
             return value
-        safe = public_media.public_media_item(value)
-        for key in safe:
-            raw = value.get(key)
-            safe[key] = artwork_url(raw) if key in _ARTWORK_FIELDS and isinstance(raw, str) else visit(safe[key])
+        # Let the shared policy filter keys (including private containers and
+        # IPTV URLs) before descending. Never sanitize an entire subtree again
+        # at each ancestor, or promote a nested resolved_source_url to a URL.
+        fields = {}
+        children = {}
+        artwork = {}
+        for key, raw in value.items():
+            if nested and key in {"resolved_source_url", "_resolved_source_url"}:
+                continue
+            if isinstance(raw, (list, dict)):
+                children[key] = raw
+                fields[key] = None
+            elif key in _ARTWORK_FIELDS and isinstance(raw, str):
+                # Only these fixed artwork keys use the proxy policy above.
+                url = artwork_url(raw)
+                if url or (key == "backdrop" and not raw):
+                    artwork[key] = url
+            else:
+                fields[key] = raw
+        safe = public_media.public_media_item(fields)
+        safe.update(artwork)
+        for key, child in children.items():
+            if key in safe:
+                safe[key] = visit(child, depth + 1, nested=True)
         return safe
 
     return visit(payload)

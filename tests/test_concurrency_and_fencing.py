@@ -34,7 +34,9 @@ def test_jellyfin_catalog_cache_ops_do_not_acquire_status_lock(
         },
         raising=False,
     )
-    jellyfin_receiver._catalog_cache_set("home:u1", {"items": [1]}, ttl_sec=60.0)
+    jellyfin_receiver._catalog_cache_set(
+        "home:u1", {"items": [1]}, epoch=jellyfin_receiver.catalog_epoch(), ttl_sec=60.0
+    )
 
     errors: list[BaseException] = []
     results: list[object] = []
@@ -147,7 +149,9 @@ def test_jellyfin_catalog_cache_and_status_concurrent_stress(
             start_barrier.wait(timeout=2.0)
             for i in range(150):
                 key = f"k:{i % 10}"
-                jellyfin_receiver._catalog_cache_set(key, {"i": i}, ttl_sec=60.0)
+                jellyfin_receiver._catalog_cache_set(
+                    key, {"i": i}, epoch=jellyfin_receiver.catalog_epoch(), ttl_sec=60.0
+                )
                 jellyfin_receiver._catalog_cache_get(key)
                 jellyfin_receiver._catalog_cache_get(f"miss:{i}")
         except BaseException as exc:
