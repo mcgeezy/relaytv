@@ -1278,7 +1278,7 @@ def _issue_dismiss_file(owner: str) -> str:
 
 
 def _stop_qt_shell() -> None:
-    global QT_SHELL_PROC, MPV_PROC
+    global QT_SHELL_PROC, MPV_PROC, _QT_SHELL_LAST_LAUNCH_MONOTONIC
 
     def _iter_qt_runtime_pids() -> list[int]:
         out: list[int] = []
@@ -1393,6 +1393,7 @@ def _stop_qt_shell() -> None:
             except Exception:
                 pass
         QT_SHELL_PROC = None
+        _QT_SHELL_LAST_LAUNCH_MONOTONIC = 0.0
         _ACTIVE_HTTP_HEADERS.clear()
         _ACTIVE_YTDL_OVERRIDES.clear()
         _ACTIVE_LANG_OVERRIDES.clear()
@@ -1463,6 +1464,7 @@ def _start_qt_shell(
     ytdl_raw_options_override: str | None = None,
 ) -> bool:
     global QT_SHELL_PROC, _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC
+    global _QT_SHELL_LAST_LAUNCH_MONOTONIC
     global _DRM_QT_OWNER_KMS, _DRM_QT_ATTEMPT_KMS
     settings = getattr(state, "get_settings", lambda: {})()
     shell_module = (os.getenv("RELAYTV_QT_SHELL_MODULE") or "relaytv_app.qt_shell_app").strip()
@@ -1592,6 +1594,7 @@ def _start_qt_shell(
                     raise RuntimeError("EGLFS shell exited during startup")
                 _clear_dismiss_file("qt_shell")
                 return False
+            _QT_SHELL_LAST_LAUNCH_MONOTONIC = time.monotonic()
         except Exception:
             _clear_dismiss_file("qt_shell")
             raise
@@ -9922,6 +9925,8 @@ _QT_SHELL_SUPERVISOR_THREAD_LOCK = threading.Lock()
 _QT_SHELL_SUPERVISOR_THREAD: threading.Thread | None = None
 _QT_SHELL_SUPERVISOR_STOP_EVENT: threading.Event | None = None
 _QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC = 0.0
+_QT_SHELL_LAST_LAUNCH_MONOTONIC = 0.0
+_QT_SHELL_IDLE_STARTUP_GRACE_SEC = 10.0
 _QT_SHELL_DISPLAY_READY_MONOTONIC = 0.0
 _QT_SHELL_DISPLAY_READY_WALL = 0.0
 _QT_SHELL_PLAYBACK_STALL_SEC = 12.0
@@ -10987,13 +10992,29 @@ def _qt_shell_supervisor_record_restart(reason: str, action: str) -> None:
         )
 
 
-def _qt_shell_idle_needs_repair(telemetry: dict[str, Any]) -> tuple[bool, str]:
+def _qt_shell_idle_needs_repair(
+    telemetry: dict[str, Any], *, now_mono: float | None = None
+) -> tuple[bool, str]:
     if not _idle_qt_shell_enabled():
         return False, "idle_visual_surface_disabled"
     if not _qt_shell_running():
         return True, "idle_shell_not_running"
     freshness = str(telemetry.get("freshness") or "missing").strip().lower()
     if freshness != "fresh":
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        launched = float(_QT_SHELL_LAST_LAUNCH_MONOTONIC or 0.0)
+        proc = QT_SHELL_PROC
+        proc_pid = getattr(proc, "pid", None) if proc is not None else None
+        telemetry_pid = telemetry.get("qt_shell_pid")
+        awaiting_first_heartbeat = freshness == "missing" or (
+            proc_pid is not None and telemetry_pid != proc_pid
+        )
+        if (
+            awaiting_first_heartbeat
+            and launched > 0.0
+            and 0.0 <= (now - launched) < _QT_SHELL_IDLE_STARTUP_GRACE_SEC
+        ):
+            return False, ""
         return True, f"idle_telemetry_{freshness or 'missing'}"
     if telemetry.get("alive") is False:
         return True, "idle_runtime_not_alive"
@@ -11509,7 +11530,7 @@ def _qt_shell_supervisor_tick(now_mono: float | None = None) -> bool:
         return False
 
     if not _is_playing():
-        idle_needs_repair, idle_reason = _qt_shell_idle_needs_repair(telemetry)
+        idle_needs_repair, idle_reason = _qt_shell_idle_needs_repair(telemetry, now_mono=now)
         if idle_needs_repair:
             if not _qt_shell_supervisor_restart_allowed(now, idle_reason):
                 return False

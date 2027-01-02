@@ -1437,6 +1437,114 @@ def test_qt_shell_idle_needs_repair_honors_overlay_recycle_and_retry_grace(
     assert calls == ["stop_shell", "ensure:True"]
 
 
+def test_qt_shell_idle_needs_repair_honors_post_launch_telemetry_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(player, "_qt_shell_supervisor_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_runtime_uses_external_mpv", lambda: False)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_display_stable", lambda _now=None: True)
+    monkeypatch.setattr(player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(player, "playback_any_intent_loading", lambda: False)
+    monkeypatch.setattr(player, "_is_playing", lambda: False)
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    monkeypatch.setattr(player, "_QT_SHELL_SUPERVISOR_LAST_RESTART_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_LAST_LAUNCH_MONOTONIC", 200.0, raising=False)
+    monkeypatch.setattr(player, "_stop_qt_shell", lambda: calls.append("stop_shell"))
+    monkeypatch.setattr(
+        player, "ensure_qt_shell_idle", lambda force=False: calls.append(f"ensure:{force}")
+    )
+
+    class _LiveProc:
+        pid = 4200
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(player, "QT_SHELL_PROC", _LiveProc(), raising=False)
+    missing_telemetry = {"freshness": "missing", "alive": False}
+    old_pid_stale_telemetry = {"freshness": "stale", "alive": False, "qt_shell_pid": 4100}
+    same_pid_stale_telemetry = {"freshness": "stale", "alive": False, "qt_shell_pid": 4200}
+    monkeypatch.setattr(player, "qt_shell_runtime_telemetry", lambda **_: missing_telemetry)
+
+    # Freshly launched idle shell gets startup grace before its first telemetry write
+    # (including when an older child's stale heartbeat is still on disk).
+    in_grace = 200.0 + (player._QT_SHELL_IDLE_STARTUP_GRACE_SEC - 1.0)
+    assert player._qt_shell_idle_needs_repair(missing_telemetry, now_mono=in_grace) == (False, "")
+    assert player._qt_shell_idle_needs_repair(old_pid_stale_telemetry, now_mono=in_grace) == (
+        False,
+        "",
+    )
+    assert player._qt_shell_supervisor_tick(now_mono=in_grace) is False
+    assert calls == []
+
+    # A stale heartbeat from the current child means it already started and then hung.
+    assert player._qt_shell_idle_needs_repair(same_pid_stale_telemetry, now_mono=in_grace) == (
+        True,
+        "idle_telemetry_stale",
+    )
+
+    # An immediate crash during grace is still repaired right away.
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: False)
+    assert player._qt_shell_idle_needs_repair(missing_telemetry, now_mono=in_grace) == (
+        True,
+        "idle_shell_not_running",
+    )
+
+    # Once startup grace expires without fresh telemetry, supervisor repairs the shell.
+    monkeypatch.setattr(player, "_qt_shell_running", lambda: True)
+    after_grace = 200.0 + player._QT_SHELL_IDLE_STARTUP_GRACE_SEC + 0.5
+    assert player._qt_shell_idle_needs_repair(missing_telemetry, now_mono=after_grace) == (
+        True,
+        "idle_telemetry_missing",
+    )
+    assert player._qt_shell_supervisor_tick(now_mono=after_grace) is True
+    assert calls == ["stop_shell", "ensure:True"]
+
+
+def test_start_and_stop_qt_shell_maintain_launch_timestamp_for_idle_grace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    class _DummyProc:
+        pid = 999999
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setenv("RELAYTV_MODE", "x11")
+    monkeypatch.setenv("RELAYTV_QT_SHELL_MODULE", "relaytv_app.qt_shell_app")
+    monkeypatch.setattr(player, "_drm_qt_enabled", lambda: False)
+    monkeypatch.setattr(player, "_idle_qt_shell_enabled", lambda: True)
+    monkeypatch.setattr(player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(player, "refresh_display_credentials", lambda env: dict(env))
+    monkeypatch.setattr(player, "display_child_env", lambda env: dict(env))
+    monkeypatch.setattr(player, "_issue_display_files", lambda owner: (str(tmp_path / "d"), str(tmp_path / "c")))
+    monkeypatch.setattr(player, "_clear_dismiss_file", lambda owner: None)
+    monkeypatch.setattr(player, "QT_SHELL_PROC", None, raising=False)
+    monkeypatch.setattr(player, "_QT_SHELL_LAST_LAUNCH_MONOTONIC", 0.0, raising=False)
+    monkeypatch.setattr(player.subprocess, "Popen", lambda *a, **kw: _DummyProc())
+
+    try:
+        player._start_qt_shell()
+        assert player._QT_SHELL_LAST_LAUNCH_MONOTONIC > 0.0
+        assert player._qt_shell_idle_needs_repair({"freshness": "missing", "alive": False}) == (
+            False,
+            "",
+        )
+    finally:
+        player._stop_qt_shell()
+    assert player._QT_SHELL_LAST_LAUNCH_MONOTONIC == 0.0
+
+
 def test_idle_arm_atomic_load_stream_bundles_headers_ytdl_lang_and_clears_headers_on_stop(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:

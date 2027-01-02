@@ -193,14 +193,19 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
     has_now_playing = isinstance(getattr(state, "NOW_PLAYING", None), dict)
     queue_length = len(getattr(state, "QUEUE", []) or [])
     transition_active = False
+    queue_handoff_transition = False
+    intent_loading = False
     try:
         manual_transition = bool(getattr(player, "playback_transitioning", lambda: False)())
         queue_handoff_transition = ((sess in ("playing", "paused")) or has_now_playing) and bool(
             getattr(player, "auto_next_transitioning", lambda: False)()
         )
+        intent_loading = bool(getattr(player, "playback_any_intent_loading", lambda: False)())
         transition_active = bool(manual_transition or queue_handoff_transition)
     except Exception:
         transition_active = False
+        queue_handoff_transition = False
+        intent_loading = False
     try:
         explicit_stop_hold = float(getattr(state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0) or 0.0) > (
             time.time() + 60.0
@@ -314,6 +319,19 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
 
     if not bool(qt_runtime.get("selected")):
         fill_from_mpv_ipc()
+        if (
+            transition_active
+            and not queue_handoff_transition
+            and not intent_loading
+            and bool(payload.get("playing"))
+            and not bool(payload.get("paused"))
+            and payload.get("position") is not None
+        ):
+            # Once mpv IPC reports an active playback position, the sticky
+            # play/seek transition window should not keep reporting buffering.
+            transition_active = False
+            payload["transitioning_between_items"] = False
+            payload["transition_in_progress"] = False
         _populate_dvr()
         runtime_state, runtime_reason = _derive_playback_runtime_state(
             sess=sess,
@@ -395,6 +413,24 @@ def _playback_state_fast_snapshot() -> dict[str, object]:
         payload["playing"] = False
         payload["paused"] = False
         payload["state"] = "idle"
+    if (
+        transition_active
+        and not queue_handoff_transition
+        and not intent_loading
+        and bool(payload.get("playing"))
+        and not bool(payload.get("paused"))
+        and runtime_playing
+        and source == "qt_runtime"
+        and qt_runtime.get("mpv_runtime_core_idle") is not True
+        and (
+            payload.get("position") is not None
+            or qt_runtime.get("mpv_runtime_playback_started") is True
+        )
+    ):
+        # Fresh Qt runtime telemetry confirms active playback; do not let the
+        # sticky resolve/play/seek transition window keep flipping state to
+        # buffering while video is actively decoding.
+        transition_active = False
     transition_active = bool(transition_active)
     payload["transitioning_between_items"] = transition_active
     payload["transition_in_progress"] = transition_active
@@ -732,8 +768,8 @@ def _status_payload() -> dict[str, object]:
             runtime_state_info.get("playback_runtime_state_reason") or ""
         ),
         "mpv_log_tail": player.get_mpv_log_tail(40) if include_mpv_log_tail else [],
-        **runtime_state_info,
         **runtime,
+        **runtime_state_info,
         "effective_ytdlp_format": effective_ytdlp_format,
     }
     if not persistence.get("ok", True):
