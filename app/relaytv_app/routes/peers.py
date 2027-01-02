@@ -6,7 +6,15 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .. import device_identity, discovery_mdns, peers, playback_service, state
+from .. import (
+    device_identity,
+    discovery_mdns,
+    peers,
+    playback_service,
+    public_media,
+    state,
+    upload_store,
+)
 from ..debug import get_logger
 
 
@@ -235,19 +243,36 @@ def peers_handoff(peer_id: str, req: PeerHandoffReq | None = None) -> dict[str, 
         raise HTTPException(status_code=409, detail="nothing is playing to hand off")
 
     item = snapshot.get("item") or snapshot
+    # /status exposes the annotated, credential-sanitized public view of
+    # NOW_PLAYING (e.g. Jellyfin api_key stripped, _resolved_source_url
+    # substituted, upload provider populated). Match the UI's displayed
+    # identity against that public view while still accepting raw URLs.
+    public = public_media.public_media_item(upload_store.annotate_item(item))
+    public_item = public if isinstance(public, dict) else {}
+    allowed_urls = {
+        value
+        for value in (item.get("url"), public_item.get("url"))
+        if isinstance(value, str) and value
+    }
+    raw_provider = str(item.get("provider") or "").strip().lower()
+    public_provider = str(public_item.get("provider") or "").strip().lower()
+    allowed_providers = {p for p in (raw_provider, public_provider) if p} or {""}
+    expected_provider = (
+        request.expected_provider.strip().lower()
+        if request.expected_provider is not None
+        else None
+    )
     if (
-        (request.expected_url is not None and request.expected_url != item.get("url"))
-        or (
-            request.expected_provider is not None
-            and request.expected_provider.strip().lower()
-            != str(item.get("provider") or "").strip().lower()
-        )
+        (request.expected_url is not None and request.expected_url not in allowed_urls)
+        or (expected_provider is not None and expected_provider not in allowed_providers)
         or (
             request.expected_queue_id is not None
             and request.expected_queue_id.strip() != str(item.get("queue_id") or "").strip()
         )
     ):
-        raise HTTPException(status_code=409, detail="playback changed before handoff; review and retry")
+        raise HTTPException(
+            status_code=409, detail="playback changed before handoff; review and retry"
+        )
 
     with state.QUEUE_LOCK:
         state.ensure_queue_item_ids(state.QUEUE)
