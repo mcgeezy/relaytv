@@ -2740,3 +2740,158 @@ def test_qt_shell_token_pair_lifetime(monkeypatch, tmp_path, route_app, end):
             assert not api_auth.current_dismiss_token(owner)
     finally:
         player._stop_qt_shell()
+
+
+def test_status_returns_fresh_playback_runtime_state_not_stale_capabilities_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(routes.state, "persist_session", lambda: None)
+    monkeypatch.setattr(routes.state, "QUEUE", [], raising=False)
+    monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(routes.player, "playback_transitioning", lambda: False)
+    monkeypatch.setattr(routes.player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(routes.player, "natural_idle_reset_holding", lambda: False)
+    monkeypatch.setattr(routes.player, "_qt_shell_backend_enabled", lambda: True)
+    monkeypatch.setattr(routes.player, "is_playing", lambda: True)
+    monkeypatch.setattr(
+        routes.player,
+        "mpv_get_many",
+        lambda props: {"pause": False, "time-pos": 5.0, "duration": 100.0},
+    )
+    monkeypatch.setattr(
+        routes.state,
+        "NOW_PLAYING",
+        {"title": "clip", "url": "https://example.com/v.mp4"},
+        raising=False,
+    )
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "playing", raising=False)
+
+    # Seed a stale "buffering" runtime state; _runtime_capabilities reads it
+    # before _status_payload updates the state to "playing".
+    routes.state.update_playback_runtime_state("buffering", "play_transition")
+    monkeypatch.setattr(
+        routes,
+        "_runtime_capabilities",
+        lambda **_: {
+            **routes.state.get_playback_runtime_state_info(),
+            "player_backend": "qt",
+            "qt_runtime_mode_effective": "embedded",
+            "native_qt_telemetry_source": "qt_runtime",
+            "native_qt_telemetry_freshness": "fresh",
+            "backend_ready": True,
+        },
+    )
+
+    playing_payload = routes.status()
+    assert playing_payload["playback_runtime_state"] == "playing"
+    assert playing_payload["playback_runtime_state_reason"] == "runtime_active"
+
+    # Transition to closed: /status must immediately return "closed", not lag
+    # one poll behind with the prior "playing" state.
+    monkeypatch.setattr(routes.player, "is_playing", lambda: False)
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "closed", raising=False)
+    closed_payload = routes.status()
+    assert closed_payload["playback_runtime_state"] == "closed"
+    assert closed_payload["playback_runtime_state_reason"] == "session_closed"
+
+
+def test_playback_state_fast_snapshot_reports_playing_once_qt_runtime_active_during_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(routes.state, "NOW_PLAYING", {"title": "yt"}, raising=False)
+    monkeypatch.setattr(routes.state, "QUEUE", [], raising=False)
+    monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(routes.player, "playback_transitioning", lambda: True)
+    monkeypatch.setattr(routes.player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(routes.player, "playback_any_intent_loading", lambda: False)
+    monkeypatch.setattr(routes.player, "startup_session_restore_pending", lambda: False)
+    monkeypatch.setattr(routes.player, "natural_idle_reset_holding", lambda: False)
+    monkeypatch.setattr(
+        routes.state,
+        "update_playback_runtime_state",
+        lambda next_state, reason="": {
+            "playback_runtime_state": next_state,
+            "playback_runtime_state_reason": reason,
+        },
+    )
+
+    active_qt = {
+        "selected": True,
+        "available": True,
+        "freshness": "fresh",
+        "mpv_runtime_playback_active": True,
+        "mpv_runtime_playback_started": True,
+        "mpv_runtime_core_idle": False,
+        "mpv_runtime_paused": False,
+        "mpv_runtime_time_pos": 1.4,
+        "mpv_runtime_duration": 19.0,
+    }
+    monkeypatch.setattr(routes.player, "qt_shell_runtime_telemetry", lambda **_: dict(active_qt))
+
+    payload = routes.playback_state()
+    assert payload["playback_runtime_state"] == "playing"
+    assert payload["transition_in_progress"] is False
+
+    # Genuine buffering (core_idle=True) stays buffering during the transition.
+    monkeypatch.setattr(
+        routes.player,
+        "qt_shell_runtime_telemetry",
+        lambda **_: {**active_qt, "mpv_runtime_core_idle": True},
+    )
+    buffering_payload = routes.playback_state()
+    assert buffering_payload["playback_runtime_state"] == "buffering"
+    assert buffering_payload["transition_in_progress"] is True
+
+    # An in-flight resolve/load or queue handoff still reports buffering.
+    monkeypatch.setattr(routes.player, "qt_shell_runtime_telemetry", lambda **_: dict(active_qt))
+    monkeypatch.setattr(routes.player, "playback_any_intent_loading", lambda: True)
+    loading_payload = routes.playback_state()
+    assert loading_payload["playback_runtime_state"] == "buffering"
+    assert loading_payload["transition_in_progress"] is True
+
+    monkeypatch.setattr(routes.player, "playback_any_intent_loading", lambda: False)
+    monkeypatch.setattr(routes.player, "auto_next_transitioning", lambda: True)
+    handoff_payload = routes.playback_state()
+    assert handoff_payload["playback_runtime_state"] == "buffering"
+    assert handoff_payload["transition_in_progress"] is True
+
+
+def test_playback_state_fast_snapshot_reports_playing_once_mpv_ipc_has_position_during_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(routes.state, "SESSION_STATE", "playing", raising=False)
+    monkeypatch.setattr(routes.state, "NOW_PLAYING", {"title": "sample"}, raising=False)
+    monkeypatch.setattr(routes.state, "QUEUE", [], raising=False)
+    monkeypatch.setattr(routes.state, "AUTO_NEXT_SUPPRESS_UNTIL", 0.0, raising=False)
+    monkeypatch.setattr(routes.player, "playback_transitioning", lambda: True)
+    monkeypatch.setattr(routes.player, "auto_next_transitioning", lambda: False)
+    monkeypatch.setattr(routes.player, "playback_any_intent_loading", lambda: False)
+    monkeypatch.setattr(routes.player, "startup_session_restore_pending", lambda: False)
+    monkeypatch.setattr(routes.player, "natural_idle_reset_holding", lambda: False)
+    monkeypatch.setattr(
+        routes.player, "qt_shell_runtime_telemetry", lambda **_: {"selected": False}
+    )
+    monkeypatch.setattr(
+        routes.state,
+        "update_playback_runtime_state",
+        lambda next_state, reason="": {
+            "playback_runtime_state": next_state,
+            "playback_runtime_state_reason": reason,
+        },
+    )
+
+    monkeypatch.setattr(
+        routes.player,
+        "mpv_get_many",
+        lambda props: {"pause": False, "time-pos": 2.5, "duration": 60.0},
+    )
+    playing_payload = routes.playback_state()
+    assert playing_payload["playback_runtime_state"] == "playing"
+    assert playing_payload["transition_in_progress"] is False
+
+    # Before mpv IPC has a position, the transition stays buffering.
+    monkeypatch.setattr(routes.player, "mpv_get_many", lambda props: {})
+    starting_payload = routes.playback_state()
+    assert starting_payload["playback_runtime_state"] == "buffering"
+    assert starting_payload["transition_in_progress"] is True

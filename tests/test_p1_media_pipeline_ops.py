@@ -836,6 +836,125 @@ def test_host_ops_deprecated_playback_flags_warn_clearly(host_ops, flag: str) ->
     assert res.stderr.count("is deprecated and has no effect") == 1
 
 
+def test_host_ops_native_ready_wait_retries_until_notifications_deliverable(host_ops) -> None:
+    root = host_ops.root
+    counter = root / "poll.count"
+    counter.write_text("0", encoding="utf-8")
+
+    stub = f"""
+sleep() {{ :; }}
+resolve_service_container() {{ echo relaytv; }}
+configured_runtime_profile() {{ echo native_qt; }}
+relay_container_get() {{
+  local path="$2"
+  if [[ "$path" == "/status" ]]; then
+    echo '{{"qt_shell_running":true,"visual_runtime_mode":"qt_shell","configured_player_backend":"qt","player_backend":"qt","player_runtime_engine":"qt_shell","backend_runtime_mismatch":false}}'
+  else
+    local n
+    n="$(cat "{counter}")"
+    n=$((n + 1))
+    printf '%s' "$n" > "{counter}"
+    if (( n < 2 )); then
+      echo '{{"notifications_deliverable":false,"headless_runtime":false,"host_session_type":"wayland","qt_shell_module":"relaytv_app.qt_shell_app"}}'
+    else
+      echo '{{"notifications_deliverable":true,"headless_runtime":false,"host_session_type":"wayland","qt_shell_module":"relaytv_app.qt_shell_app"}}'
+    fi
+  fi
+}}
+do_native_ready 3
+"""
+    res = host_ops.run(stub)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "native-ready: PASS" in res.stdout
+    assert int(counter.read_text(encoding="utf-8")) == 2
+
+    # With wait=0, a single unready sample fails immediately without retrying.
+    counter.write_text("0", encoding="utf-8")
+    res_nowait = host_ops.run(stub.replace("do_native_ready 3", "do_native_ready 0"))
+    assert res_nowait.returncode == 1
+    assert "notifications_deliverable=false" in res_nowait.stdout
+    assert int(counter.read_text(encoding="utf-8")) == 1
+
+
+@pytest.mark.parametrize("advance", [True, False])
+def test_host_ops_acceptance_youtube_runs_inline_without_pipeline_test_script(
+    host_ops, advance: bool
+) -> None:
+    root = host_ops.root
+    assert not (root / "scripts" / "pipeline-test.sh").exists()
+    assert "pipeline-test.sh" not in (root / "scripts" / "host-ops.sh").read_text(encoding="utf-8")
+
+    ticks = root / "yt.ticks"
+    ticks.write_text("0", encoding="utf-8")
+    calls_log = root / "yt.calls"
+    pos_step = "1.5" if advance else "0.5"
+
+    _script(
+        root / "bin" / "curl",
+        f"""
+echo "$*" >> "{calls_log}"
+if [[ "$*" == *"/play_now"* ]]; then
+  echo '{{"ok":true,"now_playing":{{"provider":"youtube"}}}}'
+elif [[ "$*" == *"/stop"* ]]; then
+  echo '{{"ok":true,"status":"stopped"}}'
+elif [[ "$*" == *"/resume/clear"* ]]; then
+  echo '{{"ok":true}}'
+elif [[ "$*" == *"/status"* ]]; then
+  n="$(cat "{ticks}")"
+  n=$((n + 1))
+  printf '%s' "$n" > "{ticks}"
+  if (( n == 1 )); then
+    echo '{{"playing":true,"position":0.5,"resume_available":false,"now_playing":{{"provider":"youtube","url":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}}}}'
+  elif (( n <= 3 )); then
+    echo '{{"playing":true,"position":{pos_step},"resume_available":false,"now_playing":{{"provider":"youtube","url":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}}}}'
+  else
+    echo '{{"playing":false,"position":null,"resume_available":true,"now_playing":{{"provider":"youtube","url":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}}}}'
+  fi
+else
+  echo '{{}}'
+fi
+""",
+    )
+
+    body = """
+sleep() { :; }
+do_native_ready() { :; }
+resolve_service_container() { echo relaytv; }
+configured_runtime_profile() { echo native_qt; }
+relay_container_get() {
+  case "$2" in
+    /status)
+      echo '{"configured_player_backend":"qt","player_backend":"qt","player_runtime_engine":"qt_shell","backend_runtime_mismatch":false}'
+      ;;
+    /runtime/capabilities)
+      echo '{"visual_runtime_mode":"qt_shell","native_qt_telemetry_selected":true,"native_qt_telemetry_available":true,"native_qt_telemetry_source":"qt_runtime","native_qt_telemetry_control_file":""}'
+      ;;
+    /playback/state)
+      echo '{"playback_telemetry_source":"qt_runtime"}'
+      ;;
+  esac
+}
+relay_container_post_json() {
+  case "$2" in
+    /overlay) echo '{"ok":true,"notifications_deliverable":true}' ;;
+    /volume) echo '{"ok":true}' ;;
+  esac
+}
+do_acceptance 1 '' '' 1 1 'https://www.youtube.com/watch?v=jNQXAC9IVRw' 2 2
+"""
+    res = host_ops.run(body)
+    recorded = calls_log.read_text(encoding="utf-8")
+    assert "/play_now" in recorded
+    assert "/stop" in recorded
+    assert "/resume/clear" in recorded
+    if advance:
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "acceptance: PASS" in res.stdout
+    else:
+        assert res.returncode == 1
+        assert "did not advance" in res.stdout
+
+
 def test_host_ops_run_compose_up_warns_on_direct_deprecated_arg(host_ops) -> None:
     res = host_ops.run('run_compose_up 0 0 "" "1"')
     assert res.returncode == 0, res.stderr

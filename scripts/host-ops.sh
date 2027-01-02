@@ -568,100 +568,105 @@ do_native_ready() {
   relay_container="$(resolve_service_container relaytv "$RELAY_CONTAINER_DEFAULT")"
 
   local status_json runtime_json
-  local deadline=$((SECONDS + wait_sec))
-  while true; do
-    if status_json="$(relay_container_get "$relay_container" "/status" 2>/dev/null)" \
-      && runtime_json="$(relay_container_get "$relay_container" "/runtime/capabilities" 2>/dev/null)"; then
-      break
-    fi
-    if (( SECONDS >= deadline )); then
-      echo "native-ready: FAIL"
-      echo "  - API endpoints not reachable after ${wait_sec}s (/status and /runtime/capabilities)"
-      return 1
-    fi
-    sleep 1
-  done
-
   local expected_profile
   expected_profile="$(configured_runtime_profile)"
 
   local qt_shell_running visual_runtime_mode notifications_deliverable qt_shell_module
   local configured_player_backend player_backend player_runtime_engine backend_runtime_mismatch headless_runtime host_session_type
   local relay_mode expected_visual_runtime
-  qt_shell_running="$(jq -r '.qt_shell_running // false' <<<"$status_json")"
-  visual_runtime_mode="$(jq -r '.visual_runtime_mode // ""' <<<"$status_json")"
-  configured_player_backend="$(jq -r '.configured_player_backend // ""' <<<"$status_json")"
-  player_backend="$(jq -r '.player_backend // ""' <<<"$status_json")"
-  player_runtime_engine="$(jq -r '.player_runtime_engine // ""' <<<"$status_json")"
-  backend_runtime_mismatch="$(jq -r '.backend_runtime_mismatch // false' <<<"$status_json")"
-  notifications_deliverable="$(jq -r '.notifications_deliverable // false' <<<"$runtime_json")"
-  headless_runtime="$(jq -r '.headless_runtime // false' <<<"$runtime_json")"
-  host_session_type="$(jq -r '.host_session_type // ""' <<<"$runtime_json")"
-  qt_shell_module="$(jq -r '.qt_shell_module // ""' <<<"$runtime_json")"
-  relay_mode="$(read_env_value RELAYTV_MODE | tr -d '\r' | xargs || true)"
-  case "$relay_mode" in
-    headless|drm)
-      expected_visual_runtime="headless"
-      ;;
-    *)
-      expected_visual_runtime="qt_shell"
-      ;;
-  esac
-  if [[ -z "$relay_mode" && "$host_session_type" == "headless" ]]; then
-    expected_visual_runtime="headless"
-  fi
-
   local -a failures=()
-  if [[ "$configured_player_backend" != "qt" ]]; then
-    failures+=("configured_player_backend=${configured_player_backend:-<unset>} (expected qt)")
-  fi
-  if [[ "$player_backend" != "$configured_player_backend" ]]; then
-    failures+=("player_backend=${player_backend:-<unset>} (configured=${configured_player_backend:-<unset>})")
-  fi
-  if [[ "$backend_runtime_mismatch" == "true" ]]; then
-    failures+=("backend_runtime_mismatch=true")
-  fi
-  if [[ "$visual_runtime_mode" != "$expected_visual_runtime" ]]; then
-    failures+=("visual_runtime_mode=${visual_runtime_mode:-<unset>} (expected ${expected_visual_runtime})")
-  fi
 
-  if [[ "$expected_visual_runtime" == "qt_shell" ]]; then
-    if [[ "$qt_shell_running" != "true" ]]; then
-      failures+=("qt_shell_running=false")
+  local deadline=$((SECONDS + wait_sec))
+  while true; do
+    if ! status_json="$(relay_container_get "$relay_container" "/status" 2>/dev/null)" \
+      || ! runtime_json="$(relay_container_get "$relay_container" "/runtime/capabilities" 2>/dev/null)"; then
+      if (( SECONDS >= deadline )); then
+        echo "native-ready: FAIL"
+        echo "  - API endpoints not reachable after ${wait_sec}s (/status and /runtime/capabilities)"
+        return 1
+      fi
+      sleep 1
+      continue
     fi
-    if [[ "$player_runtime_engine" != "qt_shell" ]]; then
-      failures+=("player_runtime_engine=${player_runtime_engine:-<unset>} (expected qt_shell)")
-    fi
-    if [[ "$notifications_deliverable" != "true" ]]; then
-      failures+=("notifications_deliverable=false")
-    fi
-    if [[ "$headless_runtime" == "true" ]]; then
-      failures+=("headless_runtime=true (expected false)")
-    fi
-  else
-    if [[ "$headless_runtime" != "true" ]]; then
-      failures+=("headless_runtime=false (expected true)")
-    fi
-  fi
 
-  if [[ "$qt_shell_module" != "relaytv_app.qt_shell_app" ]]; then
-    failures+=("qt_shell_module=${qt_shell_module:-<unset>} (expected relaytv_app.qt_shell_app)")
-  fi
+    qt_shell_running="$(jq -r '.qt_shell_running // false' <<<"$status_json")"
+    visual_runtime_mode="$(jq -r '.visual_runtime_mode // ""' <<<"$status_json")"
+    configured_player_backend="$(jq -r '.configured_player_backend // ""' <<<"$status_json")"
+    player_backend="$(jq -r '.player_backend // ""' <<<"$status_json")"
+    player_runtime_engine="$(jq -r '.player_runtime_engine // ""' <<<"$status_json")"
+    backend_runtime_mismatch="$(jq -r '.backend_runtime_mismatch // false' <<<"$status_json")"
+    notifications_deliverable="$(jq -r '.notifications_deliverable // false' <<<"$runtime_json")"
+    headless_runtime="$(jq -r '.headless_runtime // false' <<<"$runtime_json")"
+    host_session_type="$(jq -r '.host_session_type // ""' <<<"$runtime_json")"
+    qt_shell_module="$(jq -r '.qt_shell_module // ""' <<<"$runtime_json")"
+    relay_mode="$(read_env_value RELAYTV_MODE | tr -d '\r' | xargs || true)"
+    case "$relay_mode" in
+      headless|drm)
+        expected_visual_runtime="headless"
+        ;;
+      *)
+        expected_visual_runtime="qt_shell"
+        ;;
+    esac
+    if [[ -z "$relay_mode" && "$host_session_type" == "headless" ]]; then
+      expected_visual_runtime="headless"
+    fi
 
-  echo "native-ready: expected_profile=${expected_profile} expected_visual_runtime=${expected_visual_runtime} configured_player_backend=${configured_player_backend:-<unset>} player_backend=${player_backend:-<unset>} player_runtime_engine=${player_runtime_engine:-<unset>} backend_runtime_mismatch=${backend_runtime_mismatch:-<unset>} qt_shell_module=${qt_shell_module:-<unset>} visual_runtime_mode=${visual_runtime_mode:-<unset>} headless_runtime=${headless_runtime:-<unset>} notifications_deliverable=${notifications_deliverable:-<unset>}"
+    failures=()
+    if [[ "$configured_player_backend" != "qt" ]]; then
+      failures+=("configured_player_backend=${configured_player_backend:-<unset>} (expected qt)")
+    fi
+    if [[ "$player_backend" != "$configured_player_backend" ]]; then
+      failures+=("player_backend=${player_backend:-<unset>} (configured=${configured_player_backend:-<unset>})")
+    fi
+    if [[ "$backend_runtime_mismatch" == "true" ]]; then
+      failures+=("backend_runtime_mismatch=true")
+    fi
+    if [[ "$visual_runtime_mode" != "$expected_visual_runtime" ]]; then
+      failures+=("visual_runtime_mode=${visual_runtime_mode:-<unset>} (expected ${expected_visual_runtime})")
+    fi
 
-  if [[ "${#failures[@]}" -gt 0 ]]; then
-    local fail
-    echo "native-ready: FAIL"
-    for fail in "${failures[@]}"; do
-      echo "  - ${fail}"
-    done
-    echo "native-ready: fix hint -> ./scripts/install.sh --mode wayland --native-qt && ./scripts/host-ops.sh up --wayland-native"
-    return 1
-  fi
+    if [[ "$expected_visual_runtime" == "qt_shell" ]]; then
+      if [[ "$qt_shell_running" != "true" ]]; then
+        failures+=("qt_shell_running=false")
+      fi
+      if [[ "$player_runtime_engine" != "qt_shell" ]]; then
+        failures+=("player_runtime_engine=${player_runtime_engine:-<unset>} (expected qt_shell)")
+      fi
+      if [[ "$notifications_deliverable" != "true" ]]; then
+        failures+=("notifications_deliverable=false")
+      fi
+      if [[ "$headless_runtime" == "true" ]]; then
+        failures+=("headless_runtime=true (expected false)")
+      fi
+    else
+      if [[ "$headless_runtime" != "true" ]]; then
+        failures+=("headless_runtime=false (expected true)")
+      fi
+    fi
 
-  echo "native-ready: PASS"
-  return 0
+    if [[ "$qt_shell_module" != "relaytv_app.qt_shell_app" ]]; then
+      failures+=("qt_shell_module=${qt_shell_module:-<unset>} (expected relaytv_app.qt_shell_app)")
+    fi
+
+    if [[ "${#failures[@]}" -eq 0 ]]; then
+      echo "native-ready: expected_profile=${expected_profile} expected_visual_runtime=${expected_visual_runtime} configured_player_backend=${configured_player_backend:-<unset>} player_backend=${player_backend:-<unset>} player_runtime_engine=${player_runtime_engine:-<unset>} backend_runtime_mismatch=${backend_runtime_mismatch:-<unset>} qt_shell_module=${qt_shell_module:-<unset>} visual_runtime_mode=${visual_runtime_mode:-<unset>} headless_runtime=${headless_runtime:-<unset>} notifications_deliverable=${notifications_deliverable:-<unset>}"
+      echo "native-ready: PASS"
+      return 0
+    fi
+
+    if (( SECONDS >= deadline )); then
+      echo "native-ready: expected_profile=${expected_profile} expected_visual_runtime=${expected_visual_runtime} configured_player_backend=${configured_player_backend:-<unset>} player_backend=${player_backend:-<unset>} player_runtime_engine=${player_runtime_engine:-<unset>} backend_runtime_mismatch=${backend_runtime_mismatch:-<unset>} qt_shell_module=${qt_shell_module:-<unset>} visual_runtime_mode=${visual_runtime_mode:-<unset>} headless_runtime=${headless_runtime:-<unset>} notifications_deliverable=${notifications_deliverable:-<unset>}"
+      local fail
+      echo "native-ready: FAIL"
+      for fail in "${failures[@]}"; do
+        echo "  - ${fail}"
+      done
+      echo "native-ready: fix hint -> ./scripts/install.sh --mode wayland --native-qt && ./scripts/host-ops.sh up --wayland-native"
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 do_acceptance() {
@@ -833,11 +838,7 @@ do_acceptance() {
   fi
 
   if [[ "$run_youtube" == "1" ]]; then
-    echo "acceptance: running YouTube pipeline check url=${youtube_url} check_seconds=${check_seconds} connect_secs=${connect_secs}"
-    CHECK_SECONDS="$check_seconds" CHECK_CONNECT_SECS="$connect_secs" CHECK_PROVIDER=youtube CHECK_APP_PATH=1 \
-      "$ROOT_DIR/scripts/pipeline-test.sh" "$youtube_url"
-
-    echo "acceptance: verifying /play_now YouTube app-path mapping"
+    echo "acceptance: running YouTube /play_now check url=${youtube_url} check_seconds=${check_seconds} connect_secs=${connect_secs}"
     local api_port smart_payload smart_ok play_now_resp play_now_provider
     api_port="$(resolve_api_port)"
     smart_payload="$(jq -cn --arg url "$youtube_url" '{url:$url}')"
@@ -849,23 +850,66 @@ do_acceptance() {
       return 1
     fi
     smart_ok=0
-    local i app_status app_playing app_provider app_url app_stream
-    for i in $(seq 1 20); do
+    local i app_status app_playing app_provider app_url app_stream app_pos
+    local start_pos="" latest_pos="" progressed=0 yt_rc=0
+    for i in $(seq 1 "$connect_secs"); do
       app_status="$(curl -fsS "http://127.0.0.1:${api_port}/status")"
       app_playing="$(jq -r '.playing // false' <<<"$app_status")"
       app_provider="$(jq -r '.now_playing.provider // ""' <<<"$app_status")"
       app_url="$(jq -r '.now_playing.url // ""' <<<"$app_status")"
       app_stream="$(jq -r '.now_playing.stream // ""' <<<"$app_status")"
+      app_pos="$(jq -r 'if (.position | type) == "number" then (.position | tostring) else "" end' <<<"$app_status")"
       if [[ "$app_playing" == "true" && ( "$app_provider" == "youtube" || "$app_url" == *"youtube.com"* || "$app_url" == *"youtu.be"* || "$app_stream" == *"googlevideo.com"* ) ]]; then
         smart_ok=1
+        start_pos="$app_pos"
+        latest_pos="$app_pos"
         break
       fi
       sleep 1
     done
     if [[ "$smart_ok" != "1" ]]; then
       echo "acceptance: FAIL"
-      echo "  - /play_now status check did not reach playing=true with YouTube identity within 20s"
-      return 1
+      echo "  - /play_now status check did not reach playing=true with YouTube identity within ${connect_secs}s"
+      yt_rc=1
+    else
+      for i in $(seq 1 "$check_seconds"); do
+        sleep 1
+        app_status="$(curl -fsS "http://127.0.0.1:${api_port}/status")"
+        app_playing="$(jq -r '.playing // false' <<<"$app_status")"
+        app_pos="$(jq -r 'if (.position | type) == "number" then (.position | tostring) else "" end' <<<"$app_status")"
+        if [[ "$app_playing" != "true" ]]; then
+          echo "acceptance: FAIL"
+          echo "  - YouTube playback stopped before ${check_seconds}s check completed (tick ${i})"
+          yt_rc=1
+          break
+        fi
+        if [[ -n "$app_pos" ]]; then
+          if [[ -z "$start_pos" ]]; then
+            start_pos="$app_pos"
+            if awk -v b="$app_pos" 'BEGIN { exit !(b > 0) }'; then
+              progressed=1
+            fi
+          elif awk -v a="$start_pos" -v b="$app_pos" 'BEGIN { exit !(b > a) }'; then
+            progressed=1
+          fi
+          latest_pos="$app_pos"
+        fi
+      done
+      if [[ "$yt_rc" -eq 0 && "$progressed" != "1" ]]; then
+        echo "acceptance: FAIL"
+        echo "  - YouTube playback position did not advance during ${check_seconds}s check (start=${start_pos:-<none>} latest=${latest_pos:-<none>})"
+        yt_rc=1
+      fi
+    fi
+
+    # Stop our acceptance YouTube playback cleanly so the host returns to idle.
+    relay_host_post_json "http://127.0.0.1:${api_port}/stop" '{}' >/dev/null 2>&1 || true
+    app_status="$(curl -fsS "http://127.0.0.1:${api_port}/status" 2>/dev/null || true)"
+    if [[ -n "$app_status" ]] && jq -e '.resume_available == true and ((.now_playing.provider // "") == "youtube")' >/dev/null 2>&1 <<<"$app_status"; then
+      relay_host_post_json "http://127.0.0.1:${api_port}/resume/clear" '{}' >/dev/null 2>&1 || true
+    fi
+    if [[ "$yt_rc" -ne 0 ]]; then
+      return "$yt_rc"
     fi
   else
     echo "acceptance: YouTube pipeline check skipped"
