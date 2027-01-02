@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.2](https://github.com/mcgeezy/relaytv/compare/v0.17.1...v0.17.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* validate peer handoff identity against public media view ([#253](https://github.com/mcgeezy/relaytv/issues/253)) ([627a799](https://github.com/mcgeezy/relaytv/commit/627a799db831bb915bb797401b8a080cc3faea66))
+
 ## [0.17.1](https://github.com/mcgeezy/relaytv/compare/v0.17.0...v0.17.1) (2027-01-01)
 
 
